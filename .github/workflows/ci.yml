@@ -1,0 +1,31 @@
+name: Database
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  embedded:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked --no-default-features --test embedded
+      - if: runner.os != 'Windows'
+        run: cargo +stable test --locked --no-default-features --lib -- --test-threads=1
+      - run: cargo +stable test --locked --no-default-features --features serde_json/preserve_order --lib sealed_checkpoints_have_enterprise_checksums
+  service:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked --release -- --test-threads=1
+      - run: cargo +stable build --locked --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: sudo apt-get update && sudo apt-get install -y zstd
+      - run: python tools/roundtrip.py target/release/breaktest-db

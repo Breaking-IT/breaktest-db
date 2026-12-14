@@ -1,0 +1,73 @@
+//! Exercise the public API without relying on any private engine types.
+use breaktest_db::Embedded;
+use serde_json::json;
+use std::collections::HashMap;
+
+#[test]
+fn populated_run_survives_embedded_reopen() {
+    let dir = std::env::temp_dir().join(format!("bt-db-api-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let admin = "local-admin".repeat(4);
+    let producer = "producer".repeat(6);
+    let store = Embedded::open(&dir, admin.clone(), false).unwrap();
+    let run = store
+        .admin(
+            "/runs/create",
+            &json!({
+                "run_id":"example", "source_tokens":[producer], "origin_us":0
+            }),
+        )
+        .unwrap();
+    let headers = HashMap::from([
+        ("authorization".into(), format!("Bearer {producer}")),
+        (
+            "x-incarnation".into(),
+            run["incarnation"].as_str().unwrap().into(),
+        ),
+        ("x-sequence".into(), "1".into()),
+        ("content-type".into(), "multipart/mixed; boundary=b".into()),
+    ]);
+    let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    for (time, success, elapsed) in [(1_i64, true, 12_i32), (2, false, 900)] {
+        let cells: &[&[u8]] = &[
+            &time.to_be_bytes(),
+            b"example",
+            b"here",
+            b"visit",
+            b"GET",
+            &[success as u8],
+            &1_i32.to_be_bytes(),
+            &4_i32.to_be_bytes(),
+            if success { b"200" } else { b"500" },
+            &0_i32.to_be_bytes(),
+            &1_i32.to_be_bytes(),
+            &elapsed.to_be_bytes(),
+        ];
+        body.extend_from_slice(&(cells.len() as i16).to_be_bytes());
+        for cell in cells {
+            body.extend_from_slice(&(cell.len() as i32).to_be_bytes());
+            body.extend_from_slice(cell);
+        }
+    }
+    body.extend_from_slice(b"\xff\xff\r\n--b--\r\n");
+    let compressed = zstd::bulk::compress(&body, 1).unwrap();
+    store
+        .dispatch("/runs/example/ingest/batch", &headers, &compressed)
+        .unwrap();
+    store
+        .dispatch("/runs/example/finish", &headers, &[])
+        .unwrap();
+    store.admin("/runs/example/finalize", &json!({})).unwrap();
+    drop(store);
+    let reader = Embedded::open(&dir, admin, true).unwrap();
+    let (requests, transactions) = reader.pooled_timings("example").unwrap();
+    assert_eq!(requests["avg"], 12.0);
+    assert_eq!(requests["percentiles"][3], 12.0);
+    let query = reader
+        .admin("/runs/example/query", &json!({"table":"pooled_timings"}))
+        .unwrap();
+    assert_eq!(query["requests"], requests);
+    assert_eq!(query["transactions"], transactions);
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}

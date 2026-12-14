@@ -1,0 +1,15 @@
+# Development-only historical benchmark image. Never publish as the service.
+FROM rust:1.100.1-slim-trixie AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY tests ./tests
+RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry cargo test --release --locked --features experiments -j 2 -- --test-threads=1 && cargo build --release --locked --features experiments -j 2 && cp target/release/breaktest-db /tmp/breaktest-db
+FROM debian:trixie-slim
+# Bound glibc arena retention under concurrent ingestion and live queries.
+ENV MALLOC_ARENA_MAX=2
+# New named volumes inherit ownership for the unprivileged storage services.
+RUN mkdir /data && chown 1000:1000 /data
+COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db
+RUN ln -s /usr/local/bin/breaktest-db /usr/local/bin/storage-lab
+ENTRYPOINT ["storage-lab"]
