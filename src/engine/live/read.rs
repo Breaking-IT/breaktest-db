@@ -75,6 +75,41 @@ impl State {
             return Ok(Some(Box::new(move || Ok(virtual_user_totals(width,&mut |c|plan.scan(start,end,c),coverage)))));
         }
         match table {
+            "request_analysis" => request_analysis::plan(self, v).map(Some),
+            "transaction_analysis" => transaction_analysis::plan(self, v).map(Some),
+            "requests_raw" | "transactions" if v["distinct"] == true
+                && v["columns"] == json!(["location"]) && v["latest"] != true
+                && v["filters"].as_object().is_none_or(|filters| filters.is_empty()) => {
+                let plan = engine.plan_projected(table, start, end, if table=="requests_raw" { &[0,1] } else { &[0,2] });
+                let locations = (table=="requests_raw").then(|| engine.series.rows.iter()
+                    .map(|r| r[4].clone()).collect::<Vec<_>>());
+                let limit = v["limit"].as_u64().unwrap_or(u64::MAX);
+                let coverage = self.stream_coverage();
+                Ok(Some(Box::new(move || {
+                    let mut rows = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    let mut add = |location: &Option<Vec<u8>>| {
+                        if (rows.len() as u64) < limit && !seen.contains(location) {
+                            seen.insert(location.clone());
+                            rows.push(json!([text(location)]));
+                        }
+                    };
+                    if let Some(locations) = locations {
+                        // Only series actually sampled in the requested window count.
+                        let mut visited = vec![false; locations.len()];
+                        plan.scan_numeric(|values| {
+                            let id = values[1].unwrap() as usize;
+                            if !visited[id] {
+                                visited[id] = true;
+                                add(&locations[id]);
+                            }
+                        });
+                    } else {
+                        plan.scan(start, end, |row| add(&row[2]));
+                    }
+                    Ok(json!({"columns":["location"],"rows":rows,"coverage":coverage}))
+                })))
+            }
             "error_groups" => {
                 let coverage=json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown});
                 if let Some((left,right))=error_groups::span(&self.config,&q,start,end) {
@@ -101,7 +136,7 @@ impl State {
                 let schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
                 let p = projection(v, table, &schema)?;
                 let plan = engine.plan_projected(table, start, end, &p.physical);
-                let coverage = json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()});
+                let coverage = self.stream_coverage();
                 Ok(Some(Box::new(move || {
                     let rows = stream_rows(&q, "requests_error", start, end, &p, &mut |l, r, c| plan.scan(l, r, c), None)?;
                     Ok(json!({"columns":p.columns,"rows":rows,"coverage":coverage}))
@@ -109,6 +144,9 @@ impl State {
             }
             _ => Ok(None),
         }
+    }
+    fn stream_coverage(&self) -> Value {
+        json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()})
     }
     pub(super) fn read(&self, v: &Value) -> Result<Value> {
         if v["table"] == "pooled_timings" {
@@ -155,8 +193,8 @@ impl State {
         if let Some(answer)=sealed_summary::answer(self,v)? {return Ok(answer);}
         if table=="sampler_response" {return sampler_response::query(self,v);}
         if table=="error_groups" {return error_groups::query(self,v);}
-        if table=="request_analysis" {return request_analysis::query(self,v);}
-        if table=="transaction_analysis" {return transaction_analysis::query(self,v);}
+        if table=="request_analysis" {return request_analysis::plan(self,v)?();}
+        if table=="transaction_analysis" {return transaction_analysis::plan(self,v)?();}
         if table=="window_statistics" {return window_statistics::query(self,v);}
         if table=="transaction_live" {return transaction_summary::live(self,v);}
         if table=="transactions_run_aggregated" {return transaction_summary::calculate(self);}
@@ -353,7 +391,7 @@ impl State {
             let fields=columns.as_array().unwrap().len();
             json!({"encoding":"series-columns-v1","columns":columns,"data":(0..fields).map(|i|rows.iter().map(|r|r[i].clone()).collect::<Vec<_>>()).collect::<Vec<_>>(),"series":engine.labels.iter().map(|(id,r)|(id.to_string(),json!([text(&r[0]),text(&r[1])]))).collect::<serde_json::Map<_,_>>()})
         } else {json!({"columns":columns,"rows":rows})};
-        result["coverage"]=json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()});
+        result["coverage"]=self.stream_coverage();
         Ok(result)
     }
 }

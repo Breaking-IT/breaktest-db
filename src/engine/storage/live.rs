@@ -1170,8 +1170,12 @@ impl LiveFiles {
             }
         }
         let mut memory=vec![];
-        self.scan_memory(name,start,end,Some(selected),|r|memory.push(r));
-        ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,memory}
+        // Preserve the packed tail while holding the read lock. Expanding one
+        // heap allocation per cell for every concurrent chart stalls writers.
+        let mut packed=Vec::new();
+        self.scan_packed(name,start,end,|row|packed.push(*row));
+        self.scan_aux(name,start,end,Some(selected),|r|memory.push(r));
+        ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,packed,memory}
     }
     /// Numeric projection without per-row or per-cell heap allocations on disk.
     pub fn scan_numeric(&self,name:&str,start:i64,end:i64,selected:&[usize],mut consume:impl FnMut(&[Option<i64>])) {
@@ -1257,12 +1261,18 @@ impl LiveFiles {
         self.scan_memory(name,start,end,selected,consume);
     }
     fn scan_memory(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
+        self.scan_packed(name,start,end,|row|consume(row.row(selected)));
+        self.scan_aux(name,start,end,selected,consume);
+    }
+    fn scan_packed(&self,name:&str,start:i64,end:i64,mut consume:impl FnMut(&PackedRaw)) {
         for ((_,stream),rows) in &self.packed {
-            if stream==name {for row in rows {if row.time>=start && row.time<end {consume(row.row(selected));}}}
+            if stream==name {for row in rows {if row.time>=start && row.time<end {consume(row);}}}
         }
         for job in &self.inflight {
-            if job.stream==name {for row in &job.rows {if row.time>=start && row.time<end {consume(row.row(selected));}}}
+            if job.stream==name {for row in &job.rows {if row.time>=start && row.time<end {consume(row);}}}
         }
+    }
+    fn scan_aux(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
         let mut consume_pending=|r:&Row| {
             if let Some(indices)=selected {
                 let mut row=vec![None;indices.last().unwrap()+1];
@@ -1306,9 +1316,35 @@ pub struct ScanPlan {
     start: i64,
     end: i64,
     disk: Vec<(std::sync::Arc<str>, u64, u64, i64, i64)>,
+    packed: Vec<PackedRaw>,
     memory: Vec<Row>,
 }
 impl ScanPlan {
+    /// Numeric counterpart of scan(). Disk blocks stay compressed until the
+    /// reader has released the run lock. Memory rows use physical column IDs.
+    pub(crate) fn scan_numeric(&self, mut consume: impl FnMut(&[Option<i64>])) {
+        for (file, offset, length, _, _) in &self.disk {
+            crate::engine::memory::allocation(4*1024*1024);
+            codec::read_numeric_range(&self.out.join(&**file), *offset, offset+length, &self.selected, |values| {
+                let t = values[0].unwrap();
+                if t >= self.start && t < self.end { consume(values); }
+            });
+        }
+        let mut values = Vec::with_capacity(self.selected.len());
+        for row in &self.packed {
+            values.clear();
+            values.extend(self.selected.iter().map(|&i| row.value(i)));
+            consume(&values);
+        }
+        for row in &self.memory {
+            values.clear();
+            values.extend(self.selected.iter().map(|&i| row[i].as_ref().map(|b| {
+                if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
+            })));
+            consume(&values);
+        }
+    }
+
     pub(crate) fn scan_jvm(&self, mut consume: impl FnMut(codec::JvmRow<'_>)) {
         for (file,offset,length,_,_) in &self.disk {
             codec::read_jvm_range(&self.out.join(&**file), *offset, offset+length, &mut |row| {
@@ -1339,6 +1375,9 @@ impl ScanPlan {
                     consume(full);
                 }
             });
+        }
+        for row in &self.packed {
+            if row.time>=left && row.time<right {consume(row.row(Some(&self.selected)));}
         }
         for r in &self.memory {
             let t=int64(&r[0]);
