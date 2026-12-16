@@ -141,6 +141,7 @@ pub(super) fn publish(s:&State)->Result<()> {
         let response=s.read(&json!({"table":"requests_aggregated_1s","start_us":min,"end_us":max+1,"histograms":true,"collapse_time":true,"final_statistics":final_stats}))?;
         queries.insert(key.into(),json!({"min":min,"max":max,"empty":req_bounds.is_none(),"response":response}));
     }
+    let mut groups = transaction_summary::Groups::default();
     for table in ["requests_raw","transactions"] {
         let mut bounds=None::<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
         if table=="requests_raw" {
@@ -158,15 +159,19 @@ pub(super) fn publish(s:&State)->Result<()> {
                 }
             }
         } else {
-            engine.scan_projected(table,0,i64::MAX,&[0,2],|r| {
+            // Collect the index and statistics together. Unnamed transactions
+            // still contribute to the bounds and location list.
+            engine.scan_projected(table,0,i64::MAX,&[0,2,3,4,7],|mut r| {
                 let t=int64(&r[0]);bounds=Some(bounds.map_or((t,t),|(a,b)|(a.min(t),b.max(t))));
-                locations.insert(text(&r[2]));
+                locations.insert(r[2].take().map(|v| String::from_utf8(v).unwrap()));
+                groups.add(&r);
             });
         }
         let (min,max)=bounds.unwrap_or((0,0));
         let coverage=queries["statistics"]["response"]["coverage"].clone();
         queries.insert(table.into(),json!({"min":min,"max":max,"empty":bounds.is_none(),"response":{"columns":["location"],"rows":locations.into_iter().map(|x|json!([x])).collect::<Vec<_>>(),"coverage":coverage}}));
     }
+    let transactions = groups.finish(s);
     // Only 1-second states. Mergeable decimal states retain the exact legacy
     // mean-of-means weighting for any requested coarser view.
     let mut metrics=vec![];
@@ -179,7 +184,6 @@ pub(super) fn publish(s:&State)->Result<()> {
         metrics.extend(response["rows"].as_array().ok_or("503 metric rows")?.iter().cloned());left=right;
     }
     }
-    let transactions=transaction_summary::calculate(s)?;
     let peaks=run_peaks::calculate(s)?;
     let v=json!({"transactions_run_aggregated":transactions,"run_peaks":peaks,"format":"breaktest-sealed-summary-v1","run_id":s.config["run_id"],"generation":s.generation,"queries":queries,"metrics_1s":metrics});
     let mut raw=SummaryBuffer(vec![]);serde_json::to_writer(&mut raw,&v).map_err(|_|"503 summary encoding")?;
@@ -191,4 +195,41 @@ pub(super) fn publish(s:&State)->Result<()> {
     crate::platform::publish(tmp,s.root.join(NAME)).map_err(|_|"503 summary publication")?;
     crate::platform::sync_directory(&s.root).map_err(|_|"503 summary directory sync")?;
     Ok(())
+}
+
+#[test]
+fn transaction_index_includes_unnamed_rows_without_counting_them_in_statistics() {
+    let root = std::env::temp_dir().join(format!("bt-tx-index-{}", now_inc()));
+    fs::create_dir(&root).unwrap();
+    let config = json!({"epochs":[1],"run_id":"index","origin_us":0,"block_seconds":10});
+    let mut s = State::empty(&root, config).unwrap();
+    let columns = columns(&[
+        ("time", "timestamp with time zone"), ("run_id", "text"), ("location", "text"),
+        ("transaction_name", "text"), ("success", "boolean"), ("request_size", "integer"),
+        ("response_size", "integer"), ("response_time", "integer"),
+    ]);
+    let row = |t, location: Option<&str>, name: Option<&str>, ok| vec![
+        i64cell(t), Some(b"index".to_vec()), location.map(|v| v.as_bytes().to_vec()),
+        name.map(|v| v.as_bytes().to_vec()), Some(vec![ok]), i32cell(1), i32cell(2), i32cell(5),
+    ];
+    let rows = vec![
+        row(1, Some("west"), None, 1),
+        row(2, Some("east"), Some("buy"), 1),
+        row(3, Some("east"), Some("buy"), 0),
+        row(4, None, Some("view"), 1),
+    ];
+    s.engine.as_mut().unwrap().auxiliary("transactions", rows, columns);
+    s.control("/seal", json!({"incarnation":s.inc,"before_us":0,"allow_incomplete":true,"compact":true})).unwrap();
+    let expected = transaction_summary::calculate(&s).unwrap();
+    publish(&s).unwrap();
+    let saved = load(&s).unwrap();
+    let index = &saved["queries"]["transactions"];
+    assert_eq!(index["min"], 1);
+    assert_eq!(index["max"], 4);
+    assert_eq!(index["response"]["rows"], json!([[null],["east"],["west"]]));
+    assert_eq!(saved["transactions_run_aggregated"], expected);
+    assert_eq!(expected["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(expected["rows"][0][11], 2);
+    assert_eq!(expected["rows"][0][12], 1);
+    fs::remove_dir_all(root).unwrap();
 }
