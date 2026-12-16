@@ -160,7 +160,7 @@ fn build() -> Registry {
 }
 
 /// Default query shape. Compact and metric-specific projections have separate layouts.
-const REQUEST_VIEW: &[(&str, &str)] = &[
+pub(super) const REQUEST_VIEW: &[(&str, &str)] = &[
     ("time", "bigint"),
     ("sampler_name", "text"),
     ("transaction_name", "text"),

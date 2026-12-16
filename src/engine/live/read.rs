@@ -340,8 +340,10 @@ impl State {
                         if n==0 {0.0}else{sum as f64/n as f64},stats::percentiles(&s.success)]));
                 }
             } else {
-            let view = crate::schema::builtins().get("requests_aggregated_1s").unwrap();
-            columns = json!(view.columns.iter().map(|c| &c.name).collect::<Vec<_>>());
+            // Sealed reads can run in a fresh worker. Use the same static view
+            // as the registry without initializing all input and monitoring schemas.
+            columns = Value::Array(crate::schema::REQUEST_VIEW.iter()
+                .map(|&(name, _)| Value::from(name)).collect());
             for ((t, id), s) in groups {
                 let label = engine
                     .labels
