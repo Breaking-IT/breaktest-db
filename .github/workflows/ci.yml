@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked --release -- --test-threads=1
+      # This exercises the server's process-wide admission counters in isolation.
+      - run: cargo +stable test --locked --release --lib query_admission_with_32_blocked_writers -- --ignored --test-threads=1
       - run: cargo +stable build --locked --release
       - run: cargo +stable run --release --locked --example schema_bench
       - uses: actions/setup-python@v5

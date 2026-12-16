@@ -995,6 +995,37 @@ fn reserved_read_ready(reader: &BufReader<TcpStream>, admin: &str) -> bool {
     reserved_read_headers(&bytes[..buffered+n.max(0) as usize],admin)
 }
 
+// Keep a small number of hot workers for steady traffic. A zero-capacity
+// handoff can only succeed when a worker is waiting. Never enqueue behind
+// a slow upload, or change the independent read and health admission limits.
+#[cfg(feature = "server")]
+#[derive(Default)]
+struct Workers(Vec<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(feature = "server")]
+impl Workers {
+    fn dispatch(&mut self, work: impl FnOnce() + Send + 'static) {
+        let mut job: Box<dyn FnOnce() + Send> = Box::new(work);
+        for worker in &self.0 {
+            match worker.try_send(job) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::TrySendError::Full(work)
+                    | std::sync::mpsc::TrySendError::Disconnected(work)) => job = work,
+            }
+        }
+        if self.0.len() < 4 {
+            let (send, receive) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(0);
+            self.0.push(send);
+            std::thread::spawn(move || {
+                job();
+                for next in receive { next(); }
+            });
+        } else {
+            std::thread::spawn(job);
+        }
+    }
+}
+
 // Idle sockets occupy neither a request slot nor a worker thread. A wake socket
 // makes completed responses immediately eligible for reuse without a polling delay.
 #[cfg(feature = "server")]
@@ -1020,6 +1051,7 @@ fn serve(listener:TcpListener, service:Arc<Service>, timeout:Duration)->Duration
     let health_active=Arc::new(AtomicUsize::new(0));
     let read_active=Arc::new(AtomicUsize::new(0));
     let normal_active=Arc::new(AtomicUsize::new(0));
+    let mut workers = Workers::default();
     let mut draining=None;
     loop {
         if operations::STOP.load(Ordering::SeqCst) {
@@ -1085,7 +1117,7 @@ fn serve(listener:TcpListener, service:Arc<Service>, timeout:Duration)->Duration
             let read_active=read_active.clone();
             let normal_active=normal_active.clone();
             let service=service.clone();let done=returned_tx.clone();let wake=wake_write.clone();
-            std::thread::spawn(move || {
+            workers.dispatch(move || {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(&mut reader,&service,100-count))).unwrap_or(false) {let _=done.send((reader,Instant::now(),count+1,local));}
                 if !health && !reserved_read {normal_active.fetch_sub(1,Ordering::SeqCst);}
                 if reserved_read {read_active.fetch_sub(1,Ordering::SeqCst);}
