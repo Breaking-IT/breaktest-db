@@ -27,10 +27,13 @@ Check the listed flags, schema and inventory before offering a feature.
 | Sealed run | `breaktest-run-bundle-v2` and storage version 2 | Indexed checkpoints in `sealed-manifest.bin`. Check the inventory for optional summaries and hardware snapshots. | Current standard bundle. |
 | Sealed run | `breaktest-run-bundle-v3` and storage version 3 | V2 layout plus a retained TimescaleDB aggregate snapshot. Expired raw samples cannot be recovered from it. | Used for retained imports. Keep ordinary V2 runs as they are. |
 | Dataset `profile.json` | Storage version 1 or an older profile without a partition | Generation directories. Bounded datasets can seal. Legacy continuous datasets can keep appending generations. | Optional for continuous datasets only. |
-| Dataset `profile.json` | Storage version 2 or an older profile with a calendar partition | Yearly or monthly containers plus any historical generations. Tables specify timestamp units. Rollups specify available resolutions. | Current continuous layout. |
+| Dataset `profile.json` | Storage version 2 or an older profile with a calendar partition | Yearly or monthly containers plus any historical generations. Tables specify timestamp units. Rollups specify available resolutions. | Default continuous layout. Existing summaries can accelerate compatible aggregate requests. |
+| Dataset `profile.json` | Storage version 3 | Calendar containers with `aggregate_rollups`. Independent multi-field streams carry exact integer statistics and ordered floating sums. | Opt in at creation. Use a reader supporting version 3. |
 | Synthetic catalog `native.json` | `version: 2` | Tenant partition inventory with separate raw and aggregate streams. | Read directly. Enterprise controls retention. |
 | Host and synthetic `seal.json` | `breaktest-monitor-segment-v1` | Indexed monitoring columns and row fingerprint. | Read directly. |
 | Dataset generation `seal.json` | `breaktest-dataset-segment-v2` | Adaptive column encoding within a generation. Segment versions are independent of profile versions. | Read directly. |
+
+Only specifying nonempty `aggregate_rollups` at creation selects dataset format 3. Application profiles still use `version: 1`. Existing datasets, native run storage, retention and synthetic monitoring are unchanged. Profiles and their fingerprints are immutable. To add or change materialized levels for existing data, create a new dataset with the desired profile and replay the retained raw rows in their original order. Check counts and aggregate responses against the original, including partial windows and any late rows, before switching clients. Keep the original for rollback. The `upgrade` operation enables calendar writes for legacy continuous generations and does not backfill new levels.
 
 ### Migration policy
 
@@ -107,6 +110,21 @@ python3 tools/roundtrip.py target/release/breaktest-db --previous /path/to/previ
 ```
 
 This checks generated native runs, synthetic results and host metrics in both directions. The previous binary must support these routes and the standard backup command. Also test copies of actual historical bundles and interrupted runs. Never point an unverified downgrade at the sole copy of a store. If older readers cannot understand new data, retain the compatible reader and reconcile new runs against a separate restored copy.
+
+### Version 1 release checks
+
+On a POSIX host with Python 3.12 or later and `zstd`, exercise the release and rollback binaries using temporary storage. The optional profile must be the same application profile used by both binaries. Omit `--legacy` if a historical continuous generation writer is unavailable.
+
+```sh
+python3 tools/recovery_compat.py target/release/breaktest-db \
+  --previous "$ROLLBACK_DB" --profile "$ENTERPRISE_PROFILE" --legacy "$GENERATION_WRITER"
+```
+
+The [recovery test](../tools/recovery_compat.py) kills its own test server after an acknowledged batch, beyond a published checkpoint. It checks the recovered rows and coverage gap, rejects a stale incarnation, replays the missing batch from the test producer and retries it. The restored run must contain every expected row exactly once and retain the recorded uncertainty about coverage. Actual producers may lack a copy of the lost batch. Acknowledgment alone never promises crash durability.
+
+The test also builds both v1 marker forms from the test run's unchanged compressed checkpoint records, without the optional cached summary. It checks raw and chart queries after backup and restore, and exercises reads and appends on generation datasets without upgrading their profiles. Keep an independent check with original historical files. A reconstructed inventory exercises the layout but cannot establish support for every historical encoder or optional field.
+
+For an original sealed v1 result, add `--v1-bundle /path/to/bundle.json` to the command above. Repeat the flag for additional runs. Use a trusted, stationary copy containing raw requests. The check verifies the inventory and stages only those files and the marker in a temporary store. The previous binary and the candidate must return the same raw sample, first minute of charts, final statistics, transaction aggregates and pooled timings. Both readers repeat the comparison after a backup and restore. The check verifies the marker bytes and file hashes after each pass. It never serves the source directory.
 
 For continuous datasets, supply two historical binaries to exercise both
 the optional upgrade and direct reopen paths. The first must write generation

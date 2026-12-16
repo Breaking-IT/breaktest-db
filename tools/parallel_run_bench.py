@@ -115,6 +115,7 @@ def main():
                 os.environ,
                 BT_EXPORT_FIXTURE=fixture,
                 BT_FIXTURE_MS="1",
+                BT_FIXTURE_BATCH_MS="1000",
                 BT_FIXTURE_SECONDS=str(a.seconds),
             ),
         )

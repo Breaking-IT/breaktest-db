@@ -121,6 +121,149 @@ Twelve more alternating pairs used the products' 10-second block setting. All me
 
 Sealing was about 3 ms slower in both modes. The HTTP service also used slightly more memory. Track both in larger release trials. These results compare complete DB revisions, so timing differences cannot be attributed solely to profile registration.
 
+## Generic aggregation and native run performance
+
+The [aggregate endpoint](datasets.md#ad-hoc-server-side-aggregation) applies only to generic datasets. To compare native runs against the prior application pin `55596d9`, build both revisions with the same compiler, using the release server and `schema_bench` in each directory. Use both product profiles for both builds.
+
+```sh
+BT_BENCH_BLOCK_SECONDS=10 python3 tools/run_profile_bench.py target/before \
+  --candidate target/after --baseline-profile --profile "$ENGINE_PROFILE" \
+  --http-profile "$ENTERPRISE_PROFILE" --live-repeats 12 --rounds 16 \
+  --record-payload-variation
+python3 tools/parallel_run_bench.py target/before target/after "$ENTERPRISE_PROFILE" \
+  --workers 4 --pairs 24 --seconds 100
+```
+
+Local release medians across 36 alternating pairs with 75,000 requests per run, default ten-second blocks and 40 sealed reads per process. Each embedded trial includes 25 live reads and each HTTP trial includes 300.
+
+| Measure | Embedded baseline | Embedded candidate | HTTP baseline | HTTP candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Peak ingestion, million rows/s | 3.453 | 3.476 | 2.416 | 2.420 |
+| Ingestion thread CPU, ms | 22.26 | 22.16 | 23.16 | 23.42 |
+| Process peak RSS, MiB | 34.32 | 34.40 | 25.02 | 25.38 |
+| Live query p95, µs | 60 | 61 | 374 | 380 |
+| Sealed query p95, ms | 3.958 | 4.018 | 4.881 | 4.976 |
+
+Live and sealed response hashes matched. Independent controlled-layout tests with 300-second blocks produced identical compressed payload hashes. With ten-second blocks, checkpoint timing changed layout. The median paired change in bundle size was −0.1% embedded and under 0.1% HTTP. Across 24 additional pairs with four concurrent producers, throughput was 5.95 million rows/s and live p95 was 0.814 ms for both builds.
+
+HTTP live p95 rose 5.5% in the initial 16 pairs and fell 1.9% in 20 additional pairs. The pooled median of within-pair changes was +2.8% with a descriptive 95% bootstrap interval of −2.5% to +7.4%. This leaves uncertainty about small regressions. Evaluate the full application workflow separately, including the first dashboard and saved statistics on identical sealed files.
+
+### Automatic rollup selection and native decoding
+
+The [automatic planner](datasets.md#automatic-rollup-selection) runs on generic aggregate requests. During a separate comparison against `55596d9`, single-producer HTTP throughput was 3.5% lower by the paired median. The experiment could not attribute this to the planner. Reviewing the native path identified avoidable work. Each distinct series now resolves its label once per batch. Receipt checks hash the boundary and batch incrementally, avoiding a full batch copy.
+
+The following local release measurements compare the revised build with the same product pin and profiles. These are medians over 32 alternating pairs per mode with ten-second blocks. The separate eight-pair pilot is excluded.
+
+| Measure | Embedded pin → revised | HTTP pin → revised |
+| --- | ---: | ---: |
+| Peak ingestion, million rows/s | 3.380 → 3.611 | 2.330 → 2.475 |
+| Ingestion thread CPU, ms | 22.83 → 21.35 | 24.26 → 22.59 |
+| Live RSS, MiB | 25.34 → 26.25 | 17.27 → 17.52 |
+| Process peak RSS, MiB | 34.17 → 35.11 | 25.41 → 25.60 |
+| Live query p95, µs | 67.5 → 64.0 | 398 → 395 |
+| Sealed query p95, ms | 4.087 → 4.041 | 5.164 → 5.047 |
+
+With four producers over 40 additional pairs, median throughput changed from 5.78 to 5.98 million rows/s and live p95 from 0.908 to 0.880 ms. All native query digests and controlled-layout compressed payload hashes matched. Default checkpoint boundaries can vary with timing. For this configuration the median paired change in bundle size was −2.7% embedded and effectively zero over HTTP.
+
+Embedded peak RSS increased 2.3% by the median within-pair change, with a descriptive 95% bootstrap interval of +1.2% to +3.4%. Peak RSS was effectively flat over HTTP. The intervals for live and sealed query p95 included zero in both modes. These results cover the native DB on a single development machine. They cannot establish production performance parity.
+
+An additional 32 embedded pairs using the same two executables reproduced the higher peak RSS at saturation. Across all 64 pairs it changed from 34.28 to 34.97 MiB, a paired increase of 2.0% with an interval of +1.0% to +2.5%. Live and sealed p95 medians were 64 → 63 µs and 4.058 → 4.053 ms. In a separate instrumented replay at 300,000 and 750,000 rows/s, peak block buffers matched at 3,228,484 bytes. Peak RSS changes at those rates were within measurement uncertainty. The instrumented replay also changed the unpaced result, so these checks cannot establish the cause of the extra RSS.
+
+In 64 pairs using the RS writer and result readers, peak RSS changed from 51.52 to 51.43 MiB, CPU from 180.55 to 179.68 ms and median saved size from 42,024 to 42,053.5 bytes. Writer readiness took 38.34 → 37.25 ms. Live scatter p95 was 0.903 → 0.889 ms and saved chart p95 was 2.542 → 2.466 ms. The full saved scatter took 3.047 → 3.093 ms. These comparisons cover the storage workflow. Keep the saturation memory finding open for release testing.
+
+### Sustained Enterprise service comparison
+
+Use the [paced service benchmark](../tools/sustained_run_bench.py) alongside the saturation test. Build the candidate fixture generator from the same checkout as the benchmark. Both services must support the supplied application profile, `/snapshot` and `/profile`. Compare release binaries with the same features and compiler. Leave the host free of other builds and benchmarks while timing.
+
+```sh
+cargo build --locked --release --example schema_bench --bin breaktest-db
+python3 tools/sustained_run_bench.py "$ROLLBACK_DB" target/release/breaktest-db \
+  target/release/examples/schema_bench "$ENTERPRISE_PROFILE" \
+  --seconds 30 --workers 4 --batch-ms 50 --pairs 4 > sustained.json
+```
+
+By default four producers each submit 1,500 requests every 50 ms for 30 seconds of elapsed time. Each process receives the same 3.6 million samples with millisecond timestamps. A client queries the most recently completed two seconds eight times per second. Every query must return the expected count and consistent values. A fresh process reads the saved charts and checks the live results and the ordered digest against the other build. Any service error, dropped sample, gap or inconsistent chart fails the run.
+
+The report includes the batch and chart p95 latencies, CPU on the ingest threads, service CPU through ingestion and finalization, live and peak RSS and logical bundle size. Each pair alternates execution order. Memory and CPU come from the service process and exclude the client and any separate reader processes. The producer rate is fixed by design. Use [the saturation test](../tools/parallel_run_bench.py) separately to measure maximum throughput. Both tests generate disposable data on loopback.
+
+### Phase 1 release checks on 16 December 2026
+
+We compared the working tree with the product dependency `55596d9` on macOS ARM64. Both builds used the same seven-table application profile. The DB service tests used Rust 1.100.1 and the RS product replay used Rust 1.98.1. The table shows medians across the runs in each group. Percentages in the text use the median change within pairs.
+
+| Workload | Product dependency | Candidate |
+| --- | ---: | ---: |
+| Enterprise service CPU through seal, 120,000 requests/s | 4.12 s | 3.85 s |
+| Enterprise service peak RSS through seal | 156.90 MiB | 127.06 MiB |
+| Enterprise live two-second chart p95 | 2.901 ms | 2.670 ms |
+| Enterprise sealed bundle | 306,536 bytes | 306,526.5 bytes |
+| RS writer process CPU with live selections, 24,000 requests/s | 15.09 s | 14.84 s |
+| RS writer process peak RSS | 67.23 MiB | 67.00 MiB |
+| RS live full-history scatter p95 | 307.44 ms | 300.64 ms |
+| RS final writer drain | 51.32 ms | 90.04 ms |
+| RS saved chart p95 | 10.763 ms | 10.680 ms |
+| RS result directory | 58,861 bytes | 59,726.5 bytes |
+
+Four Enterprise pairs counted 28.8 million requests. All 1,792 live and 232 saved windows matched. The first saved chart pass appeared slower in this small sample. In 128 additional pairs using identical sealed files per pair, the first-pass chart p95 changed by +1.4% with a descriptive 95% bootstrap interval of −1.5% to +4.0%. Warm p95 changed by −0.2%. The service benchmark excludes the controller, network and browser.
+
+Eight pairs using the RS writer and result APIs at `45b12b11` ran for 24 seconds each with 96 full-history selections per run. All 633,600 saved points per run and the per-label statistics matched with zero retries. A further 32 pairs of fresh processes read identical files. Their saved chart, statistics and scatter p95 intervals included zero. Both builds exceeded the 250 ms live refresh interval for repeated full-history selections. Drain was slower in seven of the eight original pairs. It overlapped live reads, and median end-to-end time including reopen changed from 25.55 to 25.42 seconds.
+
+Four more RS pairs timed the individual batch and finish calls at the original rate and query schedule. Live queries overlapped almost the entire writer drain in all eight runs. The median drain changed from 81.14 to 66.71 ms, with a shorter drain in three pairs. From the final batch handoff until both writer and live queries completed, the medians were 586.60 and 587.35 ms. The instrumentation changes timing. This leaves the original drain difference unresolved.
+
+At saturation, peak ingestion increased by 6.1% embedded and 5.4% over HTTP across 16 pairs per mode. Four concurrent producers gained 2.8% across 24 pairs. Embedded peak RSS increased from 33.03 to 33.97 MiB. The paired change of +1.5% had a descriptive 95% interval of −0.1% to +3.8%. Keep the earlier memory finding open. Controlled block layouts produced byte-identical compressed payloads. Normal checkpoint timing and RS runtime observations can change directory size.
+
+Use the [version 1 release checks](operations.md#version-1-release-checks) alongside these measurements. The local historical trial covered original v2 and retained v3 results and reconstructed both sealed v1 marker forms from historical compressed records. A result sealed by an original v1 writer remains unverified.
+
+### Linux x64 follow-up on 16 December 2026
+
+The comparison used Rust 1.100.1 release binaries on the same Linux x86-64 host with eight CPUs available to the benchmark. Each series alternated the product dependency `55596d9` and the candidate. The host also served other workloads. Values are medians, with percent changes computed within pairs before taking the median.
+
+| Metric | Product dependency | Candidate | Paired change |
+| --- | ---: | ---: | ---: |
+| Embedded peak, million requests/s | 2.738 | 3.057 | +12.0% |
+| Embedded peak RSS at saturation, MiB | 35.48 | 36.29 | +1.85% |
+| Embedded ingest CPU, ms | 28.81 | 26.25 | −9.9% |
+| Embedded seal, ms | 90.58 | 91.55 | +2.7% |
+| HTTP peak, million requests/s | 1.777 | 1.818 | +4.6% |
+| Four-producer throughput, million requests/s | 3.503 | 3.618 | +3.7% |
+| Enterprise CPU through seal, s | 3.512 | 3.349 | −4.6% |
+| Enterprise peak RSS, MiB | 169.77 | 172.76 | +1.8% |
+| Enterprise live chart p95, ms | 1.578 | 1.509 | −3.8% |
+| Enterprise reopened chart p95, ms | 1.132 | 1.027 | −4.9% |
+| RS writer process CPU, s | 7.624 | 7.526 | −0.9% |
+| RS writer process peak RSS, MiB | 82.30 | 77.58 | −5.7% |
+| RS live scatter p95, ms | 152.21 | 147.70 | −2.9% |
+| RS writer drain, ms | 39.53 | 44.23 | +21.5% |
+| RS end to end including fresh reader, s | 24.602 | 24.612 | +0.04% |
+
+The saturation trials used 24 pairs per workload. Fixed-layout controls produced identical compressed payloads. Embedded peak RSS increased with a descriptive 95% paired bootstrap interval of +0.95% to +3.33%. The sustained Enterprise trial used four pairs at 120,000 requests/s. All 28.8 million requests, 1,792 live queries and 232 saved windows passed the consistency checks. Peak RSS changes ranged from −3.6% to +3.8%. Median sealed size changed from 306,549 to 306,573.5 bytes.
+
+In 16 additional embedded pairs per rate, peak block buffer accounting remained exactly 3,228,484 bytes. Linux reported about one additional MiB of anonymous resident pages after unpaced ingestion. At matched rates of 300,000 and 750,000 requests/s the intervals for the change in live RSS included zero. After reopening and reading the unpaced results, glibc reported 11.66 and 11.65 MiB in use. These observations are consistent with temporary differences in the timing of allocations and background encoding. They do not establish the exact cause of the higher peak.
+
+Four pairs using the actual RS writer produced matching statistics and saved points with zero retries. The live replay had a 4.7 ms increase in median writer drain. We repeated it with individual endpoint timings and changed only the final two seconds of the live selection schedule. In three pairs per schedule, median drain with all 96 selections was 46.13 → 40.67 ms. With the last eight selections omitted it was 5.11 → 4.64 ms. This indicates strong sensitivity to overlapping reads. The candidate did not consistently drain more slowly. A separate 32-pair comparison on identical files found no consistent change in saved chart, statistics or scatter p95.
+
+Median RS directory size changed from 58,782.5 to 61,561.5 bytes in the original four pairs. In a separate instrumented pair, the two runs had identical request counts in each checkpoint. Different wall-clock alignment within ten-second blocks produced 48 versus 40 physical blocks across the streams. Check the compressed payload at fixed boundaries before attributing changes in directory size to compression.
+
+### Phase 2 release checks
+
+The [CI workflow](../.github/workflows/ci.yml) compares release builds from the same runner on pull requests and pushes to main. The reference is the common product dependency `55596d9`. Its source needs to remain available until both applications move to the next reference. The [generated benchmark profile](../tools/benchmark_profile.py) uses the public positional wire contract. Verify the actual product profiles separately with `tools/check_product_profiles.py`.
+
+The fixed-layout comparison requires exact compressed payloads and query hashes. The ten-second comparison permits differences in block boundaries. It checks query hashes independently of timings. The [performance check](../tools/check_run_performance.py) compares 24 alternating pairs. It flags a consistent adverse direction using a one-sided sign test with a Bonferroni correction across 20 metrics, at a family-wise error rate of 0.05. Ties count against an alert. At 24 pairs this requires at least 20 worse results for a metric. Correlated observations on a shared runner can distort the test. Review the paired magnitude and repeat any alert on an isolated host. A clean run cannot establish exact equivalence.
+
+The [four-process replay](../tools/workload_bench.py) tests 2,048 distinct sampler labels and a separate workload with 25% failed requests, each with a unique error ID, headers and response details. Each process has its own token, node and location. Registration order varies, so the cross-build comparison sorts by time, sampler and transaction before hashing every chart cell. The error replay compares node and type counts against forced raw reads. The short CI run checks correctness. Use more pairs and longer windows for timing.
+
+The [sustained benchmark](../tools/sustained_run_bench.py) can execute synthetic probes while measuring live performance tests. It checks every probe ID, count and p95 after restarting the service. It records one RSS observation per second from the second complete window onward. Inspect the series, late-run slope and post-seal peak separately. At 250 ms per batch the following test offers 24,000 requests/s for 15 minutes per build. Both commands require `zstd`, Python 3.13 and release binaries.
+
+```sh
+python3 tools/workload_bench.py pin/server candidate/server "$ENTERPRISE_PROFILE" \
+  --pairs 8 --seconds 10 > workloads.json
+python3 tools/sustained_run_bench.py pin/server candidate/server candidate/embedded \
+  "$ENTERPRISE_PROFILE" --seconds 900 --workers 4 --batch-ms 250 \
+  --pairs 1 --probe-every 5 > mixed.json
+python3 tools/check_run_performance.py results/comparison.json
+```
+
+The last command reads the ten-second comparison in the workflow’s `native-performance` artifact. The two workload commands use temporary storage and local loopback services.
+
 ## Adaptive generic dataset encoding
 
 [The dataset benchmark](../tools/dataset_bench.py) writes 8,192 rows containing microsecond times, repeated nullable states, recurring rooms and unique text identifiers. Each trial starts a fresh service, flushes once and checks every returned value. Segment bytes include the block headers and compressed frames. They exclude the index, seal and dataset metadata.

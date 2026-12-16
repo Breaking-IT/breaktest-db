@@ -8,14 +8,14 @@ const BATCHES: usize = 50;
 const ROWS: usize = 1500;
 
 fn batch(second: usize) -> Vec<u8> {
-    synthetic_batch(second, false)
+    synthetic_batch(second, false, 1000)
 }
 
-fn synthetic_batch(second: usize, milliseconds: bool) -> Vec<u8> {
+fn synthetic_batch(index: usize, milliseconds: bool, batch_ms: i64) -> Vec<u8> {
     let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
     for i in 0..ROWS {
-        let n = (second * ROWS + i) as i32;
-        let time = second as i64 * 1_000_000 + i as i64 * 600;
+        let n = (index * ROWS + i) as i32;
+        let time = index as i64 * batch_ms * 1000 + i as i64 * 600 * batch_ms / 1000;
         let time = if milliseconds {
             time / 1000 * 1000
         } else {
@@ -51,10 +51,12 @@ fn main() {
     if let Some(dir) = std::env::var_os("BT_EXPORT_FIXTURE") {
         let count = std::env::var("BT_FIXTURE_SECONDS").map_or(BATCHES, |s| s.parse().unwrap());
         let milliseconds = std::env::var_os("BT_FIXTURE_MS").is_some();
-        for i in 0..count {
+        let batch_ms = std::env::var("BT_FIXTURE_BATCH_MS").map_or(1000, |s| s.parse().unwrap());
+        assert!(batch_ms > 0 && 1000 % batch_ms == 0);
+        for i in 0..count * (1000 / batch_ms) as usize {
             fs::write(
                 std::path::Path::new(&dir).join(i.to_string()),
-                synthetic_batch(i, milliseconds),
+                synthetic_batch(i, milliseconds, batch_ms),
             )
             .unwrap();
         }

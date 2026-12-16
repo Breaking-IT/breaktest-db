@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import struct
 import subprocess
@@ -24,15 +25,7 @@ RUN = "/runs/demo"
 NOW = time.time_ns() // 1000
 
 
-@contextlib.contextmanager
-def serve(binary, root):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    env = dict(os.environ, BREAKTEST_DB_ADMIN_TOKEN=ADMIN)
-    env.pop("BREAKTEST_DB_ROLE", None)
-    process = subprocess.Popen([binary, "serve", root, f"127.0.0.1:{port}"], env=env)
-
+def local_client(port):
     def post(path, payload=None, token=ADMIN, **headers):
         if not isinstance(payload, bytes):
             payload = json.dumps(payload or {}).encode()
@@ -47,6 +40,21 @@ def serve(binary, root):
                 raise RuntimeError((path, reply.status, body))
             return body
 
+    post.port = port
+    return post
+
+
+@contextlib.contextmanager
+def serve(binary, root, *, crash=False):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = dict(os.environ, BREAKTEST_DB_ADMIN_TOKEN=ADMIN)
+    env.pop("BREAKTEST_DB_ROLE", None)
+    process = subprocess.Popen([binary, "serve", root, f"127.0.0.1:{port}"], env=env)
+
+    post = local_client(port)
+
     try:
         for _ in range(200):
             if process.poll() is not None:
@@ -59,6 +67,13 @@ def serve(binary, root):
         else:
             raise TimeoutError("DB startup")
         yield post
+        if crash:
+            # Only the disposable child started above is ever signalled.
+            if process.poll() is not None:
+                raise RuntimeError("DB exited before crash injection")
+            process.kill()
+            if process.wait(10) != -signal.SIGKILL:
+                raise RuntimeError("DB did not stop by SIGKILL")
     finally:
         if process.poll() is None:
             process.terminate()
@@ -68,11 +83,11 @@ def serve(binary, root):
             process.kill()
             process.wait()
             raise
-    if process.returncode:
+    if not crash and process.returncode:
         raise RuntimeError(f"DB exit code {process.returncode}")
 
 
-def batch():
+def batch(second=0):
     # PostgreSQL binary COPY, two series with a deliberately skewed distribution.
     wire = bytearray(b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\n")
     wire.extend(b"PGCOPY\n\xff\r\n" + bytes(9))
@@ -82,7 +97,7 @@ def batch():
 
     for i in range(100):
         name, ms = (b"fast", 10) if i < 90 else (b"slow", 1000)
-        cells = [struct.pack(">q", i + 1), b"demo", b"local", None, name, b"\x01",
+        cells = [struct.pack(">q", second * 1_000_000 + i + 1), b"demo", b"local", None, name, b"\x01",
                  integer(5), integer(20), b"200", integer(0), integer(1), integer(ms)]
         wire.extend(struct.pack(">h", len(cells)))
         for cell in cells:
@@ -106,6 +121,10 @@ def populate(post):
     host = [NOW, "local", 12.5, None, 4, None, 8192.0, None, None, None, None, 1000, None, None, None]
     post("/host-metrics/append", {"system_metrics": [host]})
     post(MONITOR + "/initialize")
+    synthetic_probe(post)
+
+
+def synthetic_probe(post):
     run = str(uuid.uuid4())
     scope = f"smdb.{MONITOR.split('/')[-1]}.{run}"
     token = scope + "." + hmac.new(ADMIN.encode(), scope.encode(), hashlib.sha256).hexdigest()
@@ -116,6 +135,7 @@ def populate(post):
               f"{instant},Probe,local,local,Flow,,GET /,true,0,2,200,,0,10,{run}\n\r\n--p--\r\n")
     post("/ingest/batch", sample.encode(), token, **{"Content-Type": "multipart/mixed; boundary=p"})
     post(MONITOR + "/complete", {"scenario_id": "probe", "run": run})
+    return run
 
 
 def raw(post):
