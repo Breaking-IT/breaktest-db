@@ -91,7 +91,7 @@ cargo test --no-default-features --locked -- --test-threads=1
 python3 tools/continuous_bench.py target/continuous-before/server --legacy
 python3 tools/continuous_bench.py target/continuous-final/server --legacy
 python3 tools/continuous_bench.py target/continuous-final/server --dense
-python3 tools/continuous_compat.py target/continuous-final/server --previous target/continuous-before/server
+python3 tools/continuous_compat.py target/release/breaktest-db --previous target/continuous-before/server
 python3 tools/run_profile_bench.py target/continuous-before --candidate target/continuous-final \
   --profile "$ENGINE_PROFILE" --http-profile "$ENTERPRISE_PROFILE" --baseline-profile --rounds 18 --live-repeats 6
 BT_BENCH_BLOCK_SECONDS=10 python3 tools/run_profile_bench.py target/continuous-before \
@@ -119,6 +119,18 @@ python3 tools/parallel_run_bench.py target/continuous-before target/continuous-f
 The small [8,192-row text fixture](../tools/dataset_bench.py) showed a different trade-off over eight alternating pairs. Median append time rose from 4.17 to 5.61 ms, flush fell from 51.06 to 35.44 ms and raw query time fell from 6.42 to 6.11 ms. The single data file grew by 30 bytes because of its 40-byte container header. Compressed block bytes fell by 10 and the complete dataset fell from 142,998 to 142,836 bytes. This path converts JSON to column buffers at admission. Native performance data does not traverse it.
 
 [Compatibility checks](../tools/continuous_compat.py) exercise a real legacy writer, an explicit upgrade, downgrade refusal and a separate temporary synthetic tenant. The tenant keeps 60 months of samples until an explicit raw expiry request. The test verifies the run count and archived monthly summary references after expiry. [Dataset tests](../tests/datasets.rs) cover failure injection, invalid committed lengths, file rotation, all four precisions, unaligned ranges, late events, checksums and read-only recovery. In a separate process termination test, both explicitly flushed rows survived and the pending row was lost.
+
+### Query-time aggregation
+
+[Ad hoc aggregation](datasets.md#ad-hoc-server-side-aggregation) is available on existing generic datasets without a storage format change. A request reads the same snapshot as a raw query and can aggregate several fields at a caller-selected resolution. Time pruning uses the existing index. In calendar containers the reader checks the outer SHA-256 digest covering all compressed frames and their headers before decompressing selected columns. Generation files use the selected columns’ checksums. The scanner can compute row offsets directly from a positive constant timestamp stride. Irregular time series and queries requiring first or last values use decoded timestamps.
+
+[Automatic selection](datasets.md#automatic-rollup-selection) also supports optional multi-field rollups on continuous profiles. Format 3 uses additional BTC4 streams in the same calendar files and the same atomic catalog commit. Each row holds a bucket timestamp, row count and one binary column per configured field. A field stores a non-null count, sum and extrema. Integers use 128-bit accumulators. A double-precision sum can continue the preceding flush's accumulator for the same bucket, field and calendar period. In that case the stored sum includes the preceding samples and a prefix count records how many. Counts and extrema always describe the current fragment alone.
+
+The writer retains one last bucket per configured level in memory. It publishes these accumulators with the rest of the snapshot only on a successful commit. A restart loses this optimization for the next overlapping write. Earlier samples in a continuation are always a subset of the samples already read for that bucket. The reader accepts a continued sum only when its prefix count matches the non-null count already seen. Otherwise it recomputes that bucket from raw samples. Adjacent raw ranges are combined. More than 64 disjoint ranges cause one full scan to bound repeated seeks.
+
+With `--aggregate`, the [continuous benchmark](../tools/continuous_bench.py) reports `trend_ms` for per-meter daily summaries, `automatic_ms` for automatic selection and `aggregate_ms` for the same five measures forced through a raw scan. It checks every returned day after restart. The default replays 60 seconds per day. Use `--dense` for every second.
+
+A local release run with `--years 1 --dense --aggregate` stored 31,622,400 one-second readings in 2020. After restart all 366 daily results matched for count, sum, minimum, maximum and average of the integer readings. Automatic selection read 366 existing daily summary blocks and zero raw blocks in 1.64 ms. Forcing a raw scan read 4,026 blocks in 1,085 ms. The separate per-meter query took 24.84 ms. These are single warm measurements on synthetic data. The block counts illustrate the work saved more reliably than the exact timings.
 
 ### Dense replay, 157,852,800 rows
 

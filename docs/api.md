@@ -1,6 +1,6 @@
 # HTTP and embedded API
 
-See [application schemas and storage settings](datasets.md) and [continuous storage](continuous-storage.md) for native run profiles, timestamp units, sealing, recovery and retention ownership.
+See [application schemas and storage settings](datasets.md) and [continuous storage](continuous-storage.md) for native run profiles, timestamp units, sealing, recovery and retention ownership. For multi-field charts, see [POST /datasets/{id}/aggregate](datasets.md#ad-hoc-server-side-aggregation).
 
 Requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
 

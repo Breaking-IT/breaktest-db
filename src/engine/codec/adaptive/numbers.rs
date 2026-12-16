@@ -78,6 +78,15 @@ pub(super) fn candidates(rows: &[Row], col: usize, kind: &str, mut consider: imp
 }
 
 pub(super) fn decode(data: &[u8], n: usize) -> std::vec::IntoIter<Option<Vec<u8>>> {
+    let size = data[1] as usize;
+    let mut values = Vec::with_capacity(n);
+    visit_bits(data, n, |v| {
+        values.push(v.map(|x| x.to_be_bytes()[8 - size..].to_vec()))
+    });
+    values.into_iter()
+}
+
+pub(super) fn visit_bits(data: &[u8], n: usize, mut emit: impl FnMut(Option<u64>)) {
     let (tag, size) = (data[0], data[1] as usize);
     assert!(matches!(size, 2 | 4 | 8));
     let mut src = &data[2..];
@@ -91,10 +100,9 @@ pub(super) fn decode(data: &[u8], n: usize) -> std::vec::IntoIter<Option<Vec<u8>
     let mut acc = 0u128;
     let mut used = 0;
     let mut prev = 0u64;
-    let mut values = Vec::with_capacity(n);
     for i in 0..n {
         if present[i / 8] & (1 << (i % 8)) == 0 {
-            values.push(None);
+            emit(None);
             continue;
         }
         let x = match tag {
@@ -112,11 +120,10 @@ pub(super) fn decode(data: &[u8], n: usize) -> std::vec::IntoIter<Option<Vec<u8>
             DELTA => prev.wrapping_add(unzig(get(&mut src)) as u64),
             _ => unreachable!(),
         };
-        values.push(Some(x.to_be_bytes()[8 - size..].to_vec()));
+        emit(Some(x));
         prev = x;
     }
     assert!(src.is_empty() && acc == 0);
-    values.into_iter()
 }
 
 #[test]

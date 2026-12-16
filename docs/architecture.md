@@ -155,6 +155,8 @@ Run repeated, interleaved release builds on the same hardware with fixed inputs 
 
 ## 4. Proposed read API
 
+**Implemented subset.** Generic datasets support [fixed-width aggregation](datasets.md#ad-hoc-server-side-aggregation) through HTTP and embedded admin calls. The request names a table, range, bucket interval, optional anchor and ordered measures. The reader [selects compatible materialized levels](datasets.md#automatic-rollup-selection), projects only required fields, combines published and pending samples from one snapshot, and limits occupied output buckets. A raw scan remains available on every dataset. Native performance runs retain their specialized read paths. The broader scoped API below remains a proposal.
+
 Add a typed Rust query model and a versioned JSON adapter. Preserve existing producer and administrative endpoints. Both embedded calls and HTTP should invoke the same validation, planning and reduction functions. Embedded builds register only run datasets.
 
 ```text

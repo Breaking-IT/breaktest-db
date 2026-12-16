@@ -13,7 +13,7 @@ DAY = 86400
 PREFIX = "/datasets/history/"
 
 
-def workload(binary, root, years, points, legacy):
+def workload(binary, root, years, points, legacy, aggregate=False):
     start = dt.date(2020, 1, 1)
     days = (dt.date(2020 + years, 1, 1) - start).days
     first = (start - dt.date(1970, 1, 1)).days * DAY
@@ -89,6 +89,32 @@ def workload(binary, root, years, points, legacy):
             r[0] == (first + i * DAY) * scale and r[2] == points
             for i, r in enumerate(history)
         )
+        timings = {}
+        if aggregate:
+            # Compare the same range on one reopened snapshot. Each day has
+            # one meter, so the existing per-meter summaries are an oracle.
+            request = dict(
+                table="home",
+                start=first * scale,
+                end=(first + days * DAY) * scale,
+                interval=DAY * scale,
+                aggregates=[
+                    ["count", "watts"], ["sum", "watts"], ["min", "watts"],
+                    ["max", "watts"], ["avg", "watts"],
+                ],
+                explain=True,
+            )
+            expected = [[r[0], *r[2:]] for r in history]
+            for automatic, key in [(True, "automatic_ms"), (False, "aggregate_ms")]:
+                then = clock()
+                result = post(PREFIX + "aggregate", dict(request, use_rollups=automatic))
+                timings[key] = round((clock() - then) * 1000, 3)
+                assert result["rows"] == expected
+                plan = result["plan"]
+                assert plan["interval"] == (DAY * scale if automatic else None)
+                if automatic:
+                    assert plan["raw_blocks"] == 0 and plan["summary_blocks"] > 0
+                timings[key.removesuffix("_ms") + "_plan"] = plan
     files = [f.stat() for f in (root / ".datasets").rglob("*") if f.is_file()]
     if not legacy:
         # This small deterministic workload should need no extra shards.
@@ -107,6 +133,7 @@ def workload(binary, root, years, points, legacy):
         recent_ms=read_ms,
         first_ms=old_ms,
         trend_ms=trend_ms,
+        **timings,
     )
 
 
@@ -122,6 +149,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--legacy", action="store_true", help="use the original microsecond profile"
     )
+    parser.add_argument(
+        "--aggregate", action="store_true", help="also check and time ad hoc aggregation"
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         print(
@@ -132,6 +162,7 @@ if __name__ == "__main__":
                     args.years,
                     DAY if args.dense else 60,
                     args.legacy,
+                    args.aggregate,
                 )
             )
         )

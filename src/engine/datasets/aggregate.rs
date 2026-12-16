@@ -1,0 +1,504 @@
+//! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
+//! by occupied buckets and the selected fields, independent of the time range.
+mod select;
+use super::*;
+use crate::engine::{codec::adaptive::project, memory};
+use std::io::Read;
+
+const MAX_CELLS: usize = 500_000;
+const MAX_PAYLOAD: usize = 32 << 20;
+const LIMIT: &str = "400 narrow dataset aggregation";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    First,
+    Last,
+}
+use Op::*;
+
+struct Metric {
+    op: Op,
+    float: bool,
+    states: Vec<State>,
+}
+
+#[derive(Default)]
+struct State {
+    count: u64,
+    integer: i128,
+    float: f64,
+    time: i64,
+    selected: Value,
+    bytes: usize,
+}
+
+impl State {
+    fn number<T: Copy + PartialOrd + std::ops::AddAssign>(op: Op, count: u64, acc: &mut T, x: T) {
+        match op {
+            Sum | Avg => *acc += x,
+            Min if count == 0 || x < *acc => *acc = x,
+            Max if count == 0 || x > *acc => *acc = x,
+            _ => {}
+        }
+    }
+
+    fn add(&mut self, op: Op, float: bool, time: i64, v: &Value, bytes: &mut usize) -> Result<()> {
+        if v.is_null() {
+            return Ok(());
+        }
+        match op {
+            Count => {}
+            First | Last => {
+                if self.count == 0
+                    || (op == First && time < self.time)
+                    || (op == Last && time >= self.time)
+                {
+                    let len = match v {
+                        Value::String(_) | Value::Object(_) | Value::Array(_) => {
+                            serde_json::to_vec(v).map_err(storage)?.len()
+                        }
+                        _ => 0,
+                    };
+                    *bytes = *bytes - self.bytes + len;
+                    if *bytes > MAX_PAYLOAD {
+                        return Err(LIMIT.into());
+                    }
+                    self.bytes = len;
+                    self.time = time;
+                    self.selected = v.clone();
+                }
+            }
+            _ if float => Self::number(
+                op,
+                self.count,
+                &mut self.float,
+                v.as_f64().ok_or("503 invalid float")?,
+            ),
+            _ => {
+                let x = v
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| v.as_u64().map(i128::from))
+                    .ok_or("503 invalid integer")?;
+                Self::number(op, self.count, &mut self.integer, x);
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    fn result(&mut self, op: Op, float: bool) -> Result<Value> {
+        if op == Count {
+            return Ok(json!(self.count));
+        }
+        if self.count == 0 {
+            return Ok(Value::Null);
+        }
+        if matches!(op, First | Last) {
+            return Ok(self.selected.take());
+        }
+        if float || op == Avg {
+            let mut x = if float {
+                self.float
+            } else {
+                self.integer as f64
+            };
+            if op == Avg {
+                x /= self.count as f64;
+            }
+            if x.is_finite() {
+                return Ok(json!(x));
+            }
+        } else if let Ok(v) = i64::try_from(self.integer) {
+            return Ok(json!(v));
+        } else if let Ok(v) = u64::try_from(self.integer) {
+            return Ok(json!(v));
+        }
+        Err("400 aggregate result overflow".into())
+    }
+}
+
+// Rows may arrive out of order. Keep contiguous runs of equal bucket IDs,
+// doing one tree lookup per run irrespective of the number of measures.
+struct Span {
+    lo: usize,
+    hi: usize,
+    slot: usize,
+}
+
+struct Query<'a> {
+    plan: &'a Plan,
+    start: i64,
+    end: i64,
+    interval: i64,
+    origin: i64,
+    mask: u64,
+    columns: Vec<String>,
+    fields: Vec<Vec<usize>>,
+    metrics: Vec<Metric>,
+    buckets: BTreeMap<i64, usize>,
+    spans: Vec<Span>,
+    floats: Vec<f64>,
+    bytes: usize,
+}
+
+impl<'a> Query<'a> {
+    fn compile(plan: &'a Plan, q: &Value) -> Result<Self> {
+        for key in q.as_object().ok_or("400 aggregate request")?.keys() {
+            if !matches!(
+                key.as_str(),
+                "table"
+                    | "aggregates"
+                    | "use_rollups"
+                    | "explain"
+                    | "start"
+                    | "end"
+                    | "interval"
+                    | "origin"
+                    | "start_us"
+                    | "end_us"
+                    | "interval_us"
+                    | "origin_us"
+            ) {
+                return Err(format!("400 unknown aggregate option {key}"));
+            }
+        }
+        let (start, end, interval) = plan.time.bounds(q)?;
+        let interval = interval
+            .filter(|&x| x > 0)
+            .ok_or("400 positive interval required")?;
+        let origin = match (q.get("origin"), q.get("origin_us")) {
+            (None, None) => 0,
+            (Some(x), None) => x.as_i64().ok_or("400 origin")?,
+            (None, Some(x)) => plan.time.micros(x.as_i64().ok_or("400 origin_us")?)?,
+            _ => return Err("400 ambiguous origin".into()),
+        };
+        let specs = q["aggregates"]
+            .as_array()
+            .filter(|v| (1..=64).contains(&v.len()))
+            .ok_or("400 expected 1 to 64 aggregates")?;
+        let mut columns = vec!["time".to_string()];
+        let mut fields = vec![vec![]; plan.columns.len()];
+        let mut metrics = vec![];
+        let mut mask = 1;
+        for spec in specs {
+            let pair = spec
+                .as_array()
+                .filter(|v| v.len() == 2)
+                .ok_or("400 expected [operation, field]")?;
+            let name = pair[0].as_str().ok_or("400 operation")?;
+            let field = pair[1].as_str().ok_or("400 field")?;
+            let op = match name {
+                "count" => Count,
+                "sum" => Sum,
+                "avg" => Avg,
+                "min" => Min,
+                "max" => Max,
+                "first" => First,
+                "last" => Last,
+                _ => return Err("400 unsupported operation".into()),
+            };
+            let (col, label) = if field == "*" && op == Count {
+                (0, "count_all".to_owned())
+            } else {
+                let col = plan
+                    .columns
+                    .iter()
+                    .position(|(key, _)| key == field)
+                    .ok_or("400 unknown field")?;
+                (col, format!("{name}_{field}"))
+            };
+            if columns.contains(&label) {
+                return Err("400 duplicate aggregate label".into());
+            }
+            let kind = plan.columns[col].1.as_str();
+            let float = matches!(kind, "real" | "double precision");
+            if !matches!(op, Count | First | Last)
+                && !float
+                && !matches!(
+                    kind,
+                    "bigint" | "integer" | "smallint" | "uint32" | "uint64"
+                )
+            {
+                return Err("400 expected numeric field".into());
+            }
+            columns.push(label);
+            mask |= 1 << col;
+            fields[col].push(metrics.len());
+            metrics.push(Metric {
+                op,
+                float,
+                states: vec![],
+            });
+        }
+        Ok(Self {
+            plan,
+            start,
+            end,
+            interval,
+            origin,
+            mask,
+            columns,
+            fields,
+            metrics,
+            buckets: BTreeMap::new(),
+            spans: vec![],
+            floats: vec![],
+            bytes: 0,
+        })
+    }
+
+    fn group(&mut self, times: &[i64]) -> Result<()> {
+        self.spans.clear();
+        let (mut lower, mut upper) = (0, 0);
+        for (i, &t) in times.iter().enumerate() {
+            if t < self.start || t >= self.end {
+                continue;
+            }
+            if t >= lower
+                && t < upper
+                && let Some(s) = self.spans.last_mut()
+                && s.hi == i
+            {
+                s.hi += 1;
+                continue;
+            }
+            lower = self.span(t, i, i + 1)?;
+            upper = lower.saturating_add(self.interval);
+        }
+        self.time_metrics(times)
+    }
+
+    fn span(&mut self, t: i64, lo: usize, hi: usize) -> Result<i64> {
+        let (lower, slot) = self.slot(t)?;
+        self.spans.push(Span { lo, hi, slot });
+        Ok(lower)
+    }
+
+    fn slot(&mut self, t: i64) -> Result<(i64, usize)> {
+        // Compute a nonnegative remainder even for origins after the sample.
+        let delta = (t as i128 - self.origin as i128).rem_euclid(self.interval as i128);
+        let lower = t - delta as i64;
+
+        let next = self.buckets.len();
+        let slot = *self.buckets.entry(lower).or_insert(next);
+        if slot == next {
+            if next >= 100_000 || (next + 1) * self.metrics.len() > MAX_CELLS {
+                return Err(LIMIT.into());
+            }
+            for m in &mut self.metrics {
+                m.states.push(State::default());
+            }
+        }
+        Ok((lower, slot))
+    }
+
+    fn regular(&mut self, first: i64, step: i64, n: usize) -> Result<()> {
+        self.spans.clear();
+        // Nonnegative timestamps and positive stride. Clamp before converting
+        // to an index for platforms with a narrower usize.
+        let index = |t: i64| {
+            ((t - first).max(0) as u64)
+                .div_ceil(step as u64)
+                .min(n as u64) as usize
+        };
+        let mut lo = index(self.start);
+        let end = index(self.end);
+        while lo < end {
+            let time = first + lo as i64 * step;
+            let lower = self.span(time, lo, end)?;
+            lo = index(lower.saturating_add(self.interval)).min(end);
+            self.spans.last_mut().unwrap().hi = lo;
+        }
+        self.time_metrics(&[])
+    }
+
+    fn time_metrics(&mut self, times: &[i64]) -> Result<()> {
+        for &idx in &self.fields[0] {
+            let m = &mut self.metrics[idx];
+            for s in &self.spans {
+                let state = &mut m.states[s.slot];
+                if m.op == Count {
+                    state.count += (s.hi - s.lo) as u64;
+                } else {
+                    for &t in &times[s.lo..s.hi] {
+                        state.add(m.op, false, t, &json!(t), &mut self.bytes)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, col: usize, slot: usize, t: i64, v: &Value) -> Result<()> {
+        for &id in &self.fields[col] {
+            let m = &mut self.metrics[id];
+            m.states[slot].add(m.op, m.float, t, v, &mut self.bytes)?;
+        }
+        Ok(())
+    }
+
+    fn numbers(&mut self, col: usize, times: &[i64]) -> Result<()> {
+        for &idx in &self.fields[col] {
+            let m = &mut self.metrics[idx];
+            for s in &self.spans {
+                let state = &mut m.states[s.slot];
+                let data = &self.floats[s.lo..s.hi];
+                if matches!(m.op, Sum | Avg) && self.plan.required[col] {
+                    for &x in data {
+                        state.float += x;
+                    }
+                    state.count += data.len() as u64;
+                } else {
+                    for (i, &x) in data.iter().enumerate() {
+                        if x.is_nan() {
+                            continue;
+                        }
+                        if matches!(m.op, First | Last) {
+                            state.add(m.op, true, times[s.lo + i], &json!(x), &mut self.bytes)?;
+                        } else {
+                            State::number(m.op, state.count, &mut state.float, x);
+                            state.count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, decoder: &mut project::Decoder, block: project::Block<'_>) -> Result<()> {
+        memory::admit("/query")?;
+        let mut times = Vec::new();
+        decoder.scan(block, self.fields.len(), self.mask, |col, n, data| {
+            if col == 0 {
+                // Only first/last use individual timestamps after grouping.
+                if !self.metrics.iter().any(|m| matches!(m.op, First | Last))
+                    && let Some((first, step)) = project::regular(data, n)
+                {
+                    return self.regular(first, step, n);
+                }
+                times = project::times(data, n);
+                return self.group(&times);
+            }
+            let kind = &self.plan.columns[col].1;
+            if kind == "double precision" {
+                project::floats(data, n, &mut self.floats);
+                return self.numbers(col, &times);
+            }
+            let mut run = 0;
+            project::cells(data, n, |i, cell| {
+                if let Some(s) = self.spans.get(run)
+                    && i >= s.lo
+                {
+                    let slot = s.slot;
+                    if i + 1 == s.hi {
+                        run += 1;
+                    }
+                    if cell.is_some() {
+                        self.value(
+                            col,
+                            slot,
+                            times.get(i).copied().unwrap_or_default(),
+                            &segments::value(cell, kind),
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn pending(
+        &mut self,
+        times: &[i64],
+        mut read: impl FnMut(usize, usize) -> Value,
+    ) -> Result<()> {
+        memory::admit("/query")?;
+        self.group(times)?;
+        for col in 1..self.fields.len() {
+            if self.fields[col].is_empty() {
+                continue;
+            }
+            for k in 0..self.spans.len() {
+                let s = &self.spans[k];
+                let (lo, hi, slot) = (s.lo, s.hi, s.slot);
+                for (offset, &t) in times[lo..hi].iter().enumerate() {
+                    self.value(col, slot, t, &read(col, lo + offset))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Value> {
+        let mut rows = Vec::with_capacity(self.buckets.len());
+        for (time, slot) in self.buckets {
+            let mut row = Vec::with_capacity(self.columns.len());
+            row.push(json!(time));
+            for m in &mut self.metrics {
+                row.push(m.states[slot].result(m.op, m.float)?);
+            }
+            rows.push(Value::Array(row));
+        }
+        let mut result = json!({"columns":self.columns});
+        result["rows"] = Value::Array(rows);
+        Ok(result)
+    }
+}
+
+impl Dataset {
+    pub(super) fn aggregate(&self, q: &Value) -> Result<Value> {
+        let table = q["table"].as_str().ok_or("400 table")?;
+        let plan = self.plans.get(table).ok_or("400 unknown table")?;
+        let mut query = Query::compile(plan, q)?;
+        let flag = |name: &str, default| {
+            q.get(name).map_or(Ok(default), |v| {
+                v.as_bool().ok_or_else(|| format!("400 invalid {name}"))
+            })
+        };
+        let use_rollups = flag("use_rollups", true)?;
+        let explain = flag("explain", false)?;
+        let snapshot = self.snapshot(table);
+        let report = query.persisted(self, table, &snapshot, use_rollups)?;
+        let Snapshot {
+            frozen,
+            active,
+            chunks,
+            ..
+        } = snapshot;
+        let (start, end) = (query.start, query.end);
+        for chunk in frozen
+            .iter()
+            .filter_map(|b| b.chunks.get(table))
+            .flatten()
+            .chain(&chunks)
+        {
+            if chunk.min < end && chunk.max >= start {
+                query.pending(chunk.times(), |col, i| {
+                    segments::value(chunk.cell(col, i).map(<[u8]>::to_vec), &plan.columns[col].1)
+                })?;
+            }
+        }
+        for rows in frozen
+            .iter()
+            .filter_map(|b| b.rows.get(table))
+            .chain([&active])
+        {
+            for part in rows.chunks(8192) {
+                let times: Vec<_> = part.iter().map(|r| r[0].as_i64().unwrap()).collect();
+                query.pending(&times, |col, i| part[i][col].clone())?;
+            }
+        }
+        let mut result = query.finish()?;
+        if explain {
+            result["plan"] = json!(report);
+        }
+        Ok(result)
+    }
+}

@@ -1,7 +1,9 @@
 //! Application-defined datasets. Independent of native run locks, timers and retention.
 //! Publication is atomic across all tables and levels of a flush.
+mod aggregate;
 mod buffer;
 mod container;
+mod rollup;
 mod time;
 use container::Index;
 pub(super) mod types;
@@ -31,6 +33,8 @@ struct Profile {
     settings: Settings,
     #[serde(default)]
     rollups: BTreeMap<String, Rollup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    aggregate_rollups: BTreeMap<String, rollup::Spec>,
     // Reproduce the original field order for historical catalog fingerprints.
     // Discard the stamp immediately after verifying the catalog.
     #[serde(
@@ -92,6 +96,7 @@ struct Plan {
     columns: segments::Schema,
     required: Vec<bool>,
     rollup: Option<(usize, usize, Vec<i64>)>,
+    summaries: Option<rollup::Levels>,
 }
 
 fn valid(name: &str) -> bool {
@@ -104,7 +109,9 @@ fn valid(name: &str) -> bool {
 
 impl Profile {
     fn layout(&self) -> u32 {
-        if self.settings.partition.is_some() {
+        if !self.aggregate_rollups.is_empty() {
+            3
+        } else if self.settings.partition.is_some() {
             2
         } else {
             1
@@ -127,6 +134,11 @@ impl Profile {
             || !(1..=1_000_000).contains(&s.flush_rows)
             || !(1024..=64 << 20).contains(&s.flush_bytes)
             || !(1..=64).contains(&self.tables.len())
+            || (!self.aggregate_rollups.is_empty() && s.partition.is_none())
+            || self
+                .aggregate_rollups
+                .keys()
+                .any(|k| !self.tables.contains_key(k))
             || self.rollups.keys().any(|k| !self.tables.contains_key(k))
         {
             return Err("400 invalid dataset profile".into());
@@ -208,6 +220,11 @@ impl Profile {
                 name.clone(),
                 Plan {
                     time,
+                    summaries: self
+                        .aggregate_rollups
+                        .get(name)
+                        .map(|spec| spec.compile(&columns, time))
+                        .transpose()?,
                     columns,
                     required,
                     rollup,
@@ -247,6 +264,28 @@ struct State {
     error: Option<String>,
 }
 
+struct Snapshot {
+    paths: Vec<PathBuf>,
+    frozen: Option<Arc<Buffer>>,
+    active: Vec<Row>,
+    index: Option<Arc<Index>>,
+    chunks: Vec<Arc<buffer::Chunk>>,
+}
+
+fn raw_segment(path: &Path, table: &str) -> Result<Option<PathBuf>> {
+    let raw = path.join(format!("rows-{table}"));
+    if !raw.try_exists().map_err(storage)? {
+        let names: Vec<String> =
+            serde_json::from_slice(&fs::read(path.join("tables.json")).map_err(storage)?)
+                .map_err(storage)?;
+        if names.iter().any(|name| name == table) {
+            return Err("503 missing dataset segment".into());
+        }
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
 struct Dataset {
     root: PathBuf,
     profile: Profile,
@@ -278,9 +317,10 @@ impl Dataset {
             serde_json::from_slice(&fs::read(root.join("profile.json")).map_err(storage)?)
                 .map_err(storage)?;
         // Unversioned profiles predate the field. Their partition setting identifies the layout.
-        if profile
-            .storage_format_version
-            .is_some_and(|v| v != profile.layout())
+        if (!profile.aggregate_rollups.is_empty() && profile.storage_format_version.is_none())
+            || profile
+                .storage_format_version
+                .is_some_and(|v| v != profile.layout())
         {
             return Err("409 unsupported dataset storage format version".into());
         }
@@ -551,6 +591,17 @@ fn add(groups: &mut Groups, row: &Row, dim: usize, val: usize, width: i64) {
 }
 
 impl Dataset {
+    fn snapshot(&self, table: &str) -> Snapshot {
+        let state = self.state.lock().unwrap();
+        Snapshot {
+            paths: state.generations.clone(),
+            frozen: state.frozen.clone(),
+            active: state.active.rows.get(table).cloned().unwrap_or_default(),
+            index: state.index.clone(),
+            chunks: state.active.chunks.get(table).cloned().unwrap_or_default(),
+        }
+    }
+
     fn query(&self, table: &str, q: &Value) -> Result<Value> {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let (start, end, interval) = plan.time.bounds(q)?;
@@ -563,16 +614,13 @@ impl Dataset {
         } else {
             None
         };
-        let (paths, frozen, active, index, chunks) = {
-            let state = self.state.lock().unwrap();
-            (
-                state.generations.clone(),
-                state.frozen.clone(),
-                state.active.rows.get(table).cloned().unwrap_or_default(),
-                state.index.clone(),
-                state.active.chunks.get(table).cloned().unwrap_or_default(),
-            )
-        };
+        let Snapshot {
+            paths,
+            frozen,
+            active,
+            index,
+            chunks,
+        } = self.snapshot(table);
         let mut rows = vec![];
         let mut groups = Groups::new();
         let mut accept = |row: &Row, aggregate: bool| -> Result<()> {
@@ -607,16 +655,9 @@ impl Dataset {
             Ok(())
         };
         for path in paths {
-            let raw = path.join(format!("rows-{table}"));
-            if !raw.try_exists().map_err(storage)? {
-                let names: Vec<String> =
-                    serde_json::from_slice(&fs::read(path.join("tables.json")).map_err(storage)?)
-                        .map_err(storage)?;
-                if names.iter().any(|name| name == table) {
-                    return Err("503 missing dataset segment".into());
-                }
+            let Some(raw) = raw_segment(&path, table)? else {
                 continue;
-            }
+            };
             if let Some((_, _, width)) = rollup
                 && start % width == 0
                 && end % width == 0
@@ -768,7 +809,7 @@ impl Store {
         if !valid(id) {
             return Err("400 dataset id".into());
         }
-        if readonly && !matches!(op, "query" | "status") {
+        if readonly && !matches!(op, "query" | "aggregate" | "status") {
             return Err("403 read-only".into());
         }
         let parent = root.join(".datasets");
@@ -869,6 +910,7 @@ impl Store {
                 self.wake();
                 Ok(answer)
             }
+            "aggregate" => dataset.aggregate(&body),
             "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
             "flush" | "seal" => {
                 dataset.persist(op == "seal")?;

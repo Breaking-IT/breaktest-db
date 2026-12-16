@@ -92,12 +92,19 @@ def upgrade(previous, binary):
             write_dataset(post)
         prefix = "/datasets/plant/"
         query = {"table": "events", "start_us": 0, "end_us": 3}
+        chart = dict(
+            query,
+            interval_us=3,
+            aggregates=[["count", "*"], ["first", "active"], ["last", "active"]],
+        )
         with serve(binary, root) as post:
             assert post(prefix + "query", query)["rows"] == [[1, True]]
+            assert post(prefix + "aggregate", chart)["rows"] == [[0, 1, True, True]]
             assert post(prefix + "upgrade") == {"upgraded": True}
             post(prefix + "append", {"table": "events", "rows": [[2, False]]})
         with serve(binary, root) as post:
             assert post(prefix + "query", query)["rows"] == [[1, True], [2, False]]
+            assert post(prefix + "aggregate", chart)["rows"] == [[0, 2, True, False]]
         with serve(previous, root) as post:
             try:
                 post(prefix + "query", query)
@@ -122,15 +129,67 @@ def reopen_calendar(previous, binary):
         original = profile.read_bytes()
         prefix = "/datasets/plant/"
         query = {"table": "events", "start_us": 0, "end_us": 3}
+        chart = dict(
+            query,
+            interval_us=3,
+            aggregates=[["count", "*"], ["first", "active"], ["last", "active"]],
+        )
         with serve(binary, root) as post:
             assert post(prefix + "query", query)["rows"] == [[1, True]]
+            assert post(prefix + "aggregate", chart)["rows"] == [[0, 1, True, True]]
             assert "breaktest_db_version" not in post(prefix + "status")["profile"]
             assert post(prefix + "upgrade") == {"upgraded": False}
             post(prefix + "append", {"table": "events", "rows": [[2, False]]})
         with serve(binary, root) as post:
             assert post(prefix + "query", query)["rows"] == [[1, True], [2, False]]
+            assert post(prefix + "aggregate", chart)["rows"] == [[0, 2, True, False]]
         assert profile.read_bytes() == original
         print("Previous calendar profile preserved across reopen, append and restart")
+
+
+def materialized_calendar(binary, previous):
+    """Check that adding streams never makes a downgrade look successful."""
+    prefix = "/datasets/power/"
+    profile = dict(
+        version=1,
+        lifecycle="continuous",
+        settings=dict(flush_ms=60000, flush_rows=1000, flush_bytes=65536),
+        tables=dict(meter=[
+            ["time", "timestamp_ms", False],
+            ["watts", "int64", False],
+            ["volts", "float64", True],
+        ]),
+        aggregate_rollups=dict(meter=dict(
+            fields=["watts", "volts"], intervals_us=[1000000, 10000000]
+        )),
+    )
+    query = dict(
+        table="meter", start=0, end=20000, interval=10000, explain=True,
+        aggregates=[["sum", "watts"], ["avg", "volts"], ["count", "*"]],
+    )
+    with tempfile.TemporaryDirectory() as root:
+        with serve(binary, root) as post:
+            post(prefix + "create", profile)
+            assert post(prefix + "status")["profile"]["storage_format_version"] == 3
+            for rows in ([[0, 1, 1e16]], [[1, 2, -1e16], [2, 3, 1.0], [10000, 4, None]]):
+                post(prefix + "append", dict(table="meter", rows=rows))
+                post(prefix + "flush")
+        if previous:
+            with serve(previous, root) as post:
+                try:
+                    post(prefix + "status")
+                except RuntimeError as err:
+                    assert err.args[0][1] in (400, 409, 503)
+                else:
+                    raise AssertionError("format 2 reader accepted format 3")
+        with serve(binary, root) as post:
+            planned = post(prefix + "aggregate", query)
+            raw = post(prefix + "aggregate", dict(query, use_rollups=False))
+            assert planned["rows"] == raw["rows"] == [[0, 6, 1 / 3, 3], [10000, 4, None, 1]]
+            assert planned["plan"]["interval"] == 10000
+            assert planned["plan"]["raw_blocks"] == 0
+            assert raw["plan"]["interval"] is None
+        print("Multi-field calendar rollups matched forced raw after restart")
 
 
 if __name__ == "__main__":
@@ -145,4 +204,5 @@ if __name__ == "__main__":
         reopen_calendar(args.calendar_previous, args.binary)
     if args.previous:
         upgrade(args.previous, args.binary)
+    materialized_calendar(args.binary, args.calendar_previous)
     history(args.binary)

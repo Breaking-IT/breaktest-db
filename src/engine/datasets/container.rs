@@ -40,6 +40,8 @@ pub(super) struct Index {
     schema: String,
     pub commits: u64,
     partitions: BTreeMap<u32, Vec<Part>>,
+    #[serde(skip)]
+    tails: super::rollup::Tails,
 }
 
 fn file_name(period: u32, shard: usize) -> String {
@@ -133,9 +135,44 @@ impl Index {
         end: i64,
         mut visit: impl FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        let key = format!("{table}/{width}");
         let summary = summary_columns();
         let columns = if width == 0 { &plan.columns } else { &summary };
+        self.blocks(root, table, width, start, end, |data| {
+            let mut result = Ok(());
+            codec::read_stream(data, |raw| {
+                if result.is_err() {
+                    return;
+                }
+                if raw.len() != columns.len() {
+                    result = Err(storage("invalid block schema"));
+                    return;
+                }
+                let time = crate::i64v(raw[0].as_ref().unwrap());
+                if time < start || time >= end {
+                    return;
+                }
+                let r = raw
+                    .into_iter()
+                    .zip(columns)
+                    .map(|(v, (_, k))| segments::value(v, k))
+                    .collect();
+                result = visit(&r);
+            });
+            result
+        })
+    }
+
+    /// Traverse the same time-pruned, checksummed frames for row and column readers.
+    pub(super) fn blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        width: i64,
+        start: i64,
+        end: i64,
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let key = format!("{table}/{width}");
         for (&period, parts) in &self.partitions {
             for (shard, part) in parts.iter().enumerate() {
                 let Some(trees) = part.trees.get(&key) else {
@@ -173,27 +210,7 @@ impl Index {
                         }
                         stack.extend(children.into_iter().rev());
                     } else {
-                        let mut result = Ok(());
-                        codec::read_stream(data.as_slice(), |raw| {
-                            if result.is_err() {
-                                return;
-                            }
-                            if raw.len() != columns.len() {
-                                result = Err(storage("invalid block schema"));
-                                return;
-                            }
-                            let time = crate::i64v(raw[0].as_ref().unwrap());
-                            if time < start || time >= end {
-                                return;
-                            }
-                            let r = raw
-                                .into_iter()
-                                .zip(columns)
-                                .map(|(v, (_, k))| segments::value(v, k))
-                                .collect();
-                            result = visit(&r);
-                        });
-                        result?;
+                        visit(&data)?;
                     }
                 }
             }
@@ -221,7 +238,7 @@ impl Node {
         })
     }
 }
-fn summary_columns() -> segments::Schema {
+pub(super) fn summary_columns() -> segments::Schema {
     crate::engine::columns(&[
         ("time", "timestamp with time zone"),
         ("key", "text"),
@@ -352,6 +369,7 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
         next: index.clone(),
         active: None,
     };
+    let mut tails = std::mem::take(&mut tx.next.tails);
     for (name, chunks) in &buffer.chunks {
         let plan = &dataset.plans[name];
         let key = format!("{name}/0");
@@ -360,6 +378,15 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
             for chunk in section {
                 let rows: Vec<_> = (0..chunk.len()).map(|i| chunk.cells(i)).collect();
                 tx.block(period, &key, &rows, &plan.columns)?;
+            }
+            if let Some(levels) = &plan.summaries {
+                levels.write(
+                    name,
+                    section,
+                    s.max_block_rows,
+                    &mut tails,
+                    |key, rows, columns| tx.block(period, key, rows, columns),
+                )?;
             }
             if let Some((dim, val, levels)) = &plan.rollup {
                 let schema = summary_columns();
@@ -398,6 +425,7 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
     }
     tx.close()?;
     sync_directory(&dataset.root).map_err(storage)?;
+    tx.next.tails = tails;
     tx.next.commits += 1;
     tx.next.publish(&dataset.root)?;
     Ok(tx.next)

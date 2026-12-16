@@ -42,6 +42,12 @@ impl Chunk {
     pub fn len(&self) -> usize {
         self.times.len()
     }
+    pub(super) fn times(&self) -> &[i64] {
+        &self.times
+    }
+    pub(super) fn cell(&self, column: usize, row: usize) -> Option<&[u8]> {
+        self.columns[column - 1].get(row)
+    }
     pub fn cells(&self, i: usize) -> Cells {
         let mut row = Vec::with_capacity(self.columns.len() + 1);
         row.push(Some(self.times[i].to_be_bytes().to_vec()));

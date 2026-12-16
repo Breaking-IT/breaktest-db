@@ -2,6 +2,7 @@
 //! overhead and run counts. BTC4 keeps BTC3's per-column length and checksum.
 use super::*;
 mod numbers;
+pub(in crate::engine) mod project;
 mod timestamps;
 
 const PLAIN: u8 = 1;

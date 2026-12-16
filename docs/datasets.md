@@ -51,7 +51,7 @@ The first column must be non-null `time` in the declared integer ticks since the
 | `binary` | Standard base64 string with padding when needed. |
 | `json` | JSON value including objects and arrays. A top-level null is a missing cell. Nested nulls are retained. |
 
-Text, decimal, decoded binary and serialized JSON each have a 64 KiB limit per cell. Integer and floating-point fields support rollups. Rollup arithmetic uses double precision and can round large integers. Exact decimals are available in raw queries only.
+Text, decimal, decoded binary and serialized JSON each have a 64 KiB limit per cell. Integer and floating-point fields support rollups. Per-dimension `rollups` use double precision and can round large integers. Multi-field `aggregate_rollups` store integer sums and extrema exactly. Exact decimals are available in raw queries only.
 
 ### Block encoding
 
@@ -68,3 +68,64 @@ Queries include pending rows. Use `start` inclusive and `end` exclusive for boun
 Each flush of a new continuous dataset appends immutable blocks and publishes the committed file lengths and index roots in `catalog.bt`. Older generic datasets continue using generations until an administrator explicitly upgrades them. Bounded datasets keep generation storage. There is no automatic expiration. Include `--offline-include-host-metrics` for generic datasets in offline backups. A run bundle alone does not include them.
 
 See [performance verification](schema-benchmark.md) for the comparison with the two application pins.
+
+### Ad hoc server-side aggregation
+
+Use `POST /datasets/{id}/aggregate` with the same admin credentials as `query`. Embedded applications can call the same path through `Embedded::admin`. Any bounded or continuous dataset supports this read, including read-only opens. No profile change, storage migration or precomputed rollup is required.
+
+For example, after appending the two power readings above, request a single five-second bucket with five measures.
+
+```sh
+post_dataset aggregate '{
+  "table":"power", "start":0, "end":5000000, "interval":5000000,
+  "aggregates":[["avg","watts"],["min","watts"],["max","watts"],
+                ["last","meter"],["count","*"]]
+}'
+```
+
+```json
+{
+  "columns":["time","avg_watts","min_watts","max_watts","last_meter","count_all"],
+  "rows":[[0,500.0,400,600,"p1",2]]
+}
+```
+
+- Supply a positive fixed `interval` and a half-open range `[start,end)`. The optional integer `origin` defaults to zero. Set it to the chart's anchor to align intervals such as 47 seconds. All four values are in table ticks. The corresponding `_us` options require exact conversion. Use the same unit for both range bounds and specify each option once.
+- A sample at time `t` belongs to `origin + floor((t - origin) / interval) * interval`. The output contains occupied buckets in time order. Only samples inside the range contribute to partial edge buckets. The first bucket can start before the requested range or before the epoch.
+- `avg`, `sum`, `min` and `max` accept integer and floating-point fields. Integer sums and extrema preserve exact integer values. Averages and floating sums use double precision. An integer result outside the JSON integer range from signed 64-bit minimum to unsigned 64-bit maximum or a nonfinite floating sum returns HTTP 400.
+- `count`, `first` and `last` work with every field, including decimal strings, JSON and timestamps. All operations ignore nulls. A bucket containing only nulls for that field returns zero for its count and null for the other measures. `["count","*"]` counts all rows. First and last use sample time, with insertion order breaking ties.
+- Measures appear in request order. Each label is the operation followed by an underscore and field name. The row count uses `count_all`. Duplicate labels and unknown options are errors.
+- Each request can select 1–64 measures and return up to 100,000 occupied buckets and 500,000 measure values. The selected variable-length first/last values have a 32 MiB JSON budget. Exceeding these bounds returns HTTP 400. Increase the interval or narrow the request. The raw read limit does not cap the number of input rows.
+
+Aggregation combines all rows of the selected table into one series. It reads a snapshot including pending rows, skips unrelated blocks by time, and only decompresses time and selected fields. Calendar containers validate the full compressed block against the index. Generation segments validate each selected column. Regular ascending timestamps allow direct calculation of row offsets. Neither operation creates a cache or writes additional data. For a recurring dimension breakdown at a configured resolution, use `query` with the rollup declared in the profile. It can read precomputed summaries and avoid scanning raw samples.
+
+### Automatic rollup selection
+
+`aggregate` picks the largest compatible configured interval on each request. By default the response still contains only `columns` and `rows`. The selection uses the query interval, bucket origin, measures, field types and the range that can be covered exactly. One plan covers all requested measures. Pending data always comes from the same snapshot as the stored data.
+
+Existing `rollups` summaries can serve compatible reads, even across generations and calendar files. The aggregate combines all dimensions. The older layout stores non-null counts and double precision statistics. The planner uses raw rows for a nullable field with `count(*)`, for 64-bit integer statistics other than counts, and whenever it cannot prove an exact merge. Use `query` to keep the groups separate.
+
+For a new continuous dataset with several measurements, specify the resolutions you want to maintain. For example, this profile adds per-minute and hourly rollups to one-second readings.
+
+```sh
+post_dataset create '{
+  "version":1,"lifecycle":"continuous",
+  "tables":{"power":[["time","timestamp_s",false],["watts","int64",false],["volts","float64",true]]},
+  "settings":{"flush_ms":60000,"flush_rows":5000,"flush_bytes":1048576},
+  "aggregate_rollups":{"power":{"fields":["watts","volts"],"intervals":[60,3600],"origin":0}}
+}'
+post_dataset aggregate '{
+  "table":"power","start":10,"end":86410,"interval":3600,
+  "aggregates":[["avg","watts"],["avg","volts"],["count","*"]],
+  "explain":true
+}'
+```
+
+Use a fresh dataset ID for the example. `aggregate_rollups` is optional and can coexist with per-dimension `rollups`. It accepts 1–62 distinct numeric fields and 1–8 strictly increasing positive intervals per table. Choose `intervals` in table ticks or `intervals_us` in exactly representable microseconds. The optional profile `origin` is in table ticks and defaults to zero. Levels are independent. They do not have to divide one another.
+
+- For counts, integer arithmetic and extrema, a stored interval must divide the requested interval and have compatible boundaries. For example, a 15-minute average of integer watts can use one-minute summaries. Averages use total sum and non-null count.
+- For floating sums and averages, use a level matching the chart interval and alignment. The planner preserves the order of addition of a raw scan of the same snapshot. Flushing late samples into different calendar partitions can change the raw scan order and hence rounding. A 15-minute average of floating volts in the example reads raw data. An hourly average uses hourly summaries.
+- The example reads raw samples from the partial first and last hours. Complete hours can use summaries. Late writes or interruptions may require a raw replay of individual buckets. First/last, uncovered fields, incompatible intervals and queries without any complete compatible buckets use raw data.
+- `"explain":true` executes the query and adds `plan`. Its `interval` is the chosen level in table ticks or null for a raw scan. `summary_blocks` and `raw_blocks` count persisted blocks read. `replayed_buckets` counts buckets that needed exact recomputation. `full_raw_fallback` indicates a switch to an entire raw scan after examining summaries. For differential checks use `"use_rollups":false` on an unchanged snapshot.
+
+Materialization adds work at flush and stores extra streams. The database never creates new levels during reads. Use a small set of recurring resolutions. See [storage compatibility and conversion](operations.md#compatibility-matrix) before enabling this profile.

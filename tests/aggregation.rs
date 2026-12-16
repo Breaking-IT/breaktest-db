@@ -1,0 +1,530 @@
+//! Exercise aggregation through the same dataset routes as an HTTP client.
+use breaktest_db::Embedded;
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("aggregate-{}-{name}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn db(&self, readonly: bool) -> Embedded {
+        Embedded::open(&self.0, "admin".repeat(12), readonly).unwrap()
+    }
+
+    fn dataset(&self) -> PathBuf {
+        self.0.join(".datasets/dataset-test")
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn profile(lifecycle: &str) -> Value {
+    json!({
+        "version":1, "lifecycle":lifecycle,
+        "tables":{"points":[["time","timestamp_s",false],["watts","int64",true],["state","text",true]]},
+        "settings":{"flush_ms":60000,"flush_bytes":8388608,"flush_rows":200000,"max_block_rows":2}
+    })
+}
+
+fn call(db: &Embedded, op: &str, body: &Value) -> Result<Value, String> {
+    db.admin(&format!("/datasets/test/{op}"), body)
+}
+
+fn append(db: &Embedded, rows: Value) {
+    call(db, "append", &json!({"table":"points","rows":rows})).unwrap();
+}
+
+#[test]
+fn live_and_sealed_buckets_respect_partial_edges_nulls_and_ties() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(mode);
+        let db = dir.db(false);
+        call(&db, "create", &profile(mode)).unwrap();
+        let q = json!({
+            "table":"points","start":6,"end":49,"interval":10,"origin":3,
+            "aggregates":[["avg","watts"],["sum","watts"],["min","watts"],["max","watts"],
+                ["count","watts"],["count","*"],["first","state"],["last","state"]]
+        });
+        assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+        append(
+            &db,
+            json!([
+                [5, 900, "excluded"],
+                [12, 2, "old"],
+                [13, null, null],
+                [12, 3, "tying"],
+                [45, -1, "end"],
+                [49, 900, "excluded"]
+            ]),
+        );
+        let initial = call(&db, "aggregate", &q).unwrap();
+        assert_eq!(
+            initial["rows"],
+            json!([
+                [3, 2.5, 5, 2, 3, 2, 2, "old", "tying"],
+                [13, null, null, null, null, 0, 1, null, null],
+                [43, -1.0, -1, -1, -1, 1, 1, "end", "end"]
+            ])
+        );
+        call(&db, "flush", &json!({})).unwrap();
+        assert_eq!(call(&db, "aggregate", &q).unwrap(), initial);
+
+        // These arrive out of time order and share a timestamp with persisted samples.
+        append(
+            &db,
+            json!([
+                [12, null, "new"],
+                [6, 7, "first"],
+                [33, 1, "on"],
+                [33, 2, "off"],
+                [34, 3, null]
+            ]),
+        );
+        let mixed = call(&db, "aggregate", &q).unwrap();
+        assert_eq!(
+            mixed["columns"],
+            json!([
+                "time",
+                "avg_watts",
+                "sum_watts",
+                "min_watts",
+                "max_watts",
+                "count_watts",
+                "count_all",
+                "first_state",
+                "last_state"
+            ])
+        );
+        assert_eq!(
+            mixed["rows"],
+            json!([
+                [3, 4.0, 12, 2, 7, 3, 4, "first", "new"],
+                [13, null, null, null, null, 0, 1, null, null],
+                [33, 2.0, 6, 1, 3, 3, 3, "on", "off"],
+                [43, -1.0, -1, -1, -1, 1, 1, "end", "end"]
+            ])
+        );
+        let op = if mode == "bounded" { "seal" } else { "flush" };
+        call(&db, op, &json!({})).unwrap();
+        drop(db);
+        assert_eq!(call(&dir.db(true), "aggregate", &q).unwrap(), mixed);
+    }
+}
+
+#[test]
+fn upgraded_generations_merge_with_published_and_failed_flush_buffers_once() {
+    let dir = Temp::new("upgrade");
+    let root = dir.dataset();
+    // An unversioned continuous profile without a calendar partition writes generations.
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("profile.json"),
+        serde_json::to_vec(&profile("continuous")).unwrap(),
+    )
+    .unwrap();
+    let db = dir.db(false);
+    append(&db, json!([[5, 10, "legacy"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    call(&db, "upgrade", &json!({})).unwrap();
+    append(&db, json!([[5, 20, "published"], [6, 30, "tail"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    append(&db, json!([[6, 40, "retry"]]));
+    let q = json!({"table":"points","start":0,"end":7,"interval":7,
+        "aggregates":[["avg","watts"],["count","*"],["first","state"],["last","state"]]});
+    let expected = json!([[0, 25.0, 4, "legacy", "retry"]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+
+    // Keep an unpublished buffer frozen and verify the writer and reader snapshots independently.
+    let pending = root.join(".catalog.pending");
+    fs::create_dir(&pending).unwrap();
+    assert!(call(&db, "flush", &json!({})).is_err());
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    assert_eq!(
+        call(&dir.db(true), "aggregate", &q).unwrap()["rows"],
+        json!([[0, 20.0, 3, "legacy", "tail"]])
+    );
+    fs::remove_dir(&pending).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    drop(db);
+    assert_eq!(
+        call(&dir.db(true), "aggregate", &q).unwrap()["rows"],
+        expected
+    );
+}
+
+#[test]
+fn projections_preserve_integer_precision_and_float_types() {
+    let dir = Temp::new("numbers");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_ns", false],
+        ["watts", "int64", true],
+        ["ticks", "uint64", false],
+        ["volts", "float32", true],
+        ["price", "float64", true],
+        ["enabled", "boolean", true]
+    ]);
+    call(&db, "create", &spec).unwrap();
+    // Adjacent integers above 2^53 must remain distinct, including after compression.
+    let base = 1_700_000_000_000_000_000_i64;
+    let large = 9_007_199_254_740_993_i64;
+    append(
+        &db,
+        json!([
+            [base + 1, large, u64::MAX - 1, 15.25, 2.5, true],
+            [base + 2, 2, 1, -1.25, 0.5, false],
+            [base + 3, null, 0, null, null, null]
+        ]),
+    );
+    let q = json!({"table":"points","start":base,"end":base+4,"interval":4,
+        "aggregates":[["last","enabled"],["sum","ticks"],["max","watts"],["sum","watts"],
+            ["min","ticks"],["max","ticks"],["avg","volts"],["avg","price"],["count","enabled"]]});
+    let expected = json!([[
+        base,
+        false,
+        u64::MAX,
+        large,
+        large + 2,
+        0,
+        u64::MAX - 1,
+        7.0,
+        1.5,
+        2
+    ]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+}
+
+#[test]
+fn first_and_last_preserve_non_numeric_values() {
+    let dir = Temp::new("types");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_us", false],
+        ["cost", "decimal", true],
+        ["event", "uuid_v7", true],
+        ["body", "binary", true],
+        ["detail", "json", true]
+    ]);
+    call(&db, "create", &spec).unwrap();
+    let event = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
+    let detail = json!({"samples":[true,null,u64::MAX]});
+    append(
+        &db,
+        json!([
+            [0, "-12345678901234567890.500", null, "AAH+/w==", null],
+            [1, null, event, null, detail]
+        ]),
+    );
+    let mut q = json!({"table":"points","start":0,"end":2,"interval":2,
+        "aggregates":[["last","cost"],["first","event"],["last","body"],["first","detail"]]});
+    let expected = json!([[0, "-12345678901234567890.500", event, "AAH+/w==", detail]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    q["aggregates"] = json!([["sum", "cost"]]);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+}
+
+#[test]
+fn aggregation_scans_more_rows_than_a_raw_response_can_return() {
+    let dir = Temp::new("large");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] =
+        json!([["time", "timestamp_ms", false], ["watts", "float64", false]]);
+    spec["settings"]["max_block_rows"] = json!(8192);
+    call(&db, "create", &spec).unwrap();
+    for start in [0, 50_001] {
+        let rows: Vec<_> = (start..start + 50_001).map(|t| [t, t % 2]).collect();
+        append(&db, json!(rows));
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    drop(db);
+    let q = json!({"table":"points","start":0,"end":100002,"interval":50000,
+        "aggregates":[["avg","watts"],["count","*"]]});
+    assert_eq!(
+        call(&dir.db(true), "aggregate", &q).unwrap()["rows"],
+        json!([[0, 0.5, 50000], [50000, 0.5, 50000], [100000, 0.5, 2]])
+    );
+}
+
+#[test]
+fn legacy_microsecond_bounds_convert_exactly_to_table_ticks() {
+    let dir = Temp::new("legacy-bounds");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!([
+            [5, 1, null],
+            [6, 2, null],
+            [12, 4, null],
+            [13, 8, null],
+            [16, 16, null]
+        ]),
+    );
+    let q = json!({"table":"points","start_us":6000000,"end_us":16000000,
+        "interval_us":10000000,"origin_us":13000000,"aggregates":[["sum","watts"]]});
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[3, 6], [13, 8]])
+    );
+    for key in ["start", "end", "interval", "origin"] {
+        let mut bad = q.clone();
+        let legacy = format!("{key}_us");
+        let micros = q[&legacy].as_i64().unwrap();
+        bad[&legacy] = json!(micros + 1);
+        assert!(call(&db, "aggregate", &bad).unwrap_err().starts_with("400"));
+        let mut conflicting = q.clone();
+        conflicting[key] = json!(micros / 1_000_000);
+        assert!(
+            call(&db, "aggregate", &conflicting)
+                .unwrap_err()
+                .starts_with("400")
+        );
+    }
+}
+
+#[test]
+fn bad_queries_fail_before_the_scan() {
+    let dir = Temp::new("bad");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    let valid =
+        json!({"table":"points","start":0,"end":10,"interval":2,"aggregates":[["avg","watts"]]});
+    for patch in [
+        json!({"table":"missing"}),
+        json!({"interval":0}),
+        json!({"interval":-1}),
+        json!({"start":10}),
+        json!({"origin":0.5}),
+        json!({"aggregates":[]}),
+        json!({"aggregates":[["unknown","watts"]]}),
+        json!({"aggregates":[["sum","state"]]}),
+        json!({"aggregates":[["sum","*"]]}),
+        json!({"aggregates":[["count","unknown"]]}),
+        json!({"aggregates":[["avg","watts","alias"]]}),
+        json!({"filters":{"state":"on"}}),
+    ] {
+        let mut bad = valid.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let err = call(&db, "aggregate", &bad).unwrap_err();
+        assert!(err.starts_with("400"), "{bad} returned {err}");
+    }
+    let mut missing = valid;
+    missing.as_object_mut().unwrap().remove("interval");
+    assert!(call(&db, "aggregate", &missing).is_err());
+}
+
+#[test]
+fn projected_reads_check_the_selected_blocks_and_skip_unrelated_damage() {
+    let dir = Temp::new("corrupt");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!([[0, 10, "a"], [1, 20, "a"], [2, 30, "b"], [3, 40, "b"]]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    drop(db);
+    let file = fs::read_dir(dir.dataset())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|f| f.extension().is_some_and(|s| s == "breaktest-db"))
+        .unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(file, bytes).unwrap();
+    let db = dir.db(true);
+    let mut q =
+        json!({"table":"points","start":0,"end":2,"interval":2,"aggregates":[["sum","watts"]]});
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, 30]])
+    );
+    q["end"] = json!(4);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("503"));
+}
+
+#[test]
+fn regular_strides_match_pending_rows_at_non_aligned_boundaries() {
+    let dir = Temp::new("stride");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_ms", false],
+        ["watts", "float64", true],
+        ["meter", "int32", false]
+    ]);
+    spec["settings"]["max_block_rows"] = json!(257);
+    call(&db, "create", &spec).unwrap();
+    let data: Vec<_> = (0..1000)
+        .map(|i| {
+            json!([
+                9 + i * 7,
+                (i % 5 != 0).then_some((i % 13) as f64 * 0.125),
+                i
+            ])
+        })
+        .collect();
+    append(&db, json!(data));
+    let cases = [
+        (0, 100, 1, 0),
+        (0, 253, 45, 50),
+        (12, 7003, 13, -9),
+        (0, 7003, i64::MAX, i64::MIN),
+        (1800, 1801, 99, 0),
+    ];
+    let run = || {
+        cases
+            .iter()
+            .map(|(start, end, interval, origin)| {
+                call(&db,"aggregate",&json!({
+            "table":"points","start":start,"end":end,"interval":interval,"origin":origin,
+            "aggregates":[["count","*"],["count","watts"],["min","watts"],["avg","watts"],
+                ["max","watts"],["sum","meter"]]
+        })).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let live = run();
+    assert_eq!(live[1]["rows"][0], json!([5, 6, 4, 0.125, 0.3125, 0.5, 15]));
+    assert_eq!(live[4]["rows"], json!([]));
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(run(), live);
+}
+
+#[test]
+fn rejects_overflow_ambiguous_names_and_unbounded_output() {
+    let dir = Temp::new("limits");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false],
+        ["all", "uint64", false],
+        ["watts", "float64", false]
+    ]);
+    spec["settings"]["max_block_rows"] = json!(8192);
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[0, u64::MAX, f64::MAX], [1, 1, f64::MAX]]));
+    for aggregates in [
+        json!([["sum", "all"]]),
+        json!([["sum", "watts"]]),
+        json!([["count", "*"], ["count", "all"]]),
+        json!([["avg", "watts"], ["avg", "watts"]]),
+        json!(vec![["count", "all"]; 65]),
+    ] {
+        assert!(
+            call(
+                &db,
+                "aggregate",
+                &json!({"table":"points","start":0,"end":2,"interval":2,"aggregates":aggregates})
+            )
+            .unwrap_err()
+            .starts_with("400")
+        );
+    }
+    let rows: Vec<_> = (2..50003).map(|t| [t, 1, 1]).collect();
+    append(&db, json!(rows));
+    let too_many = json!({"table":"points","start":2,"end":50003,"interval":1,
+        "aggregates":[["avg","watts"],["first","watts"],["last","watts"],["min","watts"],["max","watts"],
+                    ["avg","all"],["first","all"],["last","all"],["min","all"],["max","all"]]});
+    assert!(
+        call(&db, "aggregate", &too_many)
+            .unwrap_err()
+            .starts_with("400")
+    );
+}
+
+#[test]
+fn float_continuations_survive_retry_and_require_complete_prefixes() {
+    let dir = Temp::new("carry");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[10,20]}});
+    let q = json!({"table":"points","start":0,"end":20,"interval":10,"explain":true,
+       "aggregates":[["sum","watts"],["avg","watts"],["count","watts"],["count","*"]]});
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[0, 1e16, null]]));
+    call(&db, "flush", &json!({})).unwrap();
+    append(
+        &db,
+        json!([[1, -1e16, null], [2, 1.0, null], [3, null, null]]),
+    );
+    let pending = dir.dataset().join(".catalog.pending");
+    fs::create_dir(&pending).unwrap();
+    assert!(call(&db, "flush", &json!({})).is_err());
+    let expected = json!([[0, 1.0, 1.0 / 3., 3, 4]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    fs::remove_dir(&pending).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(result["rows"], expected);
+    assert_eq!(result["plan"]["raw_blocks"], 0);
+    assert_eq!(result["plan"]["summary_blocks"], 2);
+    drop(db);
+
+    let db = dir.db(false);
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), result);
+    // New samples in a bucket from before this writer started cannot claim
+    // the old prefix. A different complete bucket still uses its summary.
+    append(
+        &db,
+        json!([[4, 2.0, null], [5, 4.0, null], [10, 5.0, null]]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(
+        result["rows"],
+        json!([[0, 7.0, 1.4, 5, 6], [10, 5.0, 5.0, 1, 1]])
+    );
+    assert_eq!(result["plan"]["replayed_buckets"], 1);
+    assert!(result["plan"]["raw_blocks"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn legacy_bounded_summary_is_checked_and_never_silently_truncated() {
+    let dir = Temp::new("legacy-summary");
+    let db = dir.db(false);
+    let mut spec = profile("bounded");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["tables"]["points"][2][2] = json!(false);
+    spec["rollups"] = json!({"points":{"field":"watts","dimension":"state","intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[0, 1.0, "x"], [1, 2.0, "x"], [15, 3.0, "x"]]));
+    call(&db, "seal", &json!({})).unwrap();
+    drop(db);
+    let q = json!({"table":"points","start":0,"end":20,"interval":10,
+                 "aggregates":[["avg","watts"]],"explain":true});
+    let db = dir.db(true);
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(result["rows"], json!([[0, 1.5], [10, 3.0]]));
+    assert_eq!(result["plan"]["interval"], 10);
+    assert_eq!(result["plan"]["summary_blocks"], 1);
+    let folder = dir
+        .dataset()
+        .join("generation-00000000000000000000/agg-points-10");
+    let file = fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|f| f.extension().is_some_and(|s| s == "breaktest-db"))
+        .unwrap();
+    fs::write(file, []).unwrap();
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("503"));
+}
