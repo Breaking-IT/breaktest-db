@@ -831,12 +831,13 @@ impl Service {
                     if !s.sealed {
                         if let Some(stats)=v.get("generator_hardware") {sealed_summary::snapshot_hardware(&s,stats)?;}
                     }
-                    let incomplete =
+                    let missing_telemetry = v["telemetry_incomplete"] == true;
+                    let incomplete = missing_telemetry ||
                         s.sources.iter().any(|x| !x.finished) || !s.gaps.is_empty() || s.unknown;
                     if !s.sealed {
                         // A watermark only closes a prefix. An absent final barrier
                         // leaves the rest of that producer's run unknown, even empty runs.
-                        if s.sources.iter().any(|x| !x.finished) { s.unknown = true; }
+                        if missing_telemetry || s.sources.iter().any(|x| !x.finished) { s.unknown = true; }
                         let request = json!({"incarnation":s.inc,"before_us":s.frontier*1_000_000,"allow_incomplete":incomplete,"compact":true});
                         s.control("/seal", request)?;
                     }
@@ -1231,6 +1232,10 @@ mod tests {
         run.state.write().unwrap().sources[0].finished=true;
         assert_eq!(service.dispatch("/runs/preseal/prepare-finalize",&h,b"{}").unwrap()["ready"],true);
         assert!(!run.state.read().unwrap().sealed);
+        let result=service.dispatch("/runs/preseal/finalize",&h,br#"{"telemetry_incomplete":true}"#).unwrap();
+        assert_eq!(result["sealed"],true);
+        assert_eq!(result["run_complete"],false);
+        assert_eq!(result["unknown_coverage"],true);
         drop(run);drop(service);fs::remove_dir_all(root).unwrap();
     }
 

@@ -1108,6 +1108,40 @@ fn latest_errors_matches_full_sort_across_empty_windows_and_filters() {
 }
 
 #[test]
+fn live_drilldowns_release_the_run_before_scanning_and_keep_a_consistent_snapshot() {
+    let path=std::env::temp_dir().join(format!("bt-analysis-write-{}",now_inc()));
+    fs::create_dir(&path).unwrap();
+    let mut s=State::empty(&path,json!({"epochs":[1],"run_id":"analysis","origin_us":0,"block_seconds":10})).unwrap();
+    s.checkpoint().unwrap();
+    s.accept_full(0,1,1,"test-boundary",&full_batch("analysis",123)).unwrap();
+    s.checkpoint().unwrap();
+    s.accept_full(0,1,2,"test-boundary",&full_batch("analysis",456)).unwrap();
+    let mut queries=vec![];
+    for table in ["requests_raw","transactions"] {
+        for (start,end) in [(0,1000),(124,456),(123,124)] {
+            queries.push(json!({"table":table,"start_us":start,"end_us":end,"columns":["location"],"distinct":true}));
+        }
+    }
+    for (table,modes) in [
+        ("transaction_analysis",&["stats","tps","scatter","response-times-per-sampler"][..]),
+        ("request_analysis",&["rps","response-size","response-times-over-time","rps-by-response-code","response-times-by-location","scatter","sampler-counts","sampler-statistics","response-times-by-response-code"][..]),
+    ] {
+        for mode in modes {
+            queries.push(json!({"table":table,"start_us":0,"end_us":1000,"bucket_us":1000,"sampler":"sampler_name","transaction":"transaction_name","mode":mode}));
+        }
+    }
+    let pending:Vec<_>=queries.iter().map(|q|(s.read_deferred(q).unwrap().expect("deferred"),s.read(q).unwrap())).collect();
+    // Ingestion can advance before any of the planned reductions has run.
+    s.accept_full(0,1,3,"test-boundary",&full_batch("analysis",789)).unwrap();
+    s.checkpoint().unwrap();
+    for ((scan,expected),q) in pending.into_iter().zip(&queries) {
+        assert_eq!(scan().unwrap(),expected,"{q}");
+        assert_deferred_matches(&s,q);
+    }
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn transaction_analysis_filters_and_reductions_match_raw_across_restore() {
     let p=std::env::temp_dir().join(format!("bt-analysis-{}",now_inc()));fs::create_dir(&p).unwrap();
     let cfg=json!({"epochs":[1],"run_id":"analysis","origin_us":0,"block_seconds":10});
