@@ -50,7 +50,7 @@ def chart(post, end):
     return elapsed, count, digest
 
 
-def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0):
+def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_reads=True):
     period = batch_ms / 1000
     seconds = len(batches) * batch_ms // 1000
     rows_per_second = ROWS * workers * (1000 // batch_ms)
@@ -105,7 +105,7 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0):
                 producers = [pool.submit(produce, token) for token in tokens]
                 for second in range(2, seconds):
                     # Query the same two recently completed seconds eight times.
-                    for k in range(8):
+                    for k in range(8 if live_reads else 0):
                         wait_until(start + second + (k + 0.5) / 8)
                         ms, count, result = chart(post, second)
                         live.append(ms)
@@ -192,7 +192,8 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0):
             live_queries=len(live),
             saved_queries=len(saved),
             batch_p95_ms=p95([x for _, _, times in results for x in times]),
-            live_p95_ms=p95(live),
+            live_p95_ms=p95(live) if live else None,
+            scopes=scopes,
             saved_p95_ms=p95(saved),
             seal_ms=seal_ms,
             ingest_cpu_ms=ingest_cpu * 1000,
@@ -223,6 +224,10 @@ def main():
         type=int,
         default=0,
         help="Seconds between simultaneous synthetic monitoring runs, zero disables",
+    )
+    parser.add_argument(
+        "--no-live-reads", action="store_true",
+        help="Skip live chart requests while retaining status sampling and reopened checks",
     )
     args = parser.parse_args()
     if args.probe_every < 0:
@@ -270,6 +275,7 @@ def main():
                 args.workers,
                 args.batch_ms,
                 probe_every=args.probe_every,
+                live_reads=not args.no_live_reads,
             )
             if (
                 samples["baseline"]
@@ -277,7 +283,7 @@ def main():
             ):
                 raise SystemExit("saved chart digest differs")
             samples[name].append(row)
-            summary = {k: v for k, v in row.items() if k != "rss_series_mib"}
+            summary = {k: v for k, v in row.items() if k not in ("rss_series_mib", "scopes")}
             print(
                 f"Pair {i+1}, {name}", json.dumps(summary), file=sys.stderr, flush=True
             )
@@ -285,7 +291,7 @@ def main():
         k: {
             field: statistics.median(s[field] for s in rows)
             for field in rows[0]
-            if field not in ("chart_sha256", "rss_series_mib")
+            if field not in ("chart_sha256", "rss_series_mib", "scopes") and rows[0][field] is not None
         }
         for k, rows in samples.items()
     }

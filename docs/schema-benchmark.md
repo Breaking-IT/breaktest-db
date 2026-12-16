@@ -264,6 +264,14 @@ python3 tools/check_run_performance.py results/comparison.json
 
 The last command reads the ten-second comparison in the workflow’s `native-performance` artifact. The two workload commands use temporary storage and local loopback services.
 
+### Isolating live service overhead
+
+Repeat the mixed command with `--no-live-reads` to remove chart requests while retaining the producers, synthetic monitoring, status sampling, seal, restart and saved chart verification. The JSON reports zero live queries and a null live p95 for this control. Omit `--probe-every` instead to measure the same chart workload without the synthetic probes. Compare identical fixtures, profile settings and CPU placements across builds.
+
+Each sample includes the server's `scopes` snapshot taken before seal. Compare per-call thread CPU and wall time for `full_decode`, `full_ingest`, `query_read` and checkpoint publication. Scopes are inclusive and overlap. Process CPU through seal also includes HTTP dispatch, worker lifetime, background work and finalization. A reduction in decode CPU alone does not establish a lower total cost.
+
+For embedded RS, record the number of points returned by each selection. Full-history scatter requests may fall behind their scheduled interval, increasing the work of later requests. Check every returned point and reopened statistics. Measure writer drain before joining the live reader and time finalization separately. Confirm correctness for raw projections on both buffered and checkpointed data with `cargo test --lib numeric_requests_match_projected_rows_across_checkpoints`.
+
 ## Adaptive generic dataset encoding
 
 [The dataset benchmark](../tools/dataset_bench.py) writes 8,192 rows containing microsecond times, repeated nullable states, recurring rooms and unique text identifiers. Each trial starts a fresh service, flushes once and checks every returned value. Segment bytes include the block headers and compressed frames. They exclude the index, seal and dataset metadata.
