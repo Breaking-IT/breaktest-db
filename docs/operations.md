@@ -1,6 +1,74 @@
 # Operations and compatibility
 
-Use one writer service per data root. A root can contain run directories, .monitoring catalogs and .host-metrics segments. Keep it on persistent storage supporting file locks and atomic renames. The Docker image prepares /data for UID 1000. Ensure bind mount permissions match the process.
+Use one writer service per data root. A root can contain run directories, `.monitoring` catalogs, `.datasets` containers and `.host-metrics` segments. Keep it on persistent storage supporting file locks and atomic renames. The Docker image prepares /data for UID 1000. Ensure bind mount permissions match the process.
+
+## Storage versions and migration
+
+BreakTest DB chooses a reader by artifact type and storage format. A single
+root can contain many supported formats. Keep readers for earlier formats
+across releases, including when a newer layout becomes the write default.
+Opening data never initiates a format migration.
+
+New run configurations and dataset profiles use `storage_format_version`.
+Existing monitoring formats keep their established identifiers. The
+`version` in an application or dataset profile describes the input schema.
+The DB assigns storage versions, so leave them out of create requests.
+A historical software release stamp has no bearing on compatibility.
+
+### Compatibility matrix
+
+All rows below are readable. The format determines how to decode the data.
+Check the listed flags, schema and inventory before offering a feature.
+
+| Artifact | Accepted identifier | Available data and capabilities | Migration |
+| --- | --- | --- | --- |
+| Live run `config.json` | `storage_format_version: 1` or absent on older runs | Checkpoint recovery follows `recovery_contract`. Inspect the aggregate flags for available reductions. | Resume and seal normally. |
+| Sealed run `bundle.json` | `breaktest-run-bundle-v1` | Individual compressed checkpoint deltas, with files listed in the inventory. | Read directly. |
+| Sealed run | `breaktest-run-bundle-v2` and storage version 2 | Indexed checkpoints in `sealed-manifest.bin`. Check the inventory for optional summaries and hardware snapshots. | Current standard bundle. |
+| Sealed run | `breaktest-run-bundle-v3` and storage version 3 | V2 layout plus a retained TimescaleDB aggregate snapshot. Expired raw samples cannot be recovered from it. | Used for retained imports. Keep ordinary V2 runs as they are. |
+| Dataset `profile.json` | Storage version 1 or an older profile without a partition | Generation directories. Bounded datasets can seal. Legacy continuous datasets can keep appending generations. | Optional for continuous datasets only. |
+| Dataset `profile.json` | Storage version 2 or an older profile with a calendar partition | Yearly or monthly containers plus any historical generations. Tables specify timestamp units. Rollups specify available resolutions. | Current continuous layout. |
+| Synthetic catalog `native.json` | `version: 2` | Tenant partition inventory with separate raw and aggregate streams. | Read directly. Enterprise controls retention. |
+| Host and synthetic `seal.json` | `breaktest-monitor-segment-v1` | Indexed monitoring columns and row fingerprint. | Read directly. |
+| Dataset generation `seal.json` | `breaktest-dataset-segment-v2` | Adaptive column encoding within a generation. Segment versions are independent of profile versions. | Read directly. |
+
+### Migration policy
+
+- **Compatible.** Continue using the existing reader. A missing version is
+  accepted only for recognized legacy layouts. Preserve the original profile
+  bytes because calendar catalogs bind their fingerprint to the profile.
+- **Optional.** Recommend conversion when an identifiable benefit justifies
+  the time, disk space and downtime. For example, an administrator can
+  [upgrade continuous writes](continuous-storage.md) with
+  `POST /datasets/{id}/upgrade` and an empty JSON object. Future writes use
+  yearly containers. Historical generations remain queryable and retain
+  their original scan cost. Repeating the operation is safe.
+- **Required.** If direct support must eventually end, provide a tested
+  converter or a supported intermediate reader before retiring the old
+  reader. For an unknown newer format, use a compatible reader. Never edit
+  the version number to bypass a rejection.
+
+Before conversion, back up the full dataset, verify a restore and upgrade
+all readers. Convert explicitly on the writable owner. Validate row counts,
+time ranges, raw values and rollups after reopening. Keep the original
+backup until verification succeeds. A downgrade may require restoring
+that copy and reconciling later writes. Backward compatibility means newer
+readers understand historical data. Older binaries may reject new profiles.
+
+### Release checklist
+
+1. Review each artifact independently. Can the existing reader safely
+   decode new writes and interpret all required data? Keep its version for
+   performance changes, bug fixes, new queries over existing data, and
+   compression improvements using existing encodings.
+2. Bump the affected format when a reader needs new decoding or interpretation
+   rules, such as a new physical type, codec, required index or file layout.
+   Preserve older read paths. A bump can be necessary even when conversion
+   of existing data offers no benefit.
+3. Update the matrix with the new capabilities and migration choice. Test
+   historical fixtures, unknown-version rejection, reopen, backup and
+   restore. For conversions, test repeated execution and mixed history.
+   Recheck native run throughput, CPU, memory, query latency and size.
 
 ## Health and durability
 
@@ -17,18 +85,20 @@ umask 077
 db=./target/release/breaktest-db
 # Standard backup, also supported during service operation.
 "$db" backup ./data > runs-and-synthetic.tar
-# For host telemetry too, stop the service and all external writers first.
+# To include host telemetry and generic datasets, stop the service and all external writers first.
 "$db" backup ./data --offline-include-host-metrics > all-data.tar
 # Restore a trusted backup into a previously nonexistent directory.
 python3 tools/restore.py all-data.tar ./restored
 "$db" serve ./restored 127.0.0.1:8100
 ```
 
-The standard command preserves the historical archive contract. It excludes host metrics because their segments are merged during operation. The offline option relies on the operator to stop writers. The synthetic backup pins one catalog and its referenced segments per customer. Live tests recover from checkpoint state.
+The standard command preserves the historical archive contract. It excludes both host metrics and generic datasets. To include `.datasets`, flush the writable owner, stop all writers and use the offline command. Back up the entire dataset directory including its catalog and profile. The offline option relies on the operator to stop writers. The synthetic backup pins one catalog and its referenced segments per customer. Live tests recover from checkpoint state.
 
 The Python 3.12+ restore helper checks sealed inventory file hashes and recreates monitoring lock files. It refuses to merge into an existing directory. On error, keep the staging copy isolated. Verify run IDs, coverage, historical queries, synthetic counts and host series before promotion. It does not reconstruct application metadata, credentials or Studio archive envelopes.
 
 ## Upgrading
+
+For generic continuous datasets, follow the [container upgrade sequence](continuous-storage.md#compatibility-and-retention). Verify recent and historical ranges on the restored root. Switching a dataset to containers is explicit. Older binaries cannot read the upgraded profile.
 
 The engine reads breaktest-run-bundle-v1, v2 and retained v3 directories. Existing readers may have additional limits on sampler counts, metadata sizes or packed JVM blocks. New writes must be tested with the intended rollback binary. Use the same admin secret across restarts. Keep an untouched backup and prior image digest.
 
@@ -37,3 +107,14 @@ python3 tools/roundtrip.py target/release/breaktest-db --previous /path/to/previ
 ```
 
 This checks generated native runs, synthetic results and host metrics in both directions. The previous binary must support these routes and the standard backup command. Also test copies of actual historical bundles and interrupted runs. Never point an unverified downgrade at the sole copy of a store. If older readers cannot understand new data, retain the compatible reader and reconcile new runs against a separate restored copy.
+
+For continuous datasets, supply two historical binaries to exercise both
+the optional upgrade and direct reopen paths. The first must write generation
+directories. The second must write calendar containers. The test verifies
+that an append and restart preserve the original calendar profile byte for byte.
+
+```sh
+python3 tools/continuous_compat.py target/release/breaktest-db \
+  --previous /path/to/generation-writer \
+  --calendar-previous /path/to/calendar-writer
+```

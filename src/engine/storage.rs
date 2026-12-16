@@ -59,6 +59,9 @@ impl Files {
         }
     }
     pub(super) fn write_block(&mut self, name: &str, rows: &[Row], c: Vec<(String, String)>) {
+        self.write_segment::<false>(name,rows,c);
+    }
+    pub(super) fn write_segment<const ADAPTIVE:bool>(&mut self, name:&str, rows:&[Row], c:Vec<(String,String)>) {
         let _profile=crate::engine::profile::span("encode_block");
         if rows.is_empty() {
             return;
@@ -67,7 +70,7 @@ impl Files {
         // encoding so every block obeys the decoder's allocation bound.
         if self.mode == "breaktest-db" && rows.len() > codec::MAX_ROWS {
             for part in rows.chunks(codec::MAX_ROWS) {
-                self.write_block(name, part, c.clone());
+                self.write_segment::<ADAPTIVE>(name, part, c.clone());
             }
             return;
         }
@@ -77,7 +80,11 @@ impl Files {
         let size = match self.open.get_mut(key).unwrap() {
             Writer::Columns(f) => {
                 let offset = f.metadata().unwrap().len();
-                codec::write(f, rows, &c, self.level);
+                if ADAPTIVE {
+                    codec::adaptive::write(f, rows, &c, self.level);
+                } else {
+                    codec::write(f, rows, &c, self.level);
+                }
                 let end = f.metadata().unwrap().len();
                 let path = &self
                     .entries
@@ -93,7 +100,7 @@ impl Files {
                 } else {
                     vec![]
                 };
-                let ids = if c
+                let ids = if !ADAPTIVE && c
                     .get(1)
                     .is_some_and(|x| x.0 == "group_id" || x.0 == "series_id")
                 {

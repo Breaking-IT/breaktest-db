@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
-      - run: cargo +stable test --locked --no-default-features --test embedded
+      - run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked --no-default-features --lib -- --test-threads=1
       - run: cargo +stable test --locked --no-default-features --features serde_json/preserve_order --lib sealed_checkpoints_have_enterprise_checksums
@@ -24,8 +24,13 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked --release -- --test-threads=1
       - run: cargo +stable build --locked --release
+      - run: cargo +stable run --release --locked --example schema_bench
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
       - run: sudo apt-get update && sudo apt-get install -y zstd
       - run: python tools/roundtrip.py target/release/breaktest-db
+      - run: python tools/continuous_compat.py target/release/breaktest-db
+      - run: python tools/continuous_bench.py target/release/breaktest-db --years 1
+      - run: python tools/dataset_bench.py target/release/breaktest-db --rounds 1
+      - run: python tools/monitor_bench.py target/release/breaktest-db target/release/breaktest-db --rounds 1

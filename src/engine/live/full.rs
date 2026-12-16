@@ -17,7 +17,7 @@ pub(super) struct Decoded {
     errors:Vec<Row>,
 }
 impl Decoded {
-    fn decode(body:&[u8],schema:&Value)->Self {
+    fn decode(body:&[u8],boundary:&str,run_id:&str)->Self {
 
         // Hash buckets retain owned keys only once. Always compare actual keys
         // after hashing, so collisions cannot merge distinct series.
@@ -31,7 +31,7 @@ impl Decoded {
         let mut label_hashes=vec![];
         let mut labels=HashMap::default();let mut series=HashMap::default();
         let mut expanded_bytes = 0;
-        crate::wire::visit(body,schema,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
+        crate::wire::visit(body,boundary,run_id,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
             if table == "jvm_samples" {
                 let out = d.tables.entry("runtime_metrics".into()).or_default();
                 let dimensions = r[..5].iter().flatten().map(|v| v.len()).sum::<usize>();
@@ -98,12 +98,9 @@ pub(super) fn decode_full(run_id: &str, boundary: &str, body: &[u8]) -> Result<D
     if boundary.len() > 128 || boundary.is_empty() {
         return Err("400 invalid multipart boundary".into());
     }
-    let mut schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
-    schema["boundary"] = json!(boundary);
-    schema["fixture_manifest"]["run_id"] = json!(run_id);
     std::panic::catch_unwind(|| {
         crate::engine::memory::allocation(64*1024*1024);
-        Decoded::decode(body,&schema)
+        Decoded::decode(body,boundary,run_id)
     })
     .map_err(|_| "400 invalid full binary batch".into())
 }
@@ -160,7 +157,6 @@ impl State {
         let prepared = decoded.ok_or("409 full-schema run required")??;
         let jvm=prepared.jvm;let errors=prepared.errors;
         let decoded=prepared.tables;
-        let schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
         let run = self.config["run_id"].as_str().unwrap().as_bytes();
         let origin = self.config["origin_us"].as_i64().unwrap_or(0);
         for rows in decoded.values() {
@@ -216,7 +212,7 @@ impl State {
                 self.engine
                     .as_mut()
                     .unwrap()
-                    .auxiliary(&name, rows, cols(&schema, &name));
+                    .auxiliary(&name, rows, crate::schema::builtins().get(&name).unwrap().layout());
                 if let Some((a,b))=range {self.chart_changes.note(a,b);}
             }
             if self.config[metric_charts::JVM_FLAG]==true && !jvm.is_empty() {

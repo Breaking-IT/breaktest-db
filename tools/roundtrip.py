@@ -143,6 +143,47 @@ def read(post, candidate, hosts_expected=True):
     return rows, hosts["rows"], runs["rows"]
 
 
+def register_queue(post):
+    definition = {"name": "custom.queue", "columns": [
+        {"name": "time", "type": "timestamp_us", "role": "time", "nullable": False},
+        {"name": "queue", "type": "text", "role": "dimension", "nullable": False},
+        {"name": "depth", "type": "int64", "role": "gauge", "nullable": True},
+    ]}
+    try:
+        post("/host-metrics/register", definition, PRODUCER)
+    except RuntimeError as err:
+        assert err.args[0][1] == 403
+    else:
+        raise AssertionError("producer registered a schema")
+    schema = post("/host-metrics/register", definition)
+    handle = {k: schema[k] for k in ("name", "version", "digest")}
+    batch = {**handle, "import": "page-1", "rows": [[0, "q", 2], [1, "q", None], [2, "q", 6]]}
+    assert post("/host-metrics/custom/append", batch)["accepted"] == 3
+    assert post("/host-metrics/custom/append", batch)["already_stored"] == 3
+    return handle
+
+
+def check_queue(post, handle):
+    schema, = post("/host-metrics/schemas")["schemas"]
+    assert all(schema[k] == value for k, value in handle.items())
+    query = {**handle, "start_us": 0, "end_us": 1000000, "bucket_us": 1000000}
+    assert post("/host-metrics/custom/query", query)["rows"] == [[0, "q", 4.0]]
+
+
+def write_dataset(post):
+    spec = {"version": 1, "lifecycle": "continuous",
+            "settings": {"flush_ms": 60000, "flush_rows": 500, "flush_bytes": 65536},
+            "tables": {"events": [["time", "timestamp_us", False], ["active", "boolean", False]]}}
+    post("/datasets/plant/create", spec)
+    post("/datasets/plant/append", {"table": "events", "rows": [[1, True]]})
+    check_dataset(post)
+
+
+def check_dataset(post):
+    reply = post("/datasets/plant/query", {"table": "events", "start_us": 0, "end_us": 2})
+    assert reply["rows"] == [[1, True]]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -153,6 +194,9 @@ def main():
         with tempfile.TemporaryDirectory() as root:
             with serve(writer, root) as post:
                 populate(post)
+                queue = register_queue(post) if writer == args.binary else None
+                if queue:
+                    write_dataset(post)
                 expected = read(post, writer == args.binary)
             with tempfile.TemporaryFile() as archive:
                 # Older online backups intentionally omit installation telemetry.
@@ -168,6 +212,9 @@ def main():
                                 hosts = directory == root or bool(extra)
                                 reference = expected if hosts else (expected[0], [], expected[2])
                                 assert read(post, reader == args.binary, hosts) == reference
+                                if queue and reader == args.binary:
+                                    check_queue(post, queue)
+                                    check_dataset(post)
                         print(f"{writer} -> {reader} passed (reopen and restore)")
 
 

@@ -1,5 +1,7 @@
 # HTTP and embedded API
 
+See [application schemas and storage settings](datasets.md) and [continuous storage](continuous-storage.md) for native run profiles, timestamp units, sealing, recovery and retention ownership.
+
 Requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
 
 ## Performance runs
@@ -40,3 +42,59 @@ Host and synthetic history are server features. They do not require a long-runni
 - POST /host-metrics/append with system_metrics or containers arrays in [stream column order](../src/engine/host_metrics.rs). Use **Unix microseconds** here. Query /host-metrics/query with stream, start_us, end_us and bucket_us. Use whole hours for longer intervals. The response includes column names. A positive retention_days on append schedules removal of expired whole UTC days.
 - POST /monitoring/{customer}/initialize for a 24-hex-character customer ID. Use start and complete for a synthetic execution. The controller supplies a signed run token, as shown in the Python example. Ingest multipart data through /ingest/batch. The [monitoring schema](../src/engine/monitor_schema.json) defines the streams. Use streams, records, aggregate, dimensions, trend or scenario-trend under the customer path for reads.
 - The controller schedules retention explicitly. Test raw_days and errors_days on an isolated copy before pruning. Keep an independent backup of required history. Hourly rollups cannot reconstruct individual requests.
+
+## Built-in schema registry (Rust)
+
+Use `breaktest_db::schema::builtins()` for trusted in-process discovery. The registry loads once and returns immutable descriptors in name order. Each layout preserves source column order, type names and declared nullability. An unknown nullability is represented by `None`. Host grouping keys are zero-based column positions.
+
+```rust
+use breaktest_db::schema::{builtins, Kind};
+
+let registry = builtins();
+let requests = registry.get("requests_raw").unwrap();
+assert_eq!(requests.kind, Kind::RunInput);
+assert_eq!(requests.columns[11].name, "response_time");
+for dataset in registry.datasets() {
+    println!("{} {:?}", dataset.name, dataset.kind);
+}
+```
+
+Embedded builds include the seven COPY inputs, run-scoped generator telemetry and the default one-second request view. Only `RunInput` is accepted by the run COPY decoder. With `server`, two host streams and eleven public synthetic definitions are also present. The catalog excludes internal rollup state and query-specific projections. It does not expose a network endpoint, authorize reads or accept user-defined layouts.
+
+## Runtime monitoring schemas
+
+These server-only POST routes require the installation admin token. Registration and append require a writable service. This namespace shares the host store's installation scope. Keep it behind a trusted controller. The static Rust catalog above remains independent of each installation's definitions.
+
+Register a stream with `POST /host-metrics/register`. Column order determines the positional row format.
+
+```json
+{
+  "name": "custom.queue",
+  "columns": [
+    {"name":"time", "type":"timestamp_us", "role":"time", "nullable":false},
+    {"name":"queue", "type":"text", "role":"dimension", "nullable":false},
+    {"name":"depth", "type":"int64", "role":"gauge", "nullable":true}
+  ]
+}
+```
+
+The response contains the definition plus `version` (1) and `digest` (SHA-256). Repeating the same definition returns the same handle. Changing a registered definition returns HTTP 409. Use a new name for a new layout. List definitions with `POST /host-metrics/schemas` and an empty JSON object.
+
+Use the `admin` shell function above and jq to append and query the registered stream.
+
+```sh
+handle=$(admin host-metrics/schemas '{}' | jq -ce '.schemas[] | select(.name=="custom.queue") | {name,version,digest}')
+admin host-metrics/custom/append "$(echo "$handle" | jq -c '. + {
+  import:"page-1", rows:[[0,"jobs",2],[1,"jobs",null],[2,"jobs",6]]
+}')"
+admin host-metrics/custom/query "$(echo "$handle" | jq -c '. + {
+  start_us:0, end_us:1000000, bucket_us:1000000
+}')"
+```
+
+The result has columns `time, queue, depth` and one row `[0,"jobs",4.0]`. Timestamps use nonnegative Unix microseconds. The window includes the start and excludes the end. Buckets align to the Unix epoch. Each series groups by all dimensions. The result is a floating-point mean of non-null samples per gauge. No values yields null. A missing stream returns 404 and a stale version or digest returns 409.
+
+- Names use `custom.` plus an identifier. Identifiers start with a lowercase ASCII letter and contain up to 63 lowercase ASCII letters, digits or underscores. Column names must be distinct.
+- Declare time first, then 1–8 required text dimensions, then one or more numeric gauges (`int32`, `int64`, `float64`). Each dimension value allows 1,024 UTF-8 bytes. The hourly layout must fit 64 columns including time, dimensions and two columns per gauge. Avoid dimension names that collide with generated `sum_<gauge>` or `n_<gauge>` fields.
+- An installation accepts up to 256 definitions. Registration bodies are limited to 32 KiB. A batch contains 1–65,536 ordered rows across at most 32 UTC days. Validation precedes publication. Atomicity is per day. For retries, supply a unique stable `import` key per batch (up to 96 lowercase letters, digits or hyphens). Reusing a key for different data skips already stored days. Without a key, a retry can duplicate samples.
+- Definitions live alongside samples in `.host-metrics/custom.<name>/schema.json`. Use the [offline backup including host metrics](operations.md). Standard backups omit both definitions and data. Built-in host retention never prunes custom streams. Version 1 has no custom retention or deletion API, so plan for disk growth.

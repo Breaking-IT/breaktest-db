@@ -4,7 +4,7 @@ use super::*;
 mod codec;
 #[cfg(feature = "server")]
 pub(crate) mod host_metrics;
-#[cfg(feature = "server")]
+mod datasets;
 pub(crate) mod monitor_segments;
 #[cfg(feature = "server")]
 pub(crate) mod monitor_store;
@@ -29,10 +29,11 @@ mod profile;
 #[cfg(feature = "experiments")]
 #[path = "../experiments/jmeter.rs"]
 mod jmeter;
+pub mod schema;
+mod run_profile;
 mod live;
 pub use live::{Embedded, RequestTiming};
 mod storage;
-#[cfg(any(test, feature = "server"))]
 use storage::Files;
 mod stats;
 mod hist;

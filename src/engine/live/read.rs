@@ -133,8 +133,7 @@ impl State {
                 Ok(Some(Box::new(move || transaction_summary::live_with(&q, &mut |l, r, c| {for plan in &plans {plan.scan(l,r,&mut *c);}}, coverage,index))))
             }
             "requests_error" if !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
-                let schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
-                let p = projection(v, table, &schema)?;
+                let p = projection(v, table)?;
                 let plan = engine.plan_projected(table, start, end, &p.physical);
                 let coverage = self.stream_coverage();
                 Ok(Some(Box::new(move || {
@@ -341,20 +340,8 @@ impl State {
                         if n==0 {0.0}else{sum as f64/n as f64},stats::percentiles(&s.success)]));
                 }
             } else {
-            columns = json!([
-                "time",
-                "sampler_name",
-                "transaction_name",
-                "count",
-                "error_count",
-                "successful",
-                "sums",
-                "counts",
-                "min",
-                "max",
-                "all_histogram",
-                "success_histogram"
-            ]);
+            let view = crate::schema::builtins().get("requests_aggregated_1s").unwrap();
+            columns = json!(view.columns.iter().map(|c| &c.name).collect::<Vec<_>>());
             for ((t, id), s) in groups {
                 let label = engine
                     .labels
@@ -378,11 +365,7 @@ impl State {
             }
             }
         } else {
-            let schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
-            if table != "load_generator_metrics" && schema["fixture_manifest"]["tables"][table].is_null() {
-                return Err("400 unsupported stream".into());
-            }
-            let p=projection(v,table,&schema)?;
+            let p=projection(v,table)?;
             columns=p.columns.clone();
             rows=stream_rows(v,table,start,end,&p,&mut |left,right,consume| engine.scan_projected(table,left,right,&p.physical,consume),Some(&engine.series.rows))?;
         }
@@ -438,8 +421,10 @@ impl State {
 
 /// Column choice for a stream query; computed under the run lock.
 pub(super) struct Projection { c: Vec<(String,String)>, selected: Vec<usize>, needed: Vec<usize>, pub(super) physical: Vec<usize>, columns: Value }
-pub(super) fn projection(v:&Value,table:&str,schema:&Value)->Result<Projection> {
-    let c = if table == "load_generator_metrics" {monitoring::columns()} else {cols(schema, table)};
+pub(super) fn projection(v:&Value,table:&str)->Result<Projection> {
+    let c = crate::schema::builtins().get(table)
+        .filter(|s| matches!(s.kind, crate::schema::Kind::RunInput | crate::schema::Kind::RunTelemetry))
+        .ok_or("400 unsupported stream")?.layout();
             let selected:Vec<usize>=if let Some(names)=v["columns"].as_array() {
                 if names.is_empty() || names.len()>c.len() {return Err("400 projection".into());}
                 let mut selected=vec![];

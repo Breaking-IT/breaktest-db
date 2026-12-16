@@ -17,6 +17,7 @@ type Result<T> = std::result::Result<T, String>;
 const WIRE: usize = 64 * 1024;
 #[cfg(any(test, feature = "experiments"))]
 const DECODED: usize = 256 * 1024;
+const LIVE_FORMAT: u32 = 1;
 const RECORD_CHARGE: usize = 512;
 const MAX_GROUPS: usize = 4096;
 const MAX_RECEIPTS: usize = 8192;
@@ -1640,7 +1641,7 @@ b)|json!({
 }
 const CLEAN_SHUTDOWN: &str = "clean-shutdown.json";
 mod bundle;
-mod monitoring;
+pub(super) mod monitoring;
 mod metric_charts;
 mod history_metrics;
 mod full;

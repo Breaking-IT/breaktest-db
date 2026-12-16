@@ -939,6 +939,8 @@ pub(crate) fn handle(root: &Path, meta: &Value, body: &[u8]) -> Res<Value> {
     if collect {
         state["collected_hour"] = json!(hour);
     }
+    // Retire the optional release stamp on the next normal catalog update.
+    state.as_object_mut().unwrap().remove("breaktest_db_version");
     publish(&tenant.join("native.json"), &state)?;
     if collect {
         // Ingestion holds this customer's write lock; never wait for readers.

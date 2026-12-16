@@ -60,6 +60,7 @@ pub use embedded::{Embedded, RequestTiming};
 mod readers;
 
 struct Service {
+    datasets: std::sync::OnceLock<crate::engine::datasets::Store>,
     #[cfg(feature = "server")]
     readers: Option<readers::Pool>,
     root: PathBuf,
@@ -223,9 +224,15 @@ impl Service {
             return Err("404 published run not found".into());
         }
         let _reservation = crate::engine::memory::reserve_restore(&root.join("data"), false);
-        let config: Value =
+        let mut config: Value =
             serde_json::from_slice(&fs::read(root.join("config.json")).map_err(|_| "404 run")?)
                 .map_err(|_| "503 run config")?;
+        // Disk-only fields must stay out of checkpoint configuration comparisons.
+        let fields = config.as_object_mut().ok_or("503 run config")?;
+        fields.remove("breaktest_db_version");
+        if fields.remove("storage_format_version").is_some_and(|v| v != LIVE_FORMAT) {
+            return Err("409 unsupported live storage format version".into());
+        }
         let lock = crate::platform::private_options()
             .write(true)
             .create(true)
@@ -288,6 +295,10 @@ impl Service {
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or("401 bearer token required")?;
         let admin = equal(token, &self.admin);
+        if path.starts_with("/datasets/") {
+            if !admin {return Err("403 admin required".into());}
+            return self.datasets.get_or_init(Default::default).dispatch(&self.root,path,body,self.readonly);
+        }
         #[cfg(feature = "server")]
         if path.starts_with("/monitoring/") || path == "/ingest/batch" || path.starts_with("/upsert/") {
             return crate::monitoring::dispatch(&self.root, path, h, body, admin, token, self.readonly);
@@ -352,14 +363,18 @@ impl Service {
             }
             return Ok(json!({"runs":rows,"discovery":"published directories; no import"}));
         }
-        if path == "/runs/create" {
+        if matches!(path, "/runs/create" | "/profiles/create") {
             if self.readonly {
                 return Err("403 main storage is read-only".into());
             }
             if !admin {
                 return Err("403 admin required".into());
             }
-            let mut config = json()?;
+            let (mut config, settings) = if path == "/profiles/create" {
+                crate::engine::run_profile::compile(body)?
+            } else {
+                (json()?, crate::engine::run_profile::Settings::default())
+            };
             let id = config["run_id"].as_str().ok_or("400 run_id")?.to_string();
             if !valid_id(&id) {
                 return Err("400 run_id".into());
@@ -391,13 +406,13 @@ impl Service {
             config["recovery_contract"] = json!("checkpoint-gap-v1");
             // Flush thresholds control batching, not admission or run cardinality.
             // Holds ~4s of 1M rows/s, so blocks are not flushed in small pieces.
-            config["block_buffer_bytes"] = json!(512 * 1024 * 1024);
+            config["block_buffer_bytes"] = json!(settings.block_buffer_bytes);
             config["aligned_checkpoints"] = json!(true);
             config["connect_null_aggregates"] = json!(true);
             config["jvm_aggregates_v1"] = json!(true);
             config["error_aggregates_v1"] = json!(true);
-            config["checkpoint_ms"] = json!(10000);
-            config["checkpoint_exposure_bytes"] = json!(512 * 1024 * 1024);
+            config["checkpoint_ms"] = json!(settings.checkpoint_ms);
+            config["checkpoint_exposure_bytes"] = json!(settings.checkpoint_exposure_bytes);
             // Controlled profiling ablation; never changes normal service defaults.
             if std::env::var("BT_STORAGE_PROFILE").as_deref()==Ok("1") && std::env::var("BT_STORAGE_PROFILE_LEGACY_BUDGETS").as_deref()==Ok("1") {
                 config["exposure_bytes"]=json!(256*1024*1024);
@@ -405,8 +420,10 @@ impl Service {
                 config["block_buffer_bytes"]=json!(16*1024*1024);
                 config["aligned_checkpoints"]=json!(false);
             }
-            config["grace_ms"] = json!(2000);
+            config["grace_ms"] = json!(settings.grace_ms);
             State::empty(&self.root, config.clone())?;
+            config.as_object_mut().unwrap().remove("breaktest_db_version");
+            config["storage_format_version"] = json!(LIVE_FORMAT);
             let root = self.root.join(&id);
             // Cooperate with directory publishers; never race a handoff for this ID.
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{id}.lock")))
@@ -1090,7 +1107,7 @@ pub(super) fn main(a: &[String]) {
     fs::create_dir_all(&root).unwrap();
     let token = std::env::var("BREAKTEST_DB_ADMIN_TOKEN").expect("admin token required");
     assert!(token.len() >= 32);
-    let service = Arc::new(Service { readers: Some(readers::Pool::default()),
+    let service = Arc::new(Service { datasets: Default::default(), readers: Some(readers::Pool::default()),
         root,
         admin: token,
         readonly: std::env::var("BREAKTEST_DB_ROLE").is_ok_and(|r| r == "main"),
@@ -1131,6 +1148,7 @@ pub(super) fn main(a: &[String]) {
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize> {
             let runs=service.runs.lock().unwrap().values().cloned().collect::<Vec<_>>();let mut saved=0;
             if !service.readonly {for run in runs {let mut s=run.state.write().unwrap();if !s.sealed {if s.halted {return Err("halted run requires recovery".into());}s.checkpoint()?;s.mark_clean_shutdown()?;saved+=1;}}}
+            if let Some(datasets)=service.datasets.get(){datasets.drain()?;}
             Ok(saved)
         })).unwrap_or_else(|_|Err("checkpoint failed".into()));
         let _=done.send(result);
@@ -1151,7 +1169,7 @@ mod tests {
     fn query_admission_with_32_blocked_writers() {
         let root=std::env::temp_dir().join(format!("bt-admission-{}",now_inc()));fs::create_dir(&root).unwrap();
         let admin="a".repeat(48);
-        let service=Arc::new(Service{readers:None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()});
+        let service=Arc::new(Service{datasets: Default::default(),readers:None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()});
         let headers=HashMap::from([("authorization".into(),format!("Bearer {admin}"))]);
         service.dispatch("/runs/create",&headers,&serde_json::to_vec(&json!({"run_id":"admission","source_tokens":["b".repeat(48)],"origin_us":0})).unwrap()).unwrap();
         let run=service.load("admission").unwrap();
@@ -1193,7 +1211,7 @@ mod tests {
 
     #[test]
     fn oversized_bodies_are_refused_before_allocation_or_authorization() {
-        let service=Service{readers:None,root:std::env::temp_dir().join(format!("bt-body-{}",now_inc())),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service{datasets: Default::default(),readers:None,root:std::env::temp_dir().join(format!("bt-body-{}",now_inc())),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         // 1 TiB claimed by an unauthenticated client on the public ingest route.
@@ -1221,7 +1239,7 @@ mod tests {
     #[test]
     fn finalize_preflight_waits_for_sources_without_sealing() {
         let root=std::env::temp_dir().join(format!("bt-preseal-{}",now_inc()));fs::create_dir(&root).unwrap();
-        let service=Service{readers:None,root:root.clone(),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service{datasets: Default::default(),readers:None,root:root.clone(),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let h=HashMap::from([("authorization".into(),format!("Bearer {}",service.admin))]);
         service.dispatch("/runs/create",&h,&serde_json::to_vec(&json!({"run_id":"preseal","source_tokens":["b".repeat(48)],"origin_us":0})).unwrap()).unwrap();
         assert!(service.dispatch("/runs/preseal/prepare-finalize",&h,b"{}").unwrap_err().starts_with("409"));
@@ -1243,7 +1261,7 @@ mod tests {
     fn combined_batch_barrier_is_ordered_validated_and_retry_safe() {
         let root=std::env::temp_dir().join(format!("bt-combined-{}",now_inc()));fs::create_dir(&root).unwrap();
         let admin="a".repeat(48);let token="b".repeat(48);
-        let service=Service{readers:None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service{datasets: Default::default(),readers:None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let ah=HashMap::from([("authorization".into(),format!("Bearer {admin}"))]);
         let cfg=service.dispatch("/runs/create",&ah,&serde_json::to_vec(&json!({"run_id":"batch","source_tokens":[token],"origin_us":0})).unwrap()).unwrap();
         let wire=b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\xff\xff\r\n--b--\r\n";
@@ -1268,7 +1286,7 @@ mod tests {
     fn eviction_respects_the_open_gate_of_an_unpublished_sealed_run() {
         let root = std::env::temp_dir().join(format!("bt-evict-gate-{}", now_inc()));
         fs::create_dir(&root).unwrap();
-        let service = Service { readers: None,
+        let service = Service { datasets: Default::default(), readers: None,
             root: root.clone(), admin: "a".repeat(48), readonly: false,
             runs: Default::default(), open_gates: Default::default(), sealed_answers: Default::default(),
         };
@@ -1299,7 +1317,7 @@ mod tests {
     fn cold_opens_are_independent_and_same_run_loads_share_state() {
         let root = std::env::temp_dir().join(format!("bt-independent-opens-{}", now_inc()));
         fs::create_dir(&root).unwrap();
-        let service = Service { readers: None,
+        let service = Service { datasets: Default::default(), readers: None,
             root: root.clone(), admin: "a".repeat(48), readonly: false,
             runs: Default::default(), open_gates: Default::default(), sealed_answers: Default::default(),
         };
@@ -1335,7 +1353,7 @@ mod tests {
     #[test]
     fn system_charts_read_while_seal_holds_exclusive_lock() {
         let root=std::env::temp_dir().join(format!("bt-metrics-seal-{}",now_inc()));fs::create_dir(&root).unwrap();
-        let service=Service { readers: None,root:root.clone(),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service { datasets: Default::default(), readers: None,root:root.clone(),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let headers=HashMap::from([("authorization".into(),format!("Bearer {}",service.admin))]);
         service.dispatch("/runs/create",&headers,&serde_json::to_vec(&json!({"run_id":"metrics","source_tokens":["b".repeat(48)],"origin_us":0})).unwrap()).unwrap();
         let run=service.load("metrics").unwrap();
@@ -1402,7 +1420,7 @@ mod tests {
             let root = std::env::temp_dir().join(format!("bt-many-sources-{}", now_inc()));
             fs::create_dir(&root).unwrap();
             let admin = "a".repeat(48);
-            let service = Service { readers: None, root: root.clone(), admin: admin.clone(), readonly: false,
+            let service = Service { datasets: Default::default(), readers: None, root: root.clone(), admin: admin.clone(), readonly: false,
                 runs: Mutex::new(HashMap::new()), open_gates: Default::default(), sealed_answers: Default::default() };
             let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
             let tokens: Vec<_> = (0..count).map(|i| format!("producer-token-{i:048}")).collect();
@@ -1422,7 +1440,7 @@ mod tests {
             }
             drop(run);
             drop(service);
-            let reopened = Service { readers: None, root:root.clone(), admin, readonly:false,
+            let reopened = Service { datasets: Default::default(), readers: None, root:root.clone(), admin, readonly:false,
                 runs:Mutex::new(HashMap::new()),open_gates:Default::default(), sealed_answers:Default::default() };
             let run = reopened.load("many").unwrap();
             let state = run.state.read().unwrap();
@@ -1445,7 +1463,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin = "a".repeat(48);
         let producer = "b".repeat(48);
-        let service = Service { readers: None,
+        let service = Service { datasets: Default::default(), readers: None,
             root: root.clone(),
             admin: admin.clone(),
             readonly: false,
@@ -1473,7 +1491,7 @@ mod tests {
         );
         drop(service);
         let before = fs::read_dir(root.join("test/data")).unwrap().count();
-        let reopened = Service { readers: None,
+        let reopened = Service { datasets: Default::default(), readers: None,
             root: root.clone(),
             admin: admin.clone(),
             readonly: false,
@@ -1505,7 +1523,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin="a".repeat(48); let producer="b".repeat(48);
         let h=HashMap::from([("authorization".into(),format!("Bearer {admin}"))]);
-        let service=Service { readers: None,root:root.clone(),admin,readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service { datasets: Default::default(), readers: None,root:root.clone(),admin,readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         service.dispatch("/runs/create",&h,&serde_json::to_vec(&json!({"run_id":"test","source_tokens":[producer],"origin_us":0})).unwrap()).unwrap();
         assert!(service.dispatch("/runs/test/delete",&h,b"{}").unwrap_err().starts_with("409"));
         let ph=HashMap::from([("authorization".into(),format!("Bearer {producer}"))]);
@@ -1528,7 +1546,7 @@ mod tests {
         bundle::publish(&state).unwrap();drop(state);
         let admin="a".repeat(48);
         let headers=HashMap::from([("authorization".to_string(),format!("Bearer {admin}"))]);
-        let make=||Service { readers: None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let make=||Service { datasets: Default::default(), readers: None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         for copy in [true,false] {
             let service=make();
             let request=if copy {json!({"start_us":0,"end_us":i64::MAX,"target_run_id":"copy","operation_id":"copy-operation"})}
@@ -1565,7 +1583,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin = "a".repeat(48);
         let headers = HashMap::from([("authorization".to_string(), format!("Bearer {admin}"))]);
-        let live = Service { readers: None, root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
+        let live = Service { datasets: Default::default(), readers: None, root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
         let config = json!({"run_id":"test","source_tokens":["b".repeat(48)],"origin_us":0});
         live.dispatch("/runs/create", &headers, &serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(live.dispatch("/runs/test/finalize", &headers, b"{}").unwrap_err().starts_with("409"));
@@ -1581,7 +1599,7 @@ mod tests {
         assert_eq!(finalized["sealed"],true);
         assert_eq!(finalized["run_complete"],false);
         let before = fs::read_dir(root.join("test/data")).unwrap().count();
-        let main = Service { readers: None, root:root.clone(),admin,readonly:true,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
+        let main = Service { datasets: Default::default(), readers: None, root:root.clone(),admin,readonly:true,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
         let opened = main.dispatch("/runs/test/snapshot", &headers, b"{}").unwrap();
         let coverage = main.dispatch("/runs/test/snapshot", &headers, br#"{"coverage_only":true}"#).unwrap();
         assert!(coverage.get("rows").is_none());

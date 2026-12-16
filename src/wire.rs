@@ -79,30 +79,29 @@ pub(crate) fn decode_window(
 /// Validate COPY cells while borrowed from the bounded decompression buffer.
 /// The hot sampler path can retain numeric fields and dictionary IDs directly.
 /// `limit` and `window_log` bound what a small compressed body can expand to.
-pub(crate) fn visit(encoded:&[u8],man:&Value,limit:usize,window_log:u32,mut visit:impl FnMut(&str,&[Option<&[u8]>])) {
+pub(crate) fn visit(encoded:&[u8],boundary:&str,run:&str,limit:usize,window_log:u32,mut visit:impl FnMut(&str,&[Option<&[u8]>])) {
     let mut decoded=vec![];let mut decoder=zstd::stream::read::Decoder::new(encoded).unwrap();decoder.window_log_max(window_log).unwrap();
     decoder.take((limit+1) as u64).read_to_end(&mut decoded).unwrap();assert!(decoded.len()<=limit);
-    let marker=format!("--{}",man["boundary"].as_str().unwrap());let mut b=decoded.as_slice();
+    let marker=format!("--{boundary}");let mut b=decoded.as_slice();
     loop {
         assert_eq!(take(&mut b,marker.len()),marker.as_bytes());
         if b.starts_with(b"--\r\n") {take(&mut b,4);assert!(b.is_empty());break;}
         assert_eq!(take(&mut b,2),b"\r\n");let end=b.windows(4).position(|w|w==b"\r\n\r\n").unwrap();
         let h=std::str::from_utf8(take(&mut b,end)).unwrap();take(&mut b,4);
         let table=h.lines().find_map(|l|l.strip_prefix("X-Table: public.")).unwrap().trim();
-        assert!(table.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));assert!(h.contains("X-Format: binary"));assert!(man["fingerprints"].get(table).is_some());
-        let rules:Vec<_>=cols(man,table).into_iter().enumerate().map(|(i,(name,kind))| {
-            let width=match kind.as_str(){"integer"=>Some(4),"bigint"|"timestamp with time zone"|"double precision"=>Some(8),"boolean"=>Some(1),"uuid"=>Some(16),_=>None};
-            (man["fixture_manifest"]["tables"][table]["columns"][i]["is_nullable"]=="NO",name=="run_id",kind=="text",kind=="boolean",width)
-        }).collect();
+        assert!(table.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));assert!(h.contains("X-Format: binary"));
+        let dataset = crate::schema::builtins().get(table).expect("unknown COPY table");
+        assert_eq!(dataset.kind, crate::schema::Kind::RunInput);
+        let rules = &dataset.rules;
         assert_eq!(take(&mut b,19),b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
         let mut row=Vec::with_capacity(rules.len());
         loop {
             crate::engine::memory::row();let n=i16::from_be_bytes(take(&mut b,2).try_into().unwrap());if n== -1 {break;}
             assert!((1..128).contains(&n));assert_eq!(n as usize,rules.len());row.clear();
-            for &(required,is_run,text,boolean,width) in &rules {
+            for &crate::schema::WireRule {required,run_id:is_run,text,boolean,width} in rules {
                 let len=i32v(take(&mut b,4));assert!(len>= -1);
                 let v=if len== -1 {None}else{Some(take(&mut b,len as usize))};
-                if required{assert!(v.is_some());}if is_run{assert_eq!(v,Some(man["fixture_manifest"]["run_id"].as_str().unwrap().as_bytes()));}
+                if required{assert!(v.is_some());}if is_run{assert_eq!(v,Some(run.as_bytes()));}
                 if let Some(v)=v {if text{std::str::from_utf8(v).unwrap();}if boolean{assert!(v==[0]||v==[1]);}if let Some(n)=width{assert_eq!(v.len(),n);}}
                 row.push(v);
             }
@@ -120,7 +119,7 @@ mod tests {
         std::io::Write::write_all(&mut encoder,bytes).unwrap();encoder.finish().unwrap()
     }
     fn panic_message(encoded:&[u8],limit:usize)->String {
-        let panic=std::panic::catch_unwind(|| visit(encoded,&json!({}),limit,18,|_,_|{})).unwrap_err();
+        let panic=std::panic::catch_unwind(|| visit(encoded,"b","demo",limit,18,|_,_|{})).unwrap_err();
         panic.downcast_ref::<String>().cloned().or_else(||panic.downcast_ref::<&str>().map(|m|m.to_string())).unwrap()
     }
     #[test]

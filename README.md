@@ -1,9 +1,12 @@
 # BreakTest DB
 
-BreakTest DB stores performance test runs, host telemetry and synthetic monitoring history. It runs as a standalone HTTP service or as an in-process Rust library for local test results. Both modes use the same run storage engine. No external database is required.
+See [application schemas and storage settings](docs/datasets.md) for native run profiles, generic datasets, flush behavior and retention ownership.
+
+BreakTest DB is an embedded and standalone time-series database for performance tests, monitoring and application-defined data. The HTTP service and in-process Rust library share a storage engine. No external database is required.
 
 | Workload | What the database stores and reads |
 | --- | --- |
+| [Generic datasets](docs/datasets.md#field-types) | Bounded and continuous time series with typed fields, including IoT states, UUIDv7 events and JSON. Each column block uses the smallest of several compressed encodings. |
 | Performance tests | Raw request timings, errors, transactions, virtual users, runtime metrics and screenshots. One-second aggregates, success histograms, live queries and portable sealed results. |
 | Host monitoring | Generator and container metrics partitioned by UTC day. Hourly summaries accelerate longer queries, with raw samples for partial hours. |
 | Synthetic monitoring | Per-customer executions, requests, errors, custom metrics and screenshots. Immutable segments, hourly rollups, trends and retention operations. |
@@ -46,9 +49,11 @@ python3 tools/roundtrip.py target/release/breaktest-db
 
 To use an existing BreakTest CLI, provision a run and supply BT_DB_URL, BT_DB_RUN_ID and BT_DB_TOKEN. The writer sends its final barrier when it finishes. The administrative client must still finalize the run. See the [API guide](docs/api.md) for payloads, clock units and statistics.
 
+See [runtime monitoring schemas](docs/api.md#runtime-monitoring-schemas) to register and query custom continuous gauges.
+
 ## Embed the run store
 
-Use a path dependency during development. For releases, pin an immutable revision of this repository and commit the consumer lockfile. Disabling default features excludes the HTTP service, monitoring datasets and backup command.
+Use a path dependency during development. For releases, pin an immutable revision of this repository and commit the consumer lockfile. Disabling default features keeps generic datasets and performance runs available while excluding the HTTP service, dedicated monitoring APIs and backup command.
 
 ```toml
 [dependencies]
@@ -74,6 +79,9 @@ See the [embedded integration test](tests/embedded.rs) for write, finish, seal a
 
 ## Operations and development
 
+See the [architecture review and proposed design](docs/architecture.md) for Engine and Enterprise integration, result interchange and the third-party query roadmap.
+
+- [Continuous storage, timestamp units and five-year replay](docs/continuous-storage.md)
 - [Backups, recovery and compatibility](docs/operations.md)
 - [Run wire schema](src/engine/live/wire-schema.json) and [monitoring schema](src/engine/monitor_schema.json)
 - [Historical experiments](src/experiments/README.md) are disabled by default.

@@ -1,6 +1,6 @@
 //! BreakTest DB: ingestion, aggregation and portable test results.
 #![cfg_attr(not(feature = "server"), allow(dead_code))]
-pub use engine::{Embedded, RequestTiming};
+pub use engine::{Embedded, RequestTiming, schema};
 #[cfg(feature = "experiments")]
 use parquet::{
     basic::{Compression, ZstdLevel},

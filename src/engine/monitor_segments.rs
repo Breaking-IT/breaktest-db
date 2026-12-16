@@ -1,11 +1,12 @@
 //! Stream monitoring partitions through the same BTC3 codec and block index as test results.
 //! A segment is immutable once sealed. The tenant catalog owns atomic visibility and retention.
 use super::*;
+use super::datasets::types::{uuid,format_uuid};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom};
 pub(crate) type Schema = Vec<(String, String)>;
 
-fn cell(value: &Value, kind: &str) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn cell(value: &Value, kind: &str) -> Result<Option<Vec<u8>>, String> {
     if value.is_null() {
         return Ok(None);
     }
@@ -25,22 +26,34 @@ fn cell(value: &Value, kind: &str) -> Result<Option<Vec<u8>>, String> {
             .to_be_bytes()
             .to_vec(),
         "boolean" => vec![u8::from(value.as_bool().ok_or("expected bool")?)],
-        "bytea" => STANDARD
+        "smallint" => i16::try_from(value.as_i64().ok_or("expected integer")?).map_err(|_|"int16 overflow")?.to_be_bytes().to_vec(),
+        "uint32" => u32::try_from(value.as_u64().ok_or("expected unsigned")?).map_err(|_|"uint32 overflow")?.to_be_bytes().to_vec(),
+        "uint64" => value.as_u64().ok_or("expected unsigned")?.to_be_bytes().to_vec(),
+        "real" => (value.as_f64().ok_or("expected float")? as f32).to_be_bytes().to_vec(),
+        "uuid" | "uuid_v7" => uuid(value.as_str().ok_or("expected UUID")?,kind=="uuid_v7").ok_or("invalid UUID")?.to_vec(),
+        "json" => serde_json::to_vec(value).map_err(|e|e.to_string())?,
+        "binary" | "bytea" => STANDARD
             .decode(value.as_str().ok_or("expected base64")?)
             .map_err(|_| "invalid base64")?,
-        "text" | "numeric" => value.as_str().ok_or("expected string")?.as_bytes().to_vec(),
+        "text" | "numeric" | "decimal" => value.as_str().ok_or("expected string")?.as_bytes().to_vec(),
         _ => return Err("unknown column type".into()),
     };
     Ok(Some(bytes))
 }
-fn value(cell: Option<Vec<u8>>, kind: &str) -> Value {
+pub(super) fn value(cell: Option<Vec<u8>>, kind: &str) -> Value {
     let Some(v) = cell else { return Value::Null };
     match kind {
         "bigint" | "timestamp with time zone" => json!(i64v(&v)),
         "integer" => json!(i32v(&v)),
         "double precision" => json!(f64::from_be_bytes(v.try_into().unwrap())),
         "boolean" => json!(v[0] != 0),
-        "bytea" => json!(STANDARD.encode(v)),
+        "smallint" => json!(i16::from_be_bytes(v.try_into().unwrap())),
+        "uint32" => json!(u32::from_be_bytes(v.try_into().unwrap())),
+        "uint64" => json!(u64::from_be_bytes(v.try_into().unwrap())),
+        "real" => json!(f32::from_be_bytes(v.try_into().unwrap()) as f64),
+        "uuid" | "uuid_v7" => Value::String(format_uuid(&v)),
+        "json" => serde_json::from_slice(&v).unwrap(),
+        "binary" | "bytea" => json!(STANDARD.encode(v)),
         _ => Value::String(String::from_utf8(v).unwrap()),
     }
 }
@@ -55,6 +68,7 @@ pub(crate) struct Writer {
     fingerprint: Finger,
     rows: Vec<Row>,
     bytes: usize,
+    adaptive: bool,
 }
 impl Writer {
     pub(crate) fn create(root: &Path, schema: Schema) -> Result<Self, String> {
@@ -79,7 +93,20 @@ impl Writer {
             fingerprint: Finger::default(),
             rows: Vec::new(),
             bytes: 0,
+            adaptive: false,
         })
+    }
+    pub(crate) fn dataset(root: &Path, schema: Schema) -> Result<Self, String> {
+        let mut writer = Self::create(root, schema)?;
+        writer.adaptive = true;
+        Ok(writer)
+    }
+    fn write_block(&mut self) {
+        if self.adaptive {
+            self.files.write_segment::<true>("rows", &self.rows, self.schema.clone());
+        } else {
+            self.files.write_block("rows", &self.rows, self.schema.clone());
+        }
     }
     /// `weight` is the row's approximate size; a block closes at 8192 rows or 4 MiB.
     pub(crate) fn push(&mut self, vals: &[Value], weight: usize) -> Result<(), String> {
@@ -95,7 +122,7 @@ impl Writer {
         self.fingerprint.add(&row);
         self.rows.push(row);
         if self.rows.len() >= 8192 || self.bytes >= 4 << 20 {
-            self.files.write_block("rows", &self.rows, self.schema.clone());
+            self.write_block();
             self.rows.clear();
             self.bytes = 0;
         }
@@ -104,20 +131,21 @@ impl Writer {
     /// Returns the sealed fingerprint: the row count and the rows' multiset checksum.
     pub(crate) fn finish(mut self) -> Result<Value, String> {
         if !self.rows.is_empty() {
-            self.files.write_block("rows", &self.rows, self.schema.clone());
+            self.write_block();
         }
         if !self.files.open.is_empty() {
             self.files.close("segment");
         }
         let index = self.files.persist_index();
         let fingerprint = self.fingerprint.value();
-        let manifest = json!({"format":"breaktest-monitor-segment-v1","columns":self.schema,"fingerprint":fingerprint,"index":index});
+        let format = if self.adaptive {"breaktest-dataset-segment-v2"} else {"breaktest-monitor-segment-v1"};
+        let manifest = json!({"format":format,"columns":self.schema,"fingerprint":fingerprint,"index":index});
         let mut marker =
             File::create_new(self.root.join("seal.json")).map_err(|e| e.to_string())?;
         serde_json::to_writer(&mut marker, &manifest).map_err(|e| e.to_string())?;
         marker
             .sync_all()
-            .and_then(|_| File::open(&self.root)?.sync_all())
+            .and_then(|_| crate::platform::sync_directory(&self.root))
             .map_err(|e| e.to_string())?;
         Ok(fingerprint)
     }
@@ -153,10 +181,19 @@ pub(crate) fn row_count(root: &Path) -> Result<u64, String> {
 /// Every row of a sealed segment, in stored order.
 pub(crate) fn rows(
     root: &Path,
+    visit: impl FnMut(Rec) -> Result<(), String>,
+) -> Result<(), String> {
+    range_rows(root, None, None, visit)
+}
+
+pub(crate) fn range_rows(
+    root: &Path,
+    lower: Option<i64>,
+    upper: Option<i64>,
     mut visit: impl FnMut(Rec) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut failed = None;
-    blocks(root, None, None, |schema, source| {
+    blocks(root, lower, upper, |schema, source| {
         codec::read_stream(source, |row| {
             if failed.is_none() {
                 let values = row.into_iter().zip(schema).map(|(v, (_, k))| value(v, k));
@@ -207,7 +244,7 @@ fn index(root: &Path) -> Result<(Value, Schema, Vec<Value>), String> {
     let marker: Value =
         serde_json::from_reader(File::open(root.join("seal.json")).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    if marker["format"] != "breaktest-monitor-segment-v1" {
+    if marker["format"] != "breaktest-monitor-segment-v1" && marker["format"] != "breaktest-dataset-segment-v2" {
         return Err("invalid segment seal".into());
     }
     let schema: Schema =

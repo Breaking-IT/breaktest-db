@@ -1,6 +1,6 @@
 //! Run-scoped generator observations from the authenticated application.
 use super::*;
-pub(super) fn columns()->Vec<(String,String)> {
+pub(in crate::engine) fn columns()->Vec<(String,String)> {
     let names=["time","run_id","generator_name","location","node_name","source","container_id","container_name","container_image","app","status","cpu_percent","load_1m","cpu_count","memory_free_mb","memory_total_mb","memory_used_mb","memory_used_percent","network_bytes_in_per_sec","network_bytes_out_per_sec","network_bits_per_sec"];
     names.iter().enumerate().map(|(i,n)|(n.to_string(),if i==0 {"timestamp with time zone"} else if i>=11 {"double precision"} else {"text"}.to_string())).collect()
 }

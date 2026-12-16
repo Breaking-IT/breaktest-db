@@ -1,6 +1,7 @@
 //! v3: timestamp deltas, numeric frame-of-reference, dictionary byte columns; zstd 1/3.
 use super::*;
 pub(super) mod jvm;
+pub(super) mod adaptive;
 pub(super) const MAX_ROWS: usize = 1_000_000;
 fn put(mut x: u64, b: &mut Vec<u8>) {
     while x >= 128 {
@@ -241,6 +242,27 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
 pub fn read(path: &Path, mut consume: impl FnMut(Row)) {
     read_stream(File::open(path).unwrap(), &mut consume);
 }
+fn read_column(f: &mut impl Read) -> Vec<u8> {
+    let mut h = [0; 4];
+    f.read_exact(&mut h).unwrap();
+    let raw = u32::from_be_bytes(h) as usize;
+    f.read_exact(&mut h).unwrap();
+    let len = u32::from_be_bytes(h) as usize;
+    let mut hash = [0; 32];
+    f.read_exact(&mut hash).unwrap();
+    crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len));
+    let mut z = vec![0; len];
+    f.read_exact(&mut z).unwrap();
+    let mut b = Vec::new();
+    zstd::stream::read::Decoder::new(z.as_slice())
+        .unwrap()
+        .take(raw as u64 + 1)
+        .read_to_end(&mut b)
+        .unwrap();
+    assert_eq!(raw, b.len());
+    assert_eq!(Sha256::digest(&b).as_slice(), hash);
+    b
+}
 pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
     loop {
         let mut h = [0; 4];
@@ -249,6 +271,10 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             4 => {}
             _ => panic!("short header"),
         };
+        if &h == b"BTC4" {
+            adaptive::read(&mut f, &mut consume);
+            continue;
+        }
         if &h == jvm::MAGIC {
             jvm::expand(&jvm::read(&mut f), &[0,1,2,3,4,5,6,7,8], &mut consume);
             continue;
@@ -262,23 +288,7 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
         assert!(width < 128);
         let mut columns=Vec::with_capacity(width);
         for _ in 0..width {
-            f.read_exact(&mut h).unwrap();
-            let raw = u32::from_be_bytes(h) as usize;
-            f.read_exact(&mut h).unwrap();
-            let len = u32::from_be_bytes(h) as usize;
-            let mut hash = [0; 32];
-            f.read_exact(&mut hash).unwrap();
-            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len));
-            let mut z = vec![0; len];
-            f.read_exact(&mut z).unwrap();
-            let mut b = Vec::new();
-            zstd::stream::read::Decoder::new(z.as_slice())
-                .unwrap()
-                .take(raw as u64 + 1)
-                .read_to_end(&mut b)
-                .unwrap();
-            assert_eq!(raw, b.len());
-            assert_eq!(Sha256::digest(&b).as_slice(), hash);
+            let b = read_column(&mut f);
             columns.push(ColumnCursor::new(b,n));
         }
         for _ in 0..n {crate::engine::memory::row();consume(columns.iter_mut().map(ColumnCursor::next).collect());}

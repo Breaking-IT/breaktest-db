@@ -27,6 +27,24 @@ fn populated_run_survives_embedded_reopen() {
         ("x-sequence".into(), "1".into()),
         ("content-type".into(), "multipart/mixed; boundary=b".into()),
     ]);
+    // Catalog discovery must never expand the COPY allowlist. Even an empty
+    // stream needs validation before the writer can acknowledge the sequence.
+    for table in [
+        "requests_aggregated_1s",
+        "load_generator_metrics",
+        "system_metrics",
+        "requests_raw_sm",
+        "unknown",
+    ] {
+        let mut invalid =
+            format!("--b\r\nX-Table: public.{table}\r\nX-Format: binary\r\n\r\n").into_bytes();
+        invalid.extend_from_slice(b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\xff\xff\r\n--b--\r\n");
+        let compressed = zstd::bulk::compress(&invalid, 1).unwrap();
+        let err = store
+            .dispatch("/runs/example/ingest/batch", &headers, &compressed)
+            .unwrap_err();
+        assert!(err.contains("400"), "{table}: {err}");
+    }
     let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
     for (time, success, elapsed) in [(1_i64, true, 12_i32), (2, false, 900)] {
         let cells: &[&[u8]] = &[
