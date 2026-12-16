@@ -369,13 +369,22 @@ impl State {
         } else {
             let p=projection(v,table)?;
             columns=p.columns.clone();
-            rows=stream_rows(v,table,start,end,&p,&mut |left,right,consume| engine.scan_projected(table,left,right,&p.physical,consume),Some(&engine.series.rows))?;
+            rows = match table {
+                "requests_raw" if v["distinct"] != true => request_rows(engine, v, start, end, &p),
+                _ => stream_rows(v,table,start,end,&p,&mut |left,right,consume| engine.scan_projected(table,left,right,&p.physical,consume),Some(&engine.series.rows))?,
+            };
         }
         let compact=v["compact_series"]==true && v["sampler_bucket_us"].is_i64();
         let mut result=if compact {
             let fields=columns.as_array().unwrap().len();
             json!({"encoding":"series-columns-v1","columns":columns,"data":(0..fields).map(|i|rows.iter().map(|r|r[i].clone()).collect::<Vec<_>>()).collect::<Vec<_>>(),"series":engine.labels.iter().map(|(id,r)|(id.to_string(),json!([text(&r[0]),text(&r[1])]))).collect::<serde_json::Map<_,_>>()})
-        } else {json!({"columns":columns,"rows":rows})};
+        } else {
+            // Transfer the result into the response without serializing every cell again.
+            let mut fields = serde_json::Map::new();
+            fields.insert("columns".into(), columns);
+            fields.insert("rows".into(), Value::Array(rows));
+            Value::Object(fields)
+        };
         result["coverage"]=self.stream_coverage();
         Ok(result)
     }
@@ -454,6 +463,62 @@ pub(super) fn projection(v:&Value,table:&str)->Result<Projection> {
             physical.sort_unstable();physical.dedup();
             Ok(Projection{c,selected,needed,physical,columns})
 }
+/// Read request samples directly from numeric columns. Series predicates are
+/// constant for each dictionary entry, including null transaction names.
+fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i64, p: &Projection) -> Vec<Value> {
+    enum Field { Series(usize), Number(usize) }
+    let field = |i: usize| match i {
+        1..=5 => Field::Series([6, 4, 1, 0, 2][i - 1]),
+        8 => Field::Series(3),
+        _ => {
+            let col = match i { 0 => 0, 6 | 7 => i - 4, 9..=11 => i - 5, _ => unreachable!() };
+            Field::Number(p.physical.binary_search(&col).unwrap())
+        }
+    };
+    let mut series_filters = Vec::new();
+    let mut sample_filters = Vec::new();
+    for (name, wanted) in v["filters"].as_object().into_iter().flatten() {
+        let Some(i) = p.c.iter().position(|(n, _)| n == name) else { return Vec::new() };
+        match field(i) {
+            Field::Series(j) => series_filters.push((i, j, wanted)),
+            Field::Number(j) => sample_filters.push((j, wanted)),
+        }
+    }
+    let matches = |wanted: &Value, actual: Value| {
+        wanted.as_array().map_or_else(|| *wanted == actual, |options| options.contains(&actual))
+    };
+    let columns: Vec<_> = p.selected.iter().map(|&i| (i, field(i))).collect();
+    let limit = v["limit"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+    let mut rows = Vec::new();
+    // Bound per-query scratch even for runs with millions of distinct series.
+    let mut allowed = vec![None; if series_filters.is_empty() { 0 } else { engine.series.rows.len().min(4096) }];
+    engine.scan_numeric("requests_raw", start, end, &p.physical, |values| {
+        if rows.len() >= limit { return; }
+        let id = values[1].unwrap() as usize;
+        let series = &engine.series.rows[id];
+        if !series_filters.is_empty() {
+            let check = || series_filters.iter().all(|&(i, j, wanted)| {
+                matches(wanted, cell(&series[j], &p.c[i].1))
+            });
+            let accept = match allowed.get_mut(id) {
+                Some(entry) => *entry.get_or_insert_with(check),
+                None => check(),
+            };
+            if !accept { return; }
+        }
+        if !sample_filters.iter().all(|&(j, wanted)| matches(wanted, Value::from(values[j]))) { return; }
+        rows.push(Value::Array(columns.iter().map(|(i, column)| match *column {
+            Field::Series(j) => cell(&series[j], &p.c[*i].1),
+            Field::Number(j) => Value::from(values[j]),
+        }).collect()));
+    });
+    // Limit in scan order, then sort stably, as in stream_rows.
+    if let Some(time) = p.selected.iter().position(|&i| i == 0) {
+        rows.sort_by_key(|row| row[time].as_i64().unwrap());
+    }
+    rows
+}
+
 type Scanner<'a>=dyn FnMut(i64,i64,&mut dyn FnMut(Row))+'a;
 /// Filters, limits and orders stream rows from any scanner: the engine under the
 /// lock, or a `ScanPlan` after it is released.
@@ -550,4 +615,50 @@ fn raw_metrics(s:&State,q:&Value,start:i64,end:i64)->Result<Value> {
         json!([(first+i as i64)*width,b[0],rt.decimal(),tcp.decimal()])
     }).collect();
     Ok(json!({"columns":["time","count","response_mean","connect_mean"],"rows":rows,"coverage":{"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown,"sources":s.sources.iter().map(|source|json!({"watermark_us":source.watermark,"finished":source.finished})).collect::<Vec<_>>()}}))
+}
+
+#[test]
+fn numeric_requests_match_projected_rows_across_checkpoints() {
+    let dir = std::env::temp_dir().join(format!("bt-request-projection-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut store = storage::live::LiveFiles::new(&dir, 1, 1024 * 1024);
+    let insert = |store: &mut storage::live::LiveFiles, time, success: bool| {
+        let row = vec![
+            i64cell(time), Some(b"run".to_vec()), None, None, Some(b"sampler".to_vec()),
+            Some(vec![u8::from(success)]), i32cell(10), i32cell(12),
+            success.then(|| b"200".to_vec()), i32cell(-1), None, i32cell(42),
+        ];
+        store.raw_full(0, 0, &row);
+    };
+    let check = |store: &storage::live::LiveFiles| {
+        for query in [
+            json!({}),
+            json!({"limit":0}),
+            json!({"limit":2,"columns":["success","time","response_code"]}),
+            json!({"columns":["response_latency","run_id"],"filters":{"response_connect_time":-1,"response_code":[null,"200"]}}),
+            json!({"columns":["time","response_time","success","response_code"],
+                "filters":{"sampler_name":"sampler","transaction_name":null}}),
+            json!({"columns":["request_size"],"filters":{"success":false,"response_size":[11,12]}}),
+            json!({"filters":{"unknown":null}}),
+        ] {
+            let p = projection(&query, "requests_raw").unwrap();
+            let expected = stream_rows(&query, "requests_raw", 10, 2_000_000, &p,
+                &mut |a,b,f| store.scan_projected("requests_raw",a,b,&p.physical,f),
+                Some(&store.series.rows)).unwrap();
+            assert_eq!(request_rows(store,&query,10,2_000_000,&p), expected, "{query}");
+        }
+    };
+    insert(&mut store, 20, true);
+    insert(&mut store, 10, false);
+    insert(&mut store, 10, true);
+    insert(&mut store, 9, true);
+    check(&store);
+    store.checkpoint(json!({}));
+    insert(&mut store, 1_000_020, false);
+    insert(&mut store, 2_000_000, true);
+    check(&store);
+    store.checkpoint(json!({}));
+    check(&store);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
 }

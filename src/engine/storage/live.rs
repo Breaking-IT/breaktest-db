@@ -1211,8 +1211,20 @@ impl LiveFiles {
                 }
             }
         }
-        self.scan_memory(name,start,end,Some(selected),|row| {
-            let values:Vec<_>=selected.iter().map(|&i|row[i].as_ref().map(|b|if b.len()==4 {i32v(b) as i64}else{i64v(b)})).collect();consume(&values);
+        // Preserve the same disk, packed, auxiliary order as scan_selected.
+        // Packed requests are already numeric. Avoid materializing byte cells.
+        let mut values = Vec::with_capacity(selected.len());
+        self.scan_packed(name, start, end, |row| {
+            values.clear();
+            values.extend(selected.iter().map(|&i| row.value(i)));
+            consume(&values);
+        });
+        self.scan_aux(name, start, end, Some(selected), |row| {
+            values.clear();
+            values.extend(selected.iter().map(|&i| row[i].as_ref().map(|b| {
+                if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
+            })));
+            consume(&values);
         });
     }
     fn scan_selected(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
