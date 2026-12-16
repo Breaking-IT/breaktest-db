@@ -31,15 +31,32 @@ impl Group {
             self.hist.last_key_value().map(|(&v,_)|v as f64),peak as f64,self.count,self.failed])
     }
 }
+#[derive(Default)]
+pub(super) struct Groups(BTreeMap<String, Group>);
+
+impl Groups {
+    pub(super) fn add(&mut self, row: &Row) {
+        let Some(bytes) = row[3].as_deref() else { return };
+        let name = std::str::from_utf8(bytes).unwrap();
+        let group = match self.0.get_mut(name) {
+            Some(group) => group,
+            None => self.0.entry(name.to_owned()).or_default(),
+        };
+        group.add(int64(&row[0]), row[4].as_ref().map(|v| v[0] != 0), row[7].as_ref().map(|v| i32v(v)));
+    }
+
+    pub(super) fn finish(self, s: &State) -> Value {
+        let groups = self.0;
+        json!({"columns":["run_id","transaction_name","min_response_time","avg_response_time","p50_response_time","p75_response_time","p90_response_time","p95_response_time","p99_response_time","max_response_time","max_rpm","count","failed_count"],
+        "rows":groups.iter().map(|(name,g)|g.row(&s.config["run_id"],name)).collect::<Vec<_>>()})
+    }
+}
+
 pub(super) fn calculate(s:&State)->Result<Value> {
     let engine=s.engine.as_ref().ok_or("409 shared engine required")?;
-    let mut groups=BTreeMap::<String,Group>::new();
-    engine.scan_projected("transactions",0,i64::MAX,&[0,3,4,7],|r| {
-        let Some(name)=text(&r[3]) else {return;};
-        groups.entry(name).or_default().add(int64(&r[0]),r[4].as_ref().map(|v|v[0]!=0),r[7].as_ref().map(|v|i32v(v)));
-    });
-    Ok(json!({"columns":["run_id","transaction_name","min_response_time","avg_response_time","p50_response_time","p75_response_time","p90_response_time","p95_response_time","p99_response_time","max_response_time","max_rpm","count","failed_count"],
-        "rows":groups.iter().map(|(name,g)|g.row(&s.config["run_id"],name)).collect::<Vec<_>>()}))
+    let mut groups = Groups::default();
+    engine.scan_projected("transactions",0,i64::MAX,&[0,3,4,7],|r| groups.add(&r));
+    Ok(groups.finish(s))
 }
 #[cfg(test)]
 mod tests {
