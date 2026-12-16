@@ -699,15 +699,22 @@ impl Dataset {
     }
 }
 
-type Catalog = Arc<Mutex<BTreeMap<String, Arc<Dataset>>>>;
+#[derive(Default)]
+struct Catalog {
+    datasets: Mutex<BTreeMap<String, Arc<Dataset>>>,
+    // Maintenance snapshots own dataset references until the scan finishes.
+    // Always acquire before datasets. Foreground reads and appends skip this lock.
+    maintenance: Mutex<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct Store {
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
     worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
 }
 
 fn snapshot(catalog: &Catalog) -> Vec<Arc<Dataset>> {
-    catalog.lock().unwrap().values().cloned().collect()
+    catalog.datasets.lock().unwrap().values().cloned().collect()
 }
 
 impl Store {
@@ -720,6 +727,7 @@ impl Store {
                     rx.recv_timeout(Duration::from_millis(100)),
                     Err(mpsc::RecvTimeoutError::Disconnected)
                 ) {
+                    let _scan = catalog.maintenance.lock().unwrap();
                     for dataset in snapshot(&catalog) {
                         if dataset.due()
                             && let Err(e) = dataset.persist(false)
@@ -736,6 +744,7 @@ impl Store {
 
     pub(crate) fn drain(&self) -> Result<()> {
         if self.worker.get().is_some() {
+            let _scan = self.catalog.maintenance.lock().unwrap();
             for dataset in snapshot(&self.catalog) {
                 dataset.persist(false)?;
             }
@@ -764,7 +773,10 @@ impl Store {
         }
         let parent = root.join(".datasets");
         let dir = parent.join(format!("dataset-{id}"));
-        let mut catalog = self.catalog.lock().unwrap();
+        // An upgrade must release the old writer lock before reopening. Wait for
+        // internal scans so that strong_count only detects real concurrent users.
+        let _upgrade = (op == "upgrade").then(|| self.catalog.maintenance.lock().unwrap());
+        let mut catalog = self.catalog.datasets.lock().unwrap();
         if op == "create" {
             if bytes.len() > 128 * 1024 {
                 return Err("413 profile".into());
