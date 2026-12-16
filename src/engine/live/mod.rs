@@ -608,10 +608,10 @@ impl State {
         body: &[u8],
         rows: Vec<Record>,
     ) -> Result<Value> {
-        self.accept_prepared_records(source,epoch,seq,body,rows,None)
+        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None)
     }
     fn accept_prepared_records(
-        &mut self, source:usize, epoch:u64, seq:u64, body:&[u8], rows:Vec<Record>,
+        &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
         prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>)>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
@@ -623,7 +623,6 @@ impl State {
         {
             return Err("409 reconcile before ingestion".into());
         }
-        let digest = hex::encode(Sha256::digest(body));
         if let Some(old) = self.receipts.get(&(source, seq)) {
             return if old["hash"] == digest {
                 Ok(json!({
