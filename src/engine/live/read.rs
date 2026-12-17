@@ -567,8 +567,19 @@ pub(super) fn projection(v:&Value,table:&str)->Result<Projection> {
 /// Read request samples directly from numeric columns. Series predicates are
 /// constant for each dictionary entry, including null transaction names.
 fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i64, p: &Projection) -> Vec<Value> {
-    project_requests(&engine.series.rows, v, p, |consume| {
-        engine.scan_numeric("requests_raw", start, end, &p.physical, consume)
+    let names = &v["filters"]["sampler_name"];
+    let sampler = names.as_str().or_else(|| match names.as_array()?.as_slice() {
+        [one] => one.as_str(),
+        _ => None,
+    });
+    let series = &engine.series.rows;
+    let ids = sampler.filter(|_| series.len() <= 4096).map(|name| {
+        series.iter().enumerate().filter_map(|(id, row)|
+            (row[0].as_deref() == Some(name.as_bytes())).then_some(id as u32)
+        ).collect::<Vec<_>>()
+    });
+    project_requests(series, v, p, |consume| {
+        engine.scan_numeric_blocks("requests_raw", start, end, &p.physical, ids.as_deref(), consume)
     })
 }
 
@@ -712,13 +723,23 @@ fn raw_metrics(s:&State,q:&Value,start:i64,end:i64)->Result<Value> {
     let mut buckets=vec![[0i64;5];count as usize];
     let filtered=q["filters"].as_object().is_some_and(|f|!f.is_empty());
     let selected:&[usize]=if filtered {&[0,1,4,6]}else{&[0,4,6]};
-    engine.scan_numeric("requests_raw",start,end,selected,|values| {
-        let mut r=[None;7];for (&i,&value) in selected.iter().zip(values) {r[i]=value;}
-        if filtered && !allowed[r[1].unwrap() as usize] {return;}
-        let b=&mut buckets[(r[0].unwrap().div_euclid(width)-first) as usize];b[0]+=1;
-        if let Some(x)=&r[6] {b[1]+=*x;b[2]+=1;}
-        if let Some(x)=&r[4] {let n=*x;if n>=0 {b[3]+=n as i64;b[4]+=1;}}
-    });
+    let ids = (filtered && allowed.len() <= 4096).then(|| allowed.iter().enumerate()
+        .filter_map(|(id, yes)| yes.then_some(id as u32)).collect::<Vec<_>>());
+    let _span = crate::engine::profile::span("raw_metrics");
+    let add = |buckets:&mut Vec<[i64;5]>, values:&[Option<i64>]| {
+        if filtered && !allowed[values[1].unwrap() as usize] {return;}
+        let b=&mut buckets[(values[0].unwrap().div_euclid(width)-first) as usize];b[0]+=1;
+        if let Some(x)=values[values.len()-1] {b[1]+=x;b[2]+=1;}
+        if let Some(x)=values[values.len()-2].filter(|&n|n>=0) {b[3]+=x;b[4]+=1;}
+    };
+    if !(s.sealed && count<=16384 && engine.parallel_requests(start..end,selected,ids.as_deref(),8,
+        || vec![[0i64;5];count as usize],add,|part|{
+            for (dst,src) in buckets.iter_mut().zip(part) {
+                for (value, n) in dst.iter_mut().zip(src) {*value+=n;}
+            }
+        })) {
+        engine.scan_numeric_blocks("requests_raw",start,end,selected,ids.as_deref(),|r|add(&mut buckets,r));
+    }
     let rows:Vec<_>=buckets.into_iter().enumerate().filter(|(_,b)|b[0]>0).map(|(i,b)| {
         let mut rt=indexed::DecimalMean::default();rt.add(b[1],b[2]);
         let mut tcp=indexed::DecimalMean::default();tcp.add(b[3],b[4]);

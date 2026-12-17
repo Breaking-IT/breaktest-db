@@ -419,6 +419,18 @@ impl Embedded {
             if picked.iter().all(Option::is_none) {
                 return;
             }
+            if state.sealed && picked.len() <= 4096 {
+                let ids: Vec<_> = picked.iter().enumerate()
+                    .filter_map(|(id, ok)| ok.map(|_| id as u32)).collect();
+                if engine.parallel_requests(start..end, &[0, 1, 6], Some(&ids), 1, Vec::new,
+                    |points, r| {
+                        if let Some(Some(ok)) = picked.get(r[1].unwrap() as usize) {
+                            points.push((r[0].unwrap(), *ok, r[2]));
+                        }
+                    },
+                    |points| for (time, ok, duration) in points {visit(time, ok, duration);}
+                ) {return;}
+            }
             engine.scan_series_timings(start, end, &picked, |r| {
                 if let Some(Some(ok)) = picked.get(r[1].unwrap() as usize) {
                     visit(r[0].unwrap(), *ok, r[2]);
@@ -546,60 +558,18 @@ impl Embedded {
     }
 
     fn read_histograms(&self, id: &str, start: i64, end: i64) -> Result<Vec<Value>> {
-        #[derive(Default)]
-        struct Group {
-            count: i64,
-            failed: i64,
-            bins: BTreeMap<i64, u64>,
-        }
-        impl Group {
-            fn add(&mut self, success: Option<bool>, time: Option<i64>) {
-                self.count += 1;
-                if success == Some(false) {
-                    self.failed += 1;
-                } else if let Some(time) = time {
-                    *self.bins.entry(time).or_default() += 1;
-                }
-            }
-        }
         let run = self.0.load(id)?;
         let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
         if state.halted {
             return Err("503 run halted".into());
         }
-        let engine = state.engine.as_ref().ok_or("409 shared engine required")?;
-        let mut by_series = HashMap::<usize, Group>::new();
-        engine.scan_numeric("requests_raw", start, end, &[0, 1, 6], |r| {
-            let series = r[1].unwrap() as usize;
-            let success = engine.series.rows[series][2].as_ref().map(|b| b[0] != 0);
-            by_series.entry(series).or_default().add(success, r[2]);
-        });
-        let mut groups = BTreeMap::<(Option<String>, Option<String>), Group>::new();
-        for (series, part) in by_series {
-            let row = &engine.series.rows[series];
-            let group = groups.entry((text(&row[1]), text(&row[0]))).or_default();
-            group.count += part.count;
-            group.failed += part.failed;
-            for (time, n) in part.bins {
-                *group.bins.entry(time).or_default() += n;
-            }
-        }
-        let mut transactions = BTreeMap::<Option<String>, Group>::new();
-        engine.scan_projected("transactions", start, end, &[0, 3, 4, 7], |r| {
-            transactions.entry(text(&r[3])).or_default().add(
-                r[4].as_ref().map(|v| v[0] != 0),
-                r[7].as_ref().map(|v| i32v(v) as i64),
-            );
-        });
-        let row = |transaction: Option<String>, sampler: Option<String>, g: Group| {
+        state.engine.as_ref().ok_or("409 shared engine required")?;
+        let groups = window_statistics::requests(&state, start, end, true);
+        let transactions = window_statistics::transactions(&state, start, end, true);
+        Ok(groups.into_iter().chain(transactions).map(|((transaction, sampler), g)| {
             json!({"transaction":transaction,"sampler":sampler,"count":g.count,"failed":g.failed,
-                "bins":g.bins.into_iter().collect::<Vec<_>>()})
-        };
-        Ok(groups
-            .into_iter()
-            .map(|((transaction, sampler), g)| row(transaction, sampler, g))
-            .chain(transactions.into_iter().map(|(name, g)| row(name, None, g)))
-            .collect())
+                "bins":g.bins().into_iter().collect::<Vec<_>>()})
+        }).collect())
     }
 
     pub fn admin(&self, path: &str, body: &Value) -> Result<Value> {
