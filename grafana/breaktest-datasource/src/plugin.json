@@ -1,0 +1,20 @@
+{
+  "$schema":"https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type":"datasource",
+  "id":"breakingit-breaktest-datasource",
+  "name":"BreakTest DB",
+  "backend":true,
+  "executable":"gpx_breaktest",
+  "metrics":true,
+  "alerting":true,
+  "info":{
+    "author":{"name":"Breaking IT"},
+    "description":"Read BreakTest DB time series and grouped rollups.",
+    "keywords":["breaktest","metrics"],
+    "logos":{"small":"logo.svg","large":"logo.svg"},
+    "version":"0.1.0",
+    "updated":"2026-12-17",
+    "links":[],"screenshots":[]
+  },
+  "dependencies":{"grafanaDependency":">=13.0.0","plugins":[]}
+}
