@@ -1274,7 +1274,7 @@ impl LiveFiles {
             crate::engine::memory::allocation(4*1024*1024);
             let path=self.files.out.join(file);
             if let Some(indices)=selected {
-                codec::read_projected_range(&path,offset,offset+length,indices,|r| {
+                codec::read_projected_window(&path,offset,offset+length,indices,Some(start..end),|r| {
                     let t=int64(&r[0]);
                     if t>=start && t<end {
                         let mut full=vec![None;indices.last().unwrap()+1];
@@ -1421,7 +1421,7 @@ impl ScanPlan {
         for (file,offset,length,min,max) in &self.disk {
             if *max<left || *min>=right {continue;}
             crate::engine::memory::allocation(4*1024*1024);
-            codec::read_projected_range(&self.out.join(&**file),*offset,offset+length,&self.selected,|r| {
+            codec::read_projected_window(&self.out.join(&**file),*offset,offset+length,&self.selected,Some(left..right),|r| {
                 let t=int64(&r[0]);
                 if t>=left && t<right {
                     let mut full=vec![None;width];
