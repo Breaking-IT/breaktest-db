@@ -5,6 +5,8 @@ mod buffer;
 mod container;
 mod dense;
 #[cfg(feature = "server")]
+mod derived;
+#[cfg(feature = "server")]
 mod influx;
 mod rollup;
 mod time;
@@ -385,6 +387,10 @@ struct Dataset {
     profile: Profile,
     plans: BTreeMap<String, Plan>,
     state: Mutex<State>,
+    #[cfg(feature = "server")]
+    windows: Option<derived::Windows>,
+    #[cfg(feature = "server")]
+    points: Mutex<influx::Recent>,
     flush: Mutex<()>,
     _owner: Option<File>,
 }
@@ -451,6 +457,14 @@ impl Dataset {
             state.sealed = true;
         }
         let dataset = Self {
+            #[cfg(feature = "server")]
+            windows: if readonly {
+                None
+            } else {
+                derived::Windows::open(&root, &plans)?
+            },
+            #[cfg(feature = "server")]
+            points: Default::default(),
             root,
             profile,
             plans,
@@ -963,6 +977,10 @@ impl Store {
                         {
                             eprintln!("dataset flush: {e}");
                         }
+                        #[cfg(feature = "server")]
+                        if let Some(windows) = &dataset.windows {
+                            windows.maintain(&dataset);
+                        }
                     }
                 }
             });
@@ -1084,6 +1102,10 @@ impl Store {
             d
         };
         drop(catalog);
+        #[cfg(feature = "server")]
+        if dataset.windows.is_some() {
+            self.wake();
+        }
         if !readonly && dataset.profile.settings.durable_writes {
             self.wake();
         }
@@ -1120,8 +1142,14 @@ impl Store {
             }
             "status" => {
                 let state = dataset.state.lock().unwrap();
+                #[cfg(feature = "server")]
+                let windows = dataset.windows.as_ref().map(
+                    |w| json!({"through_us":w.through(),"error":w.error.lock().unwrap().clone()}),
+                );
+                #[cfg(not(feature = "server"))]
+                let windows = Value::Null;
                 Ok(
-                    json!({"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
+                    json!({"windows":windows,"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
                     "legacy_generations":state.generations.len(),
                     "container_files":state.index.as_ref().map_or(0,|i|i.files()),
                     "container_bytes":state.index.as_ref().map_or(0,|i|i.bytes()),

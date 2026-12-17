@@ -125,7 +125,10 @@ impl State {
                 op,
                 self.count,
                 &mut self.float,
-                v.as_f64().ok_or("503 invalid float")?,
+                v.as_f64()
+                    .or_else(|| v.as_str()?.parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .ok_or("503 invalid float")?,
             ),
             _ => {
                 let x = v
@@ -270,7 +273,11 @@ impl<'a> Query<'a> {
                 return Err("400 duplicate aggregate label".into());
             }
             let kind = plan.columns[col].1.as_str();
-            let float = matches!(kind, "real" | "double precision");
+            // Decimal-to-float conversion is lossy and only suitable for
+            // deployments that explicitly opt into chart approximations.
+            let float = matches!(kind, "real" | "double precision")
+                || (kind == "decimal"
+                    && std::env::var("BREAKTEST_DB_APPROXIMATE_DECIMAL").as_deref() == Ok("1"));
             if !matches!(op, Count | First | Last)
                 && !float
                 && !matches!(

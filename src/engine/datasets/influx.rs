@@ -38,7 +38,86 @@ fn options(path: &str) -> Result<(&str, i64)> {
     ))
 }
 
-fn batch(dataset: &Dataset, body: &[u8], precision: i64) -> Result<(Batch, bool)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    token: String,
+    hosts: BTreeSet<String>,
+    tables: BTreeMap<String, Mapping>,
+    #[serde(default)]
+    projections: Vec<Projection>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mapping {
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    extra: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Projection {
+    source: String,
+    target: String,
+    matches: BTreeMap<String, String>,
+    fields: Vec<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Recent {
+    seen: std::collections::HashSet<[u8; 32]>,
+    queue: std::collections::VecDeque<[u8; 32]>,
+    initialized: bool,
+}
+fn fingerprint(name: &str, row: &Row) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(name);
+    digest.update([0]);
+    serde_json::to_writer(&mut digest, row).expect("serializable row");
+    digest.finalize().into()
+}
+impl Recent {
+    fn record(&mut self, key: [u8; 32]) {
+        if self.seen.insert(key) {
+            self.queue.push_back(key);
+            if self.queue.len() > 65536 {
+                self.seen.remove(&self.queue.pop_front().unwrap());
+            }
+        }
+    }
+    fn warm(&mut self, db: &Dataset, routes: &BTreeMap<String, Route>) -> Result<()> {
+        if self.initialized {
+            return Ok(());
+        }
+        let now = derived::now_us();
+        let names: BTreeSet<_> = routes
+            .values()
+            .flat_map(|r| {
+                r.tables
+                    .keys()
+                    .chain(r.projections.iter().map(|p| &p.target))
+            })
+            .collect();
+        for name in names {
+            let unit = db.plans.get(name).ok_or("503 unknown route table")?.time.0;
+            let tick = |us: i64| ((us as i128 * unit as i128) / 1_000_000) as i64;
+            for row in db.range(name, tick(now - 120_000_000), tick(now + 1_000_000))? {
+                self.record(fingerprint(name, &row));
+            }
+        }
+        self.initialized = true;
+        Ok(())
+    }
+}
+
+fn batch(
+    dataset: &Dataset,
+    body: &[u8],
+    precision: i64,
+    route: Option<&Route>,
+) -> Result<(Batch, bool)> {
     let text = std::str::from_utf8(body).map_err(|_| "400 expected UTF-8")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -67,15 +146,28 @@ fn batch(dataset: &Dataset, body: &[u8], precision: i64) -> Result<(Batch, bool)
             .map_err(|_| "400 timestamp overflow")?;
         let mut row = vec![Value::Null; plan.columns.len()];
         row[0] = Value::from(tick);
+        let mapping = route
+            .map(|r| r.tables.get(name).ok_or("403 measurement not allowed"))
+            .transpose()?;
+        let overflow = mapping.and_then(|m| m.extra.as_deref());
         let extra = plan
             .columns
             .iter()
-            .position(|(n, t)| n == "influx_extra" && t == "json");
+            .position(|(n, t)| n == overflow.unwrap_or("influx_extra") && t == "json");
+        if overflow.is_some() && extra.is_none() {
+            return Err("503 invalid overflow column".into());
+        }
         let mut other = serde_json::Map::new();
-        let mut put = |k: &str, v: Value| -> Result<()> {
-            if let Some(j) = plan.columns.iter().position(|(name, _)| name == k) {
+        let mut put = |k: &str, mut v: Value| -> Result<()> {
+            let field = mapping
+                .and_then(|m| m.aliases.get(k))
+                .map_or(k, String::as_str);
+            if let Some(j) = plan.columns.iter().position(|(name, _)| name == field) {
                 if j == 0 || Some(j) == extra || !row[j].is_null() {
                     return Err("400 reserved or duplicate key".into());
+                }
+                if mapping.is_some() && plan.columns[j].1 == "decimal" && v.is_number() {
+                    v = Value::String(v.to_string());
                 }
                 row[j] = v;
             } else if extra.is_none() || other.insert(k.to_owned(), v).is_some() {
@@ -98,9 +190,53 @@ fn batch(dataset: &Dataset, body: &[u8], precision: i64) -> Result<(Batch, bool)
             put(k.as_str(), value)?;
         }
         if let Some(j) = extra
-            && !other.is_empty()
+            && (!other.is_empty() || overflow.is_some())
         {
             row[j] = Value::Object(other);
+        }
+        if let Some(r) = route {
+            let get = |key: &str| {
+                plan.columns
+                    .iter()
+                    .position(|(n, _)| n == key)
+                    .map(|i| &row[i])
+                    .ok_or("503 unknown projection field")
+            };
+            if !get("host")?
+                .as_str()
+                .is_some_and(|host| r.hosts.contains(host))
+            {
+                return Err("403 host not allowed".into());
+            }
+            for p in r.projections.iter().filter(|p| p.source == name) {
+                if p.matches
+                    .iter()
+                    .any(|(k, v)| get(k).ok().and_then(Value::as_str) != Some(v))
+                {
+                    continue;
+                }
+                let dest = dataset
+                    .plans
+                    .get(&p.target)
+                    .ok_or("503 unknown projection table")?;
+                if dest.time.0 != plan.time.0 || dest.columns.len() != p.fields.len() + 1 {
+                    return Err("503 invalid projection".into());
+                }
+                let mut projected = vec![json!(tick)];
+                for (field, (_, kind)) in p.fields.iter().zip(&dest.columns[1..]) {
+                    let value = get(field)?;
+                    projected.push(if kind == "bigint" && value.is_string() {
+                        json!(
+                            derived::scalar(value)?
+                                .parse::<i64>()
+                                .map_err(|_| "400 projection overflow")?
+                        )
+                    } else {
+                        value.clone()
+                    });
+                }
+                rows.entry(p.target.clone()).or_default().push(projected);
+            }
         }
         rows.entry(name.to_owned()).or_default().push(row);
     }
@@ -172,11 +308,37 @@ impl Store {
         encoding: &str,
         body: &[u8],
         allowed: &str,
+        authorize: impl Fn(Option<&str>) -> bool,
     ) -> Result<()> {
         let (id, precision) = options(path)?;
-        if id != allowed {
-            return Err("403 bucket not allowed".into());
+        if !valid(allowed) {
+            return Err("503 invalid destination".into());
         }
+        let routes: Option<BTreeMap<String, Route>> =
+            std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES")
+                .map(|path| {
+                    serde_json::from_slice(
+                        &fs::read(path).map_err(|_| "503 route file unavailable")?,
+                    )
+                    .map_err(|_| "503 invalid route file")
+                })
+                .transpose()?;
+        let route = if let Some(routes) = &routes {
+            let route = routes.get(id).ok_or("403 bucket not allowed")?;
+            if !authorize(Some(&route.token)) {
+                return Err("403 write token required".into());
+            }
+            Some(route)
+        } else {
+            if !authorize(None) {
+                return Err("403 write token required".into());
+            }
+            if id != allowed {
+                return Err("403 bucket not allowed".into());
+            }
+            None
+        };
+        let id = allowed;
         let mut decoded = Vec::new();
         let body = match encoding {
             "gzip" => {
@@ -206,12 +368,32 @@ impl Store {
             }
         };
         self.wake();
-        let (rows, retry) = batch(&d, body, precision)?;
+        let (mut rows, retry) = batch(&d, body, precision, route)?;
+        let mut recent = None;
+        let mut pending = std::collections::HashSet::new();
+        if let Some(routes) = &routes {
+            let mut cache = d.points.lock().unwrap();
+            cache.warm(&d, routes)?;
+            for (name, data) in &mut rows {
+                d.validate(name, data)?;
+                data.retain(|row| {
+                    let key = fingerprint(name, row);
+                    !cache.seen.contains(&key) && pending.insert(key)
+                });
+            }
+            rows.retain(|_, data| !data.is_empty());
+            recent = Some(cache);
+        }
         if !rows.is_empty() {
             if d.profile.settings.durable_writes {
                 d.durable_batch(rows, retry, None)?;
             } else {
                 d.buffered_influx(rows, retry)?;
+            }
+            if let Some(mut cache) = recent {
+                for key in pending {
+                    cache.record(key)
+                }
             }
             self.wake();
         }

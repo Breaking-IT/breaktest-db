@@ -46,3 +46,54 @@ The profile schedules a flush when the oldest buffered row reaches five minutes,
 Retry the same ordered batch with explicit timestamps. The writer remembers up to 128 recent normalized batch hashes. Buffered mode keeps this history in memory only, so a retry after restart may duplicate previously flushed points. Durable mode retains retry history across restarts. Repacked or reordered requests and points without timestamps can produce duplicates. The endpoint provides append semantics and does not implement InfluxDB upserts or its query API.
 
 See the [Telegraf write comparison](telegraf-write-benchmark.md) for measured disk traffic, storage size and latency in both modes.
+
+## Route multiple buckets into one dataset
+
+For a server with several existing writers, set `BREAKTEST_DB_INFLUX_BUCKET` to the destination dataset and `BREAKTEST_DB_INFLUX_ROUTES` to the path of a private JSON file. When configured, the file replaces single-token authentication for line protocol. Only listed buckets are accepted. Use separate random tokens of at least 32 characters. Restrict the file to the server user and keep it outside version control.
+
+```json
+{
+  "west": {
+    "token": "<replace with a secret>",
+    "hosts": ["node1", "node2"],
+    "tables": {
+      "cpu": {"aliases": {"usage-idle": "usage_idle"}},
+      "disk": {"extra": "metadata"}
+    },
+    "projections": [
+      {"source": "disk", "matches": {"device": "sda"}, "target": "primary_disk", "fields": ["used"]}
+    ]
+  }
+}
+```
+
+Every allowed input table requires a text column named `host`. The host allowlist checks the supplied value. A shared bucket token can write for every listed host. Map external keys to existing column names through `aliases`. An optional JSON column specified by `extra` holds unmapped keys. A projection copies the source timestamp and the listed values, in order, into a separate table in the same batch. Use equal time units. Decimal strings projected into int64 columns must fit exactly. Keep projection targets out of the input allowlist.
+
+The server checks recent routed points by table and complete normalized row. This preserves different values at the same timestamp. The cache holds up to 65,536 fingerprints and loads the most recent two minutes on first use after startup. Send explicit timestamps for retries. Older replays, administrative appends and backfills need separate reconciliation. Keep each table's warm-up range within the raw query size limits.
+
+## Materialize completed windows
+
+Create the target tables in the profile. Place a file named `windows.json` in the dataset directory before the writer opens it. The example uses a sample Unix timestamp in microseconds. Choose the first aligned window that still needs to be produced.
+
+```json
+{
+  "start_us": 1800000000000000,
+  "width_us": 300000000,
+  "delay_us": 180000000,
+  "rules": [
+    {
+      "source": "cpu",
+      "target": "cpu_5m",
+      "dimensions": ["host"],
+      "present": "usage_idle",
+      "metrics": [["avg", "usage_idle"], ["min", "usage_idle"]]
+    }
+  ]
+}
+```
+
+Source and target tables use microsecond timestamps. Output columns are the start of the half-open window, text dimensions in order, then one column per metric. Rules can filter by exact text `matches` or require a non-null `present` field. Aggregates ignore nulls and support `avg`, `min`, `max` and `delta` (maximum minus minimum). Use float64 for floating results, decimal for high-precision numeric results and int64 only for integral results that fit. Keep each source window within raw query limits and each output within one append batch. Each rule needs a distinct target that is never a window source.
+
+After the configured delay the maintenance worker flushes the dataset and advances `windows-through.json`. This can shorten the buffered write interval. Status exposes `windows.through_us` and `windows.error`. Recovery checks previously written results and stops at a conflicting window. A `windows.paused` file in the same directory holds processing during migrations. Remove it once raw data has been verified. Data arriving after finalization stays available in raw tables and requires separate reconciliation for closed windows.
+
+For monitoring servers where floating-point approximation is acceptable, `BREAKTEST_DB_APPROXIMATE_DECIMAL=1` enables decimal arithmetic in ad hoc aggregate queries via float64. This applies to the whole process and can lose precision for large counters. Stored decimal values and decimal window calculations retain their own precision.
