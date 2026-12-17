@@ -252,6 +252,7 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
     });
     let listener = UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let service = Arc::new(Service {
+        datasets: Default::default(),
         readers: None,
         readonly: true,
         root: root.into(),

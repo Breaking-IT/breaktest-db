@@ -8,7 +8,7 @@ const FULL_DECODED: usize = 32 * 1024 * 1024;
 const FULL_WINDOW_LOG: u32 = 18;
 pub(super) struct Decoded {
     tables:BTreeMap<String,Vec<Row>>,
-    labels:Vec<Row>, label_ids:Vec<u32>,
+    labels:Vec<Row>,
     records:Vec<Record>,
     series:Vec<Row>, series_hash:Vec<u64>, packed:Vec<storage::live::PackedRaw>,
     groups:BTreeMap<i64,BTreeMap<u32,Stats>>,
@@ -17,21 +17,23 @@ pub(super) struct Decoded {
     errors:Vec<Row>,
 }
 impl Decoded {
-    fn decode(body:&[u8],schema:&Value)->Self {
+    fn decode(body:&[u8],boundary:&str,run_id:&str)->Self {
 
         // Hash buckets retain owned keys only once. Always compare actual keys
         // after hashing, so collisions cannot merge distinct series.
-        fn id(cells:&[Option<&[u8]>],indices:&[usize],keys:&mut Vec<Row>,hashes:&mut Vec<u64>,map:&mut HashMap<u64,Vec<u32>,crate::engine::FxBuild>)->u32 {
+        fn id<const N: usize>(cells:&[Option<&[u8]>],indices:&[usize; N],keys:&mut Vec<Row>,hashes:Option<&mut Vec<u64>>,map:&mut HashMap<u64,Vec<u32>,crate::engine::FxBuild>)->u32 {
             let hash=storage::live::key_hash(indices.iter().map(|&i|cells[i]));
             let bucket=map.entry(hash).or_default();
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
-            let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());hashes.push(hash);bucket.push(id);id
+            let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());if let Some(hashes)=hashes{hashes.push(hash);}bucket.push(id);id
         }
-        let mut d=Self{tables:BTreeMap::new(),labels:vec![],label_ids:vec![],records:vec![],series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![]};
-        let mut label_hashes=vec![];
+        let mut d=Self{tables:BTreeMap::new(),labels:vec![],records:vec![],series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![]};
+        // The label is the first two cells of the series key. Resolve it
+        // once per distinct series, preserving first-seen label order.
+        let mut series_labels=Vec::new();
         let mut labels=HashMap::default();let mut series=HashMap::default();
         let mut expanded_bytes = 0;
-        crate::wire::visit(body,schema,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
+        crate::wire::visit(body,boundary,run_id,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
             if table == "jvm_samples" {
                 let out = d.tables.entry("runtime_metrics".into()).or_default();
                 let dimensions = r[..5].iter().flatten().map(|v| v.len()).sum::<usize>();
@@ -46,35 +48,43 @@ impl Decoded {
                 return;
             }
             if table!="requests_raw" {d.tables.entry(table.into()).or_default().push(r.iter().map(|v|v.map(<[u8]>::to_vec)).collect());return;}
-            let label=id(r,&[4,3],&mut d.labels,&mut label_hashes,&mut labels);let series=id(r,&[4,3,5,8,2,1],&mut d.series,&mut d.series_hash,&mut series);
+            let series=id(r,&[4,3,5,8,2,1],&mut d.series,Some(&mut d.series_hash),&mut series);
+            if series as usize == series_labels.len() {
+                series_labels.push(id(r,&[4,3],&mut d.labels,None,&mut labels));
+            }
+            let label=series_labels[series as usize];
             let packed=storage::live::PackedRaw::from_borrowed(r,series as i32);
-            d.groups.entry(packed.time.div_euclid(1_000_000)).or_default().entry(label).or_default().add_values([11,10,9,7,6].map(|i|r[i].map(i32v)),r[5].map(|v|v[0]!=0));
-            d.label_ids.push(label);d.packed.push(packed);
+            d.groups.entry(packed.time.div_euclid(1_000_000)).or_default().entry(label).or_default().add_values(packed.stats_values(),r[5].map(|v|v[0]!=0));
+            d.packed.push(packed);
         });
         d.charts=chart_aggregates::prepare(&d.packed,&d.series,d.tables.get("transactions").map_or(&[],Vec::as_slice));
         d.jvm=metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
-        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));d.prepare_records();d
+        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));d.prepare_records(&series_labels);d
     }
-    fn prepare_records(&mut self) {
+    fn prepare_records(&mut self,series_labels:&[u32]) {
         self.records=self.packed.iter().enumerate().map(|(offset,r)|Record{
-            source:0,seq:0,offset:offset as u32,kind:0,time:r.time,sampler:self.label_ids[offset],value:r.response(),success:self.series[r.series as usize][2].as_ref().map(|v|v[0]!=0),full:None
+            source:0,seq:0,offset:offset as u32,kind:0,time:r.time,sampler:series_labels[r.series as usize],value:r.response(),success:self.series[r.series as usize][2].as_ref().map(|v|v[0]!=0),full:None
         }).collect();
-        self.label_ids.clear();self.label_ids.shrink_to_fit();
     }
     pub(super) fn request_count(&self)->usize {self.packed.len()}
     pub(super) fn prepare(mut tables:BTreeMap<String,Vec<Row>>,run_id:&str)->Self {
         let _profile=crate::engine::profile::span("batch_prepare");
-        let mut labels=vec![];let mut label_ids=vec![];let mut series=vec![];let mut packed=vec![];
+        let mut labels=vec![];let mut series_labels=vec![];let mut series=vec![];let mut packed=vec![];
         let mut groups=BTreeMap::<i64,BTreeMap<u32,Stats>>::new();
         let mut label_map=HashMap::new();let mut series_map=HashMap::new();
         let raw=tables.remove("requests_raw").unwrap_or_default();
         for r in &raw {
             assert_eq!(r[1].as_deref(),Some(run_id.as_bytes()),"run identity");
-            let label_key=[4,3].map(|i|r[i].as_deref());
-            let label=*label_map.entry(label_key).or_insert_with(|| {let id=labels.len() as u32;labels.push(vec![r[4].clone(),r[3].clone()]);id});
-            label_ids.push(label);
             let series_key=[4,3,5,8,2,1].map(|i|r[i].as_deref());
-            let id=*series_map.entry(series_key).or_insert_with(|| {let id=series.len() as i32;series.push([4,3,5,8,2,1].map(|i|r[i].clone()).to_vec());id});
+            let id=*series_map.entry(series_key).or_insert_with(|| {
+                let label_key=[series_key[0],series_key[1]];
+                let label=*label_map.entry(label_key).or_insert_with(|| {let id=labels.len() as u32;labels.push(vec![r[4].clone(),r[3].clone()]);id});
+                series_labels.push(label);
+                let id=series.len() as i32;
+                series.push([4,3,5,8,2,1].map(|i|r[i].clone()).to_vec());
+                id
+            });
+            let label=series_labels[id as usize];
             packed.push(storage::live::PackedRaw::from_full(r,id));
             groups.entry(int64(&r[0]).div_euclid(1_000_000)).or_default().entry(label).or_default()
                 .add_values([11,10,9,7,6].map(|i|r[i].as_ref().map(|v|i32v(v))),r[5].as_ref().map(|v|v[0]!=0));
@@ -84,7 +94,7 @@ impl Decoded {
         let series_hash=series.iter().map(|k:&Row|storage::live::key_hash(k.iter().map(Option::as_deref))).collect();
         let jvm=metric_charts::jvm_rows(tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         let errors=error_groups::stream_rows(tables.get("requests_error").map_or(&[],Vec::as_slice));
-        let mut d=Self{tables,labels,label_ids,series,series_hash,packed,groups,charts,jvm,errors,records:vec![]};d.prepare_records();d
+        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,records:vec![]};d.prepare_records(&series_labels);d
     }
 }
 
@@ -98,12 +108,9 @@ pub(super) fn decode_full(run_id: &str, boundary: &str, body: &[u8]) -> Result<D
     if boundary.len() > 128 || boundary.is_empty() {
         return Err("400 invalid multipart boundary".into());
     }
-    let mut schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
-    schema["boundary"] = json!(boundary);
-    schema["fixture_manifest"]["run_id"] = json!(run_id);
     std::panic::catch_unwind(|| {
         crate::engine::memory::allocation(64*1024*1024);
-        Decoded::decode(body,&schema)
+        Decoded::decode(body,boundary,run_id)
     })
     .map_err(|_| "400 invalid full binary batch".into())
 }
@@ -143,10 +150,10 @@ impl State {
         if source >= self.sources.len() || self.sources[source].epoch != epoch {
             return Err("409 source epoch".into());
         }
-        let digest_input = [boundary.as_bytes(), body].concat();
+        let digest = hex::encode(Sha256::new().chain_update(boundary.as_bytes()).chain_update(body).finalize());
         // An acknowledged retry must not fail because later batches filled admission.
         if let Some(old) = self.receipts.get(&(source, seq)) {
-            return if old["hash"] == hex::encode(Sha256::digest(&digest_input)) {
+            return if old["hash"] == digest {
                 Ok(
                     json!({"accepted":seq,"duplicate":true,"durable":seq<=self.checkpoint_seq[source]}),
                 )
@@ -160,7 +167,6 @@ impl State {
         let prepared = decoded.ok_or("409 full-schema run required")??;
         let jvm=prepared.jvm;let errors=prepared.errors;
         let decoded=prepared.tables;
-        let schema: Value = serde_json::from_str(include_str!("wire-schema.json")).unwrap();
         let run = self.config["run_id"].as_str().unwrap().as_bytes();
         let origin = self.config["origin_us"].as_i64().unwrap_or(0);
         for rows in decoded.values() {
@@ -205,7 +211,7 @@ impl State {
         // Boundary is part of the retry identity, not just the compressed bytes.
         drop(label_span);
         let apply_span=crate::engine::profile::span("full_apply");
-        let result = self.accept_prepared_records(source, epoch, seq, &digest_input, records, Some((prepared.series,prepared.series_hash,prepared.packed,groups)))?;
+        let result = self.accept_prepared_records(source, epoch, seq, digest, records, Some((prepared.series,prepared.series_hash,prepared.packed,groups)))?;
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {
@@ -216,7 +222,7 @@ impl State {
                 self.engine
                     .as_mut()
                     .unwrap()
-                    .auxiliary(&name, rows, cols(&schema, &name));
+                    .auxiliary(&name, rows, crate::schema::builtins().get(&name).unwrap().layout());
                 if let Some((a,b))=range {self.chart_changes.note(a,b);}
             }
             if self.config[metric_charts::JVM_FLAG]==true && !jvm.is_empty() {
@@ -492,6 +498,8 @@ mod prepared_tests {
             serial.accept_records(source,1,1,&digest_input,records).unwrap();
             let prepared=Decoded::prepare(BTreeMap::from([("requests_raw".into(),rows)]),"prepared");
             states[1].accept_decoded(source,1,1,"boundary",b"body",Some(Ok(prepared))).unwrap();
+            assert_eq!(states[1].receipts[&(source,1)]["hash"],hex::encode(Sha256::digest(&digest_input)));
+            assert!(states[1].accept_decoded(source,1,1,"other",b"body",None).unwrap_err().contains("conflicting sequence"));
             assert_eq!(states[1].accept_decoded(source,1,1,"boundary",b"body",Some(Err("400 decode".into()))).unwrap()["duplicate"],true);
             for state in &states {
                 for end in [1_000_000,1_500_000,4_000_000] {
@@ -519,6 +527,19 @@ mod prepared_tests {
     }
     fn pending_rows(rows:usize,run:&str,second:i64)->Vec<Row> {
         (0..rows).map(|i|vec![i64cell(second*1_000_000+i as i64),Some(run.as_bytes().to_vec()),Some(format!("loc{}",i%2).into_bytes()),Some(format!("tx{}",i%3).into_bytes()),Some(format!("sample{}",i%40).into_bytes()),if i%11==0{None}else{Some(vec![(i%4!=0) as u8])},i32cell((i%900) as i32),i32cell(9),i32cell(3),if i%2==0{i32cell(-1)}else{i32cell(2)},i32cell(7),i32cell((i%500) as i32)]).collect()
+    }
+    #[test]
+    fn interleaved_series_share_first_seen_labels() {
+        let row=pending_rows(1,"id",0).pop().unwrap();
+        let mut rows=vec![row;6];
+        rows[1][5]=Some(vec![0]);
+        rows[2][3]=Some(b"other".to_vec());
+        rows[4][2]=Some(b"remote".to_vec());
+        rows[5]=rows[2].clone();
+        let d=Decoded::prepare(BTreeMap::from([("requests_raw".into(),rows)]),"id");
+        assert_eq!((d.labels.len(),d.series.len()),(2,4));
+        assert_eq!(d.records.iter().map(|r|r.sampler).collect::<Vec<_>>(),[0,0,1,0,0,1]);
+        assert_eq!(d.packed.iter().map(|r|r.series).collect::<Vec<_>>(),[0,1,2,0,3,2]);
     }
     fn open_fingerprint(s:&State)->(Vec<Row>,BTreeMap<i64,usize>) {
         (s.open_groups.iter().flat_map(|(&sec,g)|g.iter().map(move |(&id,st)|st.row(sec*1_000_000,id,true))).collect(),s.pending.clone())

@@ -7,11 +7,21 @@ fn header(root:&Path)->(File,u64) {
     let mut f=File::open(p).unwrap();let mut magic=[0;8];f.read_exact(&mut magic).unwrap();assert_eq!(&magic,MAGIC,"unsupported sealed manifest version");
     let mut b=[0;8];f.read_exact(&mut b).unwrap();let n=u64::from_be_bytes(b);assert!(n>0);assert!(n.checked_mul(16).and_then(|v|v.checked_add(16)).is_some_and(|v|v<=meta.len()));(f,n)
 }
+/// Historical v1 markers can omit the number. Explicit identifiers must agree.
+pub(crate) fn bundle_version(marker: &Value) -> Option<u32> {
+    match marker["format"].as_str()? {
+        "breaktest-run-bundle-v1" if marker.get("storage_format_version").is_none_or(|v| v == 1) => Some(1),
+        "breaktest-run-bundle-v2" if marker["storage_format_version"] == 2 => Some(2),
+        "breaktest-run-bundle-v3" if marker["storage_format_version"] == 3 => Some(3),
+        _ => None,
+    }
+}
+
 pub(crate) fn validate_bundle_version(root:&Path) {
     let path=root.join("bundle.json");
     if path.exists(){
         let marker:Value=serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert!(marker["format"]=="breaktest-run-bundle-v1" || ((marker["format"]=="breaktest-run-bundle-v2" && marker["storage_format_version"]==2) || (marker["format"]=="breaktest-run-bundle-v3" && marker["storage_format_version"]==3)),"unsupported bundle storage format version");
+        assert!(bundle_version(&marker).is_some(), "unsupported bundle storage format version");
     }
 }
 pub(crate) fn count(root:&Path)->Option<u64>{root.join(NAME).exists().then(||header(root).1)}

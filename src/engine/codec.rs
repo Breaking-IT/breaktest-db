@@ -1,6 +1,7 @@
 //! v3: timestamp deltas, numeric frame-of-reference, dictionary byte columns; zstd 1/3.
 use super::*;
 pub(super) mod jvm;
+pub(super) mod adaptive;
 pub(super) const MAX_ROWS: usize = 1_000_000;
 fn put(mut x: u64, b: &mut Vec<u8>) {
     while x >= 128 {
@@ -28,6 +29,13 @@ fn unzig(x: u64) -> i64 {
     ((x >> 1) as i64) ^ (-((x & 1) as i64))
 }
 fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
+    encode_cells(rows.iter().map(|r| r[col].as_deref()), kind)
+}
+
+fn encode_cells<'a>(
+    values: impl Iterator<Item = Option<&'a [u8]>> + Clone,
+    kind: &str,
+) -> Vec<u8> {
     let numeric = matches!(kind, "integer" | "bigint" | "timestamp with time zone");
     let delta = kind == "timestamp with time zone";
     let mut b = vec![if numeric {
@@ -42,10 +50,9 @@ fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
         0
     }];
     if numeric {
-        let base = rows
-            .iter()
+        let base = values.clone()
             .filter_map(|r| {
-                r[col].as_ref().map(|v| {
+                r.map(|v| {
                     if kind == "integer" {
                         i32v(v) as i64
                     } else {
@@ -59,8 +66,8 @@ fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
             b.extend(base.to_be_bytes());
         }
         let mut previous = 0i64;
-        for r in rows {
-            match &r[col] {
+        for r in values {
+            match r {
                 None => b.push(0),
                 Some(v) => {
                     b.push(1);
@@ -84,22 +91,23 @@ fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
     } else {
         let mut ids = HashMap::<&[u8], u64, super::FxBuild>::default();
         let mut dict = Vec::new();
-        for r in rows {
-            if let Some(v) = &r[col] {
-                if !ids.contains_key(v.as_slice()) {
-                    ids.insert(v, dict.len() as u64 + 1);
+        // Keep first-seen IDs and encode each reference during the single lookup.
+        let mut references = Vec::with_capacity(values.size_hint().0);
+        for value in values {
+            let id = value.map_or(0, |v| {
+                *ids.entry(v).or_insert_with(|| {
                     dict.push(v);
-                }
-            }
+                    dict.len() as u64
+                })
+            });
+            put(id, &mut references);
         }
         put(dict.len() as u64, &mut b);
         for v in dict {
             put(v.len() as u64, &mut b);
-            b.extend(v);
+            b.extend_from_slice(v);
         }
-        for r in rows {
-            put(r[col].as_ref().map_or(0, |v| ids[v.as_slice()]), &mut b);
-        }
+        b.extend_from_slice(&references);
     }
     b
 }
@@ -241,6 +249,27 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
 pub fn read(path: &Path, mut consume: impl FnMut(Row)) {
     read_stream(File::open(path).unwrap(), &mut consume);
 }
+fn read_column(f: &mut impl Read) -> Vec<u8> {
+    let mut h = [0; 4];
+    f.read_exact(&mut h).unwrap();
+    let raw = u32::from_be_bytes(h) as usize;
+    f.read_exact(&mut h).unwrap();
+    let len = u32::from_be_bytes(h) as usize;
+    let mut hash = [0; 32];
+    f.read_exact(&mut hash).unwrap();
+    crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len));
+    let mut z = vec![0; len];
+    f.read_exact(&mut z).unwrap();
+    let mut b = Vec::new();
+    zstd::stream::read::Decoder::new(z.as_slice())
+        .unwrap()
+        .take(raw as u64 + 1)
+        .read_to_end(&mut b)
+        .unwrap();
+    assert_eq!(raw, b.len());
+    assert_eq!(Sha256::digest(&b).as_slice(), hash);
+    b
+}
 pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
     loop {
         let mut h = [0; 4];
@@ -249,6 +278,10 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             4 => {}
             _ => panic!("short header"),
         };
+        if &h == b"BTC4" {
+            adaptive::read(&mut f, &mut consume);
+            continue;
+        }
         if &h == jvm::MAGIC {
             jvm::expand(&jvm::read(&mut f), &[0,1,2,3,4,5,6,7,8], &mut consume);
             continue;
@@ -262,23 +295,7 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
         assert!(width < 128);
         let mut columns=Vec::with_capacity(width);
         for _ in 0..width {
-            f.read_exact(&mut h).unwrap();
-            let raw = u32::from_be_bytes(h) as usize;
-            f.read_exact(&mut h).unwrap();
-            let len = u32::from_be_bytes(h) as usize;
-            let mut hash = [0; 32];
-            f.read_exact(&mut hash).unwrap();
-            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len));
-            let mut z = vec![0; len];
-            f.read_exact(&mut z).unwrap();
-            let mut b = Vec::new();
-            zstd::stream::read::Decoder::new(z.as_slice())
-                .unwrap()
-                .take(raw as u64 + 1)
-                .read_to_end(&mut b)
-                .unwrap();
-            assert_eq!(raw, b.len());
-            assert_eq!(Sha256::digest(&b).as_slice(), hash);
+            let b = read_column(&mut f);
             columns.push(ColumnCursor::new(b,n));
         }
         for _ in 0..n {crate::engine::memory::row();consume(columns.iter_mut().map(ColumnCursor::next).collect());}

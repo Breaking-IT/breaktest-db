@@ -1,0 +1,262 @@
+//! Project a BTC3 or BTC4 block one column at a time. Reuse the decompressor and
+//! scratch space across blocks. Unrequested frames stay compressed.
+use super::*;
+
+/// Container traversal has already verified the full compressed frame,
+/// including column headers, against the immutable index. Generations have
+/// no outer digest and require the checksum of each projected column.
+pub(in crate::engine) enum Block<'a> {
+    VerifiedContainer(&'a [u8]),
+    Segment(&'a [u8]),
+}
+
+pub(in crate::engine) struct Decoder {
+    zstd: zstd::bulk::Decompressor<'static>,
+    scratch: Vec<u8>,
+}
+
+impl Decoder {
+    pub(in crate::engine) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            zstd: zstd::bulk::Decompressor::new()?,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub(in crate::engine) fn scan(
+        &mut self,
+        block: Block<'_>,
+        width: usize,
+        mask: u64,
+        mut visit: impl FnMut(usize, usize, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        fn size(data: &mut &[u8]) -> usize {
+            u32::from_be_bytes(take(data, 4).try_into().unwrap()) as usize
+        }
+        let (mut data, verify_columns) = match block {
+            Block::Segment(data) => (data, true),
+            Block::VerifiedContainer(data) => (data, false),
+        };
+        // The existing adaptive codecs assert their input invariants.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(matches!(take(&mut data, 4), b"BTC3" | b"BTC4"));
+            let n = size(&mut data);
+            assert!((1..=8192).contains(&n));
+            assert_eq!(size(&mut data), width);
+            for col in 0..width {
+                let raw = size(&mut data);
+                let len = size(&mut data);
+                let digest = take(&mut data, 32);
+                let frame = take(&mut data, len);
+                if mask & (1 << col) == 0 {
+                    continue;
+                }
+                assert!((1..=128 << 20).contains(&raw));
+                self.scratch.resize(raw, 0);
+                let bytes = self
+                    .zstd
+                    .decompress_to_buffer(frame, &mut self.scratch[..])
+                    .map_err(|_| "503 invalid compressed dataset column")?;
+                if bytes != raw || (verify_columns && &Sha256::digest(&self.scratch)[..] != digest)
+                {
+                    return Err("503 dataset column checksum mismatch".into());
+                }
+                visit(col, n, &self.scratch)?;
+            }
+            assert!(data.is_empty());
+            Ok(())
+        }))
+        .map_err(|_| "503 invalid dataset block")?
+    }
+}
+
+pub(in crate::engine) fn cells(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(usize, Option<Vec<u8>>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut cursor = Cursor::new(data.to_vec(), n);
+    for i in 0..n {
+        visit(i, cursor.next())?;
+    }
+    cursor.finished();
+    Ok(())
+}
+
+/// A positive constant stride permits exact row offsets at bucket boundaries.
+pub(in crate::engine) fn regular(data: &[u8], n: usize) -> Option<(i64, i64)> {
+    if data[0] != timestamps::REGULAR {
+        return None;
+    }
+    let mut src = &data[1..];
+    let first = i64::try_from(get(&mut src)).unwrap();
+    let step = unzig(get(&mut src));
+    assert!(src.is_empty());
+    let last = first as i128 + step as i128 * (n - 1) as i128;
+    assert!((0..=i64::MAX as i128).contains(&last));
+    (step > 0).then_some((first, step))
+}
+
+pub(in crate::engine) fn times(data: &[u8], n: usize) -> Vec<i64> {
+    if matches!(data[0], timestamps::REGULAR..=timestamps::EXCEPTIONS) {
+        return timestamps::decode(data, n).collect();
+    }
+    let mut out = Vec::with_capacity(n);
+    cells(data, n, |_, cell| {
+        out.push(i64::from_be_bytes(cell.unwrap().try_into().unwrap()));
+        Ok(())
+    })
+    .unwrap();
+    out
+}
+
+// Input validation excludes non-finite floats. A NaN here represents SQL
+// NULL only inside the scratch vector, never in the stored or returned data.
+pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
+    fn number(src: &mut &[u8]) -> f64 {
+        let v = f64::from_be_bytes(take(src, 8).try_into().unwrap());
+        assert!(v.is_finite());
+        v
+    }
+    out.clear();
+    out.reserve(n);
+    let tag = data[0];
+    if tag == numbers::XOR {
+        assert_eq!(data[1], 8);
+        numbers::visit_bits(data, n, |x| {
+            out.push(x.map_or(f64::NAN, |bits| {
+                let v = f64::from_bits(bits);
+                assert!(v.is_finite());
+                v
+            }))
+        });
+        return;
+    }
+    let mut src = &data[1..];
+    if tag == PLAIN && src.len() == n * 9 {
+        // Every length must be nine if this column contains no nulls.
+        out.extend(src.as_chunks::<9>().0.iter().map(|row| {
+            assert_eq!(row[0], 9);
+            number(&mut &row[1..])
+        }));
+        return;
+    }
+    let mut dict = Vec::new();
+    if matches!(tag, 0 | DICT_RUNS) {
+        let len = get(&mut src) as usize;
+        assert!(len <= n);
+        dict.reserve(len + 1);
+        dict.push(f64::NAN);
+        for _ in 0..len {
+            assert_eq!(get(&mut src), 8);
+            dict.push(number(&mut src));
+        }
+    }
+    if tag == 0 && dict.len() <= 128 {
+        assert_eq!(src.len(), n);
+        out.extend(src.iter().map(|&id| dict[id as usize]));
+        return;
+    }
+    while out.len() < n {
+        let run = if matches!(tag, RUNS | DICT_RUNS) {
+            get(&mut src) as usize
+        } else {
+            1
+        };
+        assert!((1..=n - out.len()).contains(&run));
+        let code = get(&mut src) as usize;
+        let v = match tag {
+            0 | DICT_RUNS => dict[code],
+            PLAIN | RUNS if code == 0 => f64::NAN,
+            PLAIN | RUNS if code == 9 => number(&mut src),
+            _ => panic!("invalid float encoding"),
+        };
+        if run == 1 {
+            out.push(v);
+        } else {
+            out.resize(out.len() + run, v);
+        }
+    }
+    assert!(src.is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn samples() -> Vec<Row> {
+        (0..259i64)
+            .map(|i| {
+                vec![
+                    Some((i * 3).to_be_bytes().to_vec()),
+                    (i % 9 != 0).then(|| ((i / 4) as f64 * -0.5).to_be_bytes().to_vec()),
+                    Some(vec![1; 10]),
+                ]
+            })
+            .collect()
+    }
+    fn check(data: &[u8], rows: &[Row]) {
+        let mut out = vec![];
+        floats(data, rows.len(), &mut out);
+        assert_eq!(out.len(), rows.len());
+        for (r, x) in rows.iter().zip(out) {
+            assert_eq!(r[1], (!x.is_nan()).then(|| x.to_be_bytes().to_vec()));
+        }
+    }
+
+    #[test]
+    fn all_adaptive_double_encodings() {
+        let rows = samples();
+        let cells: Vec<_> = rows.iter().map(|r| r[1].as_deref()).collect();
+        let dict = encode(&rows, 1, "double precision");
+        for data in [
+            &dict,
+            &dictionary_runs(&dict),
+            &plain(&cells, false),
+            &plain(&cells, true),
+        ] {
+            check(data, &rows);
+        }
+        numbers::candidates(&cells, "double precision", |data| check(&data, &rows));
+    }
+
+    #[test]
+    fn legacy_projection_verifies_selected_columns() {
+        let rows = samples();
+        let mut block = vec![];
+        write_columns(
+            &mut block,
+            &rows,
+            &[
+                ("time".into(), "timestamp with time zone".into()),
+                ("temp".into(), "double precision".into()),
+                ("state".into(), "text".into()),
+            ],
+            1,
+        );
+        *block.last_mut().unwrap() ^= 1;
+        let mut decoder = Decoder::new().unwrap();
+        let mut seen = vec![];
+        decoder
+            .scan(Block::Segment(&block), 3, 3, |col, n, data| {
+                assert_eq!(n, rows.len());
+                seen.push(col);
+                match col {
+                    0 => assert_eq!(
+                        times(data, n),
+                        (0..n as i64).map(|i| i * 3).collect::<Vec<_>>()
+                    ),
+                    1 => check(data, &rows),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, [0, 1]);
+        assert!(
+            decoder
+                .scan(Block::Segment(&block), 3, 7, |_, _, _| Ok(()))
+                .unwrap_err()
+                .starts_with("503")
+        );
+    }
+}

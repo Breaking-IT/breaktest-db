@@ -11,6 +11,7 @@
 //! of hours reads whole hours from it, so long ranges read one row per series
 //! and hour instead of every sample. A summary is named after the day's row
 //! count when it was built; one that no longer matches the day is not used.
+mod custom;
 use super::*;
 use std::collections::BTreeSet;
 use std::io::{BufReader, BufWriter, Cursor};
@@ -37,14 +38,14 @@ const DOUBLE: &str = "double precision";
 const INTEGER: &str = "integer";
 const BIGINT: &str = "bigint";
 
-struct Stream {
-    name: &'static str,
-    columns: &'static [(&'static str, &'static str)],
+pub(super) struct Stream<'a> {
+    pub(super) name: &'a str,
+    pub(super) columns: &'a [(&'a str, &'static str)],
     /// Text columns that identify one series.
-    keys: &'static [usize],
+    pub(super) keys: &'a [usize],
 }
 
-const STREAMS: [Stream; 2] = [
+pub(super) const STREAMS: [Stream<'static>; 2] = [
     Stream {
         name: "system_metrics",
         columns: &[
@@ -87,7 +88,7 @@ static READERS: RwLock<()> = RwLock::new(());
 static MAINTENANCE: Mutex<()> = Mutex::new(());
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn stream(name: &str) -> Result<&'static Stream, String> {
+fn stream(name: &str) -> Result<&'static Stream<'static>, String> {
     STREAMS
         .iter()
         .find(|s| s.name == name)
@@ -184,7 +185,11 @@ fn visible(day: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn days(root: &Path, s: &Stream) -> Result<Vec<(i64, PathBuf)>, String> {
-    let entries = match fs::read_dir(root.join(DIRECTORY).join(s.name)) {
+    named_days(root, s.name)
+}
+
+fn named_days(root: &Path, name: &str) -> Result<Vec<(i64, PathBuf)>, String> {
+    let entries = match fs::read_dir(root.join(DIRECTORY).join(name)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(storage(e)),
@@ -289,15 +294,23 @@ fn stored(day: &Path, name: &str) -> Result<bool, String> {
 }
 
 fn append(root: &Path, body: &Value) -> Result<Value, String> {
+    let inputs = STREAMS.iter().filter_map(|s| {
+        body.get(s.name).filter(|v| !v.is_null()).map(|rows| (s, rows))
+    });
+    append_streams(root, body, inputs)
+}
+
+fn append_streams<'a>(
+    root: &Path,
+    body: &Value,
+    inputs: impl IntoIterator<Item = (&'a Stream<'a>, &'a Value)>,
+) -> Result<Value, String> {
     let import = import_name(body)?;
     let mut accepted = 0;
     let mut skipped = 0;
     // Every stream is checked before the first segment is written.
     let mut batches = vec![];
-    for s in &STREAMS {
-        let Some(rows) = body.get(s.name).filter(|v| !v.is_null()) else {
-            continue;
-        };
+    for (s, rows) in inputs {
         let rows = rows.as_array().ok_or("400 host metrics rows")?;
         let mut by_day = BTreeMap::<i64, Vec<u8>>::new();
         for row in rows {
@@ -402,8 +415,8 @@ impl PendingDays {
         let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !pending.contains_key(root) {
             let mut all = BTreeSet::new();
-            for s in &STREAMS {
-                all.extend(days(root, s)?.into_iter().map(|(_, path)| path));
+            for name in custom::all_names(root)? {
+                all.extend(named_days(root, &name)?.into_iter().map(|(_, path)| path));
             }
             pending.insert(root.to_owned(), all);
         }
@@ -442,7 +455,7 @@ fn compact_pending(root: &Path) -> Result<(), String> {
         if !day.exists() {
             continue;
         }
-        if let Err(e) = stream(&name.to_string_lossy()).and_then(|s| compact(s, &day)) {
+        if let Err(e) = custom::with_stream(root, &name.to_string_lossy(), |s| compact(s, &day)) {
             UNCOMPACTED.mark(&day, true);
             eprintln!("host metrics merge {}: {e}", day.display());
         }
@@ -545,8 +558,8 @@ fn summary_sweep(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
     let mut pending = SUMMARY_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     if !pending.contains_key(root) {
         let mut all = BTreeSet::new();
-        for s in &STREAMS {
-            let parent = root.join(DIRECTORY).join(HOURLY).join(s.name);
+        for name in custom::all_names(root)? {
+            let parent = root.join(DIRECTORY).join(HOURLY).join(name);
             match fs::read_dir(&parent) {
                 Ok(entries) => {
                     for entry in entries {
@@ -673,6 +686,8 @@ fn summarise(root: &Path, s: &Stream, day: i64, path: &Path) -> Result<(), Strin
     }
     let values: Vec<usize> = (1..s.columns.len()).filter(|i| s.columns[*i].1 != TEXT).collect();
     let mut groups = BTreeMap::<(i64, Vec<Option<String>>), Vec<(f64, u64)>>::new();
+    let custom = s.name.starts_with("custom.");
+    let mut refused = None;
     for segment in &segments {
         monitor_segments::blocks(segment, None, None, |schema, source| {
             let position: Vec<Option<usize>> = s
@@ -682,6 +697,9 @@ fn summarise(root: &Path, s: &Stream, day: i64, path: &Path) -> Result<(), Strin
                 .collect();
             let time = position[0].ok_or("503 host metrics segment schema")?;
             codec::read_stream(source, |row| {
+                if refused.is_some() {
+                    return;
+                }
                 let Some(t) = row[time].as_ref().map(|v| i64v(v)) else {
                     return;
                 };
@@ -690,7 +708,14 @@ fn summarise(root: &Path, s: &Stream, day: i64, path: &Path) -> Result<(), Strin
                     .iter()
                     .map(|k| position[*k].and_then(|i| row[i].as_ref()).map(|v| String::from_utf8_lossy(v).into_owned()))
                     .collect();
-                let sums = groups.entry((t - t.rem_euclid(HOUR), key)).or_insert_with(|| vec![(0., 0); values.len()]);
+                let group = (t - t.rem_euclid(HOUR), key);
+                if custom && groups.len() % PRESSURE_CHECK == PRESSURE_CHECK - 1 && !groups.contains_key(&group) {
+                    if let Err(e) = crate::engine::memory::admit("/host-metrics/query") {
+                        refused = Some(e);
+                        return;
+                    }
+                }
+                let sums = groups.entry(group).or_insert_with(|| vec![(0., 0); values.len()]);
                 for (sum, column) in sums.iter_mut().zip(&values) {
                     if let Some(v) = position[*column].and_then(|i| number(&row[i], s.columns[*column].1)) {
                         sum.0 += v;
@@ -698,6 +723,9 @@ fn summarise(root: &Path, s: &Stream, day: i64, path: &Path) -> Result<(), Strin
                     }
                 }
             });
+            if let Some(e) = refused.take() {
+                return Err(e);
+            }
             Ok(())
         })
         .map_err(storage)?;
@@ -755,7 +783,7 @@ fn summarise_pending(root: &Path, now: i64, quiet: Duration) -> Result<(), Strin
             continue;
         }
         let name = path.parent().and_then(Path::file_name).unwrap_or_default();
-        if let Err(e) = stream(&name.to_string_lossy()).and_then(|s| summarise(root, s, day, &path)) {
+        if let Err(e) = custom::with_stream(root, &name.to_string_lossy(), |s| summarise(root, s, day, &path)) {
             UNSUMMARISED.mark(&path, true);
             eprintln!("host metrics hourly summary {}: {e}", path.display());
         }
@@ -842,9 +870,18 @@ fn query(root: &Path, body: &Value) -> Result<Value, String> {
 fn query_with(
     root: &Path,
     body: &Value,
-    mut admit: impl FnMut() -> Result<(), String>,
+    admit: impl FnMut() -> Result<(), String>,
 ) -> Result<Value, String> {
     let s = stream(body["stream"].as_str().unwrap_or_default())?;
+    query_stream(root, body, s, admit)
+}
+
+fn query_stream(
+    root: &Path,
+    body: &Value,
+    s: &Stream,
+    mut admit: impl FnMut() -> Result<(), String>,
+) -> Result<Value, String> {
     let start = body["start_us"].as_i64().ok_or("400 start_us")?;
     let end = body["end_us"].as_i64().ok_or("400 end_us")?;
     let bucket = body["bucket_us"].as_i64().ok_or("400 bucket_us")?;
@@ -1115,10 +1152,17 @@ fn first(root: &Path) -> Result<Value, String> {
 }
 
 pub(crate) fn dispatch(root: &Path, path: &str, body: &[u8], readonly: bool) -> Result<Value, String> {
+    if path == "/host-metrics/register" && body.len() > 32768 {
+        return Err("413 monitoring definition".into());
+    }
     let body: Value = serde_json::from_slice(body).map_err(|_| "400 JSON")?;
     match path {
-        "/host-metrics/query" => {
-            let answer = query(root, &body);
+        "/host-metrics/register" | "/host-metrics/custom/append" if readonly => Err("403 storage is read-only".into()),
+        "/host-metrics/register" => custom::register(root, body),
+        "/host-metrics/schemas" => custom::list(root),
+        "/host-metrics/custom/append" => custom::append(root, &body),
+        "/host-metrics/query" | "/host-metrics/custom/query" => {
+            let answer = if path == "/host-metrics/query" { query(root, &body) } else { custom::query(root, &body) };
             // Tests start their maintenance passes themselves.
             if !readonly && !cfg!(test) && summaries_waiting(root, now_us()) && maintenance().is_some() {
                 let root = root.to_owned();

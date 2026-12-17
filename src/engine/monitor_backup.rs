@@ -86,7 +86,7 @@ fn monitoring<W: Write>(archive: &mut tar::Builder<W>, tenant: &Path) -> io::Res
 /// Host metrics are telemetry whose segments are merged while the store runs.
 /// The results copy's private work files are temporary and change while it runs.
 fn excluded(name: &str) -> bool {
-    matches!(name, ".monitoring" | ".host-metrics" | ".results-migration")
+    matches!(name, ".monitoring" | ".host-metrics" | ".datasets" | ".results-migration")
         || name.starts_with(".incoming-")
         || name.starts_with(".deleted-")
 }
@@ -99,7 +99,7 @@ fn write_archive(root: &Path, out: impl Write, offline_hosts: bool) -> io::Resul
     for entry in entries {
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| io::Error::other("file name is not UTF-8"))?;
-        if !excluded(name) || (offline_hosts && name == ".host-metrics") {
+        if !excluded(name) || (offline_hosts && matches!(name, ".host-metrics" | ".datasets")) {
             add(&mut archive, &entry.path(), name)?;
         }
     }

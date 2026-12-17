@@ -1,0 +1,83 @@
+"""Check interleaved release runs and produce a Markdown CI summary.
+
+Use on the JSON from run_profile_bench.py, not a comparison of two medians.
+A slowdown is flagged only when a one-sided paired sign test rejects equal
+probability of better and worse runs after adjusting for all measurements.
+"""
+
+import argparse
+import json
+import math
+from pathlib import Path
+from statistics import median
+
+METRICS = (
+    "peak_rows_s",
+    "rows_per_s",
+    "ingest_cpu_ms",
+    "cpu_ms",
+    "live_rss_mib",
+    "peak_mib",
+    "live_p95_us",
+    "query_p95_us",
+    "seal_ms",
+    "bundle_bytes",
+)
+FASTER_WHEN_HIGHER = {"peak_rows_s", "rows_per_s"}
+
+
+def sign_probability(changes):
+    # Ties count against evidence of regression. Keep the denominator fixed
+    # so a metric with only one non-tied observation cannot trigger a failure.
+    n = len(changes)
+    slower = sum(change > 0 for change in changes)
+    return sum(math.comb(n, k) for k in range(slower, n + 1)) / 2**n
+
+
+def report(samples):
+    lines = [
+        "## Native release comparison",
+        "",
+        "Paired median changes are relative to the baseline. Higher throughput is better. "
+        "The other metrics favor lower values. An alert requires a one-sided sign test "
+        "with family-wise significance 0.05 across both modes (Bonferroni). "
+        "A pass does not establish equivalence.",
+        "",
+        "| Mode | Measure | Baseline | Candidate | Paired change | Slower pairs | Alert |",
+        "| --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    failures = []
+    for mode in ("embedded", "server"):
+        base, candidate = [samples[f"{mode}_{name}"] for name in ("base", "profile")]
+        if len(base) != len(candidate) or len(base) < 12:
+            raise ValueError("use at least 12 complete pairs for each mode")
+        for key in ("live_sha256", "results_sha256"):
+            if key not in base[0] and mode == "server" and key == "live_sha256":
+                continue
+            if len({r[key] for r in base + candidate}) != 1:
+                raise ValueError(f"{mode} {key} mismatch")
+        for key in METRICS:
+            a, b = ([r[key] for r in rows] for rows in (base, candidate))
+            if not all(math.isfinite(x) and x > 0 for x in a + b):
+                raise ValueError(f"invalid {mode} {key}")
+            changes = [100 * (y / x - 1) for x, y in zip(a, b)]
+            adverse = [-v for v in changes] if key in FASTER_WHEN_HIGHER else changes
+            alert = sign_probability(adverse) <= 0.05 / (2 * len(METRICS))
+            if alert:
+                failures.append(f"{mode}.{key}")
+            lines.append(
+                f"| {mode} | {key} | {median(a):,.3f} | {median(b):,.3f} | "
+                f"{median(changes):+.2f}% | {sum(x>0 for x in adverse)}/{len(a)} | "
+                f"{'review' if alert else ''} |"
+            )
+    return "\n".join(lines), failures
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("comparison", type=Path)
+    args = parser.parse_args()
+    summary, failures = report(json.loads(args.comparison.read_bytes())["samples"])
+    print(summary)
+    if failures:
+        raise SystemExit("Consistent regression in " + ", ".join(failures))

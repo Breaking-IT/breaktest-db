@@ -32,6 +32,7 @@ impl Embedded {
             fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
         }
         let service = Arc::new(Service {
+            datasets: Default::default(),
             root: root.to_owned(),
             admin,
             readonly,

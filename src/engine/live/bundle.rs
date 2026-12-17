@@ -29,11 +29,8 @@ pub(super) fn inspect(root: &Path, id: &str) -> Result<Value> {
     let path = plain_file(root, MARKER)?;
     let marker: Value = serde_json::from_slice(&fs::read(path).map_err(|_| "409 marker")?)
         .map_err(|_| "409 invalid marker")?;
-    let v3=marker["format"]=="breaktest-run-bundle-v3";
-    let v2=marker["format"]=="breaktest-run-bundle-v2" || v3;
-    if (!v2 && marker["format"]!="breaktest-run-bundle-v1") || (v2 && marker["storage_format_version"]!=if v3 {3}else{2}) {
-        return Err("409 unsupported bundle storage format version".into());
-    }
+    let version = storage::checkpoints::bundle_version(&marker)
+        .ok_or("409 unsupported bundle storage format version")?;
     if marker["run_id"] != id {
         return Err("409 bundle identity or version".into());
     }
@@ -64,8 +61,8 @@ pub(super) fn inspect(root: &Path, id: &str) -> Result<Value> {
     if root.join(sealed_summary::HARDWARE).exists() && !names.contains(sealed_summary::HARDWARE) {
         return Err("409 unlisted hardware snapshot".into());
     }
-    if v3 != names.contains(retained::NAME) || root.join(retained::NAME).exists() != v3 {return Err("409 retained snapshot inventory/version mismatch".into());}
-    let complete=if v2 {names.contains(storage::checkpoints::NAME) && std::panic::catch_unwind(||storage::checkpoints::count(root)).map_err(|_|"409 invalid sealed manifest")?==Some(generation)}
+    if (version == 3) != names.contains(retained::NAME) || root.join(retained::NAME).exists() != (version == 3) {return Err("409 retained snapshot inventory/version mismatch".into());}
+    let complete=if version >= 2 {names.contains(storage::checkpoints::NAME) && std::panic::catch_unwind(||storage::checkpoints::count(root)).map_err(|_|"409 invalid sealed manifest")?==Some(generation)}
         else {generation<=names.len() as u64 && (0..generation).all(|n| names.contains(&format!("delta-{n:012}.json.zstd")))};
     if !names.contains("manifest.json") || !complete {
         return Err("409 incomplete checkpoint inventory".into());
@@ -138,7 +135,7 @@ pub(super) fn publish(s: &State) -> Result<Value> {
     use super::*;
     #[test] fn unsupported_bundle_version_is_explicit() {
         let root=std::env::temp_dir().join(format!("bt-version-{}",now_inc()));fs::create_dir(&root).unwrap();
-        for marker in [json!({"format":"breaktest-run-bundle-v99","run_id":"x"}),json!({"format":"breaktest-run-bundle-v2","storage_format_version":99,"run_id":"x"})] {
+        for marker in [json!({"format":"breaktest-run-bundle-v1","storage_format_version":99,"run_id":"x"}),json!({"format":"breaktest-run-bundle-v99","run_id":"x"}),json!({"format":"breaktest-run-bundle-v2","storage_format_version":99,"run_id":"x"})] {
             fs::write(root.join(MARKER),serde_json::to_vec(&marker).unwrap()).unwrap();
             assert_eq!(inspect(&root,"x").unwrap_err(),"409 unsupported bundle storage format version");
         }
