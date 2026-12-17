@@ -419,7 +419,7 @@ impl Embedded {
             if picked.iter().all(Option::is_none) {
                 return;
             }
-            engine.scan_numeric("requests_raw", start, end, &[0, 1, 6], |r| {
+            engine.scan_series_timings(start, end, &picked, |r| {
                 if let Some(Some(ok)) = picked.get(r[1].unwrap() as usize) {
                     visit(r[0].unwrap(), *ok, r[2]);
                 }

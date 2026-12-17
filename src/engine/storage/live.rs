@@ -1410,7 +1410,21 @@ impl LiveFiles {
         ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,packed,memory,samplers:Vec::new()}
     }
     /// Numeric projection without per-row or per-cell heap allocations on disk.
-    pub fn scan_numeric(&self,name:&str,start:i64,end:i64,selected:&[usize],mut consume:impl FnMut(&[Option<i64>])) {
+    pub fn scan_numeric(&self,name:&str,start:i64,end:i64,selected:&[usize],consume:impl FnMut(&[Option<i64>])) {
+        self.scan_numeric_blocks(name, start, end, selected, None, consume);
+    }
+
+    /// Keep long saved runs streaming, even when the metadata index overflows.
+    /// The visitor still tests individual IDs inside every candidate block.
+    pub(crate) fn scan_series_timings(&self, start: i64, end: i64, picked: &[Option<bool>],
+                                      consume: impl FnMut(&[Option<i64>])) {
+        let ids = (picked.len() <= 4096).then(|| picked.iter().enumerate()
+            .filter_map(|(id, status)| status.map(|_| id as u32)).collect::<Vec<_>>());
+        self.scan_numeric_blocks("requests_raw", start, end, &[0, 1, 6], ids.as_deref(), consume);
+    }
+
+    fn scan_numeric_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize],
+                           ids: Option<&[u32]>, mut consume: impl FnMut(&[Option<i64>])) {
         assert_eq!(selected.first(),Some(&0));
         let mut disk=|file:&str,offset:u64,length:u64| {
             crate::engine::memory::allocation(4*1024*1024);
@@ -1421,6 +1435,7 @@ impl LiveFiles {
         let mut scan = |blocks: &[Value]| {
             for b in blocks {
                 if b["stream"] != name
+                    || ids.is_some_and(|ids| !may_match_series(series_range(b), ids))
                     || b["max_time"].as_i64().is_some_and(|t| t < start)
                     || b["min_time"].as_i64().is_some_and(|t| t >= end)
                 {
@@ -1439,6 +1454,7 @@ impl LiveFiles {
             scan(&self.files.blocks);
             if let Some(blocks)=self.read_index.streams.get(name) {
                 for b in blocks.blocks.iter().filter(|b| b.max>=start && b.min<end) {
+                    if ids.is_some_and(|ids| !may_match_series(b.series, ids)) { continue; }
                     disk(&b.file,b.offset,b.length);
                 }
             }
@@ -1577,6 +1593,13 @@ pub struct ScanPlan {
     memory: Vec<Row>,
     samplers: Vec<bool>,
 }
+// IDs are in dictionary order. Missing bounds must never suppress a read.
+fn may_match_series(range: Option<(u32, u32)>, ids: &[u32]) -> bool {
+    range.is_none_or(|(lo, hi)| {
+        ids.get(ids.partition_point(|&id| id < lo)).is_some_and(|&id| id <= hi)
+    })
+}
+
 impl ScanPlan {
     /// Called after releasing the run lock. IDs are sorted by dictionary
     /// position. The row predicate still checks every candidate precisely.
@@ -1587,9 +1610,7 @@ impl ScanPlan {
         if self.disk.is_empty() { return; }
         let ids: Vec<_> = self.samplers.iter().enumerate()
             .filter_map(|(i, yes)| yes.then_some(i as u32)).collect();
-        self.disk.retain(|block| block.series.is_none_or(|(lo, hi)| {
-            ids.get(ids.partition_point(|&id| id < lo)).is_some_and(|&id| id <= hi)
-        }));
+        self.disk.retain(|block| may_match_series(block.series, &ids));
     }
 
     /// Numeric counterpart of scan(). Disk blocks stay compressed until the
@@ -1991,6 +2012,14 @@ fn filtered_request_blocks_preserve_scan_order_and_manifest_fallback() {
         plan.scan_numeric(|r| {
             if r[1] == Some(0) { times.push(r[0].unwrap()); }
         });
+        let mut saved = Vec::new();
+        let mut scanned = 0;
+        store.scan_series_timings(10, 170_000, &[Some(false), None, None], |r| {
+            scanned += 1;
+            if r[1] == Some(0) { saved.push(r[0].unwrap()); }
+        });
+        if disk { assert!(scanned <= 64_000); }
+        assert_eq!(saved, times);
         assert_eq!(times, (12..170_000).step_by(3).collect::<Vec<_>>());
     };
     check(&store, false);
