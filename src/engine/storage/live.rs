@@ -139,10 +139,89 @@ pub(crate) fn key_hash<'a>(cells: impl Iterator<Item = Option<&'a [u8]>>) -> u64
     for c in cells {c.hash(&mut h);}
     h.finish()
 }
+// A live snapshot can outlast the arrival of new series. Share completed
+// dictionary pages and copy at most the partial page on the next insertion.
+const PAGE_ROWS: usize = 128;
+#[derive(Clone, Default)]
+pub(crate) struct SeriesRows {
+    pages: Vec<std::sync::Arc<Vec<Row>>>,
+    len: usize,
+}
+impl SeriesRows {
+    pub(crate) fn len(&self) -> usize { self.len }
+    pub(crate) fn get(&self, id: usize) -> Option<&Row> {
+        self.pages.get(id / PAGE_ROWS)?.get(id % PAGE_ROWS)
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Row> {
+        self.from_id(0)
+    }
+    fn from_id(&self, first: usize) -> impl Iterator<Item = &Row> {
+        self.pages[first / PAGE_ROWS..].iter().flat_map(|p| p.iter()).skip(first % PAGE_ROWS)
+    }
+}
+impl std::ops::Index<usize> for SeriesRows {
+    type Output = Row;
+    fn index(&self, id: usize) -> &Row { self.get(id).unwrap() }
+}
+impl Extend<Row> for SeriesRows {
+    fn extend<T: IntoIterator<Item = Row>>(&mut self, input: T) {
+        for row in input {
+            if self.len % PAGE_ROWS == 0 { self.pages.push(Default::default()); }
+            std::sync::Arc::make_mut(self.pages.last_mut().unwrap()).push(row);
+            self.len += 1;
+        }
+    }
+}
+
+// A read plan pins immutable chunks, not a copy of every matching sample.
+// Only the final chunk can be partial. A concurrent append copies at most
+// that chunk, preserving the original scan order and the reader's cut.
+const CHUNK_ROWS: usize = 4096;
+#[derive(Clone)]
+struct Chunk {
+    rows: Vec<PackedRaw>,
+    min: i64,
+    max: i64,
+}
+impl Chunk {
+    fn overlaps(&self, start: i64, end: i64) -> bool {
+        self.min < end && self.max >= start
+    }
+}
+#[derive(Default)]
+struct PackedRows {
+    chunks: Vec<std::sync::Arc<Chunk>>,
+    len: usize,
+}
+impl PackedRows {
+    fn len(&self) -> usize { self.len }
+    fn is_empty(&self) -> bool { self.len == 0 }
+    fn iter(&self) -> impl Iterator<Item = &PackedRaw> {
+        self.chunks.iter().flat_map(|c| &c.rows)
+    }
+    fn push(&mut self, row: PackedRaw) {
+        if self.len % CHUNK_ROWS == 0 {
+            self.chunks.push(std::sync::Arc::new(Chunk {
+                rows: Vec::new(), min: row.time, max: row.time,
+            }));
+        }
+        let chunk = std::sync::Arc::make_mut(self.chunks.last_mut().unwrap());
+        chunk.min = chunk.min.min(row.time);
+        chunk.max = chunk.max.max(row.time);
+        chunk.rows.push(row);
+        self.len += 1;
+    }
+}
+impl std::ops::Index<usize> for PackedRows {
+    type Output = PackedRaw;
+    fn index(&self, index: usize) -> &PackedRaw {
+        &self.chunks[index / CHUNK_ROWS].rows[index % CHUNK_ROWS]
+    }
+}
 /// Row order by (series, time). Series ids are dense, so group them with a
 /// counting sort; each series then arrives from one producer almost in time
 /// order, which the run-aware stable sort finishes in near-linear time.
-fn series_time_order(rows: &[PackedRaw]) -> Vec<u32> {
+fn series_time_order(rows: &PackedRows) -> Vec<u32> {
     let mut order: Vec<u32> = (0..rows.len() as u32).collect();
     let (Some(min), Some(max)) = (rows.iter().map(|r| r.series).min(), rows.iter().map(|r| r.series).max()) else {return order;};
     let span = (max as i64 - min as i64 + 1) as usize;
@@ -151,7 +230,7 @@ fn series_time_order(rows: &[PackedRaw]) -> Vec<u32> {
         return order;
     }
     let mut starts = vec![0usize; span + 1];
-    for r in rows {starts[(r.series - min) as usize + 1] += 1;}
+    for r in rows.iter() {starts[(r.series - min) as usize + 1] += 1;}
     for i in 1..=span {starts[i] += starts[i - 1];}
     let mut next = starts.clone();
     for (i, r) in rows.iter().enumerate() {
@@ -171,7 +250,7 @@ pub(crate) struct EncodedBlock {
     pub(crate) ids: std::collections::BTreeSet<i32>,
 }
 /// Encode `rows` in `order` (at most `codec::MAX_ROWS`). Needs no run state.
-pub(crate) fn encode_packed(level: i32, rows: &[PackedRaw], order: Vec<u32>) -> EncodedBlock {
+pub(crate) fn encode_packed(level: i32, rows: &(impl std::ops::Index<usize, Output = PackedRaw> + Sync + ?Sized), order: Vec<u32>) -> EncodedBlock {
     let _profile = crate::engine::profile::span("encode_block");
     let c = raw_columns();
     let bytes = codec::encode_numeric(order.len(), &c, level, |r, col| rows[order[r] as usize].value(col));
@@ -183,7 +262,7 @@ pub(crate) fn encode_packed(level: i32, rows: &[PackedRaw], order: Vec<u32>) -> 
     }
 }
 /// Sort and encode a whole raw buffer into decoder-bounded blocks.
-fn encode_buffer(level: i32, rows: &[PackedRaw]) -> Vec<EncodedBlock> {
+fn encode_buffer(level: i32, rows: &PackedRows) -> Vec<EncodedBlock> {
     let order = series_time_order(rows);
     let parts: Vec<_> = order.chunks(codec::MAX_ROWS).collect();
     if parts.len() < 2 {return parts.into_iter().map(|part| encode_packed(level, rows, part.to_vec())).collect();}
@@ -198,8 +277,10 @@ fn encode_buffer(level: i32, rows: &[PackedRaw]) -> Vec<EncodedBlock> {
 /// the rows until the blocks are appended; checkpoints wait for every job.
 struct PackedJob {
     stream: String,
-    rows: Vec<PackedRaw>,
-    aux: Vec<Row>,
+    rows: PackedRows,
+    // The encoder normally sorts the block. A racing reader gets exactly
+    // the same ordered view, even before the encoder has started.
+    aux: std::sync::LazyLock<Vec<Row>, Box<dyn FnOnce() -> Vec<Row> + Send + Sync>>,
     columns: Vec<(String,String)>,
     charge: usize,
     blocks: std::sync::Mutex<Option<std::thread::Result<Vec<EncodedBlock>>>>,
@@ -281,9 +362,9 @@ pub(crate) struct LiveFiles {
     raw: BTreeMap<(i64, String), Vec<Row>>,
     // Charged bytes per `raw` key, so pressure and flushes do not walk every cell.
     raw_bytes: BTreeMap<(i64, String), usize>,
-    packed: BTreeMap<(i64,String),Vec<PackedRaw>>,
+    packed: BTreeMap<(i64,String),PackedRows>,
     aggregates: BTreeMap<(i64, u32), Stats>,
-    pub series: Dict,
+    pub series: Dict<SeriesRows>,
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
     // (source, decode-side key hash) -> series ids; a cache over `series`.
@@ -542,9 +623,25 @@ impl LiveFiles {
                     let job=self.inflight.remove(i);
                     for block in blocks {self.files.append_columns(&job.stream,block,job.columns.clone());}
                     self.inflight_bytes-=job.charge;
+                    Self::release_published(job);
                 }
                 None=>i+=1,
             }
+        }
+    }
+    // Dropping a large transaction block can free millions of cells. Bound
+    // pending cleanup across runs and fall back to inline cleanup under load.
+    fn release_published(job: std::sync::Arc<PackedJob>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RETIRING: AtomicUsize = AtomicUsize::new(0);
+        if job.charge >= 1024 * 1024 && job.rows.is_empty()
+            && RETIRING.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                |n| (n < MAX_INFLIGHT).then_some(n + 1)).is_ok()
+        {
+            publish_later(move || {
+                drop(job);
+                RETIRING.fetch_sub(1, Ordering::Relaxed);
+            });
         }
     }
     fn publish_oldest(&mut self) {
@@ -565,7 +662,7 @@ impl LiveFiles {
             // A full flush encodes every buffer in parallel, then waits below.
             if !synchronous && !self.asynchronous {while self.inflight.len()>=MAX_INFLIGHT {self.publish_oldest();}}
             let rows=self.packed.remove(&key).unwrap();let charge=rows.len()*PACKED_CHARGE;
-            let job=std::sync::Arc::new(PackedJob {stream:key.1.clone(),rows,aux:vec![],columns:raw_columns(),charge,blocks:Default::default(),done:Default::default()});
+            let job=std::sync::Arc::new(PackedJob {stream:key.1.clone(),rows,aux:std::sync::LazyLock::new(Box::new(Vec::new)),columns:raw_columns(),charge,blocks:Default::default(),done:Default::default()});
             self.inflight_bytes+=job.rows.len()*PACKED_CHARGE;
             let (worker,level)=(job.clone(),self.files.level);
             encode_later(move || {
@@ -584,19 +681,14 @@ impl LiveFiles {
             .collect();
         for k in keys {
             let mut rows = self.raw.remove(&k).unwrap();
-            self.raw_bytes.remove(&k);
-            if !self.aux_schemas.contains_key(&k.1) {
-                rows.sort_unstable_by_key(|r| (i32v(r[1].as_ref().unwrap()), int64(&r[0])));
-            }
-            let cols = self
-                .aux_schemas
-                .get(&k.1)
-                .cloned()
-                .unwrap_or_else(raw_columns);
-            if self.aux_schemas.contains_key(&k.1) {
+            let charge = self.raw_bytes.remove(&k).expect("missing auxiliary byte count");
+            let cols = self.aux_schemas[&k.1].clone();
+            if self.asynchronous {
+                self.queue_aux(k.1, rows, cols, Some(charge));
+            } else {
                 rows.sort_unstable_by_key(|r| int64(&r[0]));
+                self.files.write(&k.1, &rows, cols);
             }
-            if self.asynchronous {self.queue_aux(k.1.clone(),rows,cols);} else {self.files.write(&k.1,&rows,cols);}
         }
         let mut states = BTreeMap::<(i64, String), Vec<Row>>::new();
         let keys: Vec<_> = self
@@ -637,7 +729,7 @@ impl LiveFiles {
             } else {
                 hist_columns()
             };
-            if self.asynchronous {self.queue_aux(name,rows,cols);} else {self.files.write(&name,&rows,cols);}
+            if self.asynchronous {self.queue_aux(name,rows,cols,None);} else {self.files.write(&name,&rows,cols);}
         }
         self.buffered_bytes = self.packed.values().map(|v|v.len()*PACKED_CHARGE).sum::<usize>()
             + self.raw_bytes.values().sum::<usize>()
@@ -647,9 +739,22 @@ impl LiveFiles {
                 .map(|s| 256 + 48 * (s.all.len() + s.success.len()))
                 .sum::<usize>();
     }
-    fn queue_aux(&mut self,stream:String,rows:Vec<Row>,columns:Vec<(String,String)>) {
-        let charge=rows.iter().map(|r|24+r.len()*24+r.iter().flatten().map(Vec::len).sum::<usize>()).sum();
-        let job=std::sync::Arc::new(PackedJob {stream,rows:vec![],aux:rows,columns,charge,blocks:Default::default(),done:Default::default()});
+    fn queue_aux(&mut self, stream: String, mut rows: Vec<Row>, columns: Vec<(String,String)>,
+                 timed_bytes: Option<usize>) {
+        // Timed streams were charged at ingestion. Aggregate rows are already
+        // sorted by group and time and do not have a buffered byte count.
+        let charge = timed_bytes.unwrap_or_else(|| rows.iter()
+            .map(|r| 24 + r.len()*24 + r.iter().flatten().map(Vec::len).sum::<usize>()).sum());
+        let job = std::sync::Arc::new(PackedJob {
+            stream, rows: PackedRows::default(), columns, charge,
+            aux: std::sync::LazyLock::new(Box::new(move || {
+                if timed_bytes.is_some() {
+                    rows.sort_unstable_by_key(|r| int64(&r[0]));
+                }
+                rows
+            })),
+            blocks: Default::default(), done: Default::default(),
+        });
         self.inflight_bytes+=charge;let (worker,level)=(job.clone(),self.files.level);
         encode_later(move || {
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -682,7 +787,7 @@ impl LiveFiles {
             publishing:None,jobs:self.inflight.len(),state,
             labels:json!(self.labels.iter().filter(|(id,_)|!self.published_labels.contains(id)).map(|(id,row)|json!([id,encoded_row(row)])).collect::<Vec<_>>()),
             label_ids:self.labels.keys().copied().collect(),
-            series:json!(self.series.rows[self.published_series..].iter().map(encoded_row).collect::<Vec<_>>()),series_end:self.series.rows.len(),
+            series:json!(self.series.rows.from_id(self.published_series).map(encoded_row).collect::<Vec<_>>()),series_end:self.series.rows.len(),
         });
         self.flush(i64::MAX);
         self.pending_checkpoint.as_mut().unwrap().jobs=self.inflight.len();
@@ -945,7 +1050,7 @@ impl LiveFiles {
             }
         }
         for job in &self.inflight {
-            if job.stream.ends_with("aggregate_state") {for r in &job.aux {
+            if job.stream.ends_with("aggregate_state") {for r in job.aux.iter() {
                 if int64(&r[0])==time {out.entry(i32v(r[1].as_ref().unwrap()) as u32).or_default().merge(&Stats::from_row(r,false));}
             }}
         }
@@ -1130,16 +1235,21 @@ impl LiveFiles {
                 let id=self.series.intern(key);bucket.push(id);id
             }) as i32);
         }
-        let mut batch=Vec::with_capacity(4096);let mut bucket=None;
-        for mut row in rows {
-            row.series=ids[row.series as usize];let next=row.time.div_euclid(self.block_seconds*1_000_000);
-            if !batch.is_empty() && (bucket!=Some(next) || batch.len()==4096) {
-                let n=batch.len();self.packed.entry((bucket.unwrap(),"requests_raw".into())).or_default().append(&mut batch);
-                self.buffered_bytes+=n*PACKED_CHARGE;self.peak_buffered_bytes=self.peak_buffered_bytes.max(self.buffered_bytes);self.pressure();
+        let width = self.block_seconds * 1_000_000;
+        let mut input = rows.into_iter().peekable();
+        while let Some(first) = input.peek() {
+            let block = first.time.div_euclid(width);
+            let dst = self.packed.entry((block, "requests_raw".into())).or_default();
+            let before = dst.len();
+            while dst.len() - before < CHUNK_ROWS {
+                let Some(mut row) = input.next_if(|r| r.time.div_euclid(width) == block) else { break };
+                row.series = ids[row.series as usize];
+                dst.push(row);
             }
-            bucket=Some(next);batch.push(row);
+            self.buffered_bytes += (dst.len() - before) * PACKED_CHARGE;
+            self.peak_buffered_bytes = self.peak_buffered_bytes.max(self.buffered_bytes);
+            self.pressure();
         }
-        if !batch.is_empty() {let n=batch.len();self.packed.entry((bucket.unwrap(),"requests_raw".into())).or_default().append(&mut batch);self.buffered_bytes+=n*PACKED_CHARGE;self.peak_buffered_bytes=self.peak_buffered_bytes.max(self.buffered_bytes);self.pressure();}
     }
     pub fn raw_full(&mut self, _group: u32, source: usize, r: &Row) {
         let id = self.series.intern(vec![
@@ -1212,10 +1322,7 @@ impl LiveFiles {
             }
         }
         let mut memory=vec![];
-        // Preserve the packed tail while holding the read lock. Expanding one
-        // heap allocation per cell for every concurrent chart stalls writers.
-        let mut packed=Vec::new();
-        self.scan_packed(name,start,end,|row|packed.push(*row));
+        let packed = self.packed_chunks(name, start, end).cloned().collect();
         self.scan_aux(name,start,end,Some(selected),|r|memory.push(r));
         ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,packed,memory}
     }
@@ -1318,12 +1425,21 @@ impl LiveFiles {
         self.scan_packed(name,start,end,|row|consume(row.row(selected)));
         self.scan_aux(name,start,end,selected,consume);
     }
-    fn scan_packed(&self,name:&str,start:i64,end:i64,mut consume:impl FnMut(&PackedRaw)) {
-        for ((_,stream),rows) in &self.packed {
-            if stream==name {for row in rows {if row.time>=start && row.time<end {consume(row);}}}
-        }
-        for job in &self.inflight {
-            if job.stream==name {for row in &job.rows {if row.time>=start && row.time<end {consume(row);}}}
+    fn packed_chunks<'a>(&'a self, name: &'a str, start: i64, end: i64)
+        -> impl Iterator<Item = &'a std::sync::Arc<Chunk>>
+    {
+        let buffered = self.packed.iter().filter(move |((_, stream), _)| stream == name)
+            .map(|(_, rows)| rows);
+        let pending = self.inflight.iter().filter(move |job| job.stream == name)
+            .map(|job| &job.rows);
+        buffered.chain(pending).flat_map(|rows| &rows.chunks)
+            .filter(move |chunk| chunk.overlaps(start, end))
+    }
+    fn scan_packed(&self, name: &str, start: i64, end: i64, mut consume: impl FnMut(&PackedRaw)) {
+        for chunk in self.packed_chunks(name, start, end) {
+            for row in &chunk.rows {
+                if row.time >= start && row.time < end { consume(row); }
+            }
         }
     }
     fn scan_aux(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
@@ -1334,7 +1450,7 @@ impl LiveFiles {
             } else {consume(r.clone());}
         };
         for job in &self.inflight {
-            if job.stream==name {for r in &job.aux {let t=int64(&r[0]);if t>=start && t<end {consume_pending(r);}}}
+            if job.stream==name {for r in job.aux.iter() {let t=int64(&r[0]);if t>=start && t<end {consume_pending(r);}}}
         }
         for ((_, stream), rows) in &self.raw {
             if stream == name {
@@ -1370,7 +1486,7 @@ pub struct ScanPlan {
     start: i64,
     end: i64,
     disk: Vec<(std::sync::Arc<str>, u64, u64, i64, i64)>,
-    packed: Vec<PackedRaw>,
+    packed: Vec<std::sync::Arc<Chunk>>,
     memory: Vec<Row>,
 }
 impl ScanPlan {
@@ -1385,7 +1501,8 @@ impl ScanPlan {
             });
         }
         let mut values = Vec::with_capacity(self.selected.len());
-        for row in &self.packed {
+        for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
+            if row.time < self.start || row.time >= self.end { continue; }
             values.clear();
             values.extend(self.selected.iter().map(|&i| row.value(i)));
             consume(&values);
@@ -1430,7 +1547,7 @@ impl ScanPlan {
                 }
             });
         }
-        for row in &self.packed {
+        for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
             if row.time>=left && row.time<right {consume(row.row(Some(&self.selected)));}
         }
         for r in &self.memory {
@@ -1668,7 +1785,7 @@ mod segment_tests {
     }
     #[test]
     fn encoder_panic_keeps_its_original_message() {
-        let job=PackedJob {stream:"s".into(),rows:vec![],aux:vec![],columns:vec![],charge:0,blocks:Default::default(),done:Default::default()};
+        let job=PackedJob {stream:"s".into(),rows:PackedRows::default(),aux:std::sync::LazyLock::new(Box::new(Vec::new)),columns:vec![],charge:0,blocks:Default::default(),done:Default::default()};
         *job.blocks.lock().unwrap()=Some(std::panic::catch_unwind(||->Vec<EncodedBlock>{panic!("disk full while encoding")}));
         let Err(payload)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||job.take(true))) else {panic!("encoder failure was swallowed")};
         assert_eq!(payload.downcast_ref::<&str>().copied(),Some("disk full while encoding"));
@@ -1712,4 +1829,38 @@ mod segment_tests {
         assert_eq!(scan(&new),scan(&f));assert_eq!(new.series.rows.len(),2);
         fs::remove_dir_all(root).unwrap();
     }
+}
+#[cfg(test)]
+
+#[test]
+fn asynchronous_time_order_and_charge_survive_publication() {
+    let dir = std::env::temp_dir().join(format!("bt-aux-sort-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir(&dir).unwrap();
+    let mut store = LiveFiles::new(&dir, 1, usize::MAX);
+    store.asynchronous = true;
+    let cols = vec![("time".into(), "timestamp with time zone".into()), ("n".into(), "integer".into())];
+    let mut rows: Vec<_> = (0..16000).rev()
+        .map(|n| vec![i64cell((n / 3) as i64), i32cell(n)]).collect();
+    store.auxiliary("aux", rows.clone(), cols);
+    let bytes = store.backlog_bytes();
+    rows.sort_unstable_by_key(|r| int64(&r[0]));
+    store.flush(1);
+    assert_eq!(store.backlog_bytes(), bytes);
+    let check = |store: &LiveFiles| {
+        let mut actual = vec![];
+        store.scan_range("aux", 0, 1_000_000, |r| actual.push(r));
+        assert_eq!(actual, rows);
+    };
+    check(&store);
+    store.publish_encoded(true);
+    assert_eq!(store.backlog_bytes(), 0);
+    check(&store);
+    store.checkpoint(json!({}));
+    drop(store);
+    let mut reopened = LiveFiles::new(&dir, 1, usize::MAX);
+    reopened.restore().unwrap();
+    check(&reopened);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
 }

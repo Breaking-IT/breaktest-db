@@ -77,6 +77,21 @@ impl State {
         match table {
             "request_analysis" => request_analysis::plan(self, v).map(Some),
             "transaction_analysis" => transaction_analysis::plan(self, v).map(Some),
+            "requests_raw" if v["distinct"] != true
+                && !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
+                let p = projection(v, table)?;
+                let plan = engine.plan_projected(table, start, end, &p.physical);
+                let series = engine.series.rows.clone();
+                let coverage = self.stream_coverage();
+                Ok(Some(Box::new(move || {
+                    let rows = project_requests(&series, &q, &p, |consume| plan.scan_numeric(consume));
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("columns".into(), p.columns);
+                    fields.insert("rows".into(), Value::Array(rows));
+                    fields.insert("coverage".into(), coverage);
+                    Ok(Value::Object(fields))
+                })))
+            }
             "requests_raw" | "transactions" if v["distinct"] == true
                 && v["columns"] == json!(["location"]) && v["latest"] != true
                 && v["filters"].as_object().is_none_or(|filters| filters.is_empty()) => {
@@ -534,6 +549,15 @@ pub(super) fn projection(v:&Value,table:&str)->Result<Projection> {
 /// Read request samples directly from numeric columns. Series predicates are
 /// constant for each dictionary entry, including null transaction names.
 fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i64, p: &Projection) -> Vec<Value> {
+    project_requests(&engine.series.rows, v, p, |consume| {
+        engine.scan_numeric("requests_raw", start, end, &p.physical, consume)
+    })
+}
+
+fn project_requests(
+    dictionary: &storage::live::SeriesRows, v: &Value, p: &Projection,
+    scan: impl FnOnce(&mut dyn FnMut(&[Option<i64>])),
+) -> Vec<Value> {
     enum Field { Series(usize), Number(usize) }
     let field = |i: usize| match i {
         1..=5 => Field::Series([6, 4, 1, 0, 2][i - 1]),
@@ -559,11 +583,11 @@ fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i
     let limit = v["limit"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
     let mut rows = Vec::new();
     // Bound per-query scratch even for runs with millions of distinct series.
-    let mut allowed = vec![None; if series_filters.is_empty() { 0 } else { engine.series.rows.len().min(4096) }];
-    engine.scan_numeric("requests_raw", start, end, &p.physical, |values| {
+    let mut allowed = vec![None; if series_filters.is_empty() { 0 } else { dictionary.len().min(4096) }];
+    scan(&mut |values| {
         if rows.len() >= limit { return; }
         let id = values[1].unwrap() as usize;
-        let series = &engine.series.rows[id];
+        let series = &dictionary[id];
         if !series_filters.is_empty() {
             let check = || series_filters.iter().all(|&(i, j, wanted)| {
                 matches(wanted, cell(&series[j], &p.c[i].1))
@@ -590,7 +614,7 @@ fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i
 type Scanner<'a>=dyn FnMut(i64,i64,&mut dyn FnMut(Row))+'a;
 /// Filters, limits and orders stream rows from any scanner: the engine under the
 /// lock, or a `ScanPlan` after it is released.
-pub(super) fn stream_rows(v:&Value,table:&str,start:i64,end:i64,p:&Projection,scanner:&mut Scanner,series:Option<&Vec<Row>>)->Result<Vec<Value>> {
+pub(super) fn stream_rows(v:&Value,table:&str,start:i64,end:i64,p:&Projection,scanner:&mut Scanner,series:Option<&storage::live::SeriesRows>)->Result<Vec<Value>> {
             let c=&p.c;let selected=&p.selected;let needed=&p.needed;
             let limit = v["limit"].as_u64().map_or(usize::MAX,|n|usize::try_from(n).unwrap_or(usize::MAX));
             let latest=v["latest"]==true;
@@ -728,5 +752,46 @@ fn numeric_requests_match_projected_rows_across_checkpoints() {
     store.checkpoint(json!({}));
     check(&store);
     drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deferred_scatter_pins_chunks_series_and_coverage_across_publication() {
+    let dir = std::env::temp_dir().join(format!("bt-scatter-cut-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"scatter", "origin_us":0, "block_seconds":10
+    })).unwrap();
+    s.checkpoint().unwrap();
+    s.enable_async_checkpoints();
+    let insert = |s: &mut State, time: i64, sampler: usize| {
+        let row = vec![
+            i64cell(time), Some(b"scatter".to_vec()), None, None,
+            Some(sampler.to_string().into_bytes()), Some(vec![1]), None, None,
+            Some(b"200".to_vec()), None, None, (time % 3 != 0).then(|| 42i32.to_be_bytes().to_vec()),
+        ];
+        s.engine.as_mut().unwrap().raw_full(0, 0, &row);
+    };
+    insert(&mut s, 12, 0);
+    s.engine.as_mut().unwrap().checkpoint(json!({}));
+    for n in 0..4101 { insert(&mut s, n, n as usize % 130); }
+    let q = json!({"table":"requests_raw","start_us":10,"end_us":4100,
+        "columns":["time","response_time","success","response_code"],
+        "filters":{"sampler_name":["0","1","129"],"transaction_name":null}});
+    let before = s.read(&q).unwrap();
+    assert!(before["rows"].as_array().unwrap().len() > 90);
+    let read = s.read_deferred(&q).unwrap().unwrap();
+    insert(&mut s, 100, 0);
+    insert(&mut s, 42, 131);
+    s.frontier += 1;
+    let engine = s.engine.as_mut().unwrap();
+    assert!(engine.begin_checkpoint(json!({})));
+    let pending = s.read_deferred(&q).unwrap().unwrap();
+    let after = s.read(&q).unwrap();
+    assert_ne!(before["rows"], after["rows"]);
+    s.engine.as_mut().unwrap().finish_checkpoint(true);
+    assert_eq!(read().unwrap(), before);
+    assert_eq!(pending().unwrap(), after);
+    drop(s);
     fs::remove_dir_all(dir).unwrap();
 }
