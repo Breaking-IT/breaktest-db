@@ -29,6 +29,16 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  verify-crate:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable publish --locked --dry-run --registry crates-io
+
   package:
     needs: version
     strategy:
@@ -71,7 +81,7 @@ jobs:
           retention-days: 7
 
   image:
-    needs: [version, package]
+    needs: [version, package, verify-crate]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -92,6 +102,7 @@ jobs:
             mkdir -p "image/$arch"
             tar -xzf "dist/breaktest-db-$VERSION-linux-$arch.tar.gz" -C "image/$arch"
           done
+          cp LICENSE image/
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3
         with:
@@ -141,3 +152,21 @@ jobs:
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "BreakTest DB $VERSION" --generate-notes \
             --notes "Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"
+
+  publish-crate:
+    needs: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - run: cargo +stable publish --locked --registry crates-io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
