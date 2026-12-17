@@ -155,7 +155,7 @@ impl Embedded {
             .collect();
         std::panic::catch_unwind(|| -> Result<()> {
             for n in 0..storage::live::delta_count(dir) {
-                let delta = storage::live::read_delta(dir, n);
+                let delta = storage::live::read_inventory(dir, n);
                 for key in ["files", "blocks"] {
                     for entry in delta[key]
                         .as_array()
@@ -187,7 +187,7 @@ impl Embedded {
     pub fn has_request_blocks(bundle: &Path) -> Result<bool> {
         std::panic::catch_unwind(|| {
             (0..storage::live::delta_count(bundle)).any(|n| {
-                let delta = storage::live::read_delta(bundle, n);
+                let delta = storage::live::read_inventory(bundle, n);
                 delta["blocks"]
                     .as_array()
                     .is_some_and(|blocks| blocks.iter().any(|b| b["stream"] == "requests_raw"))
