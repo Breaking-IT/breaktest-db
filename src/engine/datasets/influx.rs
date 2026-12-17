@@ -107,6 +107,63 @@ fn batch(dataset: &Dataset, body: &[u8], precision: i64) -> Result<(Batch, bool)
     Ok((rows, retry))
 }
 
+impl Dataset {
+    fn buffered_influx(&self, rows: Batch, retry: bool) -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        // Prepare every table before taking the lock. A rejected request must
+        // never expose a prefix, even if a flush races with ingestion.
+        let mut tables = Vec::with_capacity(rows.len());
+        let mut digest = Sha256::new();
+        let mut encoded = Vec::new();
+        let mut total = 2;
+        for (name, mut batch) in rows {
+            self.validate(&name, &mut batch)?;
+            let count = batch.len();
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, &batch).map_err(storage)?;
+            let bytes = encoded.len() + name.len() + 3 + usize::from(!tables.is_empty());
+            total += bytes;
+            if total > 16 << 20 {
+                return Err("413 expanded batch too large".into());
+            }
+            if retry {
+                digest.update(name.as_bytes());
+                digest.update([0]);
+                digest.update(&encoded);
+            }
+            let prepared = if let Some(partition) = &self.profile.settings.partition {
+                Some(buffer::prepare(
+                    &self.plans[&name],
+                    std::mem::take(&mut batch),
+                    partition == "month",
+                )?)
+            } else {
+                None
+            };
+            tables.push((name, batch, prepared, count, bytes));
+        }
+        let key = retry.then(|| <[u8; 32]>::from(digest.finalize()));
+        let mut state = self.state.lock().unwrap();
+        if key.is_some_and(|k| state.influx_retries.contains(&k)) {
+            return Ok(());
+        }
+        self.check_append(&state)?;
+        for (name, batch, prepared, count, bytes) in tables {
+            self.push_table(&mut state.active, &name, batch, prepared, count, bytes);
+        }
+        // Aligned flushes can split a request. Never persist its retry key
+        // independently of the rows that are still buffered.
+        if let Some(key) = key {
+            if state.influx_retries.len() == 128 {
+                state.influx_retries.pop_front();
+            }
+            state.influx_retries.push_back(key);
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     pub(crate) fn influx_write(
         &self,
@@ -151,7 +208,11 @@ impl Store {
         self.wake();
         let (rows, retry) = batch(&d, body, precision)?;
         if !rows.is_empty() {
-            d.durable_batch(rows, retry, None)?;
+            if d.profile.settings.durable_writes {
+                d.durable_batch(rows, retry, None)?;
+            } else {
+                d.buffered_influx(rows, retry)?;
+            }
             self.wake();
         }
         Ok(())

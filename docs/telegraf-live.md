@@ -15,6 +15,8 @@ curl --fail-with-body -H "Authorization: Bearer $BREAKTEST_DB_ADMIN_TOKEN" \
   "$BT_DB_URL/datasets/telegraf_live/create"
 ```
 
+The generator defaults to buffered writes. For crash recovery of acknowledged batches, run `python3 tools/telegraf_live_profile.py --durable-writes > profile.json` before creating the dataset. Existing datasets keep the policy recorded at creation. Use a server supporting buffered Influx writes before creating a buffered dataset. Older servers reject those writes with HTTP 409.
+
 Check the profile against the enabled inputs. Back up the Telegraf configuration, keep the PostgreSQL output and add the following output. Supply the writer secret in Telegraf's environment. This example assumes host networking and a local port mapping.
 
 ```toml
@@ -34,6 +36,13 @@ Restart Telegraf and verify both outputs loaded. Check for rejected batches and 
 
 POST line protocol to `/api/v2/write?bucket=telegraf_live&precision=ns` or `/write?db=telegraf_live` with Token or Bearer authorization. The organization parameter does not select a tenant. The endpoint accepts plain or gzip bodies up to 8 MiB before and after decoding and up to 65,536 points, subject to expansion limits. Unknown measurements and incompatible types reject the batch. The supplied profile stores extra fields and tags as JSON and truncates timestamps to microseconds.
 
-With `settings.durable_writes=true`, calendar datasets log a validated batch and sync the record and directory before acknowledging it. Keep the log alongside the dataset. On reopen the writer recovers pending records. A separate read-only process sees checkpointed data. The profile checkpoints at five minutes, 50,000 rows or 32 MiB and builds one-minute and five-minute grouped rollups. Leave `align_rollups` disabled. Monitor disk usage and plan retention separately.
+HTTP 204 acknowledges the whole validated batch. Both endpoints follow the target dataset's write policy.
 
-HTTP 204 acknowledges a successful write. The writer remembers the last 128 normalized line protocol batch hashes across restarts. Retry the same ordered batch with explicit timestamps. Repacked or reordered requests and points without timestamps can produce duplicates. The endpoint provides append semantics and does not implement InfluxDB upserts or its query API.
+- **Buffered (default)** with `settings.durable_writes=false` makes rows immediately queryable by the writer. A crash can lose acknowledged rows since the last completed flush. Use the dataset flush endpoint for an explicit durability barrier.
+- **Durable** with `settings.durable_writes=true` requires a calendar dataset with `align_rollups` disabled. The writer syncs a WAL record and its directory before acknowledging each batch. Keep the log alongside the dataset so the writer can replay pending records on reopen.
+
+The profile schedules a flush when the oldest buffered row reaches five minutes, the buffer reaches 50,000 rows, or it reaches 32 MiB, whichever comes first. Background flush time adds to the possible loss window. A separate read-only process sees checkpointed data. Both modes build one-minute and five-minute grouped rollups. Monitor disk usage and plan retention separately.
+
+Retry the same ordered batch with explicit timestamps. The writer remembers up to 128 recent normalized batch hashes. Buffered mode keeps this history in memory only, so a retry after restart may duplicate previously flushed points. Durable mode retains retry history across restarts. Repacked or reordered requests and points without timestamps can produce duplicates. The endpoint provides append semantics and does not implement InfluxDB upserts or its query API.
+
+See the [Telegraf write comparison](telegraf-write-benchmark.md) for measured disk traffic, storage size and latency in both modes.

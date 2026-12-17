@@ -49,7 +49,11 @@ impl Server {
         socket
             .set_read_timeout(Some(Duration::from_secs(8)))
             .unwrap();
-        let scheme = if token == "w" && !path.starts_with("/datasets/") { "Token" } else { "Bearer" };
+        let scheme = if token == "w" && !path.starts_with("/datasets/") {
+            "Token"
+        } else {
+            "Bearer"
+        };
         let encoding = if gzip { "gzip" } else { "identity" };
         write!(socket,"POST {path} HTTP/1.1\r\nAuthorization: {scheme} {}\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",token.repeat(48),data.len()).unwrap();
         socket.write_all(data).unwrap();
@@ -65,8 +69,7 @@ impl Server {
         }
     }
 }
-#[test]
-fn crash_replay_checkpoint_retries_and_permissions() {
+fn dataset(durable: bool) -> Server {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap().to_string();
     let root = std::env::temp_dir().join(format!(
@@ -75,12 +78,12 @@ fn crash_replay_checkpoint_retries_and_permissions() {
         socket.local_addr().unwrap().port()
     ));
     drop(socket);
-    let mut s = Server {
+    let s = Server {
         child: start(&root, &addr),
         root,
         addr,
     };
-    let spec = json!({"version":1,"lifecycle":"continuous","settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,"durable_writes":true},
+    let spec = json!({"version":1,"lifecycle":"continuous","settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,"durable_writes":durable},
  "tables":{"cpu":[["time","timestamp_us",false],["host","text",false],["idle","float64",false],["influx_extra","json",true]],
  "net":[["time","timestamp_us",false],["bytes","uint64",false]]}});
     s.post(
@@ -90,6 +93,63 @@ fn crash_replay_checkpoint_retries_and_permissions() {
         spec.to_string().as_bytes(),
         200,
     );
+    s
+}
+
+#[test]
+fn buffered_batches_are_atomic_and_only_flushed_data_survives() {
+    let mut s = dataset(false);
+    let route = "/write?db=demo&precision=ms";
+    let status = "/datasets/demo/status";
+    let points = b"cpu,host=a idle=1.5 1000\nnet bytes=7u 1010";
+    s.post(
+        route,
+        "w",
+        false,
+        b"cpu,host=a idle=1.5 1000\nnet bytes=-1i 1010",
+        400,
+    );
+    assert_eq!(s.post(status, "r", false, b"{}", 200)["pending_rows"], 0);
+    s.post(route, "w", false, points, 204);
+    s.post(
+        "/api/v2/write?bucket=demo&precision=ms",
+        "w",
+        false,
+        points,
+        204,
+    );
+    assert_eq!(s.post(status, "r", false, b"{}", 200)["pending_rows"], 2);
+    let dir = s.root.join(".datasets/dataset-demo");
+    assert!(!dir.join(".write.pending").exists());
+    assert!(
+        !fs::read_dir(dir).unwrap().any(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|x| x == "wal"))
+    );
+    let query = "/datasets/demo/query";
+    let net = br#"{"table":"net","start":0,"end":2000000}"#;
+    assert_eq!(
+        s.post(query, "r", false, net, 200)["rows"],
+        json!([[1010000, 7]])
+    );
+    s.reboot();
+    assert_eq!(s.post(query, "r", false, net, 200)["rows"], json!([]));
+    s.post(route, "w", false, points, 204);
+    s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+    s.post(route, "w", false, points, 204);
+    assert_eq!(s.post(status, "r", false, b"{}", 200)["pending_rows"], 0);
+    s.reboot();
+    assert_eq!(
+        s.post(query, "r", false, net, 200)["rows"],
+        json!([[1010000, 7]])
+    );
+}
+
+#[test]
+fn crash_replay_checkpoint_retries_and_permissions() {
+    let mut s = dataset(true);
     let route = "/api/v2/write?org=local&bucket=demo&precision=ms";
     let point=b"cpu,host=a\\ b idle=1.5,note=\"hi, world\",ok=true 1000\nnet bytes=18446744073709551615u 1010\n";
     let mut compress = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());

@@ -347,6 +347,8 @@ impl Buffer {
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "server")]
+    influx_retries: std::collections::VecDeque<[u8; 32]>,
     active: Buffer,
     frozen: Option<Arc<Buffer>>,
     generations: Vec<PathBuf>,
@@ -527,7 +529,19 @@ impl Dataset {
     ) -> Result<Value> {
         let mut state = self.state.lock().unwrap();
         self.check_append(&state)?;
-        let a = &mut state.active;
+        self.push_table(&mut state.active, table, rows, prepared, count, bytes);
+        Ok(json!({"accepted":count}))
+    }
+
+    fn push_table(
+        &self,
+        a: &mut Buffer,
+        table: &str,
+        rows: Vec<Row>,
+        prepared: Option<buffer::Prepared>,
+        count: usize,
+        bytes: usize,
+    ) {
         a.since.get_or_insert_with(Instant::now);
         a.bytes += bytes;
         a.count += count;
@@ -546,7 +560,6 @@ impl Dataset {
         } else {
             a.rows.entry(table.to_owned()).or_default().extend(rows);
         }
-        Ok(json!({"accepted":count}))
     }
 
     fn due(&self) -> bool {
