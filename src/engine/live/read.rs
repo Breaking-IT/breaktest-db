@@ -80,10 +80,13 @@ impl State {
             "requests_raw" if v["distinct"] != true
                 && !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
                 let p = projection(v, table)?;
-                let plan = engine.plan_projected(table, start, end, &p.physical);
+                let mut plan = engine.plan_projected(table, start, end, &p.physical);
                 let series = engine.series.rows.clone();
                 let coverage = self.stream_coverage();
                 Ok(Some(Box::new(move || {
+                    if let Some(name) = q["filters"]["sampler_name"].as_str() {
+                        plan.restrict_sampler(&series, name);
+                    }
                     let rows = project_requests(&series, &q, &p, |consume| plan.scan_numeric(consume));
                     let mut fields = serde_json::Map::new();
                     fields.insert("columns".into(), p.columns);
