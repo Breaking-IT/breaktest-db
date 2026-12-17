@@ -4,22 +4,22 @@ Use `Embedded` to store datasets and performance runs in a Rust process. The app
 
 ## Add the library
 
-With stable Rust and a C compiler installed, create a sibling project from the root of the BreakTest DB checkout.
+With stable Rust and a C compiler installed, create a new project.
 
 ```sh
-cargo new --bin ../shop-reader
-cd ../shop-reader
+cargo new --bin shop-reader
+cd shop-reader
 ```
 
-Replace the empty `[dependencies]` section in `Cargo.toml` with the following. Adjust the path if you renamed the checkout.
+Replace the empty `[dependencies]` section in `Cargo.toml` with the following.
 
 ```toml
 [dependencies]
-breaktest-db = { path = "../breaktest-db", default-features = false }
+breaktest-db = { version = "0.2", default-features = false }
 serde_json = "1"
 ```
 
-Disabling default features leaves the dataset and run APIs available. The HTTP server, dedicated host and synthetic monitoring APIs and backup command require the `server` feature. For a release, pin an immutable repository revision and commit the consumer lockfile.
+Disabling default features leaves the dataset and run APIs available. The HTTP server, dedicated host and synthetic monitoring APIs and backup command require the `server` feature. Commit your application lockfile. To develop against a local checkout, replace `version = "0.2"` with `path = "../breaktest-db"`.
 
 ## Write and reopen a dataset
 

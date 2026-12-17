@@ -24,6 +24,8 @@ case $os in
     name=breaktest-db-$version-macos-$arch
     mkdir -p "$work/root/usr/local/bin"
     install -m 755 "$binary" "$work/root/usr/local/bin/"
+    mkdir -p "$work/root/usr/local/share/doc/breaktest-db"
+    install -m 644 LICENSE "$work/root/usr/local/share/doc/breaktest-db/"
     pkgbuild --root "$work/root" --install-location / --ownership recommended \
       --identifier it.breaking.breaktest-db --version "$version" "dist/$name.pkg"
     pkgutil --expand-full "dist/$name.pkg" "$work/expanded"
@@ -33,6 +35,7 @@ case $os in
     name=breaktest-db-$version-linux-$arch
     mkdir -p "$work/root/usr/bin" "$work/root/DEBIAN"
     install -m 755 "$binary" "$work/root/usr/bin/"
+    install -Dm644 LICENSE "$work/root/usr/share/doc/breaktest-db/copyright"
     mkdir "$work/debian"
     touch "$work/debian/control"
     depends=$(cd "$work" && dpkg-shlibdeps -O root/usr/bin/breaktest-db)
@@ -51,7 +54,7 @@ CONTROL
     check_version "$work/deb/usr/bin/breaktest-db"
 
     mkdir -p "$work/rpm/SOURCES" "$work/unpacked"
-    cp "$binary" "$work/rpm/SOURCES/"
+    cp "$binary" LICENSE "$work/rpm/SOURCES/"
     rpmbuild -bb --define "_topdir $work/rpm" --define "db_version $version" tools/release/breaktest-db.spec
     cp "$work"/rpm/RPMS/*/breaktest-db-"$version"-*.rpm "dist/$name.rpm"
     rpm2cpio "dist/$name.rpm" | (cd "$work/unpacked" && cpio -id)
@@ -60,6 +63,6 @@ CONTROL
   *) exit 1 ;;
 esac
 
-tar -czf "dist/$name.tar.gz" -C target/release breaktest-db
+tar -czf "dist/$name.tar.gz" LICENSE -C target/release breaktest-db
 tar -xzf "dist/$name.tar.gz" -C "$work"
 check_version "$work/breaktest-db"

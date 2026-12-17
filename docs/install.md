@@ -2,9 +2,13 @@
 
 Use the standalone service for HTTP access on Linux or macOS. For an in-process store, skip to [Embed in Rust](embedded.md).
 
+## Install from crates.io
+
+With stable Rust and a C compiler, run `cargo install --locked breaktest-db` and check `breaktest-db --version`. Set the admin token below and start the installed command with `breaktest-db serve ./data/tutorial 127.0.0.1:8099`.
+
 ## Get the source
 
-Both installation methods build from this repository. If you already have a checkout, start in its root directory.
+The following source installation methods build from this repository. If you already have a checkout, start in its root directory.
 
 ```sh
 git clone https://github.com/Breaking-IT/breaktest-db.git

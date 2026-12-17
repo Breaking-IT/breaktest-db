@@ -17,6 +17,8 @@ BreakTest DB is an embedded and standalone time-series database for performance 
 
 For prebuilt Linux and macOS binaries, installers and Docker images, see the [release guide](docs/releases.md).
 
+To install the standalone service from crates.io, run `cargo install --locked breaktest-db`.
+
 From the repository root on Linux or macOS, use stable Rust, a C compiler, OpenSSL and curl. For Docker, see [Installation](docs/install.md#run-with-docker).
 
 ```sh
@@ -44,11 +46,11 @@ See [run queries](docs/runs.md) for live charts, error details and final percent
 
 ## Embed the run store
 
-Follow the [runnable Rust example](docs/embedded.md) to create and reopen a dataset. Use a path dependency during development. For releases, pin an immutable revision of this repository and commit the consumer lockfile. Disabling default features keeps generic datasets and performance runs available while excluding the HTTP service, dedicated monitoring APIs and backup command.
+Follow the [runnable Rust example](docs/embedded.md) to create and reopen a dataset. Use the crates.io dependency below and commit your application lockfile. Disabling default features keeps generic datasets and performance runs available while excluding the HTTP service, dedicated monitoring APIs and backup command.
 
 ```toml
 [dependencies]
-breaktest-db = { path = "../breaktest-db", default-features = false }
+breaktest-db = { version = "0.2", default-features = false }
 serde_json = "1"
 ```
 
@@ -83,3 +85,7 @@ cargo test --locked --no-default-features -- --test-threads=1
 ```
 
 Some integration tests reserve hundreds of sockets. Use an isolated test host with adequate file descriptors. The manual memory and admission benchmarks are excluded from normal test runs.
+
+## License
+
+[Apache License 2.0](LICENSE)

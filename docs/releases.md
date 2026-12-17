@@ -49,3 +49,9 @@ docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
 4. Verify the [workflow](../.github/workflows/release.yml), release assets and image pulls. The workflow publishes both the version and `latest` to GHCR before creating the GitHub Release. Each successful image push moves `latest`, so publish versions in ascending order. If only release creation fails, rerun the failed job.
 
 Publishing uses the repository's built-in GitHub token. The organization must allow package creation and the workflow must have write access to the package. On the first release, check the GHCR package visibility and enable public access for anonymous pulls.
+
+## Publishing the Rust crate
+
+Run `cargo publish --locked --dry-run` and inspect `cargo package --list` before the first upload. The first publication requires a verified crates.io account and a token with permission to publish a new crate. Use `cargo login` locally and run `cargo publish --locked` from the reviewed checkout. Do not move an existing Git tag.
+
+After the first upload, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for `breaktest-db` with owner `Breaking-IT`, repository `breaktest-db`, workflow `release.yml` and no environment. Revoke the initial token. Future stable tag pushes verify the crate before pushing Docker images and publish it after the GitHub Release. Manual and branch runs only verify packaging.

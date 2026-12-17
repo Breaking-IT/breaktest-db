@@ -2,7 +2,11 @@
 name = "breaktest-db"
 version = "0.2.0"
 edition = "2024"
-publish = false
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["time-series", "database", "embedded", "monitoring", "load-testing"]
+categories = ["database-implementations"]
+include = ["/src/**", "/tests/**", "/examples/**", "/LICENSE", "/README.md", "/Cargo.lock"]
 description = "Embedded and standalone storage for performance tests and monitoring"
 repository = "https://github.com/Breaking-IT/breaktest-db"
 
