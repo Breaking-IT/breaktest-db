@@ -143,7 +143,7 @@ impl State {
             "transaction_live" => {
                 let origin=transaction_summary::bucket_origin(v)?;
                 let indexed=self.transaction_index.as_ref().filter(|_|v["bucket_us"].as_i64().is_some_and(|w|transaction_summary::index_aligned(w,origin)));
-                let left=((start+999_999)/1_000_000*1_000_000).min(end);let right=(end/1_000_000*1_000_000).max(left);
+                let (left, right) = transaction_summary::whole_seconds(start, end);
                 let index=indexed.map(|i|i.snapshot(left,right));
                 let ranges=if indexed.is_some() {vec![(start,left),(right,end)]}else{vec![(start,end)]};
                 let plans:Vec<_>=ranges.into_iter().filter(|(a,b)|a<b).map(|(a,b)|engine.plan_projected("transactions",a,b,&transaction_summary::LIVE_COLUMNS)).collect();

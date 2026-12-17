@@ -172,6 +172,13 @@ impl ColumnCursor {
                 Some(if self.tag==4 {i32::try_from(x).unwrap().to_be_bytes().to_vec()} else {x.to_be_bytes().to_vec()})}
         };self.pos=self.data.len()-b.len();value
     }
+    fn next_bytes(&mut self) -> Option<&[u8]> {
+        assert_eq!(self.tag, 0);
+        let mut input = &self.data[self.pos..];
+        let index = get(&mut input) as usize;
+        self.pos = self.data.len() - input.len();
+        self.dictionary[index].as_deref()
+    }
     fn skip_cell(&mut self) {
         if self.tag == 0 {
             let mut input = &self.data[self.pos..];
@@ -406,6 +413,32 @@ pub fn read_numeric_range(path: &Path, offset: u64, end: u64, selected: &[usize]
         for column in columns {
             column.finished();
         }
+    });
+}
+
+/// Borrow dictionary cells only for the duration of a transaction sample.
+/// Use the ordinary block reader so column hashes and memory limits still apply.
+pub(super) fn read_transaction_timings(
+    path: &Path, offset: u64, end: u64, window: std::ops::Range<i64>,
+    consume: &mut impl FnMut(i64, Option<&str>, Option<bool>, Option<i32>),
+) {
+    projected_blocks(path, offset, end, &[0, 3, 4, 7], |block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected transaction columns");
+        };
+        let [times, names, outcomes, durations] = columns.as_mut_slice() else { unreachable!() };
+        for _ in 0..count {
+            crate::engine::memory::row();
+            let time = times.next_number().expect("missing transaction timestamp");
+            let name = names.next_bytes();
+            let ok = outcomes.next_bytes();
+            let duration = durations.next_number();
+            if window.contains(&time) {
+                consume(time, name.map(|n| std::str::from_utf8(n).unwrap()),
+                        ok.map(|b| b[0] != 0), duration.map(|n| i32::try_from(n).unwrap()));
+            }
+        }
+        for column in columns { column.finished(); }
     });
 }
 

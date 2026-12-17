@@ -1423,15 +1423,20 @@ impl LiveFiles {
         self.scan_numeric_blocks("requests_raw", start, end, &[0, 1, 6], ids.as_deref(), consume);
     }
 
-    fn scan_numeric_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize],
-                           ids: Option<&[u32]>, mut consume: impl FnMut(&[Option<i64>])) {
-        assert_eq!(selected.first(),Some(&0));
-        let mut disk=|file:&str,offset:u64,length:u64| {
-            crate::engine::memory::allocation(4*1024*1024);
-            codec::read_numeric_range(&self.files.out.join(file),offset,offset+length,selected,|values| {
-                let t=values[0].unwrap();if t>=start && t<end {consume(values);}
-            });
-        };
+    /// All transaction buffers have been published before a saved run is read.
+    pub(crate) fn scan_transaction_timings(
+        &self, start: i64, end: i64,
+        mut consume: impl FnMut(i64, Option<&str>, Option<bool>, Option<i32>),
+    ) {
+        self.visit_blocks("transactions", start, end, None, |file, offset, length| {
+            crate::engine::memory::allocation(4 * 1024 * 1024);
+            codec::read_transaction_timings(&self.files.out.join(file), offset, offset + length,
+                                            start..end, &mut consume);
+        });
+    }
+
+    fn visit_blocks(&self, name: &str, start: i64, end: i64, ids: Option<&[u32]>,
+                    mut disk: impl FnMut(&str, u64, u64)) {
         let mut scan = |blocks: &[Value]| {
             for b in blocks {
                 if b["stream"] != name
@@ -1459,6 +1464,18 @@ impl LiveFiles {
                 }
             }
         }
+    }
+
+    fn scan_numeric_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize],
+                           ids: Option<&[u32]>, mut consume: impl FnMut(&[Option<i64>])) {
+        assert_eq!(selected.first(),Some(&0));
+        let disk=|file:&str,offset:u64,length:u64| {
+            crate::engine::memory::allocation(4*1024*1024);
+            codec::read_numeric_range(&self.files.out.join(file),offset,offset+length,selected,|values| {
+                let t=values[0].unwrap();if t>=start && t<end {consume(values);}
+            });
+        };
+        self.visit_blocks(name, start, end, ids, disk);
         // Preserve the same disk, packed, auxiliary order as scan_selected.
         // Packed requests are already numeric. Avoid materializing byte cells.
         let mut values = Vec::with_capacity(selected.len());

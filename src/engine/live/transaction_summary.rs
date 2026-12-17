@@ -62,6 +62,72 @@ pub(super) fn calculate(s:&State)->Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn saved_charts_match_raw_edges_restarts_and_legacy_bundles() {
+        let config = json!({"epochs":[1],"run_id":"saved","origin_us":0,"block_seconds":10});
+        let root = std::env::temp_dir().join(format!("bt-saved-tx-{}",now_inc()));
+        fs::create_dir(&root).unwrap();
+        let mut s = State::empty(&root, config.clone()).unwrap();
+        let row = |t, name:Option<&str>, ok:Option<u8>, rt:Option<i32>| vec![
+            i64cell(t), Some(b"saved".to_vec()), None, name.map(|n| n.as_bytes().to_vec()),
+            ok.map(|v| vec![v]), None, None, rt.map(|v| v.to_be_bytes().to_vec()),
+        ];
+        let columns = crate::schema::builtins().get("transactions").unwrap().layout();
+        for rows in [
+            vec![row(10,None,None,None), row(1_000_000,Some("a"),Some(1),Some(0)),
+                 row(1_999_999,Some("a"),Some(0),Some(17)), row(90_000_000,Some("b"),None,Some(3))],
+            vec![row(1_000_100,Some("a"),Some(1),None), row(1_000_000,None,Some(0),Some(-1)),
+                 row(61_000_001,Some("b"),Some(1),Some(5)), row(61_000_002,Some("b"),Some(0),Some(7))],
+        ] {
+            index_rows(&mut s,&rows);
+            s.engine.as_mut().unwrap().auxiliary("transactions",rows,columns.clone());
+            s.checkpoint().unwrap();
+        }
+        let mut queries = Vec::new();
+        for (start,end) in [(1,61_000_002),(0,91_000_000),(1_000_000,2_000_000),
+                            (1_000_100,1_999_999),(1,10),(10,11),(90_000_000,90_000_001)] {
+            for (width, origin) in [(1_000_000,0),(0,123),(5_000_000,1_000_000),
+                                    (2_000_000,10),(50_000,0)] {
+                let q = json!({"table":"transaction_live","start_us":start,"end_us":end,
+                               "bucket_us":width,"bucket_origin_us":origin});
+                let raw = s.read(&q).unwrap();
+                queries.push((q,raw["rows"].clone()));
+            }
+        }
+        s.control("/seal",json!({"incarnation":s.inc,"before_us":0,
+            "allow_incomplete":true,"compact":true})).unwrap();
+        drop(s);
+        let mut restored = State::restore_mode(&root,config,false).unwrap();
+        assert!(restored.transaction_index.is_some());
+        for indexed in [true,false] {
+            if !indexed { restored.transaction_index = None; }
+            for _ in 0..2 {
+                for (q,expected) in &queries {
+                    let result = restored.read(q).unwrap();
+                    assert_eq!(&result["rows"],expected,"{q}");
+                    assert_eq!(result["coverage"]["sealed"],true);
+                }
+            }
+            assert_eq!(restored.saved_transactions.get().is_none(), indexed);
+        }
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_or_oversized_seconds_are_not_served() {
+        let mut index = LiveIndex::default();
+        assert!(index.encode().is_none());
+        assert!(LiveIndex::decode(&Value::Null).is_none());
+        assert!(LiveIndex::decode(&json!("not json")).is_none());
+        index.charge = INDEX_LIMIT;
+        assert!(index.entry((0,None)).is_none());
+        let mut value = Live::default();
+        value.sample(Some(true), Some(42));
+        let entry = ((0,Some("name")),value);
+        let duplicate = serde_json::to_string(&[&entry,&entry]).unwrap();
+        assert!(LiveIndex::decode(&json!(duplicate)).is_none());
+    }
+    #[test]
     fn transaction_summary_exceeds_former_64_mib_state_without_dropping_rows() {
         let root=std::env::temp_dir().join(format!("bt-large-transactions-{}",now_inc()));fs::create_dir(&root).unwrap();
         let mut s=State::empty(&root,json!({"epochs":[1],"run_id":"large","origin_us":0,"block_seconds":10})).unwrap();
@@ -95,8 +161,73 @@ mod tests {
 pub(super) fn live(s:&State,q:&Value)->Result<Value> {
     let engine=s.engine.as_ref().unwrap();
     let coverage=json!({"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown});
-    live_from(q,&mut |start,end,consume| engine.scan_projected("transactions",start,end,&LIVE_COLUMNS,consume),coverage)
+    if !s.sealed {
+        return live_with(q, &mut |start,end,consume| engine.scan_projected("transactions", start, end, &LIVE_COLUMNS, consume), coverage, None);
+    }
+    let start = q["start_us"].as_i64().ok_or("400 start_us")?;
+    let end = q["end_us"].as_i64().ok_or("400 end_us")?;
+    let width = q["bucket_us"].as_i64().ok_or("400 bucket_us")?;
+    let aligned = index_aligned(width, bucket_origin(q)?);
+    let (left, right) = whole_seconds(start, end);
+    let index = s.transaction_index.as_ref().filter(|i| !i.groups.is_empty())
+        .or_else(|| {
+            let cache = s.saved_transactions.get()?.as_ref()?;
+            (cache.start <= left && right <= cache.end).then_some(&cache.index)
+        });
+    let snapshot = index.filter(|_| aligned).map(|i| i.snapshot(left, right));
+
+    // Older, read-only bundles have no persisted seconds. Keep one bounded
+    // projection from a broad chart, without scanning beyond its requested
+    // range. Never treat a partial edge second as a complete bucket.
+    let warm = aligned && right - left >= 60_000_000 && index.is_none()
+        && s.saved_transactions.get().is_none();
+    let mut pending = warm.then(LiveIndex::default);
+    let result = reduce(q, coverage, snapshot, |a, b, groups, bucket| {
+        let mut flush = |(at, name): (i64, Option<String>), stats: Live| {
+            if left <= at && at < right {
+                if let Some(cache) = pending.as_mut() {
+                    if let Some(entry) = cache.entry((at, name.clone())) {
+                        entry.merge(&stats);
+                    } else {
+                        pending = None;
+                    }
+                }
+            }
+            groups.entry((bucket(at), name)).or_default().merge(&stats);
+        };
+        // A whole-second group can be merged into any aligned chart. For
+        // other widths and shifted origins, group directly at the exact width.
+        let mut last: Option<((i64, Option<String>), Live)> = None;
+        engine.scan_transaction_timings(a, b, |t, name, ok, rt| {
+            let at = if aligned { t.div_euclid(SECOND) * SECOND } else { bucket(t) };
+            if last.as_ref().is_none_or(|((time, label), _)| *time != at || label.as_deref() != name) {
+                if let Some((key, stats)) = last.take() { flush(key, stats); }
+                last = Some(((at, name.map(str::to_owned)), Live::default()));
+            }
+            last.as_mut().unwrap().1.sample(ok, rt);
+        });
+        if let Some((key, stats)) = last { flush(key, stats); }
+    })?;
+    if warm {
+        // Concurrent first reads may finish in either order. Only publish a
+        // successful scan, or remember that the memory budget was exceeded.
+        let _ = s.saved_transactions.set(pending.map(|index| SavedRange {start:left, end:right, index}));
+    }
+    Ok(result)
 }
+
+const SECOND: i64 = 1_000_000;
+pub(super) struct SavedRange {
+    start: i64,
+    end: i64,
+    index: LiveIndex,
+}
+
+pub(super) fn whole_seconds(start: i64, end: i64) -> (i64, i64) {
+    let left = ((start + SECOND - 1) / SECOND * SECOND).min(end);
+    (left, (end / SECOND * SECOND).max(left))
+}
+
 pub(super) const LIVE_COLUMNS:[usize;4]=[0,3,4,7];
 pub(super) fn bucket_origin(q:&Value)->Result<i64> {
     match q.get("bucket_origin_us") {None|Some(Value::Null)=>Ok(0),Some(v)=>v.as_i64().ok_or_else(||"400 bucket_origin_us".into())}
@@ -106,36 +237,92 @@ pub(super) fn bucket_origin(q:&Value)->Result<i64> {
 pub(super) fn index_aligned(width:i64,origin:i64)->bool {
     width==0 || (width>0 && width%1_000_000==0 && origin.rem_euclid(1_000_000)==0)
 }
-#[derive(Default,Clone)]
+#[derive(Default,Clone,serde::Serialize,serde::Deserialize)]
 pub(super) struct Live {count:i64,passed:i64,failed:i64,n:i64,sum:i64,min:Option<i32>,max:Option<i32>}
 impl Live {
     fn add(&mut self,r:&Row) {
-        self.count+=1;self.passed+=i64::from(r[4].as_ref().is_some_and(|v|v[0]!=0));self.failed+=i64::from(r[4].as_ref().is_some_and(|v|v[0]==0));
-        if let Some(v)=&r[7] {let x=i32v(v);self.sum+=x as i64;self.n+=1;self.min=Some(self.min.map_or(x,|v|v.min(x)));self.max=Some(self.max.map_or(x,|v|v.max(x)));}
+        self.sample(r[4].as_ref().map(|v| v[0] != 0), r[7].as_ref().map(|v| i32v(v)));
+    }
+    fn sample(&mut self, ok: Option<bool>, rt: Option<i32>) {
+        self.count += 1;
+        self.passed += i64::from(ok == Some(true));
+        self.failed += i64::from(ok == Some(false));
+        if let Some(x) = rt {
+            self.sum += i64::from(x);
+            self.n += 1;
+            self.min = Some(self.min.map_or(x, |v| v.min(x)));
+            self.max = Some(self.max.map_or(x, |v| v.max(x)));
+        }
     }
     fn merge(&mut self,b:&Self) {self.count+=b.count;self.passed+=b.passed;self.failed+=b.failed;self.n+=b.n;self.sum+=b.sum;if let Some(v)=b.min {self.min=Some(self.min.map_or(v,|a|a.min(v)));}if let Some(v)=b.max {self.max=Some(self.max.map_or(v,|a|a.max(v)));}}
 }
 pub(super) type LiveGroups=BTreeMap<(i64,Option<String>),Live>;
 #[derive(Default)]
 pub(super) struct LiveIndex {groups:LiveGroups,charge:usize}
+const INDEX_LIMIT: usize = 32 * 1024 * 1024;
+
 impl LiveIndex {
+    fn entry(&mut self, key: (i64, Option<String>)) -> Option<&mut Live> {
+        use std::collections::btree_map::Entry;
+        match self.groups.entry(key) {
+            Entry::Occupied(e) => Some(e.into_mut()),
+            Entry::Vacant(e) => {
+                self.charge += 256 + e.key().1.as_ref().map_or(0, String::len);
+                (self.charge <= INDEX_LIMIT).then(|| e.insert(Live::default()))
+            }
+        }
+    }
+
+    // One string keeps the checkpoint's JSON tree compact when the manifest
+    // is cloned and hashed. The checkpoint already provides zstd and SHA-256.
+    pub(super) fn encode(&self) -> Option<Value> {
+        if self.groups.is_empty() || self.charge > INDEX_LIMIT { return None; }
+        let bytes = serde_json::to_string(&self.groups.iter().collect::<Vec<_>>()).ok()?;
+        (bytes.len() <= INDEX_LIMIT).then_some(Value::String(bytes))
+    }
+
+    pub(super) fn decode(value: &Value) -> Option<Self> {
+        let bytes = value.as_str().filter(|s| s.len() <= INDEX_LIMIT)?;
+        let entries: Vec<((i64, Option<String>), Live)> = serde_json::from_str(bytes).ok()?;
+        if entries.is_empty() || entries.len() > INDEX_LIMIT / 256 { return None; }
+        let mut index = Self::default();
+        for (key, stats) in entries {
+            if key.0 % SECOND != 0 || stats.count <= 0
+                || !(0..=stats.count).contains(&stats.n)
+                || !(0..=stats.count).contains(&stats.passed)
+                || !(0..=stats.count - stats.passed).contains(&stats.failed)
+                || index.groups.contains_key(&key)
+            {
+                return None;
+            }
+            *index.entry(key)? = stats;
+        }
+        Some(index)
+    }
+
     pub(super) fn snapshot(&self,start:i64,end:i64)->LiveGroups {self.groups.range((start,None)..(end,None)).map(|(k,v)|(k.clone(),v.clone())).collect()}
 }
 pub(super) fn index_rows(s:&mut State,rows:&[Row]) {
     let Some(index)=&mut s.transaction_index else {return;};
     for r in rows {
         let key=(int64(&r[0]).div_euclid(1_000_000)*1_000_000,text(&r[3]));
-        if !index.groups.contains_key(&key) {index.charge+=256+key.1.as_ref().map_or(0,String::len);}
-        if index.charge>32*1024*1024 {s.transaction_index=None;return;}
-        index.groups.entry(key).or_default().add(r);
+        let Some(group) = index.entry(key) else { s.transaction_index = None; return; };
+        group.add(r);
     }
 }
 
 /// Shared by the locked path and the plan read after the run lock is released.
-pub(super) fn live_from(q:&Value,scan:&mut dyn FnMut(i64,i64,&mut dyn FnMut(Row)),coverage:Value)->Result<Value> {
-    live_with(q,scan,coverage,None)
-}
 pub(super) fn live_with(q:&Value,scan:&mut dyn FnMut(i64,i64,&mut dyn FnMut(Row)),coverage:Value,index:Option<LiveGroups>)->Result<Value> {
+    reduce(q, coverage, index, |a,b,groups,bucket| {
+        scan(a,b,&mut |r| {
+            let key=(bucket(int64(&r[0])),text(&r[3]));
+            groups.entry(key).or_default().add(&r);
+        });
+    })
+}
+
+fn reduce(q: &Value, coverage: Value, index: Option<LiveGroups>,
+          mut scan: impl FnMut(i64, i64, &mut LiveGroups, &dyn Fn(i64) -> i64)) -> Result<Value> {
     let start=q["start_us"].as_i64().ok_or("400 start_us")?;let end=q["end_us"].as_i64().ok_or("400 end_us")?;
     let width=q["bucket_us"].as_i64().ok_or("400 bucket_us")?;if width<0 {return Err("400 bucket_us".into());}
     // Optional bucket origin: buckets start at `origin + k*width` (e.g. at a test's
@@ -144,12 +331,11 @@ pub(super) fn live_with(q:&Value,scan:&mut dyn FnMut(i64,i64,&mut dyn FnMut(Row)
     let key_of=|t:i64| if width==0 {0} else {(t-origin).div_euclid(width)*width+origin};
     let mut groups=BTreeMap::<(i64,Option<String>),Live>::new();
     let indexed=index.is_some() && index_aligned(width,origin);
-    let left=((start+999_999)/1_000_000*1_000_000).min(end);let right=(end/1_000_000*1_000_000).max(left);
+    let (left, right) = whole_seconds(start, end);
     if indexed {for ((t,name),g) in index.unwrap() {if t>=left && t<right {groups.entry((key_of(t),name)).or_default().merge(&g);}}}
     let ranges=if indexed && right<=end {vec![(start,left),(right,end)]}else{vec![(start,end)]};
-    for (a,b) in ranges.into_iter().filter(|(a,b)|a<b) {scan(a,b,&mut |r| {
-        let key=(key_of(int64(&r[0])),text(&r[3]));
-        groups.entry(key).or_default().add(&r);
-    });}
+    for (a,b) in ranges.into_iter().filter(|(a,b)|a<b) {
+        scan(a, b, &mut groups, &key_of);
+    }
     Ok(json!({"columns":["time","transaction_name","count","sum","n","min","max","passed","failed"],"rows":groups.into_iter().map(|((t,name),g)|json!([t,name,g.count,g.sum,g.n,g.min,g.max,g.passed,g.failed])).collect::<Vec<_>>(),"coverage":coverage}))
 }
