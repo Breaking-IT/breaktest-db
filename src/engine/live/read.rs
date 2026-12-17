@@ -254,7 +254,7 @@ impl State {
                 {
                     for (&id, state) in states {
                         if second * 1_000_000 >= start && second * 1_000_000 < end {
-                            groups.entry(key(second * 1_000_000, id)).or_default().merge(state);
+                            groups.entry(key(second * 1_000_000, id)).or_default().merge_scalar(&state.stats());
                         }
                     }
                 }

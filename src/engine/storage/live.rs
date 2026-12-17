@@ -74,20 +74,61 @@ impl ReadIndex {
 // Fixed-width canonical request fields: avoid a heap allocation for every cell
 // while a physical block is being assembled. Disk encoding/schema is unchanged.
 #[derive(Clone, Copy)]
-pub(crate) struct PackedRaw { pub(crate) time:i64, pub(crate) series:i32, values:[Option<i32>;5] }
+pub(crate) struct PackedRaw {
+    pub(crate) time: i64,
+    pub(crate) series: i32,
+    // A bit per nullable integer keeps the full i32 range without storing five
+    // separate Option discriminants in every buffered and in-flight request.
+    values: [i32; 5],
+    present: u8,
+}
 impl PackedRaw {
-    pub(super) fn value(&self,col:usize)->Option<i64> {match col {0=>Some(self.time),1=>Some(self.series as i64),_=>self.values[col-2].map(i64::from)}}
-    pub(crate) fn stats_values(&self) -> [Option<i32>; 5] {
-        let [sent, received, connect, latency, response] = self.values;
-        [response, latency, connect, received, sent]
+    fn new(time: i64, series: i32, cells: [Option<i32>; 5]) -> Self {
+        let mut present = 0;
+        let values = std::array::from_fn(|i| {
+            present |= (cells[i].is_some() as u8) << i;
+            cells[i].unwrap_or_default()
+        });
+        Self { time, series, values, present }
     }
-    pub(crate) fn response(&self)->Option<i32> {self.values[4]}
-    pub(crate) fn from_borrowed(r:&[Option<&[u8]>],series:i32)->Self {Self {time:i64::from_be_bytes(r[0].unwrap().try_into().unwrap()),series,values:[6,7,9,10,11].map(|i|r[i].map(i32v))}}
-    pub(crate) fn from_full(r:&Row,series:i32)->Self {Self {time:int64(&r[0]),series,values:[6,7,9,10,11].map(|i|r[i].as_ref().map(|v|i32v(v)))}}
-    pub(crate) fn from_row(r:&Row)->Self {Self {time:int64(&r[0]),series:i32v(r[1].as_ref().unwrap()),values:std::array::from_fn(|i|r[i+2].as_ref().map(|v|i32v(v)))}}
-    fn row(&self,selected:Option<&[usize]>)->Row {
-        let len=selected.map_or(7,|v|v.last().unwrap()+1);let mut r=vec![None;len];
-        for i in 0..len {if selected.is_none_or(|v|v.contains(&i)) {r[i]=match i {0=>i64cell(self.time),1=>i32cell(self.series),_=>self.values[i-2].and_then(i32cell)};}}r
+    fn cell(&self, i: usize) -> Option<i32> {
+        (self.present & (1 << i) != 0).then_some(self.values[i])
+    }
+    pub(super) fn value(&self, col: usize) -> Option<i64> {
+        match col {
+            0 => Some(self.time),
+            1 => Some(self.series as i64),
+            _ => self.cell(col - 2).map(i64::from),
+        }
+    }
+    pub(crate) fn stats_values(&self) -> [Option<i32>; 5] {
+        std::array::from_fn(|i| self.cell(4 - i))
+    }
+    pub(crate) fn response(&self) -> Option<i32> { self.cell(4) }
+    pub(crate) fn from_borrowed(r: &[Option<&[u8]>], series: i32) -> Self {
+        Self::new(i64::from_be_bytes(r[0].unwrap().try_into().unwrap()), series,
+                  [6,7,9,10,11].map(|i| r[i].map(i32v)))
+    }
+    pub(crate) fn from_full(r: &Row, series: i32) -> Self {
+        Self::new(int64(&r[0]), series, [6,7,9,10,11].map(|i| r[i].as_deref().map(i32v)))
+    }
+    pub(crate) fn from_row(r: &Row) -> Self {
+        Self::new(int64(&r[0]), i32v(r[1].as_ref().unwrap()),
+                  std::array::from_fn(|i| r[i+2].as_deref().map(i32v)))
+    }
+    fn row(&self, selected: Option<&[usize]>) -> Row {
+        let len = selected.map_or(7, |v| v.last().unwrap() + 1);
+        let mut r = vec![None; len];
+        for (i, dst) in r.iter_mut().enumerate() {
+            if selected.is_none_or(|v| v.contains(&i)) {
+                *dst = match i {
+                    0 => i64cell(self.time),
+                    1 => i32cell(self.series),
+                    _ => self.cell(i - 2).and_then(i32cell),
+                };
+            }
+        }
+        r
     }
 }
 // Doubled for Vec capacity growth; an accounting budget, not total process RSS.
@@ -1110,10 +1151,7 @@ impl LiveFiles {
             Some(source.to_string().into_bytes()),
             r[1].clone(),
         ]);
-        self.packed_push("requests_raw",PackedRaw {
-            time:int64(&r[0]),series:id as i32,
-            values:[6,7,9,10,11].map(|i|r[i].as_ref().map(|v|i32v(v))),
-        });
+        self.packed_push("requests_raw", PackedRaw::from_full(r, id as i32));
     }
 
     pub fn auxiliary(&mut self, name: &str, rows: Vec<Row>, columns: Vec<(String, String)>) {
@@ -1516,6 +1554,22 @@ mod read_index_tests {
             let packed = PackedRaw::from_borrowed(&cells, 0);
             let expected = [11, 10, 9, 7, 6].map(|i| cells[i].map(i32v));
             assert_eq!(packed.stats_values(), expected);
+        }
+    }
+    #[test]
+    fn packed_null_masks_round_trip_all_request_fields() {
+        assert!(std::mem::size_of::<PackedRaw>() <= 40);
+        for mask in 0u8..32 {
+            let cells = std::array::from_fn(|i| {
+                (mask & (1 << i) != 0).then_some([i32::MIN, 0, -1, 42, i32::MAX][i])
+            });
+            let packed = PackedRaw::new(123, 7, cells);
+            let restored = PackedRaw::from_row(&packed.row(None));
+            assert_eq!(restored.response(), cells[4]);
+            for i in 0..5 {
+                assert_eq!(restored.value(i + 2), cells[i].map(i64::from));
+                assert_eq!(restored.stats_values()[4 - i], cells[i]);
+            }
         }
     }
     #[test] fn packed_cells_and_projection_preserve_null_zero_and_extremes() {
