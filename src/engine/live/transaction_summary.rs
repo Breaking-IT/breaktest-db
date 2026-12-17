@@ -159,6 +159,7 @@ mod tests {
 
 // Live charts/tables need small grouped reductions, never raw transaction JSON.
 pub(super) fn live(s:&State,q:&Value)->Result<Value> {
+    if let Some(plan)=minute_plan(s,q)? {return plan();}
     let engine=s.engine.as_ref().unwrap();
     let coverage=json!({"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown});
     if !s.sealed {
@@ -303,6 +304,9 @@ impl LiveIndex {
     pub(super) fn snapshot(&self,start:i64,end:i64)->LiveGroups {self.groups.range((start,None)..(end,None)).map(|(k,v)|(k.clone(),v.clone())).collect()}
 }
 pub(super) fn index_rows(s:&mut State,rows:&[Row]) {
+    if s.config[MINUTES] == true && s.transaction_minutes.as_mut().is_some_and(|m| !m.update(rows)) {
+        s.transaction_minutes = None;
+    }
     let Some(index)=&mut s.transaction_index else {return;};
     for r in rows {
         let key=(int64(&r[0]).div_euclid(1_000_000)*1_000_000,text(&r[3]));
@@ -338,4 +342,127 @@ fn reduce(q: &Value, coverage: Value, index: Option<LiveGroups>,
         scan(a, b, &mut groups, &key_of);
     }
     Ok(json!({"columns":["time","transaction_name","count","sum","n","min","max","passed","failed"],"rows":groups.into_iter().map(|((t,name),g)|json!([t,name,g.count,g.sum,g.n,g.min,g.max,g.passed,g.failed])).collect::<Vec<_>>(),"coverage":coverage}))
+}
+
+const MINUTE: i64 = 60 * SECOND;
+const MINUTES: &str = "transaction_minutes_v1";
+
+// A second independent budget keeps aligned charts fast after the seconds
+// index fills. Store replacements only for keys touched since the last cut.
+// Late writes replace a minute, so restoring the newest value is sufficient.
+#[derive(Default)]
+pub(super) struct Minutes {
+    index: LiveIndex,
+    dirty: std::collections::BTreeSet<(i64, Option<String>)>,
+}
+
+impl Minutes {
+    fn update(&mut self, rows: &[Row]) -> bool {
+        for row in rows {
+            let key = (int64(&row[0]).div_euclid(MINUTE) * MINUTE, text(&row[3]));
+            let Some(group) = self.index.entry(key.clone()) else {
+                return false;
+            };
+            group.add(row);
+            self.dirty.insert(key);
+            if self.index.charge > INDEX_LIMIT / 4 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn cut(&mut self, state: &mut Value) {
+        if self.dirty.is_empty() {
+            return;
+        }
+        let updates: Vec<_> = self
+            .dirty
+            .iter()
+            .map(|key| (key, &self.index.groups[key]))
+            .collect();
+        state[MINUTES] = Value::String(serde_json::to_string(&updates).unwrap());
+        self.dirty.clear();
+    }
+
+    pub(super) fn restore(&mut self, delta: &Value) -> bool {
+        let Some(updates) = delta.get(MINUTES) else {
+            // Includes old writers and budgets exceeded mid-run. Never
+            // promote a partial projection to an authoritative index.
+            return !delta["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["stream"] == "transactions");
+        };
+        let Some(updated) = LiveIndex::decode(updates) else {
+            return false;
+        };
+        for (key, value) in updated.groups {
+            if key.0 % MINUTE != 0 {
+                return false;
+            }
+            let Some(group) = self.index.entry(key) else {
+                return false;
+            };
+            *group = value;
+            if self.index.charge > INDEX_LIMIT / 4 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn minute_plan(s: &State, q: &Value) -> Result<Option<read::Deferred>> {
+    if s.config[MINUTES] != true {
+        return Ok(None);
+    }
+    let width = q["bucket_us"].as_i64().ok_or("400 bucket_us")?;
+    if width != 0 && (width < MINUTE || width % MINUTE != 0 || bucket_origin(q)? % MINUTE != 0) {
+        return Ok(None);
+    }
+    let start = q["start_us"].as_i64().ok_or("400 start_us")?;
+    let end = q["end_us"].as_i64().ok_or("400 end_us")?;
+    let left = start.saturating_add(MINUTE - 1) / MINUTE * MINUTE;
+    let right = end / MINUTE * MINUTE;
+    if left >= right {
+        return Ok(None);
+    }
+    let engine = s.engine.as_ref().unwrap();
+    let Some(minutes) = &s.transaction_minutes else {
+        return Ok(None);
+    };
+    let minutes = minutes.index.snapshot(left, right);
+    let edges: Vec<_> = [(start, left), (right, end)]
+        .into_iter()
+        .filter(|(a, b)| a < b)
+        .map(|(a, b)| {
+            (
+                a,
+                b,
+                engine.plan_projected("transactions", a, b, &LIVE_COLUMNS),
+            )
+        })
+        .collect();
+    let coverage = json!({"frontier_us":s.frontier*SECOND,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown});
+    let q = q.clone();
+    Ok(Some(Box::new(move || {
+        reduce(&q, coverage, None, |_, _, groups, bucket| {
+            for ((time, name), stats) in &minutes {
+                groups
+                    .entry((bucket(*time), name.clone()))
+                    .or_default()
+                    .merge(stats);
+            }
+            for (a, b, plan) in &edges {
+                plan.scan(*a, *b, |r| {
+                    groups
+                        .entry((bucket(int64(&r[0])), text(&r[3])))
+                        .or_default()
+                        .add(&r)
+                });
+            }
+        })
+    })))
 }

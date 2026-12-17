@@ -1,5 +1,7 @@
 //! Multi-source ingestion, watermark tracking and live queries.
 mod chart_changes;
+mod overview;
+mod missing;
 use super::*;
 use std::io::{BufRead, BufReader};
 #[cfg(feature = "server")]
@@ -196,6 +198,8 @@ struct State {
     open_groups: BTreeMap<i64, BTreeMap<u32, Stats>>,
     chart_cache: BTreeMap<i64, BTreeMap<u32, ChartStats>>,
     chart_cache_floor: i64,
+    overview: overview::Overview,
+    transaction_minutes: Option<transaction_summary::Minutes>,
     transaction_index: Option<transaction_summary::LiveIndex>,
     saved_transactions: std::sync::OnceLock<Option<transaction_summary::SavedRange>>,
     retained_index: Mutex<Option<Arc<Vec<retained::Frame>>>>,
@@ -203,6 +207,7 @@ struct State {
     pending: BTreeMap<i64, usize>,
     opened: BTreeMap<i64, Instant>,
     closed: BTreeMap<i64, Bucket>,
+    missing: missing::History,
     frontier: i64,
     gaps: Vec<Value>,
     unknown: bool,
@@ -306,13 +311,16 @@ impl State {
             open_groups: BTreeMap::new(),
             chart_cache: BTreeMap::new(),
             chart_cache_floor: 0,
+            overview: Default::default(),
             transaction_index: Some(Default::default()),
+            transaction_minutes: Some(Default::default()),
             saved_transactions: Default::default(),
             retained_index: Mutex::new(None),
             request_totals: Mutex::new(Default::default()),
             pending: BTreeMap::new(),
             opened: BTreeMap::new(),
             closed: BTreeMap::new(),
+            missing: Default::default(),
             frontier: origin / 1_000_000,
             gaps: vec![],
             unknown: false,
@@ -541,6 +549,7 @@ impl State {
             file: None,
         };
         chart_aggregates::close(self,second);
+        if self.config["connect_null_aggregates"] == true { self.overview.close(second, &b); }
         if let Some(engine) = &mut self.engine {
             // One bulk copy per group instead of re-inserting every histogram
             // value into the (normally empty) per-second engine aggregate.
@@ -569,8 +578,10 @@ impl State {
         }
         if self.engine.is_some() {
             let floor = (self.frontier - 64).max(0);
-            self.closed
-                .retain(|&sec, b| sec >= floor || !b.missing.is_empty());
+            while self.closed.first_key_value().is_some_and(|(&sec, _)| sec < floor) {
+                let (sec, bucket) = self.closed.pop_first().unwrap();
+                self.missing.evict(sec, bucket);
+            }
         }
         self.notify(second, "closed");
         Ok(())
@@ -615,6 +626,9 @@ impl State {
                 break;
             }
             self.close(self.frontier, missing)?;
+        }
+        for range in self.missing.advance(&self.sources) {
+            for sec in range { self.notify(sec, "completeness"); }
         }
         // Backfill progress can prove an incomplete second complete, without reaggregating it.
         let mut changed = vec![];
@@ -704,6 +718,7 @@ impl State {
         seconds.sort_unstable();
         if seconds.iter().any(|&(sec, _)| {
             sec < self.frontier
+                && !self.missing.accepts(sec, source)
                 && !self
                     .closed
                     .get(&sec)
@@ -756,12 +771,15 @@ impl State {
                     &fallback
                 };
                 self.engine.as_mut().unwrap().aggregate(sec,delta);
-                let b=self.closed.get_mut(&sec).unwrap();
-                b.revision+=1;
-                if b.file.is_none() && !delta.is_empty() {
-                    b.file = Some(format!("@{sec}"));
+                if let Some(b) = self.closed.get_mut(&sec) {
+                    b.revision+=1;
+                    if b.file.is_none() && !delta.is_empty() {
+                        b.file = Some(format!("@{sec}"));
+                    }
+                    b.groups.clear(); // canonical histograms live in the additive engine
+                } else {
+                    self.missing.correct(sec);
                 }
-                b.groups.clear(); // canonical histograms live in the additive engine
                 if let Some(chart)=self.chart_cache.get_mut(&sec) {
                     for (&id, s) in delta {
                         let entry = chart.entry(id).or_default();
@@ -1213,12 +1231,7 @@ b)|json!({
                 .map(|sec| {
                     (
                         sec,
-                        self.closed.get(&sec).cloned().unwrap_or(Bucket {
-                            groups: BTreeMap::new(),
-                            missing: vec![],
-                            revision: 0,
-                            file: Some(format!("@{sec}")),
-                        }),
+                        self.closed.get(&sec).cloned().unwrap_or_else(||self.missing.historical(sec)),
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -1333,7 +1346,7 @@ a[3]])).collect::<Vec<_>>(),
 "frontier":self.frontier}))
     }
     fn run_complete(&self) -> bool {
-        self.sealed && !self.unknown && self.gaps.is_empty()
+        self.sealed && !self.unknown && self.gaps.is_empty() && self.missing.is_empty()
             && self.sources.iter().all(|s| s.finished || s.watermark >= self.frontier * 1_000_000)
             && self.closed.iter().all(|(&sec, b)| b.missing.is_empty() && !self.loss(sec))
     }
@@ -1657,6 +1670,7 @@ b)|json!({
                             .sources
                             .iter()
                             .any(|s| !s.finished && s.watermark < end as i64)
+                        || !self.missing.is_empty()
                         || self
                             .closed
                             .iter()

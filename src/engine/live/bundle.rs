@@ -80,17 +80,9 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         return Ok(marker);
     }
     sealed_summary::publish(s)?;
-    storage::checkpoints::publish(&s.root,s.generation);
-    let manifest = storage::live::reader_manifest(
-        &s.root,
-        serde_json::from_slice(
-            &fs::read(s.root.join("manifest.json")).map_err(|_| "503 manifest")?,
-        )
-        .map_err(|_| "503 manifest JSON")?,
-    )
-    .0;
+    let inventory = storage::checkpoints::publish(&s.root, s.generation);
     let mut files = BTreeMap::<String, Value>::new();
-    for file in manifest["files"].as_array().ok_or("503 inventory")? {
+    for file in inventory.values() {
         let name = file["file"].as_str().ok_or("503 inventory file")?;
         // Delta hashes cover appended extents; a portable sealed bundle names
         // each physical segment once, with a full-file transfer checksum.

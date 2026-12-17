@@ -1531,3 +1531,131 @@ fn idle_intervals_skip_only_unchanged_checkpoints() {
     drop(s);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn endurance_rollups_survive_rotation_restart_and_seal() {
+    let dir = std::env::temp_dir().join(format!("bt-overview-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let config = json!({"epochs":[1],"run_id":"long","block_seconds":300,
+                        "connect_null_aggregates":true,"transaction_minutes_v1":true});
+    let mut s = State::empty(&dir, config.clone()).unwrap();
+    for (i, t) in [
+        1,
+        59_999_999,
+        60_000_001,
+        60_000_005,
+        123_000_000,
+        179_999_999,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.accept_full(
+            0,
+            1,
+            (i + 1) as u64,
+            "test-boundary",
+            &full_batch("long", t),
+        )
+        .unwrap();
+        mark(&mut s, 0, t + 1).unwrap();
+        s.checkpoint().unwrap();
+    }
+    let raw = |s: &mut State| {
+        let q = json!({"table":"requests_aggregated_1s","metrics_bucket_us":60_000_000,
+                       "start_us":1,"end_us":180_000_000,"correct_connect":true});
+        let mut tx = json!({"table":"transaction_live","start_us":2,"end_us":179_999_999,
+                            "bucket_us":60_000_000});
+        s.transaction_index = None;
+        let result = s.read(&q).unwrap();
+        let minutes = s.read(&tx).unwrap();
+        assert_eq!(minutes["rows"].as_array().unwrap().len(), 3);
+        if !s.sealed {
+            assert_eq!(s.read_deferred(&tx).unwrap().unwrap()().unwrap(), minutes);
+        }
+        let overview = std::mem::take(&mut s.overview);
+        assert_eq!(result, s.read(&q).unwrap());
+        s.overview = overview;
+        s.config["transaction_minutes_v1"] = json!(false);
+        assert_eq!(minutes, s.read(&tx).unwrap());
+        tx["bucket_us"] = json!(0);
+        let all = s.read(&tx).unwrap();
+        s.config["transaction_minutes_v1"] = json!(true);
+        assert_eq!(all, s.read(&tx).unwrap());
+        result["rows"].clone()
+    };
+    let expected = raw(&mut s);
+    assert_eq!(expected[1][1], 2);
+    for n in 0..s.generation {
+        let d = storage::live::read_delta(&dir, n);
+        assert_eq!(d.get("state").is_some(), n + 2 >= s.generation);
+    }
+    // A crash before publishing a staged rotation leaves the valid head intact.
+    fs::write(dir.join("delta-000000000004.json.roll.tmp"), b"interrupted").unwrap();
+    drop(s);
+    let mut s = State::restore(&dir, config.clone()).unwrap();
+    assert_eq!(raw(&mut s), expected);
+    assert_eq!(s.frontier, 180);
+    s.control(
+        "/seal",
+        json!({"incarnation":s.inc,"before_us":180_000_000,
+        "allow_incomplete":true,"compact":true}),
+    )
+    .unwrap();
+    bundle::publish(&s).unwrap();
+    drop(s);
+    let mut s = State::restore_mode(&dir, config, false).unwrap();
+    assert_eq!(raw(&mut s), expected);
+    let bounds = s.read(&json!({"table":"summary_bounds"})).unwrap();
+    assert_eq!(bounds["min_us"], 1);
+    assert_eq!(bounds["max_us"], 179_999_999);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn endurance_disconnected_source_is_compact_and_accepts_exact_backfill() {
+    let root = std::env::temp_dir().join(format!("bt-outage-{}", now_inc()));
+    fs::create_dir(&root).unwrap();
+    let config = json!({"epochs":[1,1,1],"block_seconds":300,"connect_null_aggregates":true});
+    let mut s = State::empty(&root, config.clone()).unwrap();
+    s.sources[0].watermark = 3_600_000_000;
+    for sec in 0..3600 {
+        s.close(sec, vec![1, 2]).unwrap();
+    }
+    assert_eq!(s.closed.len(), 64);
+    assert_eq!(
+        serde_json::to_value(&s.missing)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    s.checkpoint().unwrap();
+    drop(s);
+    let mut s = State::restore(&root, config).unwrap();
+    s.accept(1, 1, 1, &wire(&[(0, 1_000_001, 7, Some(12), Some(true))]))
+        .unwrap();
+    mark(&mut s, 1, 2_000_000).unwrap();
+    let chart = s.chart(&json!({"start_second":0,"end_second":3})).unwrap();
+    assert_eq!(chart["buckets"][0]["missing_sources"], json!([2]));
+    assert_eq!(chart["buckets"][1]["revision"], 2);
+    assert_eq!(chart["buckets"][2]["missing_sources"], json!([1, 2]));
+    s.accept(2, 1, 1, &wire(&[(0, 1_000_003, 7, Some(34), Some(true))]))
+        .unwrap();
+    mark(&mut s, 2, 3_600_000_000).unwrap();
+    mark(&mut s, 1, 3_600_000_000).unwrap();
+    assert!(s.missing.is_empty());
+    let q = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":3_600_000_000i64,"metrics_bucket_us":60_000_000});
+    let result = s.read(&q).unwrap();
+    assert_eq!(result["rows"][0][1], 2);
+    assert_eq!(
+        result["rows"][0][2]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap(),
+        23.
+    );
+    fs::remove_dir_all(root).unwrap();
+}

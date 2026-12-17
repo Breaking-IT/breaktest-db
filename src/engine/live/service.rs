@@ -430,6 +430,7 @@ impl Service {
             config["connect_null_aggregates"] = json!(true);
             config["jvm_aggregates_v1"] = json!(true);
             config["error_aggregates_v1"] = json!(true);
+            config["transaction_minutes_v1"] = json!(true);
             config["checkpoint_ms"] = json!(settings.checkpoint_ms);
             config["checkpoint_exposure_bytes"] = json!(settings.checkpoint_exposure_bytes);
             // Controlled profiling ablation; never changes normal service defaults.

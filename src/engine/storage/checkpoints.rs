@@ -31,18 +31,37 @@ pub(crate) fn read(root:&Path,n:u64)->Vec<u8> {
     assert!(offset>=16+16*count && offset.checked_add(len).unwrap()<=f.metadata().unwrap().len());
     f.seek(SeekFrom::Start(offset)).unwrap();let mut bytes=vec![0;len as usize];f.read_exact(&mut bytes).unwrap();bytes
 }
-pub(crate) fn publish(root:&Path,n:u64) {
-    if let Some(count)=count(root){assert_eq!(count,n);return;}
-    let tmp=root.join("sealed-manifest.tmp");if tmp.exists(){fs::remove_file(&tmp).unwrap();}
-    compact(root, &tmp, n);
-    crate::platform::publish(tmp,root.join(NAME)).unwrap();crate::platform::sync_directory(root).unwrap();
+/// Assemble the transfer container and latest segment extents in a single
+/// pass. A retry after pack publication reads the committed pack instead.
+pub(crate) fn publish(root: &Path, n: u64) -> BTreeMap<String, Value> {
+    let mut files = BTreeMap::new();
+    let mut observe = |d: &Value| {
+        for f in d["files"].as_array().unwrap() {
+            files.insert(f["file"].as_str().unwrap().to_string(), f.clone());
+        }
+    };
+    if let Some(count) = count(root) {
+        assert_eq!(count,n);
+        for i in 0..n { observe(&live::read_inventory(root,i)); }
+    } else {
+        let tmp = root.join("sealed-manifest.tmp");
+        if tmp.exists() { fs::remove_file(&tmp).unwrap(); }
+        pack(root, &tmp, n, &mut observe);
+        crate::platform::publish(tmp,root.join(NAME)).unwrap();
+        crate::platform::sync_directory(root).unwrap();
+    }
+    files
 }
 
-/// Keep generation numbers and the existing BTMETA02 wire format. A sealed
-/// reader needs each incremental inventory, but only the final recovery state.
-/// Stream one delta at a time and backfill the fixed-width offset table.
 pub(crate) fn compact(source: &Path, dest: &Path, n: u64) {
+    pack(source, dest, n, |_| {});
+}
+
+/// Preserve generation numbers and BTMETA02. Check every SHA, including
+/// already rolled frames, before copying their compressed bytes unchanged.
+fn pack(source: &Path, dest: &Path, n: u64, mut observe: impl FnMut(&Value)) {
     assert!(n > 0 && live::delta_count(source) == n);
+    let sealed = count(source).is_some();
     let mut f = File::options().write(true).create_new(true).open(dest).unwrap();
     f.write_all(MAGIC).unwrap();
     f.write_all(&n.to_be_bytes()).unwrap();
@@ -51,19 +70,21 @@ pub(crate) fn compact(source: &Path, dest: &Path, n: u64) {
     let mut index = Vec::new();
     let mut schemas = Value::Null;
     for i in 0..n {
-        let delta = if i + 1 == n {
-            // Preserve the full schema for reader_manifest and the final seal.
-            live::read_delta(source, i)
+        let frame = if sealed { read(source,i) } else { fs::read(live::delta_path(source,i)).unwrap() };
+        let raw = zstd::stream::decode_all(frame.as_slice()).unwrap();
+        crate::engine::memory::allocation(raw.len().saturating_mul(8));
+        let mut d = live::decode_delta(&raw, i, i+1 == n);
+        observe(&d);
+        let bytes = if i+1 == n || d["rolled_v1"] == true {
+            frame
         } else {
-            let mut d = live::read_inventory(source, i);
             if d["schemas"] == schemas {
                 d.as_object_mut().unwrap().remove("schemas");
             } else if d["schemas"].is_object() {
                 schemas = d["schemas"].clone();
             }
-            d
+            live::encode_delta(d)
         };
-        let bytes = live::encode_delta(delta);
         let len = bytes.len() as u64;
         index.extend_from_slice(&offset.to_be_bytes());
         index.extend_from_slice(&len.to_be_bytes());
