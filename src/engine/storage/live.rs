@@ -1,6 +1,7 @@
 //! Incremental publication of the shared column streams. Payloads are never rewritten.
 //! A checkpoint syncs appended extents and publishes an immutable compressed delta.
 //! A bounded stream/time index avoids re-reading checkpoint metadata per query.
+mod reduce;
 use super::*;
 use std::io::{Seek, SeekFrom};
 
@@ -1466,7 +1467,7 @@ impl LiveFiles {
         }
     }
 
-    fn scan_numeric_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize],
+    pub(in crate::engine) fn scan_numeric_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize],
                            ids: Option<&[u32]>, mut consume: impl FnMut(&[Option<i64>])) {
         assert_eq!(selected.first(),Some(&0));
         let disk=|file:&str,offset:u64,length:u64| {

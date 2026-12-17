@@ -2,7 +2,20 @@
 use super::*;
 pub(super) fn query(s:&State,q:&Value)->Result<Value> {
     let coverage=json!({"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown});
-    from_scan(q,&mut |a,b,c|s.engine.as_ref().unwrap().scan_projected("requests_error",a,b,columns(q),c),coverage)
+    let engine = s.engine.as_ref().unwrap();
+    let start = q["start_us"].as_i64().unwrap();
+    let end = q["end_us"].as_i64().unwrap();
+    if let Some((left, right)) = span(&s.config, q, start, end) {
+        let _span = crate::engine::profile::span("error_chart_seconds");
+        return from_scan_with(q, &mut |_, _, consume| {
+            for (a, b) in [(start, left), (right, end)] {
+                if a < b {
+                    engine.scan_projected("requests_error", a, b, columns(q), &mut *consume);
+                }
+            }
+        }, Some(&mut |consume| engine.scan_projected(STREAM, left, right, &[0,1,2,3,4,5], consume)), coverage);
+    }
+    from_scan(q,&mut |a,b,c|engine.scan_projected("requests_error",a,b,columns(q),c),coverage)
 }
 pub(super) fn columns(q:&Value)->&'static [usize] {
     match q["group_by"].as_str() {Some("node")=>&[0,2,3],Some("type")=>&[0,6,11],_=>&COLUMNS}
