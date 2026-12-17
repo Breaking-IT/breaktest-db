@@ -250,7 +250,7 @@ pub(super) fn snapshot(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn maintenance_lock(root: &Path, exclusive: bool) -> Result<File> {
+pub(super) fn maintenance_lock(root: &Path, exclusive: bool) -> Result<File> {
     let file = File::options().write(true).create(true).truncate(false).open(root.join(".trim-maintenance.lock")).map_err(|_| "503 trim maintenance lock")?;
     let locked = if exclusive { file.try_lock().is_ok() } else { file.lock_shared().is_ok() };
     if !locked {

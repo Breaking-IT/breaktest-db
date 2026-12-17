@@ -33,14 +33,46 @@ pub(crate) fn read(root:&Path,n:u64)->Vec<u8> {
 }
 pub(crate) fn publish(root:&Path,n:u64) {
     if let Some(count)=count(root){assert_eq!(count,n);return;}
-    assert!(n>0);
-    let lengths:Vec<_>=(0..n).map(|i|fs::metadata(live::delta_path(root,i)).unwrap().len()).collect();
     let tmp=root.join("sealed-manifest.tmp");if tmp.exists(){fs::remove_file(&tmp).unwrap();}
-    let mut f=File::options().write(true).create_new(true).open(&tmp).unwrap();f.write_all(MAGIC).unwrap();f.write_all(&n.to_be_bytes()).unwrap();
-    let mut offset=16+16*n;
-    for &len in &lengths {f.write_all(&offset.to_be_bytes()).unwrap();f.write_all(&len.to_be_bytes()).unwrap();offset+=len;}
-    for (i,len) in lengths.into_iter().enumerate(){assert_eq!(std::io::copy(&mut File::open(live::delta_path(root,i as u64)).unwrap(),&mut f).unwrap(),len);}
-    f.sync_all().unwrap();crate::platform::publish(tmp,root.join(NAME)).unwrap();crate::platform::sync_directory(root).unwrap();
+    compact(root, &tmp, n);
+    crate::platform::publish(tmp,root.join(NAME)).unwrap();crate::platform::sync_directory(root).unwrap();
+}
+
+/// Keep generation numbers and the existing BTMETA02 wire format. A sealed
+/// reader needs each incremental inventory, but only the final recovery state.
+/// Stream one delta at a time and backfill the fixed-width offset table.
+pub(crate) fn compact(source: &Path, dest: &Path, n: u64) {
+    assert!(n > 0 && live::delta_count(source) == n);
+    let mut f = File::options().write(true).create_new(true).open(dest).unwrap();
+    f.write_all(MAGIC).unwrap();
+    f.write_all(&n.to_be_bytes()).unwrap();
+    let mut offset = 16 + 16 * n;
+    f.seek(SeekFrom::Start(offset)).unwrap();
+    let mut index = Vec::new();
+    let mut schemas = Value::Null;
+    for i in 0..n {
+        let delta = if i + 1 == n {
+            // Preserve the full schema for reader_manifest and the final seal.
+            live::read_delta(source, i)
+        } else {
+            let mut d = live::read_inventory(source, i);
+            if d["schemas"] == schemas {
+                d.as_object_mut().unwrap().remove("schemas");
+            } else if d["schemas"].is_object() {
+                schemas = d["schemas"].clone();
+            }
+            d
+        };
+        let bytes = live::encode_delta(delta);
+        let len = bytes.len() as u64;
+        index.extend_from_slice(&offset.to_be_bytes());
+        index.extend_from_slice(&len.to_be_bytes());
+        f.write_all(&bytes).unwrap();
+        offset += len;
+    }
+    f.seek(SeekFrom::Start(16)).unwrap();
+    f.write_all(&index).unwrap();
+    f.sync_all().unwrap();
 }
 pub(crate) fn cleanup(root:&Path,n:u64) {
     // Only called after the versioned bundle marker is committed. Interrupted
@@ -50,12 +82,23 @@ pub(crate) fn cleanup(root:&Path,n:u64) {
 }
 #[cfg(test)] mod tests {
     use super::*;
-    #[test] fn indexed_pack_is_identical_and_restart_safe_before_cleanup(){
+    #[test] fn compact_pack_keeps_inventory_and_restarts_before_cleanup(){
         let root=std::env::temp_dir().join(format!("bt-pack-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));fs::create_dir(&root).unwrap();
         let mut f=live::LiveFiles::new(&root,1,1024*1024);
         for i in 0..20 {f.raw(i*1_000_000,0,0,Some(i as i32),Some(true));f.checkpoint(json!({"n":i}));}
         let want:Vec<_>=(0..20).map(|i|live::read_delta(&root,i)).collect();publish(&root,20);
-        for i in 0..20 {assert_eq!(live::read_delta(&root,i),want[i as usize]);}
+        publish(&root,20);
+        for i in 0..20 {
+            let got = live::read_delta(&root, i);
+            let mut expected = want[i as usize].clone();
+            if i < 19 {
+                expected.as_object_mut().unwrap().remove("state");
+                if i > 0 && expected["schemas"] == want[i as usize - 1]["schemas"] {
+                    expected.as_object_mut().unwrap().remove("schemas");
+                }
+            }
+            assert_eq!(got, expected);
+        }
         cleanup(&root,20);assert_eq!(live::delta_count(&root),20);
         let mut reopened=live::LiveFiles::new(&root,1,1024*1024);assert_eq!(reopened.restore_checked(false),Some(json!({"n":19})));
         let mut rows=0;reopened.scan_range("requests_raw",0,20_000_000,|_|rows+=1);assert_eq!(rows,20);

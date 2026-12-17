@@ -80,6 +80,35 @@ POST /health, /ready and /status with admin credentials. The healthcheck command
 
 A batch acknowledgment is not a crash-durability guarantee. Periodic checkpoints publish in the background. Stop gracefully with SIGTERM and allow more than BT_SHUTDOWN_TIMEOUT_SECONDS (default 30) for draining. Check the exit code and logs. A restart can leave coverage gaps. Inspect source coverage and reconcile before sealing. Avoid concurrent directory replacement, trimming or deletion while making a backup.
 
+## Compacting saved runs
+
+The periodic checkpoint timer skips idle intervals. New seals keep each
+generation's incremental inventory and the final recovery state. They omit
+superseded snapshots and repeated schemas. Watermarks, finish barriers and
+monitoring updates still trigger persistence even without new request samples.
+
+For an existing run, back up the data root, stop the service and close embedded
+handles. Run the following as the storage owner, substituting the data root and
+run ID. Both `ROOT/RUN_ID/data` and direct `ROOT/RUN_ID` bundles are supported.
+
+```sh
+breaktest-db compact ROOT RUN_ID
+```
+
+The embedded equivalent is `Embedded::compact(root, id)`. This offline
+operation requires hard links and atomic directory exchange on the same
+filesystem. It reads all checkpoints and verifies segment checksums, so allow
+time for a full read and free space for the new manifest. Samples and summaries
+remain byte-identical. The command stages a replacement, validates the
+inventory and reopens it before swapping directories. It refuses unpublished
+runs. Never run it concurrently with a writer, backup or directory replacement.
+
+The JSON result reports `changed`, `before_bytes` and `after_bytes` for the
+checkpoint files. A rewrite that saves no space leaves the original in place.
+A smaller v1 bundle becomes v2. Packed v2 and retained v3 bundles keep their
+versions. Reopen the result and check coverage and totals before discarding
+the backup. Compaction preserves any gaps and incomplete-run warnings.
+
 ## Backup and restore
 
 Run these commands as the data owner. Write backups outside the data root on protected storage. Check exit status before accepting a backup. Stop writers for a consistent cut across all datasets.

@@ -478,6 +478,15 @@ fn writer(root: &Path) -> Files {
 pub(crate) fn delta_path(root: &Path, n: u64) -> PathBuf {
     root.join(format!("delta-{n:012}.json.zstd"))
 }
+pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
+    payload.sort_all_objects();
+    let encoded = serde_json::to_vec(&payload).unwrap();
+    let wrapped = serde_json::to_vec(
+        &json!({"sha256":hex::encode(Sha256::digest(&encoded)),"payload":payload}),
+    ).unwrap();
+    zstd::encode_all(wrapped.as_slice(), 3).unwrap()
+}
+
 pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
     load_delta(root, n, true)
 }
@@ -959,14 +968,8 @@ impl LiveFiles {
         }).collect();
         drop(sync_span);
         let _encode_span=crate::engine::profile::span("checkpoint_encode_publish");
-        let mut payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
-        payload.sort_all_objects();
-        let encoded = serde_json::to_vec(&payload).unwrap();
-        let wrapped = serde_json::to_vec(
-            &json!({"sha256":hex::encode(Sha256::digest(&encoded)),"payload":payload}),
-        )
-        .unwrap();
-        let compressed = zstd::encode_all(wrapped.as_slice(), 3).unwrap();
+        let payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
+        let compressed = encode_delta(payload);
         let dest = delta_path(&self.files.out, self.next_delta);
         let tmp = dest.with_extension("tmp");
         let mut f = File::options()

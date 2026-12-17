@@ -20,6 +20,7 @@ impl State {
         self.oldest = None;
         self.last_checkpoint = Instant::now();
         self.checkpoint_due = false;
+        self.checkpoint_dirty = false;
         self.checkpoint_frontier=self.frontier;
         self.notify(-1, "checkpoint");
         Ok(())
@@ -84,6 +85,8 @@ impl State {
         if self.engine.as_mut().unwrap().begin_checkpoint(state) {
             self.checkpoint_cut=Some((coverage,self.exposure,self.frontier));
             self.checkpoint_due=false;
+            // Clear at the cut, never on completion: later writes belong to the next cut.
+            self.checkpoint_dirty = false;
         }
         Ok(())
     }
