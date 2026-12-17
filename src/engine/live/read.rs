@@ -147,6 +147,21 @@ impl State {
                 let coverage = json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown});
                 Ok(Some(Box::new(move || transaction_summary::live_with(&q, &mut |l, r, c| {for plan in &plans {plan.scan(l,r,&mut *c);}}, coverage,index))))
             }
+            "transactions" if v["columns"] == json!(["time","response_time","success"])
+                && v["distinct"] != true && v["compact_series"] != true
+                && v["filters"].as_object().is_some_and(|f| f.len() == 1 && f.get("transaction_name").is_some_and(Value::is_string))
+                && v["limit"].is_u64() => {
+                let p = projection(v, table)?;
+                let plan = engine.plan_transaction_scatter(start, end, &p.physical,
+                    v["filters"]["transaction_name"].as_str().unwrap(), v["limit"].as_u64().unwrap());
+                let coverage = self.stream_coverage();
+                Ok(Some(Box::new(move || {
+                    let plan = plan();
+                    let rows = stream_rows(&q, "transactions", start, end, &p,
+                        &mut |l, r, c| plan.scan(l, r, c), None)?;
+                    Ok(json!({"columns":p.columns,"rows":rows,"coverage":coverage}))
+                })))
+            }
             "requests_error" if !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
                 let p = projection(v, table)?;
                 let plan = engine.plan_projected(table, start, end, &p.physical);
@@ -792,6 +807,43 @@ fn deferred_scatter_pins_chunks_series_and_coverage_across_publication() {
     s.engine.as_mut().unwrap().finish_checkpoint(true);
     assert_eq!(read().unwrap(), before);
     assert_eq!(pending().unwrap(), after);
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transaction_scatter_preserves_filter_limit_and_snapshot_order() {
+    let dir = std::env::temp_dir().join(format!("bt-tx-cut-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"scatter", "origin_us":0, "block_seconds":10
+    })).unwrap();
+    s.checkpoint().unwrap();
+    s.enable_async_checkpoints();
+    let add = |s: &mut State, times: &[i64]| {
+        let rows = times.iter().map(|&time| vec![
+            i64cell(time), Some(b"scatter".to_vec()), None,
+            Some(if time == 40 { b"other".to_vec() } else { b"call".to_vec() }),
+            Some(vec![1]), None, None, i32cell(time as i32),
+        ]).collect();
+        let columns = crate::schema::builtins().get("transactions").unwrap().layout();
+        s.engine.as_mut().unwrap().auxiliary("transactions", rows, columns);
+    };
+    add(&mut s, &[1, 21, 100]);
+    s.engine.as_mut().unwrap().checkpoint(json!({}));
+    add(&mut s, &[40, 35, 18, 12, 14]);
+    let query = json!({"table":"transactions","start_us":10,"end_us":100,"limit":3,
+        "columns":["time","response_time","success"],"filters":{"transaction_name":"call"}});
+    let before = s.read(&query).unwrap();
+    assert_eq!(before["rows"], json!([[18,18,true],[21,21,true],[35,35,true]]));
+    let read = s.read_deferred(&query).unwrap().unwrap();
+    s.engine.as_mut().unwrap().begin_checkpoint(json!({}));
+    add(&mut s, &[15, 16]);
+    let pending = s.read_deferred(&query).unwrap().unwrap();
+    let expected = s.read(&query).unwrap();
+    s.engine.as_mut().unwrap().finish_checkpoint(true);
+    assert_eq!(read().unwrap(), before);
+    assert_eq!(pending().unwrap(), expected);
     drop(s);
     fs::remove_dir_all(dir).unwrap();
 }

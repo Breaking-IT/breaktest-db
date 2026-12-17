@@ -1302,6 +1302,46 @@ impl LiveFiles {
     /// after the lock is released. Disk ranges are published append-only bytes;
     /// buffered rows are copied, projected to the selected columns.
     pub fn plan_projected(&self,name:&str,start:i64,end:i64,selected:&[usize])->ScanPlan {
+        let mut plan = self.plan_blocks(name, start, end, selected);
+        self.scan_aux(name, start, end, Some(selected), |r| plan.memory.push(r));
+        plan
+    }
+    // A transaction scatter reads one named series with a result limit.
+    // Copy only that bounded prefix of the buffered rows. The append-only
+    // disk ranges can be decoded after releasing the read lock.
+    pub(crate) fn plan_transaction_scatter(
+        &self, start: i64, end: i64, selected: &[usize], name: &str, limit: u64,
+    ) -> impl FnOnce() -> ScanPlan + Send + use<> {
+        let mut plan = self.plan_blocks("transactions", start, end, selected);
+        let pending: Vec<_> = self.inflight.iter().filter(|j| j.stream == "transactions")
+            .cloned().collect();
+        let name = name.as_bytes().to_owned();
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let matches = move |r: &&Row| (start..end).contains(&int64(&r[0]))
+            && r[3].as_deref() == Some(name.as_slice());
+        let buffered = self.raw.iter().filter(|((_, s), _)| s == "transactions")
+            .flat_map(|(_, rows)| rows);
+        let indices = selected.to_vec();
+        let project = move |r: &Row| {
+            let mut row = vec![None; indices.last().unwrap() + 1];
+            for &i in &indices { row[i] = r[i].clone(); }
+            row
+        };
+        plan.memory.extend(buffered.filter(&matches).take(limit).map(&project));
+        move || {
+            // Accessing a pending block may wait for its time sort. Do that
+            // outside the lock and preserve disk, pending, then buffered order.
+            if !pending.is_empty() {
+                let mut prefix: Vec<_> = pending.iter().flat_map(|j| j.aux.iter())
+                    .filter(matches).take(limit).map(project).collect();
+                plan.memory.truncate(limit - prefix.len());
+                prefix.append(&mut plan.memory);
+                plan.memory = prefix;
+            }
+            plan
+        }
+    }
+    fn plan_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize]) -> ScanPlan {
         assert_eq!(selected.first(),Some(&0));
         assert!(selected.windows(2).all(|w|w[0]<w[1]));
         let mut disk=vec![];
@@ -1321,9 +1361,8 @@ impl LiveFiles {
                 for b in blocks.blocks.iter().filter(|b|b.max>=start && b.min<end) {disk.push((b.file.clone(),b.offset,b.length,b.min,b.max));}
             }
         }
-        let mut memory=vec![];
+        let memory=vec![];
         let packed = self.packed_chunks(name, start, end).cloned().collect();
-        self.scan_aux(name,start,end,Some(selected),|r|memory.push(r));
         ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,packed,memory}
     }
     /// Numeric projection without per-row or per-cell heap allocations on disk.
