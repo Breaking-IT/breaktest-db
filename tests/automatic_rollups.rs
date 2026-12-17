@@ -975,24 +975,42 @@ fn aligned_flush_preserves_open_bucket_and_sparse_columns() {
     assert!(call(&db, "query", &q).is_err());
 }
 
+fn wait_for_pending(db: &Embedded, expected: usize) {
+    for _ in 0..300 {
+        if call(db, "status", &json!({})).unwrap()["pending_rows"] == expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("pending row count did not reach {expected}")
+}
+
 #[test]
-fn aligned_flush_repeated_cuts_late_rows_and_timer() {
-    let dir = Temp::new("aligned-late");
+fn aligned_flush_timer_publishes_below_threshold() {
+    let dir = Temp::new("aligned-timer");
     let db = dir.db(false);
     let mut profile = grouped_profile("float64");
     profile["settings"]["align_rollups"] = json!(true);
     profile["settings"]["flush_rows"] = json!(4);
     profile["settings"]["flush_ms"] = json!(700);
     call(&db, "create", &profile).unwrap();
-    let wait = |n: usize| {
-        for _ in 0..300 {
-            if call(&db, "status", &json!({})).unwrap()["pending_rows"] == n {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("pending row count did not reach {n}")
-    };
+    append(&db, json!([[46, 0.1, null, "meter", null, true, 1]]));
+    wait_for_pending(&db, 0);
+    let q = json!({"table":"points","group_by":["meter"],"start":43,"end":63,
+        "origin":3,"interval":20,"aggregates":[["avg","watts"],["count","*"]]});
+    assert_eq!(compare(&db, &q, Some(20))[0][3], 1);
+}
+
+#[test]
+fn aligned_flush_repeated_cuts_late_rows() {
+    let dir = Temp::new("aligned-late");
+    let db = dir.db(false);
+    let mut profile = grouped_profile("float64");
+    profile["settings"]["align_rollups"] = json!(true);
+    profile["settings"]["flush_rows"] = json!(4);
+    // Keep the 60 s profile timer away from the intermediate row counts.
+    // Slow filesystem commits can outlast the short timer tested separately.
+    call(&db, "create", &profile).unwrap();
     let add = |times: &[i64]| {
         let rows: Vec<_> = times
             .iter()
@@ -1001,14 +1019,15 @@ fn aligned_flush_repeated_cuts_late_rows_and_timer() {
         append(&db, json!(rows));
     };
     add(&[3, 4, 5, 23]);
-    wait(1);
+    wait_for_pending(&db, 1);
     add(&[24, 43, 44]);
-    wait(2);
+    wait_for_pending(&db, 2);
     // The last bucket is interleaved with older data. Preserve append order.
     add(&[7, 45]);
-    wait(0);
+    wait_for_pending(&db, 0);
     add(&[46]);
-    wait(0);
+    flush(&db);
+    wait_for_pending(&db, 0);
     let q = json!({"table":"points","group_by":["meter"],"start":3,"end":63,
         "origin":3,"interval":20,"aggregates":[["avg","watts"],["count","*"]]});
     let rows = compare(&db, &q, Some(20));
