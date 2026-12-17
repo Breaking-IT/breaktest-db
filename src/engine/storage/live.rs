@@ -104,6 +104,10 @@ impl PackedRaw {
     pub(crate) fn stats_values(&self) -> [Option<i32>; 5] {
         std::array::from_fn(|i| self.cell(4 - i))
     }
+    // Time, series ID and nullable response time for scatter queries.
+    fn timing(&self) -> [Option<i64>; 3] {
+        [Some(self.time), Some(i64::from(self.series)), self.response().map(i64::from)]
+    }
     pub(crate) fn response(&self) -> Option<i32> { self.cell(4) }
     pub(crate) fn from_borrowed(r: &[Option<&[u8]>], series: i32) -> Self {
         Self::new(i64::from_be_bytes(r[0].unwrap().try_into().unwrap()), series,
@@ -1402,11 +1406,15 @@ impl LiveFiles {
         // Preserve the same disk, packed, auxiliary order as scan_selected.
         // Packed requests are already numeric. Avoid materializing byte cells.
         let mut values = Vec::with_capacity(selected.len());
-        self.scan_packed(name, start, end, |row| {
-            values.clear();
-            values.extend(selected.iter().map(|&i| row.value(i)));
-            consume(&values);
-        });
+        if selected == [0, 1, 6] {
+            self.scan_packed(name, start, end, |row| consume(&row.timing()));
+        } else {
+            self.scan_packed(name, start, end, |row| {
+                values.clear();
+                values.extend(selected.iter().map(|&i| row.value(i)));
+                consume(&values);
+            });
+        }
         self.scan_aux(name, start, end, Some(selected), |row| {
             values.clear();
             values.extend(selected.iter().map(|&i| row[i].as_ref().map(|b| {
@@ -1542,9 +1550,13 @@ impl ScanPlan {
         let mut values = Vec::with_capacity(self.selected.len());
         for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
             if row.time < self.start || row.time >= self.end { continue; }
-            values.clear();
-            values.extend(self.selected.iter().map(|&i| row.value(i)));
-            consume(&values);
+            if self.selected == [0, 1, 6] {
+                consume(&row.timing());
+            } else {
+                values.clear();
+                values.extend(self.selected.iter().map(|&i| row.value(i)));
+                consume(&values);
+            }
         }
         for row in &self.memory {
             values.clear();
