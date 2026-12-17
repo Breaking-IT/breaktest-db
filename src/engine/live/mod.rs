@@ -153,6 +153,38 @@ struct Bucket {
     revision: u64,
     file: Option<String>,
 }
+// Chart queries use only scalar aggregates. Avoid reserving two empty
+// histogram structures per cached label per second.
+#[derive(Clone, Copy, Default)]
+struct ChartStats {
+    count: i64,
+    errors: i64,
+    successful: i64,
+    sum: [i64; 5],
+    n: [i64; 5],
+    min: Option<i32>,
+    max: Option<i32>,
+}
+
+impl From<&Stats> for ChartStats {
+    fn from(s: &Stats) -> Self {
+        Self {
+            count: s.count, errors: s.errors, successful: s.successful,
+            sum: s.sum, n: s.n, min: s.min, max: s.max,
+        }
+    }
+}
+
+impl ChartStats {
+    fn stats(self) -> Stats {
+        Stats {
+            count: self.count, errors: self.errors, successful: self.successful,
+            sum: self.sum, n: self.n, min: self.min, max: self.max,
+            ..Default::default()
+        }
+    }
+}
+
 struct State {
     root: PathBuf,
     engine: Option<storage::live::LiveFiles>,
@@ -162,9 +194,10 @@ struct State {
     raw: Vec<Value>,
     receipts: BTreeMap<(usize, u64), Value>,
     open_groups: BTreeMap<i64, BTreeMap<u32, Stats>>,
-    chart_cache: BTreeMap<i64, BTreeMap<u32, Stats>>,
+    chart_cache: BTreeMap<i64, BTreeMap<u32, ChartStats>>,
     chart_cache_floor: i64,
     transaction_index: Option<transaction_summary::LiveIndex>,
+    saved_transactions: std::sync::OnceLock<Option<transaction_summary::SavedRange>>,
     retained_index: Mutex<Option<Arc<Vec<retained::Frame>>>>,
     request_totals: Mutex<request_totals::Cache>,
     pending: BTreeMap<i64, usize>,
@@ -272,6 +305,7 @@ impl State {
             chart_cache: BTreeMap::new(),
             chart_cache_floor: 0,
             transaction_index: Some(Default::default()),
+            saved_transactions: Default::default(),
             retained_index: Mutex::new(None),
             request_totals: Mutex::new(Default::default()),
             pending: BTreeMap::new(),
@@ -468,9 +502,10 @@ impl State {
         let groups=if !bucket.groups.is_empty() || bucket.file.is_none() {&bucket.groups} else {
             restored=self.groups(bucket);&restored
         };
-        let values = groups.iter().filter(|(g,_)|self.engine.is_some() || **g<4096).map(|(&g,s)| (g,Stats {
-            count:s.count,errors:s.errors,successful:s.successful,sum:s.sum,n:s.n,min:s.min,max:s.max,..Default::default()
-        })).collect();
+        let values = groups.iter()
+            .filter(|(g, _)| self.engine.is_some() || **g < 4096)
+            .map(|(&g, s)| (g, ChartStats::from(s)))
+            .collect();
         self.chart_cache.insert(second, values);
         // At most 64 seconds and 8192 scalar aggregate groups, independently of histograms.
         while self.chart_cache.len() > 64
@@ -724,9 +759,12 @@ impl State {
                 }
                 b.groups.clear(); // canonical histograms live in the additive engine
                 if let Some(chart)=self.chart_cache.get_mut(&sec) {
-                    for (&id,s) in delta {if self.engine.is_some() || id<4096 {chart.entry(id).or_default().merge(&Stats {
-                        count:s.count,errors:s.errors,successful:s.successful,sum:s.sum,n:s.n,min:s.min,max:s.max,..Default::default()
-                    });}}
+                    for (&id, s) in delta {
+                        let entry = chart.entry(id).or_default();
+                        let mut merged = entry.stats();
+                        merged.merge_scalar(s);
+                        *entry = ChartStats::from(&merged);
+                    }
                 }
                 self.corrections+=1;
                 self.notify(sec,"correction");

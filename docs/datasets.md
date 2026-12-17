@@ -1,5 +1,7 @@
 # Application schemas and storage settings
 
+For a walkthrough, start with [Your first dataset](first-dataset.md) and [Query methods](queries.md).
+
 ## Performance runs
 
 Engine owns `crates/bt-writer-db/src/run-profile.json`. Enterprise owns `backend/src/run-profile.json`. The process creating the run sends its compiled-in definition once to `POST /profiles/create` alongside `run_id`, `source_tokens` and `origin_us`. Load generators keep sending their existing compressed binary batches.
@@ -14,12 +16,12 @@ Roll out the DB first, then update the application dependency pins once a DB rev
 
 ## Generic datasets
 
-Use an admin token over HTTP or the embedded admin method. The example uses a new ID under the storage root. IDs and table and column names accept 1–64 lowercase ASCII letters, digits or underscores. The application must enforce tenant access and choose distinct IDs. Each dataset has one writable owner and an immutable version 1 profile.
+Use the [installation environment](install.md#check-readiness) over HTTP or the embedded admin method. The example uses a new ID under the storage root. IDs and table and column names accept 1–64 lowercase ASCII letters, digits or underscores. The application must enforce tenant access and choose distinct IDs. Each dataset has one writable owner and an immutable version 1 profile.
 
 ```sh
 post_dataset() {
-  curl --fail-with-body -sS -H "Authorization: Bearer $ADMIN_TOKEN" \
-    -H 'Content-Type: application/json' --data "$2" "$DB_URL/datasets/home/$1"
+  curl --fail-with-body -sS -H "Authorization: Bearer $BREAKTEST_DB_ADMIN_TOKEN" \
+    -H 'Content-Type: application/json' --data "$2" "$BT_DB_URL/datasets/home/$1"
 }
 post_dataset create '{
   "version":1, "lifecycle":"continuous",
@@ -69,7 +71,7 @@ Changing this setting leaves the storage profile and format version unchanged. T
 
 ### Ingestion and queries
 
-**An accepted append is in memory.** The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
+**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log](telegraf-live.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
 
 Queries include pending rows. Use `start` inclusive and `end` exclusive for bounds in the declared table ticks, with `interval` for a configured rollup. The aliases `start_us`, `end_us` and `interval_us` always mean microseconds. Conversion must be exact and fit the target unit. Use one pair of bounds. Omit the interval for raw rows. Returned times are always in table ticks. For nanoseconds and other large integers use a lossless JSON client. Each table may summarize one numeric field per required text dimension at up to eight intervals. Each larger interval must be a multiple of the previous one. Buckets align to zero. The query combines count, sum, min and max across flushes, including late arrivals, and computes the average from sum and count. Sums use double precision. Partial buckets read raw data.
 
@@ -80,6 +82,8 @@ See [performance verification](schema-benchmark.md) for the comparison with the 
 ### Ad hoc server-side aggregation
 
 Use `POST /datasets/{id}/aggregate` with the same admin credentials as `query`. Embedded applications can call the same path through `Embedded::admin`. Any bounded or continuous dataset supports this read, including read-only opens. No profile change, storage migration or precomputed rollup is required.
+
+Set `"profile": true` to include internal timings in microseconds. The HTTP response also reports serialization time and the response size before adding the profile. Use `"explain": true` alongside it to identify summary scans and raw replays. See [profiling fields and timing boundaries](telegraf-replay.md#timing-boundaries-and-profiling).
 
 For example, after appending the two power readings above, request a single five-second bucket with five measures.
 
@@ -174,3 +178,75 @@ The example combines both transactions. The result columns are `time`, `scenario
 - A query can select a subset of the configured dimensions in any order. The planner chooses the largest compatible level for complete buckets. It merges sums and non-null counts for weighted averages. Pending rows and incomplete edges are read directly. First/last, unconfigured dimensions or measures, and incompatible intervals fall back to raw data. When merging floating-point fragments would risk changing rounding or the sign of zero, the engine can replay the raw window. Use `explain` and `use_rollups` to check the plan.
 - A query can return at most 100,000 occupied bucket/tuple pairs and 500,000 dimension and measure cells. Keys and variable-length first/last selections share a 32 MiB budget. Split large dashboards by time or use fewer dimensions. A dimension such as a unique request ID can produce nearly one summary per sample.
 - A nonempty grouped profile selects [dataset storage version 4](operations.md#compatibility-matrix). Adding a materialized level to existing data requires a new dataset and replay. Reading with `group_by` leaves storage unchanged.
+
+### Aggregate predicates and counter ranges
+
+An aggregate may supply 1–32 ANDed `filters` with or without `group_by`.
+For example, to group by host while filtering a separate interface dimension, use
+`"group_by":["host"],"filters":[["interface","ne","lo"],["interface","not_starts_with","veth"]]`.
+Text supports case-sensitive `eq`, `ne`, `starts_with` and `not_starts_with`.
+All four exclude nulls. Use `["column","is_null"]` or `["column","is_not_null"]`
+for presence checks on any non-time column. Use start and end for time bounds.
+Grouped summaries must include all predicate columns as dimensions. Otherwise the engine reads raw rows.
+
+For a numeric counter, `["delta","bytes_recv"]` computes max minus min within
+each bucket, subtracting integer extrema before floating-point conversion.
+`["rate","bytes_recv"]` divides that range by the full requested interval
+in seconds, including at clipped edges. Both return null without a non-null
+sample and zero for one sample. A reset inside a bucket can overstate traffic.
+For reset-aware totals use ordered samples with a preceding sample and sum positive changes.
+
+### Columnar responses
+
+Both `query` and `aggregate` accept `"format":"columnar"`. Omitting the option
+or using `"format":"rows"` keeps the original response. Column names, aggregate
+order, timestamp units, nulls and numeric types are unchanged. Use a parser
+that preserves 64-bit integers. For `query`, `data[i]` contains the complete
+column named by `columns[i]`, including for legacy interval queries.
+
+For `aggregate`, the result uses a sparse time and group index. For example,
+the following represents three observations across two times and two hosts.
+
+```json
+{
+  "columns":["time","host","avg_load"],
+  "times":[0,60],
+  "offsets":[0,2,3],
+  "groups":[["a"],["b"]],
+  "group_ids":[0,1,1],
+  "values":[[12.5,null,14.0]]
+}
+```
+
+For time index `i`, iterate `j` from `offsets[i]` up to but excluding
+`offsets[i+1]`. Each row contains `times[i]`, the dimension tuple
+`groups[group_ids[j]]` and entry `j` from each array in `values`.
+IDs are local to the response. A null value occupies a cell. An absent group
+has no cell. Ungrouped results use the empty tuple. An empty result has
+`offsets:[0]` and one empty values array per aggregate. See
+[the expansion and parity benchmark](../tools/bench_columns.py).
+
+### Aligning background flushes to rollups
+
+Set `"align_rollups":true` inside `settings` when creating a continuous
+dataset with automatic aggregate or grouped rollups. It defaults to false.
+Readers must support the new profile option before opening an opted-in dataset.
+The on-disk block layout is unchanged.
+
+At a row or byte trigger, the writer keeps the last bucket of each table in
+memory and publishes the earlier rows and their summaries together. It uses
+the widest grouped interval and its origin, or the widest global interval
+when no grouped levels exist. Smaller intervals benefit when boundaries coincide.
+Rows stay visible to queries. A retained request keeps its original age and
+its full byte charge until the last row is persisted.
+
+This works best with ordered samples and a threshold large enough for multiple
+buckets. If no complete prefix is available, the writer flushes to make progress.
+Interleaved late data can force a normal flush. Calendar splits, block limits,
+age triggers, shutdown and explicit flushes may still fragment a bucket.
+Inspect `plan.replayed_buckets` and `plan.raw_blocks` with `"explain":true`.
+
+Rollup alignment requires `durable_writes` to be disabled. A batch that crosses the boundary can be
+published in parts. A crash before a successful explicit flush can leave only
+the earlier part persisted. There is no write-ahead log or automatic retry
+deduplication. Use an explicit flush for a durability barrier.

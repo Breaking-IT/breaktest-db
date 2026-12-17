@@ -1,8 +1,12 @@
 # HTTP and embedded API
 
+Start with [installation](install.md), [dataset queries](queries.md) or [reading a performance run](runs.md).
+
 See [application schemas and storage settings](datasets.md) and [continuous storage](continuous-storage.md) for native run profiles, timestamp units, sealing, recovery and retention ownership. For multi-field charts, see [POST /datasets/{id}/aggregate](datasets.md#ad-hoc-server-side-aggregation).
 
-Requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
+For Telegraf line protocol, gzip, scoped tokens and durable writes, see [Live Telegraf ingestion](telegraf-live.md).
+
+JSON API requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
 
 ## Performance runs
 
@@ -21,11 +25,21 @@ export BT_DB_RUN_ID="demo-$(openssl rand -hex 8)"
 export BT_DB_TOKEN="$(openssl rand -hex 32)"
 origin_us=$(python3 -c 'import time; print(time.time_ns()//1000-946684800000000)')
 admin() {
-  curl -fsS -H "Authorization: Bearer $BREAKTEST_DB_ADMIN_TOKEN" \
+  curl --fail-with-body -sS -H "Authorization: Bearer $BREAKTEST_DB_ADMIN_TOKEN" \
     -H 'Content-Type: application/json' --data "$2" "$BT_DB_URL/$1"
 }
 admin runs/create "{\"run_id\":\"$BT_DB_RUN_ID\",\"source_tokens\":[\"$BT_DB_TOKEN\"],\"origin_us\":$origin_us,\"block_seconds\":10}"
-# Pass only the three BT_DB_* variables above to the runner. After it finishes:
+```
+
+Pass only the three `BT_DB_*` variables above to the runner. For example, with `bt` installed and a project that defines a smoke test, run the following in a subshell. Replace the project path and test name as needed.
+
+```sh
+(unset BREAKTEST_DB_ADMIN_TOKEN && bt run ./my-test --test smoke)
+```
+
+After the runner finishes successfully, use the controller shell to seal and read the result.
+
+```sh
 admin "runs/$BT_DB_RUN_ID/prepare-finalize" '{}' &&
 admin "runs/$BT_DB_RUN_ID/finalize" '{}' &&
 admin "runs/$BT_DB_RUN_ID/query" '{"table":"pooled_timings"}'
@@ -98,3 +112,13 @@ The result has columns `time, queue, depth` and one row `[0,"jobs",4.0]`. Timest
 - Declare time first, then 1–8 required text dimensions, then one or more numeric gauges (`int32`, `int64`, `float64`). Each dimension value allows 1,024 UTF-8 bytes. The hourly layout must fit 64 columns including time, dimensions and two columns per gauge. Avoid dimension names that collide with generated `sum_<gauge>` or `n_<gauge>` fields.
 - An installation accepts up to 256 definitions. Registration bodies are limited to 32 KiB. A batch contains 1–65,536 ordered rows across at most 32 UTC days. Validation precedes publication. Atomicity is per day. For retries, supply a unique stable `import` key per batch (up to 96 lowercase letters, digits or hyphens). Reusing a key for different data skips already stored days. Without a key, a retry can duplicate samples.
 - Definitions live alongside samples in `.host-metrics/custom.<name>/schema.json`. Use the [offline backup including host metrics](operations.md). Standard backups omit both definitions and data. Built-in host retention never prunes custom streams. Version 1 has no custom retention or deletion API, so plan for disk growth.
+
+### Dataset HTTP compression
+
+For POST requests to `/datasets/{id}/query` and `/datasets/{id}/aggregate`,
+send `Accept-Encoding: gzip` to opt in to compressed responses. Successful
+JSON bodies of at least 1,024 bytes use gzip when it reduces size. Always
+check `Content-Encoding`. Omit the header or send `identity` for plain JSON.
+Content-Length measures the transmitted body. The query profiler reports
+JSON bytes before HTTP compression and before inclusion of the profile.
+Request bodies remain uncompressed.

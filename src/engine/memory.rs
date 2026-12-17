@@ -32,7 +32,9 @@ fn admits(path:&str,working:u64,limit:u64)->bool {
     if query {working<=limit/100*QUERY_SHARE} else if work {working<=limit} else {true}
 }
 fn admission_path(path: &str) -> &str {
-    if path.starts_with("/datasets/") {
+    if path.starts_with("/api/v2/write?") || path.starts_with("/write?") {
+        "/ingest/batch"
+    } else if path.starts_with("/datasets/") {
         match path.rsplit('/').next() {
             Some("aggregate" | "query") => "/query",
             Some("append") => "/ingest/batch",

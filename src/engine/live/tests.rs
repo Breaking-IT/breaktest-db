@@ -709,6 +709,45 @@ fn late_data_in_an_empty_second_survives_recovery() {
 }
 
 #[test]
+fn scalar_chart_wire_matches_embedded_and_numeric_disk_reads() {
+    let dir = std::env::temp_dir().join(format!("bt-chart-wire-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(
+        &dir,
+        json!({"epochs":[1,1],"run_id":"chart","block_seconds":10,"grace_ms":0}),
+    ).unwrap();
+    s.checkpoint().unwrap();
+    let check = |s: &State, q: &Value| {
+        let expected = s.read(q).unwrap();
+        let mut wire = Vec::new();
+        assert_eq!(s.read_into(q, Some(&mut wire)).unwrap(), Value::Null);
+        assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), expected);
+        expected
+    };
+    let q = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":2_000_000});
+    for second in 0..2 {
+        s.accept_full(0, 1, second as u64 + 1, "test-boundary",
+            &full_batch("chart", second * 1_000_000 + 5)).unwrap();
+        check(&s, &q);
+        mark(&mut s, 0, (second + 1) * 1_000_000).unwrap();
+    }
+    s.checkpoint().unwrap();
+    s.accept_full(1, 1, 1, "test-boundary", &full_batch("chart", 12)).unwrap();
+    mark(&mut s, 1, 2_000_000).unwrap();
+    let cached = check(&s, &q);
+    assert_eq!(cached["rows"][0][3], 2);
+    let partial = json!({"start_us":1,"end_us":1_000_001,"table":"requests_aggregated_1s"});
+    let clipped = check(&s, &partial);
+    assert_eq!(clipped["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(clipped["rows"][0][0], 1_000_000);
+    s.checkpoint().unwrap();
+    s.chart_cache.clear();
+    assert_eq!(check(&s, &q), cached);
+    assert_eq!(check(&s, &partial), clipped);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn typed_recent_cache_matches_disk_and_does_not_resurrect_evicted_holes() {
     let p = std::env::temp_dir().join(format!("bt-typed-cache-{}", now_inc()));
     fs::create_dir(&p).unwrap();

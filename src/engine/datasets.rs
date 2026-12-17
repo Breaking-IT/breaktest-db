@@ -3,8 +3,12 @@
 mod aggregate;
 mod buffer;
 mod container;
+mod dense;
+#[cfg(feature = "server")]
+mod influx;
 mod rollup;
 mod time;
+mod wal;
 use container::Index;
 pub(super) mod types;
 use super::monitor_segments as segments;
@@ -74,6 +78,10 @@ struct Settings {
     flush_rows: usize,
     #[serde(alias = "max_buffer_bytes")]
     flush_bytes: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    align_rollups: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    durable_writes: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,6 +108,31 @@ struct Plan {
     rollup: Option<(usize, usize, Vec<i64>)>,
     summaries: Option<rollup::Levels>,
     grouped: Option<rollup::GroupedLevels>,
+}
+
+fn columnar(q: &Value) -> Result<bool> {
+    match q.get("format") {
+        None => Ok(false),
+        Some(Value::String(s)) if s == "rows" => Ok(false),
+        Some(Value::String(s)) if s == "columnar" => Ok(true),
+        _ => Err("400 invalid dataset response format".into()),
+    }
+}
+
+fn query_result(columns: Value, rows: Vec<Row>, transpose: bool) -> Value {
+    let mut result = json!({"columns":columns});
+    if transpose {
+        let mut data = vec![Vec::new(); columns.as_array().unwrap().len()];
+        for row in rows {
+            for (col, v) in data.iter_mut().zip(row) {
+                col.push(v);
+            }
+        }
+        result["data"] = Value::Array(data.into_iter().map(Value::Array).collect());
+    } else {
+        result["rows"] = Value::Array(rows.into_iter().map(Value::Array).collect());
+    }
+    result
 }
 
 fn valid(name: &str) -> bool {
@@ -139,6 +172,8 @@ impl Profile {
             || !(1..=1_000_000).contains(&s.flush_rows)
             || !(1024..=64 << 20).contains(&s.flush_bytes)
             || !(1..=64).contains(&self.tables.len())
+            || (s.durable_writes && (s.partition.is_none() || s.align_rollups))
+            || (s.align_rollups && self.layout() < 3)
             || (self.layout() >= 3 && s.partition.is_none())
             || self
                 .aggregate_rollups
@@ -257,15 +292,63 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
 
 #[derive(Default)]
 struct Buffer {
+    checkpoint: Option<wal::Checkpoint>,
     rows: Batch,
     chunks: BTreeMap<String, Vec<Arc<buffer::Chunk>>>,
     count: usize,
     bytes: usize,
     since: Option<Instant>,
+    charges: BTreeMap<String, Vec<(usize, usize, Instant)>>,
+}
+
+impl Buffer {
+    // At a size-triggered publication prefer the widest grouped level,
+    // otherwise the widest global level. A timer or explicit drain always
+    // takes everything, including any previously retained suffix.
+    fn freeze_aligned(&mut self, plans: &BTreeMap<String, Plan>) -> Self {
+        let mut tail = Self::default();
+        for (name, chunks) in &mut self.chunks {
+            let plan = &plans[name];
+            let Some(level) = plan
+                .grouped
+                .as_ref()
+                .map(|g| &g.measures)
+                .or(plan.summaries.as_ref())
+            else {
+                continue;
+            };
+            let suffix = buffer::take_tail(chunks, *level.widths.last().unwrap(), level.origin);
+            if suffix.is_empty() {
+                continue;
+            }
+            let mut remaining: usize = suffix.iter().map(|c| c.len()).sum();
+            tail.count += remaining;
+            let charges = self.charges.get_mut(name).unwrap();
+            let mut start = charges.len();
+            while remaining > 0 {
+                start -= 1;
+                let (n, bytes, at) = &mut charges[start];
+                // Conservatively charge the entire crossing request until
+                // its last row is persisted. Keep its original age too.
+                *n = remaining.min(*n);
+                remaining -= *n;
+                tail.bytes += *bytes;
+                tail.since = Some(tail.since.map_or(*at, |t| t.min(*at)));
+            }
+            tail.charges.insert(name.clone(), charges.split_off(start));
+            tail.chunks.insert(name.clone(), suffix);
+        }
+        self.chunks.retain(|_, v| !v.is_empty());
+        self.count -= tail.count;
+        self.bytes -= tail.bytes;
+        std::mem::replace(self, tail)
+    }
 }
 
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "server")]
+    influx_retries: std::collections::VecDeque<[u8; 32]>,
     active: Buffer,
     frozen: Option<Arc<Buffer>>,
     generations: Vec<PathBuf>,
@@ -367,22 +450,36 @@ impl Dataset {
             }
             state.sealed = true;
         }
-        Ok(Self {
+        let dataset = Self {
             root,
             profile,
             plans,
             state: Mutex::new(state),
             flush: Mutex::new(()),
             _owner: owner,
-        })
+        };
+        if !readonly && dataset.profile.settings.durable_writes {
+            dataset.recover_wal()?;
+        }
+        Ok(dataset)
     }
 
-    fn append(&self, table: &str, mut rows: Vec<Row>, bytes: usize) -> Result<Value> {
-        let plan = self.plans.get(table).ok_or("400 unknown table")?;
-        if rows.is_empty() || rows.len() > 65536 || bytes > 8 << 20 {
-            return Err("400 invalid batch size".into());
+    fn check_append(&self, state: &State) -> Result<()> {
+        if state.sealed || state.sealing {
+            return Err("409 sealed or sealing".into());
         }
-        for row in &mut rows {
+        if state.error.is_some()
+            || state.active.bytes >= (self.profile.settings.flush_bytes * 2)
+            || state.active.count >= self.profile.settings.flush_rows * 2
+        {
+            return Err("429 dataset flush backlog".into());
+        }
+        Ok(())
+    }
+
+    fn validate(&self, table: &str, rows: &mut [Row]) -> Result<()> {
+        let plan = self.plans.get(table).ok_or("400 unknown table")?;
+        for row in rows {
             if row.len() != plan.columns.len() {
                 return Err("400 row width".into());
             }
@@ -397,6 +494,18 @@ impl Dataset {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn append(&self, table: &str, mut rows: Vec<Row>, bytes: usize) -> Result<Value> {
+        let plan = self.plans.get(table).ok_or("400 unknown table")?;
+        if rows.is_empty() || rows.len() > 65536 || bytes > 8 << 20 {
+            return Err("400 invalid batch size".into());
+        }
+        if self.profile.settings.durable_writes {
+            return self.durable_batch(BTreeMap::from([(table.to_owned(), rows)]), false, None);
+        }
+        self.validate(table, &mut rows)?;
         let count = rows.len();
         let prepared = if let Some(partition) = &self.profile.settings.partition {
             Some(buffer::prepare(
@@ -407,20 +516,41 @@ impl Dataset {
         } else {
             None
         };
+        self.accept(table, rows, prepared, count, bytes)
+    }
+
+    fn accept(
+        &self,
+        table: &str,
+        rows: Vec<Row>,
+        prepared: Option<buffer::Prepared>,
+        count: usize,
+        bytes: usize,
+    ) -> Result<Value> {
         let mut state = self.state.lock().unwrap();
-        if state.sealed || state.sealing {
-            return Err("409 sealed or sealing".into());
-        }
-        if state.error.is_some()
-            || state.active.bytes >= (self.profile.settings.flush_bytes * 2)
-            || state.active.count >= self.profile.settings.flush_rows * 2
-        {
-            return Err("429 dataset flush backlog".into());
-        }
-        let a = &mut state.active;
+        self.check_append(&state)?;
+        self.push_table(&mut state.active, table, rows, prepared, count, bytes);
+        Ok(json!({"accepted":count}))
+    }
+
+    fn push_table(
+        &self,
+        a: &mut Buffer,
+        table: &str,
+        rows: Vec<Row>,
+        prepared: Option<buffer::Prepared>,
+        count: usize,
+        bytes: usize,
+    ) {
         a.since.get_or_insert_with(Instant::now);
         a.bytes += bytes;
         a.count += count;
+        if self.profile.settings.align_rollups {
+            a.charges
+                .entry(table.to_owned())
+                .or_default()
+                .push((count, bytes, Instant::now()));
+        }
         if let Some(data) = prepared {
             buffer::append(
                 a.chunks.entry(table.to_owned()).or_default(),
@@ -430,7 +560,6 @@ impl Dataset {
         } else {
             a.rows.entry(table.to_owned()).or_default().extend(rows);
         }
-        Ok(json!({"accepted":count}))
     }
 
     fn due(&self) -> bool {
@@ -508,6 +637,10 @@ impl Dataset {
     // One writer per dataset. Readers see either the frozen rows or the published
     // generation. A failed publication keeps the frozen rows available for retry.
     fn persist(&self, seal: bool) -> Result<()> {
+        self.publish_buffer(seal, false)
+    }
+
+    fn publish_buffer(&self, seal: bool, background: bool) -> Result<()> {
         let _gate = self.flush.lock().unwrap_or_else(|e| e.into_inner());
         if seal && self.profile.lifecycle != "bounded" {
             return Err("409 continuous dataset".into());
@@ -528,13 +661,33 @@ impl Dataset {
                 if state.active.count == 0 {
                     break;
                 }
-                state.frozen = Some(Arc::new(std::mem::take(&mut state.active)));
+                let settings = &self.profile.settings;
+                let active = &mut state.active;
+                let mut frozen = if background
+                    && settings.align_rollups
+                    && active
+                        .since
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(settings.flush_ms))
+                {
+                    active.freeze_aligned(&self.plans)
+                } else {
+                    std::mem::take(active)
+                };
+                // A single oversized bucket must still make progress.
+                if frozen.count == 0 {
+                    frozen = std::mem::take(active);
+                }
+                state.frozen = Some(Arc::new(frozen));
             }
             let rows = state.frozen.clone().unwrap();
             let target = self
                 .root
                 .join(format!("generation-{:020}", state.generations.len()));
             let index = state.index.clone();
+            let previous = index
+                .as_ref()
+                .and_then(|i| i.checkpoint.as_ref())
+                .map_or(0, |m| m.seq);
             drop(state);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match index {
                 Some(i) => container::commit(self, &i, &rows).map(|v| Some(Arc::new(v))),
@@ -546,6 +699,15 @@ impl Dataset {
                 state.sealing = false;
                 state.error = Some(e.clone());
                 return Err(e);
+            }
+            // The new catalog must survive a crash before retiring any WAL.
+            if let Some(mark) = &rows.checkpoint {
+                if let Err(e) = sync_directory(&self.root) {
+                    state.sealing = false;
+                    state.error = Some(storage(e));
+                    return Err(state.error.clone().unwrap());
+                }
+                self.retire_wal(previous, mark.seq);
             }
             state.frozen = None;
             if let Some(index) = result.unwrap() {
@@ -616,6 +778,7 @@ impl Dataset {
     fn query(&self, table: &str, q: &Value) -> Result<Value> {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let (start, end, interval) = plan.time.bounds(q)?;
+        let transpose = columnar(q)?;
         let rollup = if let Some(width) = interval {
             let (dim, val, levels) = plan.rollup.as_ref().ok_or("400 no rollups")?;
             if !levels.contains(&width) {
@@ -730,23 +893,37 @@ impl Dataset {
             let rows: Vec<_> = groups
                 .into_iter()
                 .map(|((t, key), a)| {
-                    json!([
-                        t,
-                        key,
-                        a.count,
-                        a.sum,
-                        a.min,
-                        a.max,
-                        (a.count > 0).then(|| a.sum / a.count as f64)
-                    ])
+                    vec![
+                        json!(t),
+                        Value::String(key),
+                        json!(a.count),
+                        json!(a.sum),
+                        json!(a.min),
+                        json!(a.max),
+                        json!((a.count > 0).then(|| a.sum / a.count as f64)),
+                    ]
                 })
                 .collect();
-            Ok(
-                json!({"columns":["time",plan.columns[dim].0,"count","sum","min","max","avg"],"rows":rows}),
-            )
+            Ok(query_result(
+                json!([
+                    "time",
+                    plan.columns[dim].0,
+                    "count",
+                    "sum",
+                    "min",
+                    "max",
+                    "avg"
+                ]),
+                rows,
+                transpose,
+            ))
         } else {
             rows.sort_by_key(|r| r[0].as_i64());
-            Ok(json!({"columns":plan.columns.iter().map(|c|&c.0).collect::<Vec<_>>(),"rows":rows}))
+            Ok(query_result(
+                json!(plan.columns.iter().map(|c| &c.0).collect::<Vec<_>>()),
+                rows,
+                transpose,
+            ))
         }
     }
 }
@@ -782,7 +959,7 @@ impl Store {
                     let _scan = catalog.maintenance.lock().unwrap();
                     for dataset in snapshot(&catalog) {
                         if dataset.due()
-                            && let Err(e) = dataset.persist(false)
+                            && let Err(e) = dataset.publish_buffer(false, true)
                         {
                             eprintln!("dataset flush: {e}");
                         }
@@ -810,6 +987,7 @@ impl Store {
         path: &str,
         bytes: &[u8],
         readonly: bool,
+        wire: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
         let mut parts = path.trim_start_matches('/').split('/');
         let (_, Some(id), Some(op), None) =
@@ -906,22 +1084,35 @@ impl Store {
             d
         };
         drop(catalog);
-        let mut body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
+        if !readonly && dataset.profile.settings.durable_writes {
+            self.wake();
+        }
+        if op == "append" {
+            // Avoid parsing and preparing a rejected batch. Always recheck
+            // under the writer lock because other appends can race this one.
+            dataset.check_append(&dataset.state.lock().unwrap())?;
+            #[derive(Deserialize)]
+            struct Append {
+                table: String,
+                rows: Vec<Row>,
+            }
+            if bytes.len() > 8 << 20 {
+                return Err("400 invalid batch size".into());
+            }
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err("400 expected object".into());
+            }
+            let batch: Append = serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
+            let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
+            self.wake();
+            return Ok(answer);
+        }
+        let body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
         if !body.is_object() {
             return Err("400 expected object".into());
         }
         match op {
-            "append" => {
-                let rows = serde_json::from_value(body["rows"].take()).map_err(|_| "400 rows")?;
-                let answer = dataset.append(
-                    body["table"].as_str().ok_or("400 table")?,
-                    rows,
-                    bytes.len(),
-                )?;
-                self.wake();
-                Ok(answer)
-            }
-            "aggregate" => dataset.aggregate(&body),
+            "aggregate" => dataset.aggregate(&body, wire),
             "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
             "flush" | "seal" => {
                 dataset.persist(op == "seal")?;

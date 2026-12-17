@@ -1,8 +1,10 @@
 # BreakTest DB
 
-See [application schemas and storage settings](docs/datasets.md) for native run profiles, generic datasets, flush behavior and retention ownership.
-
 BreakTest DB is an embedded and standalone time-series database for performance tests, monitoring and application-defined data. The HTTP service and in-process Rust library share a storage engine. No external database is required.
+
+**[Documentation](docs/README.md)** · [Install](docs/install.md) · [Your first dataset](docs/first-dataset.md) · [Query methods](docs/queries.md) · [BreakTest runs](docs/runs.md) · [Embed in Rust](docs/embedded.md)
+
+## Choose a workload
 
 | Workload | What the database stores and reads |
 | --- | --- |
@@ -11,33 +13,22 @@ BreakTest DB is an embedded and standalone time-series database for performance 
 | Host monitoring | Generator and container metrics partitioned by UTC day. Hourly summaries accelerate longer queries, with raw samples for partial hours. |
 | Synthetic monitoring | Per-customer executions, requests, errors, custom metrics and screenshots. Immutable segments, hourly rollups, trends and retention operations. |
 
-## Run the service
+## Quick start
 
-Use a current stable Rust toolchain with a C compiler, or Docker. The service runs on Linux and macOS. Bind to loopback for local development. Keep the generated token in a secret store for subsequent starts.
+For prebuilt Linux and macOS binaries, installers and Docker images, see the [release guide](docs/releases.md).
+
+From the repository root on Linux or macOS, use stable Rust, a C compiler, OpenSSL and curl. For Docker, see [Installation](docs/install.md#run-with-docker).
 
 ```sh
-export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
 cargo build --release --locked
-./target/release/breaktest-db serve ./data 127.0.0.1:8099
+export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
+./target/release/breaktest-db serve ./data/tutorial 127.0.0.1:8099 &
+db_pid=$!
 ```
 
-For Docker, set the same environment variable and use a named volume.
+In the same shell, [check readiness](docs/install.md#check-readiness) and [write four checkout requests](docs/first-dataset.md). Then [compare latency and failures by route](docs/queries.md#compare-routes-by-second). Stop the local process with `kill -TERM "$db_pid"`.
 
-```sh
-docker build -t breaktest-db:dev .
-docker run --rm --name bt-db -p 127.0.0.1:8099:8099 \
-  -e BREAKTEST_DB_ADMIN_TOKEN -v bt-db-data:/data \
-  breaktest-db:dev serve /data 0.0.0.0:8099
-```
-
-From another shell with the token set, check admission readiness.
-
-```sh
-curl -fsS -H "Authorization: Bearer $BREAKTEST_DB_ADMIN_TOKEN" \
-  --data '{}' http://127.0.0.1:8099/ready
-```
-
-The service speaks plain HTTP. Use a private network and TLS termination for remote access. The admin token controls the entire store. Give writers only the credentials for their assigned run. A controller or client supplies workloads and schedules.
+The admin token controls the entire store. Keep it for restarts. The service speaks plain HTTP. Use a private network and TLS termination for remote access.
 
 ## Try a complete run
 
@@ -49,11 +40,11 @@ python3 tools/roundtrip.py target/release/breaktest-db
 
 To use an existing BreakTest CLI, provision a run and supply BT_DB_URL, BT_DB_RUN_ID and BT_DB_TOKEN. The writer sends its final barrier when it finishes. The administrative client must still finalize the run. See the [API guide](docs/api.md) for payloads, clock units and statistics.
 
-See [runtime monitoring schemas](docs/api.md#runtime-monitoring-schemas) to register and query custom continuous gauges.
+See [run queries](docs/runs.md) for live charts, error details and final percentiles. See [runtime monitoring schemas](docs/api.md#runtime-monitoring-schemas) to register and query custom continuous gauges.
 
 ## Embed the run store
 
-Use a path dependency during development. For releases, pin an immutable revision of this repository and commit the consumer lockfile. Disabling default features keeps generic datasets and performance runs available while excluding the HTTP service, dedicated monitoring APIs and backup command.
+Follow the [runnable Rust example](docs/embedded.md) to create and reopen a dataset. Use a path dependency during development. For releases, pin an immutable revision of this repository and commit the consumer lockfile. Disabling default features keeps generic datasets and performance runs available while excluding the HTTP service, dedicated monitoring APIs and backup command.
 
 ```toml
 [dependencies]

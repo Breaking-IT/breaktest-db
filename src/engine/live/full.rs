@@ -311,6 +311,7 @@ mod prepared_tests {
                     let q=json!({"table":"error_groups","group_by":group,"start_us":start,"end_us":end,"bucket_us":width});
                     let mut raw=q.clone();raw["force_raw"]=json!(true);
                     assert_eq!(run(s,&q),run(s,&raw),"{q}");
+                    assert_eq!(error_groups::query(s,&q).unwrap(),error_groups::query(s,&raw).unwrap(),"{q}");
                 }
             }
             let q=json!({"table":"error_groups","group_by":"type","start_us":0,"end_us":3_000_000,"bucket_us":1_000_000});

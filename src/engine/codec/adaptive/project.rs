@@ -83,6 +83,52 @@ pub(in crate::engine) fn cells(
     Ok(())
 }
 
+/// Summary counts and accumulators are consumed during the column visit.
+/// Borrow plain runs and dictionary entries instead of allocating each cell.
+pub(in crate::engine) fn visit_bytes(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), String> {
+    let tag = data[0];
+    if !matches!(tag, 0 | PLAIN | RUNS | DICT_RUNS) {
+        return cells(data, n, |i, value| visit(i, value.as_deref()));
+    }
+    let mut src = &data[1..];
+    let mut dict = Vec::new();
+    if matches!(tag, 0 | DICT_RUNS) {
+        let size = get(&mut src) as usize;
+        assert!(size <= n);
+        dict.reserve(size + 1);
+        dict.push(None);
+        for _ in 0..size {
+            let len = get(&mut src) as usize;
+            dict.push(Some(take(&mut src, len)));
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        let run = if matches!(tag, RUNS | DICT_RUNS) {
+            get(&mut src) as usize
+        } else {
+            1
+        };
+        assert!((1..=n - i).contains(&run));
+        let code = get(&mut src) as usize;
+        let value = if dict.is_empty() {
+            (code != 0).then(|| take(&mut src, code - 1))
+        } else {
+            dict[code]
+        };
+        for j in i..i + run {
+            visit(j, value)?;
+        }
+        i += run;
+    }
+    assert!(src.is_empty());
+    Ok(())
+}
+
 /// A positive constant stride permits exact row offsets at bucket boundaries.
 pub(in crate::engine) fn regular(data: &[u8], n: usize) -> Option<(i64, i64)> {
     if data[0] != timestamps::REGULAR {
@@ -195,6 +241,15 @@ mod tests {
             .collect()
     }
     fn check(data: &[u8], rows: &[Row]) {
+        let mut seen = 0;
+        visit_bytes(data, rows.len(), |i, v| {
+            assert_eq!(i, seen);
+            assert_eq!(v, rows[i][1].as_deref());
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, rows.len());
         let mut out = vec![];
         floats(data, rows.len(), &mut out);
         assert_eq!(out.len(), rows.len());

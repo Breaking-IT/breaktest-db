@@ -275,13 +275,15 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
             (&mut socket)
                 .take(full::FULL_WIRE as u64 + 1)
                 .read_to_end(&mut body)?;
+            let mut wire = Vec::new();
             let result = if body.len() > full::FULL_WIRE {
                 Err("413 body budget".into())
             } else {
                 let headers = HashMap::from([("authorization".into(), "Bearer internal".into())]);
-                service.dispatch(&format!("/runs/{id}/{op}"), &headers, &body)
+                service.dispatch_into(&format!("/runs/{id}/{op}"), &headers, &body, Some(&mut wire))
             };
             let (flag, bytes) = match result {
+                Ok(_) if !wire.is_empty() => (0, wire),
                 Ok(value) => (0, serde_json::to_vec(&value)?),
                 Err(message) => (1, message.into_bytes()),
             };

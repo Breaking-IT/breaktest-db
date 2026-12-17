@@ -172,6 +172,23 @@ impl ColumnCursor {
                 Some(if self.tag==4 {i32::try_from(x).unwrap().to_be_bytes().to_vec()} else {x.to_be_bytes().to_vec()})}
         };self.pos=self.data.len()-b.len();value
     }
+    fn next_bytes(&mut self) -> Option<&[u8]> {
+        assert_eq!(self.tag, 0);
+        let mut input = &self.data[self.pos..];
+        let index = get(&mut input) as usize;
+        self.pos = self.data.len() - input.len();
+        self.dictionary[index].as_deref()
+    }
+    fn skip_cell(&mut self) {
+        if self.tag == 0 {
+            let mut input = &self.data[self.pos..];
+            let index = get(&mut input) as usize;
+            assert!(index < self.dictionary.len());
+            self.pos = self.data.len() - input.len();
+        } else {
+            self.next_number();
+        }
+    }
     fn next_number(&mut self)->Option<i64> {
         assert!(matches!(self.tag,4|8|9));let mut b=&self.data[self.pos..];
         let present=take(&mut b,1)[0];assert!(present<=1);
@@ -308,13 +325,40 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
 pub fn read_projected(path: &Path, selected: &[usize], consume: impl FnMut(Row)) {
     read_projected_range(path,0,fs::metadata(path).unwrap().len(),selected,consume);
 }
-pub fn read_projected_range(path: &Path, offset: u64, end: u64, selected: &[usize], mut consume: impl FnMut(Row)) {
+pub fn read_projected_range(path: &Path, offset: u64, end: u64, selected: &[usize], consume: impl FnMut(Row)) {
+    read_projected_window(path, offset, end, selected, None, consume);
+}
+
+// Discard out-of-window rows before allocating their byte cells. Still decode
+// every value to validate dictionary references and maintain delta state.
+// The caller retains its final time filter for JVM and legacy blocks.
+pub(super) fn read_projected_window(path: &Path, offset: u64, end: u64, selected: &[usize],
+    window: Option<std::ops::Range<i64>>, mut consume: impl FnMut(Row)) {
     projected_blocks(path, offset, end, selected, |block| match block {
         Projected::Jvm(data) => jvm::expand(&data, selected, &mut consume),
         Projected::Columns(mut columns, count) => {
-            for _ in 0..count {
-                crate::engine::memory::row();
-                consume(columns.iter_mut().map(ColumnCursor::next).collect());
+            if let Some(range) = window.as_ref().filter(|_| selected.first() == Some(&0)
+                && columns.first().is_some_and(|c| c.tag == 8)) {
+                let (time, rest) = columns.split_first_mut().unwrap();
+                for _ in 0..count {
+                    crate::engine::memory::row();
+                    let t = time.next_number().expect("missing row timestamp");
+                    if range.contains(&t) {
+                        let mut row = Vec::with_capacity(selected.len());
+                        row.push(Some(t.to_be_bytes().to_vec()));
+                        row.extend(rest.iter_mut().map(ColumnCursor::next));
+                        consume(row);
+                    } else {
+                        for col in &mut *rest {
+                            col.skip_cell();
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..count {
+                    crate::engine::memory::row();
+                    consume(columns.iter_mut().map(ColumnCursor::next).collect());
+                }
             }
             for column in columns {
                 column.finished();
@@ -369,6 +413,32 @@ pub fn read_numeric_range(path: &Path, offset: u64, end: u64, selected: &[usize]
         for column in columns {
             column.finished();
         }
+    });
+}
+
+/// Borrow dictionary cells only for the duration of a transaction sample.
+/// Use the ordinary block reader so column hashes and memory limits still apply.
+pub(super) fn read_transaction_timings(
+    path: &Path, offset: u64, end: u64, window: std::ops::Range<i64>,
+    consume: &mut impl FnMut(i64, Option<&str>, Option<bool>, Option<i32>),
+) {
+    projected_blocks(path, offset, end, &[0, 3, 4, 7], |block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected transaction columns");
+        };
+        let [times, names, outcomes, durations] = columns.as_mut_slice() else { unreachable!() };
+        for _ in 0..count {
+            crate::engine::memory::row();
+            let time = times.next_number().expect("missing transaction timestamp");
+            let name = names.next_bytes();
+            let ok = outcomes.next_bytes();
+            let duration = durations.next_number();
+            if window.contains(&time) {
+                consume(time, name.map(|n| std::str::from_utf8(n).unwrap()),
+                        ok.map(|b| b[0] != 0), duration.map(|n| i32::try_from(n).unwrap()));
+            }
+        }
+        for column in columns { column.finished(); }
     });
 }
 
@@ -434,6 +504,33 @@ mod tests {
         let mut cursors:Vec<_>=(0..2).map(|i|ColumnCursor::new(encode(&rows,i,&cols[i].1),rows.len())).collect();
         let streamed:Vec<Row>=(0..rows.len()).map(|_|cursors.iter_mut().map(ColumnCursor::next).collect()).collect();
         assert_eq!(streamed,rows);for c in cursors {c.finished();}
+    }
+    #[test]
+    fn window_keeps_delta_state_across_skipped_rows() {
+        let path = std::env::temp_dir().join(format!("bt-window-{}.btc", std::process::id()));
+        let cols = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("name".into(), "text".into()),
+            ("end".into(), "timestamp with time zone".into()),
+            ("value".into(), "integer".into()),
+        ];
+        let rows: Vec<Row> = [0i64, 3, 5, 2, 1].into_iter().map(|t| vec![
+            Some(t.to_be_bytes().to_vec()),
+            (t != 3).then(|| b"test".to_vec()),
+            Some((t + 13).to_be_bytes().to_vec()),
+            (t != 2).then(|| (t as i32).to_be_bytes().to_vec()),
+        ]).collect();
+        write(&mut File::create(&path).unwrap(), &rows, &cols, 1);
+        let end = fs::metadata(&path).unwrap().len();
+        for range in [2..5, 0..6, 2..2, 8..10, 5..6] {
+            let expected: Vec<_> = rows.iter()
+                .filter(|row| range.contains(&int64(&row[0])))
+                .cloned().collect();
+            let mut actual = Vec::new();
+            read_projected_window(&path, 0, end, &[0, 1, 2, 3], Some(range), |r| actual.push(r));
+            assert_eq!(actual, expected);
+        }
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn direct_numeric_writer_preserves_btc3_bytes() {
