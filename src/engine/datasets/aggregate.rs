@@ -154,6 +154,7 @@ impl<'a> Query<'a> {
                 key.as_str(),
                 "table"
                     | "aggregates"
+                    | "group_by"
                     | "use_rollups"
                     | "explain"
                     | "start"
@@ -280,11 +281,14 @@ impl<'a> Query<'a> {
         Ok(lower)
     }
 
-    fn slot(&mut self, t: i64) -> Result<(i64, usize)> {
+    fn lower(&self, t: i64) -> Result<i64> {
         // Compute a nonnegative remainder even for origins after the sample.
         let delta = (t as i128 - self.origin as i128).rem_euclid(self.interval as i128);
-        let lower = t - delta as i64;
+        Ok(t - delta as i64)
+    }
 
+    fn slot(&mut self, t: i64) -> Result<(i64, usize)> {
+        let lower = self.lower(t)?;
         let next = self.buckets.len();
         let slot = *self.buckets.entry(lower).or_insert(next);
         if slot == next {
@@ -465,6 +469,11 @@ impl Dataset {
         let use_rollups = flag("use_rollups", true)?;
         let explain = flag("explain", false)?;
         let snapshot = self.snapshot(table);
+        if let Some(keys) = q.get("group_by") {
+            let names: Vec<String> =
+                serde_json::from_value(keys.clone()).map_err(|_| "400 expected group_by array")?;
+            return query.grouped(self, table, &snapshot, names, use_rollups, explain);
+        }
         let report = query.persisted(self, table, &snapshot, use_rollups)?;
         let Snapshot {
             frozen,

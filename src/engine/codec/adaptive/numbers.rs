@@ -1,6 +1,6 @@
 //! Optional numeric transforms for continuous containers. Arithmetic operates
 //! on the original bits, so signed zero and the full u64 range round trip.
-use super::{Row, get, put, take, unzig, zig};
+use super::{get, put, take, unzig, zig};
 
 pub(super) const PACKED: u8 = 14;
 pub(super) const DELTA: u8 = 15;
@@ -12,7 +12,7 @@ fn bits(data: &[u8]) -> u64 {
     u64::from_be_bytes(word)
 }
 
-pub(super) fn candidates(rows: &[Row], col: usize, kind: &str, mut consider: impl FnMut(Vec<u8>)) {
+pub(super) fn candidates(rows: &[Option<&[u8]>], kind: &str, mut consider: impl FnMut(Vec<u8>)) {
     let (size, sign, float) = match kind {
         "smallint" => (2, 1 << 15, false),
         "integer" => (4, 1 << 31, false),
@@ -30,7 +30,7 @@ pub(super) fn candidates(rows: &[Row], col: usize, kind: &str, mut consider: imp
     header.resize(2 + rows.len().div_ceil(8), 0);
     let mut data = header.clone();
     for (i, row) in rows.iter().enumerate() {
-        if let Some(v) = &row[col] {
+        if let Some(v) = row {
             let x = bits(v);
             data[2 + i / 8] |= 1 << (i % 8);
             min = min.min(x ^ sign);
@@ -61,7 +61,7 @@ pub(super) fn candidates(rows: &[Row], col: usize, kind: &str, mut consider: imp
     let mut acc = 0u128;
     let mut used = 0;
     for row in rows {
-        if let Some(v) = &row[col] {
+        if let Some(v) = row {
             acc |= u128::from((bits(v) ^ sign) - min) << used;
             used += width;
             while used >= 8 {
@@ -142,12 +142,13 @@ fn nullable_bits_and_extremes() {
             vec![0, 1, 3, 5, 4, 3, 1, 0, 1, 2, 3],
             vec![u64::MAX, 0, 1 << 63, 1 << 31, 32768, 32767, 1, 2, 3],
         ] {
-            let rows: Vec<Row> = words
+            let rows: Vec<crate::Row> = words
                 .iter()
                 .enumerate()
                 .map(|(i, x)| vec![(i != 5).then(|| x.to_be_bytes()[8 - size..].to_vec())])
                 .collect();
-            candidates(&rows, 0, kind, |data| {
+            let cells: Vec<_> = rows.iter().map(|r| r[0].as_deref()).collect();
+            candidates(&cells, kind, |data| {
                 let result = decode(&data, rows.len()).collect::<Vec<_>>();
                 assert_eq!(
                     result,

@@ -21,7 +21,7 @@ impl Decoded {
 
         // Hash buckets retain owned keys only once. Always compare actual keys
         // after hashing, so collisions cannot merge distinct series.
-        fn id(cells:&[Option<&[u8]>],indices:&[usize],keys:&mut Vec<Row>,hashes:Option<&mut Vec<u64>>,map:&mut HashMap<u64,Vec<u32>,crate::engine::FxBuild>)->u32 {
+        fn id<const N: usize>(cells:&[Option<&[u8]>],indices:&[usize; N],keys:&mut Vec<Row>,hashes:Option<&mut Vec<u64>>,map:&mut HashMap<u64,Vec<u32>,crate::engine::FxBuild>)->u32 {
             let hash=storage::live::key_hash(indices.iter().map(|&i|cells[i]));
             let bucket=map.entry(hash).or_default();
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
@@ -54,7 +54,7 @@ impl Decoded {
             }
             let label=series_labels[series as usize];
             let packed=storage::live::PackedRaw::from_borrowed(r,series as i32);
-            d.groups.entry(packed.time.div_euclid(1_000_000)).or_default().entry(label).or_default().add_values([11,10,9,7,6].map(|i|r[i].map(i32v)),r[5].map(|v|v[0]!=0));
+            d.groups.entry(packed.time.div_euclid(1_000_000)).or_default().entry(label).or_default().add_values(packed.stats_values(),r[5].map(|v|v[0]!=0));
             d.packed.push(packed);
         });
         d.charts=chart_aggregates::prepare(&d.packed,&d.series,d.tables.get("transactions").map_or(&[],Vec::as_slice));

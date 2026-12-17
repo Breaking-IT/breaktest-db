@@ -301,3 +301,60 @@ BT_STORAGE_PROFILE=1 BT_RUN_PROFILE="$ENGINE_PROFILE" python3 tools/compare_sche
 ## Native error storage
 
 See the [error detail and screenshot study](error-storage-study.md) for codec comparisons, block boundary effects and reproduction steps.
+
+## Grouped continuous rollups
+
+Run this against a release build with the server feature on an idle host.
+
+```sh
+cargo build --locked --release --bin breaktest-db
+python3 tools/grouped_rollup_bench.py target/release/breaktest-db --pairs 5
+```
+
+The benchmark writes 864,000 generated monitoring samples to a temporary dataset, flushes each simulated hour and reopens the store. It alternates forced raw reads with automatic rollup selection over HTTP. It checks the complete result and the selected plan on every pair. The hourly query groups by four dimensions. The daily query projects two of those dimensions and combines the other groups. Timings include local HTTP and JSON processing and exclude one warmup pair. The fixture contains no customer data.
+
+## Continuous compression
+
+Run on a host with at least four available CPUs for the default three-worker comparison.
+
+```sh
+cargo build --locked --release --bin breaktest-db
+python3 tools/continuous_compression_bench.py target/release/breaktest-db --workers 3 --pairs 3
+```
+
+Each run publishes twelve batches of 36,000 generated rows with hourly and daily grouped summaries. The benchmark alternates serial and parallel runs. It compares SHA-256 digests of every dataset file after shutdown. It reports the median of each run's median HTTP flush latency, excluding the first flush of each run. Append and sample generation time are excluded. The process CPU limit can reduce the requested worker count. Use a separate replay with automatic flushes to measure sustained ingestion and backlog.
+
+### Continuous ingestion stage measurements
+
+A Linux x64 replay measured 2,452,380 monitoring rows with three compression workers. An instrumented release build recorded elapsed and thread CPU times around each stage. The input, profile, block size, compression level and candidate encodings stayed fixed. Three trials per build rotated execution order. Each trial explicitly flushed after 25 input batches of up to 4,096 rows, with a final flush for remaining data. All nine stores had identical file hashes.
+
+| Median CPU seconds | Previous writer | Direct column encoding | Also prepare dense batches |
+|---|---:|---:|---:|
+| Read and decompress input | 0.27 | 0.26 | 0.25 |
+| Parse CSV | 0.89 | 0.88 | 0.92 |
+| Validate | 0.11 | 0.11 | 0.11 |
+| Convert batch | 1.20 | 1.17 | 0.58 |
+| Append to active buffer | 0.83 | 0.82 | 0.04 |
+| Reconstruct raw rows for encoding | 0.96 | 0 | 0 |
+| Encode raw blocks and release temporaries | 9.54 | 5.39 | 5.50 |
+| Global rollups | 0.14 | 0.14 | 0.14 |
+| Grouped rollups | 0.43 | 0.40 | 0.40 |
+| Whole process | 15.15 | 9.28 | 8.04 |
+
+The raw encoder borrows one column at a time and assigns dictionary IDs in a single pass. Preparing dense batches allows the writer to copy contiguous ranges while respecting the original calendar, row, byte and snapshot boundaries. Total CPU includes all threads. The rows are independent medians, and the worker stages can overlap in elapsed time. Across all candidate encodings, Zstd accounted for about 2.1 CPU seconds per run, already included above. Final sync and catalog publication took about one second of elapsed time with this explicit flush schedule.
+
+These figures describe one input distribution on a shared host. For a reproducible synthetic file comparison, use the continuous compression benchmark above. To measure sustained rates, use automatic flushing and include the final drain in elapsed time. The performance-test saturation benchmark times acceptance of prebuilt binary batches and reports a different rate.
+
+### Adaptive dictionary and run encoding
+
+A follow-up Linux x64 measurement used the dense writer above as its baseline. Both builds wrote the same 2,452,380 monitoring rows with an explicit flush every 25 batches, the same three compression workers and the same compression level. All six file manifests matched by SHA-256. These medians come from three runs per build on a shared host. Compare within this table because host load differed from the earlier measurements.
+
+| CPU seconds | Dense writer | Fused dictionary and run encoding |
+|---|---:|---:|
+| Adaptive raw encoding | 4.85 | 2.59 |
+| Zstd across all candidates, included in total | 1.88 | 1.79 |
+| Whole process | 7.16 | 4.82 |
+
+Nearby big-endian timestamps often share the leading bytes that determined dictionary bucket placement. The adaptive writer mixes four- and eight-byte keys before lookup, compares full bytes for equality, and assigns the same first-seen IDs. It builds plain runs and dictionary runs during one traversal. It still compares all compressed candidates in the original order, including ties. No storage format change is needed.
+
+Run the independent byte comparison with `cargo test --locked fused_candidates_match_independent_encoders_byte_for_byte`. It covers null and empty cells, variable-length IDs and run counts, repeated keys, aligned timestamps and long values.

@@ -4,10 +4,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::time::Instant;
 
 fn frame(rows: &[Row], col: usize, mode: usize) -> (Vec<u8>, Vec<u8>) {
+    let cells: Vec<_> = rows.iter().map(|r| r[col].as_deref()).collect();
     let data = match mode {
         0 => encode(rows, col, "text"),
-        1 => plain(rows, col, false),
-        _ => return best(rows, col, "text", 3),
+        1 => plain(&cells, false),
+        _ => return choose(&cells, col, "text", 3, false),
     };
     let compressed = zstd::encode_all(data.as_slice(), 3).unwrap();
     (data, compressed)

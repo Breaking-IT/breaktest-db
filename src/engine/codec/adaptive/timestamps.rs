@@ -1,6 +1,6 @@
 //! Optional container-only candidates. Each timestamp is reconstructed in the
 //! original table's ticks, including duplicate, delayed and submillisecond data.
-use super::{Row, get, i64v, put, unzig, zig};
+use super::{get, i64v, put, unzig, zig};
 
 pub(super) const REGULAR: u8 = 10;
 const SCALED: u8 = 11;
@@ -14,11 +14,8 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-pub(super) fn candidates(rows: &[Row], col: usize, mut try_encoding: impl FnMut(Vec<u8>)) {
-    let times: Vec<i64> = rows
-        .iter()
-        .map(|r| i64v(r[col].as_ref().unwrap()))
-        .collect();
+pub(super) fn candidates(rows: &[Option<&[u8]>], mut try_encoding: impl FnMut(Vec<u8>)) {
+    let times: Vec<i64> = rows.iter().map(|r| i64v(r.unwrap())).collect();
     let first = times[0];
     let step = times.get(1).map_or(0, |t| t - first);
     let mut regular = vec![REGULAR];
@@ -113,11 +110,12 @@ fn lossless_time_encodings() {
             1760000000000000005,
         ],
     ] {
-        let rows: Vec<Row> = times
+        let rows: Vec<crate::Row> = times
             .iter()
             .map(|t| vec![Some(t.to_be_bytes().to_vec())])
             .collect();
-        candidates(&rows, 0, |b| {
+        let cells: Vec<_> = rows.iter().map(|r| r[0].as_deref()).collect();
+        candidates(&cells, |b| {
             assert_eq!(decode(&b, times.len()).collect::<Vec<_>>(), times)
         });
     }

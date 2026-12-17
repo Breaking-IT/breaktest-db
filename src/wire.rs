@@ -94,16 +94,16 @@ pub(crate) fn visit(encoded:&[u8],boundary:&str,run:&str,limit:usize,window_log:
         assert_eq!(dataset.kind, crate::schema::Kind::RunInput);
         let rules = &dataset.rules;
         assert_eq!(take(&mut b,19),b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
-        let mut row=Vec::with_capacity(rules.len());
+        let mut row=vec![None;rules.len()];
         loop {
             crate::engine::memory::row();let n=i16::from_be_bytes(take(&mut b,2).try_into().unwrap());if n== -1 {break;}
-            assert!((1..128).contains(&n));assert_eq!(n as usize,rules.len());row.clear();
-            for &crate::schema::WireRule {required,run_id:is_run,text,boolean,width} in rules {
+            assert!((1..128).contains(&n));assert_eq!(n as usize,rules.len());
+            for (slot, &crate::schema::WireRule {required,run_id:is_run,text,boolean,width}) in row.iter_mut().zip(rules) {
                 let len=i32v(take(&mut b,4));assert!(len>= -1);
                 let v=if len== -1 {None}else{Some(take(&mut b,len as usize))};
                 if required{assert!(v.is_some());}if is_run{assert_eq!(v,Some(run.as_bytes()));}
                 if let Some(v)=v {if text{std::str::from_utf8(v).unwrap();}if boolean{assert!(v==[0]||v==[1]);}if let Some(n)=width{assert_eq!(v.len(),n);}}
-                row.push(v);
+                *slot = v;
             }
             visit(table,&row);
         }

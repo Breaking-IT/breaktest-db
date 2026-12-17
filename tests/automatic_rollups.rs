@@ -418,3 +418,307 @@ fn signed_zero_and_disjoint_backfill_choose_exact_replay() {
     assert_eq!(auto["plan"]["interval"], Value::Null);
     assert_eq!(auto["plan"]["raw_blocks"], raw["plan"]["raw_blocks"]);
 }
+
+fn grouped_profile(kind: &str) -> Value {
+    let mut profile = profile(kind);
+    profile["tables"]["points"].as_array_mut().unwrap().extend([
+        json!(["zone", "text", true]),
+        json!(["ok", "boolean", true]),
+        json!(["id", "int32", true]),
+    ]);
+    profile["grouped_rollups"]["points"] = json!({
+        "dimensions":["meter","zone","ok","id"], "fields":["watts"], "intervals":[10,20], "origin":3
+    });
+    profile["settings"]["max_block_rows"] = json!(2);
+    profile
+}
+
+#[test]
+fn grouped_levels_match_raw_for_subsets_edges_and_live_rows() {
+    let dir = Temp::new("grouped");
+    let db = dir.db(false);
+    let p = grouped_profile("int64");
+    call(&db, "create", &p).unwrap();
+    assert_eq!(
+        call(&db, "status", &json!({})).unwrap()["profile"]["storage_format_version"],
+        4
+    );
+    let mut q = json!({"table":"points","group_by":["zone","meter"],"start":0,"end":44,"interval":20,"origin":3,
+        "aggregates":[["count","*"],["count","watts"],["sum","watts"],["avg","watts"],["min","watts"],["max","watts"]],"explain":true});
+    append(
+        &db,
+        json!([
+            [0, 99, 1, "a", null, true, 1],
+            [3, 4, 0, "a", null, true, 1],
+            [7, 2, 1, "a", "", false, null],
+            [4, 6, 1, "a", null, false, 2],
+            [9, null, 0, "b", "Z", true, 1],
+            [23, 11, 0, "ab", "c", true, 1],
+            [23, 10, 1, "a", "bc", true, 1]
+        ]),
+    );
+    flush(&db);
+    append(
+        &db,
+        json!([
+            [3, -1, 3, "a", null, false, 1],
+            [42, 7, 0, "ab", "c", true, 1],
+            [43, 8, 2, "a", null, true, -1]
+        ]),
+    );
+    let expected = json!([
+        [-17, null, "a", 1, 1, 99, 99., 99, 99],
+        [3, null, "a", 3, 3, 9, 3., -1, 6],
+        [3, "", "a", 1, 1, 2, 2., 2, 2],
+        [3, "Z", "b", 1, 0, null, null, null, null],
+        [23, "bc", "a", 1, 1, 10, 10., 10, 10],
+        [23, "c", "ab", 2, 2, 18, 9., 7, 11],
+        [43, null, "a", 1, 1, 8, 8., 8, 8]
+    ]);
+    assert_eq!(compare(&db, &q, Some(20)), expected);
+    flush(&db);
+    drop(db);
+    let db = dir.db(true);
+    assert_eq!(compare(&db, &q, Some(20)), expected);
+    let answer = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(
+        answer["columns"],
+        json!([
+            "time",
+            "zone",
+            "meter",
+            "count_all",
+            "count_watts",
+            "sum_watts",
+            "avg_watts",
+            "min_watts",
+            "max_watts"
+        ])
+    );
+    for field in ["summary_blocks", "raw_blocks"] {
+        assert!(answer["plan"][field].as_u64().unwrap() > 0);
+    }
+    q["start"] = json!(3);
+    q["end"] = json!(63);
+    q["interval"] = json!(30);
+    q["group_by"] = json!(["meter", "zone", "ok", "id"]);
+    compare(&db, &q, Some(10));
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["plan"]["raw_blocks"], 0);
+    q["group_by"] = json!(["ok"]);
+    q["aggregates"] = json!([["count", "*"]]);
+    compare(&db, &q, Some(10));
+    q["interval"] = json!(17);
+    compare(&db, &q, None);
+    q["interval"] = json!(20);
+    q["origin"] = json!(0);
+    compare(&db, &q, None);
+    q["origin"] = json!(3);
+    q["aggregates"] = json!([["sum", "other"], ["first", "meter"], ["last", "zone"]]);
+    compare(&db, &q, None);
+    q.as_object_mut().unwrap().remove("group_by");
+    q["aggregates"] = json!([["sum", "other"], ["count", "*"]]);
+    compare(&db, &q, Some(20));
+}
+
+#[test]
+fn grouped_floats_replay_fragmented_sums_exactly() {
+    let dir = Temp::new("grouped-float");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("float64");
+    spec.as_object_mut().unwrap().remove("aggregate_rollups");
+    call(&db, "create", &spec).unwrap();
+    let q = json!({"table":"points","group_by":["meter"],"start":3,"end":23,"interval":20,"origin":3,"explain":true,
+       "aggregates":[["sum","watts"],["avg","watts"]]});
+    append(&db, json!([[3, 1e20, 0, "a", "Z", true, 1]]));
+    flush(&db);
+    compare(&db, &q, Some(20));
+    append(
+        &db,
+        json!([
+            [4, -1e20, 0, "a", "Z", true, 1],
+            [5, 1.0, 0, "a", "Z", true, 1]
+        ]),
+    );
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, "a", 1.0, 1.0 / 3.0]])
+    );
+    flush(&db);
+    assert_eq!(compare(&db, &q, None), json!([[3, "a", 1.0, 1.0 / 3.0]]));
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["plan"]["full_raw_fallback"],
+        true
+    );
+}
+
+#[test]
+fn grouped_validation_and_unmaterialized_queries() {
+    let dir = Temp::new("grouped-validation");
+    let db = dir.db(false);
+    for (field, v) in [
+        ("dimensions", json!([])),
+        ("dimensions", json!(["meter", "meter"])),
+        ("dimensions", json!(["missing"])),
+        ("dimensions", json!(["time"])),
+        ("dimensions", json!(["watts"])),
+        ("unknown", json!(1)),
+        ("fields", json!(["meter"])),
+        ("intervals", json!([0])),
+    ] {
+        let mut spec = grouped_profile("float32");
+        spec["grouped_rollups"]["points"][field] = v;
+        assert!(call(&db, "create", &spec).unwrap_err().starts_with("400"));
+    }
+    call(&db, "create", &profile("int32")).unwrap();
+    append(&db, json!([[3, 1, 0, "x"], [4, 2, 1, "x"]]));
+    flush(&db);
+    let mut q = json!({"table":"points","start":3,"end":23,"interval":20,"origin":3,"group_by":["meter"],"aggregates":[["sum","watts"]]});
+    assert_eq!(compare(&db, &q, None), json!([[3, "x", 3]]));
+    for v in [
+        json!([]),
+        json!(["meter", "meter"]),
+        json!("meter"),
+        json!(["time"]),
+        json!(["missing"]),
+        Value::Null,
+    ] {
+        q["group_by"] = v;
+        assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+    }
+}
+
+#[test]
+fn grouped_projection_and_sparse_backfill_across_calendar_files() {
+    let dir = Temp::new("grouped-month");
+    let mut spec = grouped_profile("uint64");
+    spec["settings"]["partition"] = json!("month");
+    spec["settings"]["max_block_rows"] = json!(17);
+    // One bucket straddles January/February 1970. Rows arrive in a
+    // different order on every flush, including duplicate timestamps.
+    let boundary = 31 * 86_400;
+    let db = dir.db(false);
+    call(&db, "create", &spec).unwrap();
+    let mut expected = std::collections::BTreeMap::new();
+    for batch in 0..4 {
+        let mut rows = vec![];
+        for i in 0..150 {
+            let time = boundary - 50 + (i * 37 + batch * 19) % 103;
+            let meter = format!("meter-{}", i % 5);
+            let zone = match i % 4 {
+                0 => Value::Null,
+                1 => json!(""),
+                2 => json!("a/b"),
+                _ => json!("\u{0000}猫"),
+            };
+            let value = (i * 3 + batch) as u64;
+            rows.push(json!([time, value, -i, meter, zone, i % 2 == 0, i - 15]));
+            if (boundary - 39..boundary + 46).contains(&time) {
+                let key = (time - (time - 3) % 20, meter);
+                let entry = expected.entry(key).or_insert((0_u64, 0_u64));
+                entry.0 += value;
+                entry.1 += 1;
+            }
+        }
+        append(&db, Value::Array(rows));
+        flush(&db);
+    }
+    drop(db);
+    let db = dir.db(true);
+    let mut q = json!({"table":"points","group_by":["meter"],"start":boundary-39,"end":boundary+46,
+        "interval":20,"origin":3,"aggregates":[["sum","watts"],["count","*"]]});
+    let rows = compare(&db, &q, Some(20));
+    let expected = expected
+        .into_iter()
+        .map(|((tick, key), (sum, n))| json!([tick, key, sum, n]))
+        .collect();
+    assert_eq!(rows, Value::Array(expected));
+    for keys in [
+        json!(["zone", "ok"]),
+        json!(["id", "zone", "meter"]),
+        json!(["meter", "ok", "zone", "id"]),
+    ] {
+        q["group_by"] = keys;
+        compare(&db, &q, Some(20));
+    }
+}
+
+#[test]
+fn grouped_rollups_preserve_wide_integers_and_reject_bad_version() {
+    let dir = Temp::new("grouped-wide");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("uint64");
+    spec.as_object_mut().unwrap().remove("aggregate_rollups");
+    call(&db, "create", &spec).unwrap();
+    let x = (1_u64 << 63) + 3;
+    append(
+        &db,
+        json!([[6, x, 0, "a", "b", true, 1], [9, 1, 1, "a", "c", false, 2]]),
+    );
+    flush(&db);
+    let q = json!({"table":"points","group_by":["meter"],"start":3,"end":23,"interval":20,"origin":3,
+        "aggregates":[["sum","watts"],["min","watts"],["max","watts"]]});
+    assert_eq!(compare(&db, &q, Some(20)), json!([[3, "a", x + 1, 1, x]]));
+    drop(db);
+    let path = dir.0.join(".datasets/dataset-test/profile.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["storage_format_version"], 4);
+    for v in [Some(3), None] {
+        if let Some(v) = v {
+            saved["storage_format_version"] = json!(v);
+        } else {
+            saved
+                .as_object_mut()
+                .unwrap()
+                .remove("storage_format_version");
+        }
+        fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(
+            call(&dir.db(true), "aggregate", &q)
+                .unwrap_err()
+                .contains("unsupported dataset storage format")
+        );
+    }
+}
+
+#[test]
+fn continuous_multiblock_flush_preserves_backfills_and_both_rollup_streams() {
+    let dir = Temp::new("multi-block");
+    let mut profile = grouped_profile("int32");
+    profile["settings"] = json!({
+        "max_block_rows":512, "flush_rows":50000, "flush_bytes":8388608,
+        "flush_ms":60000, "max_file_bytes":65536
+    });
+    let query = json!({"table":"points","start":3,"end":1003,"interval":20,"origin":3,
+        "aggregates":[["count","*"],["sum","watts"],["min","watts"],["max","watts"]]});
+    let mut grouped = query.clone();
+    grouped["group_by"] = json!(["meter"]);
+    let expected = {
+        let db = dir.db(false);
+        call(&db, "create", &profile).unwrap();
+        for n in 0..10 {
+            let rows = (0..1000)
+                .map(|i| {
+                    let value = n * 1000 + i;
+                    json!([
+                        3 + i * 17 % 1000,
+                        value,
+                        null,
+                        if i % 2 == 0 { "a" } else { "b" },
+                        null,
+                        true,
+                        null
+                    ])
+                })
+                .collect();
+            append(&db, Value::Array(rows));
+        }
+        let expected = [&query, &grouped].map(|q| call(&db, "aggregate", q).unwrap());
+        flush(&db);
+        expected
+    };
+    let db = dir.db(true);
+    for (q, expected) in [&query, &grouped].into_iter().zip(expected) {
+        let result = compare(&db, q, Some(20));
+        assert_eq!(result, expected["rows"]);
+    }
+}

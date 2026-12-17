@@ -2,6 +2,7 @@
 //! use summaries. Raw reads cover the edges and any order-sensitive retries.
 use super::super::rollup::{Levels, Partial, Stats};
 use super::*;
+mod grouped;
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -26,7 +27,7 @@ pub(super) struct Report {
 }
 
 impl Query<'_> {
-    fn choose(&self) -> Option<Choice> {
+    fn choose(&self, dimensions: Option<&[usize]>) -> Option<Choice> {
         if self.metrics.iter().any(|m| matches!(m.op, First | Last)) {
             return None;
         }
@@ -67,6 +68,21 @@ impl Query<'_> {
                 }
             }
         };
+        if let Some(dims) = dimensions {
+            let grouped = self.plan.grouped.as_ref()?;
+            let levels = &grouped.measures;
+            if dims.iter().all(|c| grouped.dimensions.contains(c))
+                && self
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .all(|(c, ids)| ids.is_empty() || levels.fields.iter().any(|&(i, _)| i == c))
+            {
+                consider(Source::Wide, levels.origin, &levels.widths);
+            }
+            return best;
+        }
         if let Some(levels) = &self.plan.summaries
             && self
                 .fields
@@ -322,7 +338,7 @@ impl Query<'_> {
         }
         let mut replay = BTreeSet::new();
         let mut ranges = vec![];
-        if let Some(choice) = self.choose().filter(|_| use_rollups) {
+        if let Some(choice) = self.choose(None).filter(|_| use_rollups) {
             let Choice {
                 source,
                 width,

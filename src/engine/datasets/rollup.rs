@@ -318,3 +318,157 @@ impl Levels {
         Ok(())
     }
 }
+
+/// Format 4 keeps dimensioned fragments separate from the global summaries.
+/// The two streams may use different measures and resolutions.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GroupedSpec {
+    dimensions: Vec<String>,
+    #[serde(flatten)]
+    measures: Spec,
+}
+
+pub(super) struct GroupedLevels {
+    pub dimensions: Vec<usize>,
+    pub measures: Levels,
+    schema: Schema,
+}
+
+pub(super) fn dimensions(names: &[String], columns: &Schema) -> Result<Vec<usize>> {
+    if names.is_empty() || names.len() > 62 {
+        return Err("400 expected grouping dimensions".into());
+    }
+    let mut keys = Vec::new();
+    for name in names {
+        let i = columns
+            .iter()
+            .position(|(key, _)| key == name)
+            .ok_or("400 unknown dimension")?;
+        if keys.contains(&i)
+            || !matches!(
+                columns[i].1.as_str(),
+                "text"
+                    | "boolean"
+                    | "uuid"
+                    | "uuid_v7"
+                    | "smallint"
+                    | "integer"
+                    | "bigint"
+                    | "uint32"
+                    | "uint64"
+            )
+        {
+            return Err("400 invalid or duplicate dimension".into());
+        }
+        keys.push(i);
+    }
+    Ok(keys)
+}
+
+impl GroupedSpec {
+    pub fn compile(&self, columns: &Schema, time: Time) -> Result<GroupedLevels> {
+        let dimensions = dimensions(&self.dimensions, columns)?;
+        let measures = self.measures.compile(columns, time)?;
+        if 2 + dimensions.len() + measures.fields.len() > 64 {
+            return Err("400 grouped rollup exceeds block width".into());
+        }
+        let mut schema = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("rows".into(), "bigint".into()),
+        ];
+        schema.extend(dimensions.iter().map(|&i| columns[i].clone()));
+        schema.extend(
+            measures
+                .fields
+                .iter()
+                .map(|(i, _)| (i.to_string(), "binary".into())),
+        );
+        Ok(GroupedLevels {
+            dimensions,
+            measures,
+            schema,
+        })
+    }
+}
+
+type Groups<'a> = std::collections::HashMap<(i64, Vec<Option<&'a [u8]>>), Bucket>;
+
+impl GroupedLevels {
+    pub fn write(
+        &self,
+        name: &str,
+        chunks: &[Arc<Chunk>],
+        max_rows: usize,
+        mut emit: impl FnMut(&str, &[crate::Row], &Schema) -> Result<()>,
+    ) -> Result<()> {
+        for &width in &self.measures.widths {
+            let stream = format!("#{name}/{width}");
+            let phase = self.measures.origin.rem_euclid(width);
+            let mut groups = Groups::new();
+            let mut drain = |groups: &mut Groups<'_>| {
+                let mut entries: Vec<_> = groups.drain().collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                let rows: Vec<_> = entries
+                    .into_iter()
+                    .map(|((tick, dims), bucket)| {
+                        let mut row = vec![
+                            Some(tick.to_be_bytes().to_vec()),
+                            Some(bucket.rows.to_be_bytes().to_vec()),
+                        ];
+                        row.extend(dims.into_iter().map(|v| v.map(<[u8]>::to_vec)));
+                        row.extend(bucket.states.into_iter().map(|s| Some(s.encode())));
+                        row
+                    })
+                    .collect();
+                emit(&stream, &rows, &self.schema)
+            };
+            // Borrow the dimension bytes from the frozen buffer. Allocate keys
+            // and accumulators once per distinct tuple, not once per sample.
+            let mut key = (0, Vec::with_capacity(self.dimensions.len()));
+            let mut bytes = 0;
+            for chunk in chunks {
+                for (i, &tick) in chunk.times().iter().enumerate() {
+                    key.0 = (tick - (tick - phase).rem_euclid(width)).max(0);
+                    key.1.clear();
+                    key.1
+                        .extend(self.dimensions.iter().map(|&c| chunk.cell(c, i)));
+                    let b = if let Some(b) = groups.get_mut(&key) {
+                        b
+                    } else {
+                        bytes += 128
+                            + 96 * self.measures.fields.len()
+                            + key
+                                .1
+                                .iter()
+                                .map(|d| 32 + d.map_or(0, <[u8]>::len))
+                                .sum::<usize>();
+                        groups.entry(key.clone()).or_insert_with(|| Bucket {
+                            rows: 0,
+                            states: self
+                                .measures
+                                .fields
+                                .iter()
+                                .map(|(_, kind)| kind.empty())
+                                .collect(),
+                        })
+                    };
+                    b.rows += 1;
+                    for (&(col, kind), state) in self.measures.fields.iter().zip(&mut b.states) {
+                        if let Some(cell) = chunk.cell(col, i) {
+                            kind.push(state, cell);
+                        }
+                    }
+                    if groups.len() >= max_rows || bytes >= 4 << 20 {
+                        drain(&mut groups)?;
+                        bytes = 0;
+                    }
+                }
+            }
+            if !groups.is_empty() {
+                drain(&mut groups)?;
+            }
+        }
+        Ok(())
+    }
+}

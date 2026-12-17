@@ -29,6 +29,13 @@ fn unzig(x: u64) -> i64 {
     ((x >> 1) as i64) ^ (-((x & 1) as i64))
 }
 fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
+    encode_cells(rows.iter().map(|r| r[col].as_deref()), kind)
+}
+
+fn encode_cells<'a>(
+    values: impl Iterator<Item = Option<&'a [u8]>> + Clone,
+    kind: &str,
+) -> Vec<u8> {
     let numeric = matches!(kind, "integer" | "bigint" | "timestamp with time zone");
     let delta = kind == "timestamp with time zone";
     let mut b = vec![if numeric {
@@ -43,10 +50,9 @@ fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
         0
     }];
     if numeric {
-        let base = rows
-            .iter()
+        let base = values.clone()
             .filter_map(|r| {
-                r[col].as_ref().map(|v| {
+                r.map(|v| {
                     if kind == "integer" {
                         i32v(v) as i64
                     } else {
@@ -60,8 +66,8 @@ fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
             b.extend(base.to_be_bytes());
         }
         let mut previous = 0i64;
-        for r in rows {
-            match &r[col] {
+        for r in values {
+            match r {
                 None => b.push(0),
                 Some(v) => {
                     b.push(1);
@@ -85,22 +91,23 @@ fn encode(rows: &[Row], col: usize, kind: &str) -> Vec<u8> {
     } else {
         let mut ids = HashMap::<&[u8], u64, super::FxBuild>::default();
         let mut dict = Vec::new();
-        for r in rows {
-            if let Some(v) = &r[col] {
-                if !ids.contains_key(v.as_slice()) {
-                    ids.insert(v, dict.len() as u64 + 1);
+        // Keep first-seen IDs and encode each reference during the single lookup.
+        let mut references = Vec::with_capacity(values.size_hint().0);
+        for value in values {
+            let id = value.map_or(0, |v| {
+                *ids.entry(v).or_insert_with(|| {
                     dict.push(v);
-                }
-            }
+                    dict.len() as u64
+                })
+            });
+            put(id, &mut references);
         }
         put(dict.len() as u64, &mut b);
         for v in dict {
             put(v.len() as u64, &mut b);
-            b.extend(v);
+            b.extend_from_slice(v);
         }
-        for r in rows {
-            put(r[col].as_ref().map_or(0, |v| ids[v.as_slice()]), &mut b);
-        }
+        b.extend_from_slice(&references);
     }
     b
 }

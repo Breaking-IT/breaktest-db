@@ -59,6 +59,14 @@ At flush time the generic writer tries plain values, dictionaries, runs of value
 
 New continuous datasets use [calendar containers](continuous-storage.md) with additional time and numeric encodings. Bounded and legacy datasets write `breaktest-dataset-segment-v2` segments with BTC4 blocks. The reader also supports previous BTC3 dataset segments in the same history. Upgrade all readers before writing new segments. Older readers cannot read BTC4. Native run bundles keep their existing format.
 
+### Parallel compression
+
+For calendar-based continuous storage, the writer can compress independent raw blocks in parallel when a flush contains at least 8,192 rows in multiple blocks for the same table and consecutive calendar partition. Smaller sections use the flush thread alone. The writer appends blocks in input order and publishes the index and rollups together. A failed write leaves the previous catalog visible.
+
+Set the process environment variable `BREAKTEST_DB_CONTINUOUS_WORKERS` to control the number of compression threads per active flush, including the flush thread. The default uses up to three threads and leaves one CPU available for ingestion when possible. Set it to `1` for serial compression. The maximum is eight or the number of CPUs available to the process, whichever is smaller. Extra workers use additional CPU and temporary memory for one block each. Concurrent flushes share the host CPU budget.
+
+Changing this setting leaves the storage profile and format version unchanged. The same blocks produce the same encoded bytes. Automatic flush boundaries can move under load as the writer drains faster. Performance runs and legacy generation storage use their existing writers.
+
 ### Ingestion and queries
 
 **An accepted append is in memory.** The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
@@ -97,7 +105,7 @@ post_dataset aggregate '{
 - Measures appear in request order. Each label is the operation followed by an underscore and field name. The row count uses `count_all`. Duplicate labels and unknown options are errors.
 - Each request can select 1–64 measures and return up to 100,000 occupied buckets and 500,000 measure values. The selected variable-length first/last values have a 32 MiB JSON budget. Exceeding these bounds returns HTTP 400. Increase the interval or narrow the request. The raw read limit does not cap the number of input rows.
 
-Aggregation combines all rows of the selected table into one series. It reads a snapshot including pending rows, skips unrelated blocks by time, and only decompresses time and selected fields. Calendar containers validate the full compressed block against the index. Generation segments validate each selected column. Regular ascending timestamps allow direct calculation of row offsets. Neither operation creates a cache or writes additional data. For a recurring dimension breakdown at a configured resolution, use `query` with the rollup declared in the profile. It can read precomputed summaries and avoid scanning raw samples.
+By default, aggregation combines all rows of the selected table into one series. Add [group_by](#multidimensional-rollups) for a separate result per dimension tuple. It reads a snapshot including pending rows, skips unrelated blocks by time, and only decompresses time and selected fields. Calendar containers validate the full compressed block against the index. Generation segments validate each selected column. Regular ascending timestamps allow direct calculation of row offsets. Neither operation creates a cache or writes additional data. For a recurring dimension breakdown at a configured resolution, use `query` with the rollup declared in the profile. It can read precomputed summaries and avoid scanning raw samples.
 
 ### Automatic rollup selection
 
@@ -129,3 +137,40 @@ Use a fresh dataset ID for the example. `aggregate_rollups` is optional and can 
 - `"explain":true` executes the query and adds `plan`. Its `interval` is the chosen level in table ticks or null for a raw scan. `summary_blocks` and `raw_blocks` count persisted blocks read. `replayed_buckets` counts buckets that needed exact recomputation. `full_raw_fallback` indicates a switch to an entire raw scan after examining summaries. For differential checks use `"use_rollups":false` on an unchanged snapshot.
 
 Materialization adds work at flush and stores extra streams. The database never creates new levels during reads. Use a small set of recurring resolutions. See [storage compatibility and conversion](operations.md#compatibility-matrix) before enabling this profile.
+
+### Multidimensional rollups
+
+Use `group_by` on the aggregate endpoint for one row per occupied time bucket and dimension tuple. This works on existing datasets. For recurring queries, add `grouped_rollups` when creating a continuous dataset. The writer publishes grouped summaries atomically with the corresponding raw rows. The example uses a fresh dataset ID and timestamps in milliseconds.
+
+```sh
+post_dataset create '{
+  "version":1,"lifecycle":"continuous",
+  "tables":{"requests":[["time","timestamp_ms",false],
+    ["scenario","text",false],["transaction","text",true],["sampler","text",false],
+    ["duration_ms","int32",true],["failure","int32",false]]},
+  "settings":{"flush_ms":60000,"flush_rows":100000,"flush_bytes":67108864},
+  "grouped_rollups":{"requests":{
+    "dimensions":["scenario","transaction","sampler"],
+    "fields":["duration_ms","failure"],"intervals":[3600000,86400000]}}
+}'
+post_dataset append '{
+  "table":"requests","rows":[
+    [1000,"cart","pay","submit",100,0],
+    [2000,"cart","pay","submit",300,1],
+    [3000,"cart",null,"submit",200,0]]}'
+post_dataset flush '{}'
+post_dataset aggregate '{
+  "table":"requests","start":0,"end":3600000,"interval":3600000,
+  "group_by":["scenario","sampler"],
+  "aggregates":[["count","*"],["sum","failure"],["avg","duration_ms"]],
+  "explain":true
+}'
+```
+
+The example combines both transactions. The result columns are `time`, `scenario`, `sampler`, `count_all`, `sum_failure` and `avg_duration_ms`. The only row is `[0,"cart","submit",3,1,200.0]`. To see separate transactions, add `transaction` to `group_by`. A null key and an empty string identify different groups.
+
+- Each table can declare one dimension list and one or more numeric fields. The combined width must be at most 62. The same interval and origin rules apply as for `aggregate_rollups`. Global levels can coexist with grouped levels and use different intervals or measurements.
+- Dimensions can be text, booleans, signed or unsigned integers, UUIDs or UUIDv7 values. Each dimension must occur once. The result lists dimensions in request order before the aggregate values. Rows are ordered by bucket and then by encoded tuple.
+- A query can select a subset of the configured dimensions in any order. The planner chooses the largest compatible level for complete buckets. It merges sums and non-null counts for weighted averages. Pending rows and incomplete edges are read directly. First/last, unconfigured dimensions or measures, and incompatible intervals fall back to raw data. When merging floating-point fragments would risk changing rounding or the sign of zero, the engine can replay the raw window. Use `explain` and `use_rollups` to check the plan.
+- A query can return at most 100,000 occupied bucket/tuple pairs and 500,000 dimension and measure cells. Keys and variable-length first/last selections share a 32 MiB budget. Split large dashboards by time or use fewer dimensions. A dimension such as a unique request ID can produce nearly one summary per sample.
+- A nonempty grouped profile selects [dataset storage version 4](operations.md#compatibility-matrix). Adding a materialized level to existing data requires a new dataset and replay. Reading with `group_by` leaves storage unchanged.

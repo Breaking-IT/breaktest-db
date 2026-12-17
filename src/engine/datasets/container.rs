@@ -1,5 +1,6 @@
 //! Append-only payloads with immutable, time-pruned index pages. The catalog
 //! names committed prefixes. Its atomic replacement publishes all streams at once.
+use super::buffer::Chunk;
 use super::{Buffer, Dataset, Groups, Plan, Result, Row, segments, storage};
 use crate::engine::codec;
 use crate::platform::{private_options, publish, sync_directory};
@@ -11,6 +12,8 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
 };
 
 const MAGIC: &[u8; 8] = b"BTCONT01";
@@ -304,6 +307,17 @@ impl Transaction<'_> {
             min = min.min(time);
             max = max.max(time);
         }
+        self.append_block(period, key, min, max, &data)
+    }
+
+    fn append_block(
+        &mut self,
+        period: u32,
+        key: &str,
+        min: i64,
+        max: i64,
+        data: &[u8],
+    ) -> Result<()> {
         let parts = self.next.partitions.entry(period).or_default();
         if parts
             .last()
@@ -346,7 +360,7 @@ impl Transaction<'_> {
             .unwrap();
         let f = &mut self.active.as_mut().unwrap().1;
         let trees = part.trees.entry(key.to_string()).or_default();
-        let mut node = Node::write(f, min, max, 0, &data)?;
+        let mut node = Node::write(f, min, max, 0, data)?;
         while trees.len() >= FANOUT - 1 && trees[trees.len() - (FANOUT - 1)].depth == node.depth {
             let mut children = trees.split_off(trees.len() - (FANOUT - 1));
             children.push(node);
@@ -359,6 +373,71 @@ impl Transaction<'_> {
         trees.push(node);
         Ok(())
     }
+}
+
+// The flush thread owns lane zero. Reserve one CPU for ingestion by default.
+// This is an execution setting only, independent of the stored profile.
+fn compression_workers() -> usize {
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    std::env::var("BREAKTEST_DB_CONTINUOUS_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| cpus.saturating_sub(1).min(3))
+        .clamp(1, cpus.min(8))
+}
+
+fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
+    let ticks: Vec<_> = chunk.times().iter().map(|t| t.to_be_bytes()).collect();
+    let mut data = vec![];
+    codec::adaptive::write_projected(&mut data, chunk.len(), columns, 3, true, |col, values| {
+        if col == 0 {
+            values.extend(ticks.iter().map(|t| Some(t.as_slice())));
+        } else {
+            values.extend((0..chunk.len()).map(|i| chunk.cell(col, i)));
+        }
+    });
+    data
+}
+
+// Each helper owns a stripe of blocks. A rendezvous channel limits it to
+// one outstanding result. Only the caller writes, in original block order.
+// Dropping receivers on any write error also releases all blocked helpers.
+fn compress_ordered(
+    chunks: &[Arc<Chunk>],
+    columns: &segments::Schema,
+    workers: usize,
+    mut write: impl FnMut(&Chunk, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let lanes = workers.min(chunks.len());
+    if lanes <= 1 {
+        for chunk in chunks {
+            write(chunk, &compress(chunk, columns))?;
+        }
+        return Ok(());
+    }
+    thread::scope(|scope| {
+        let mut receivers = Vec::with_capacity(lanes - 1);
+        for lane in 1..lanes {
+            let (tx, rx) = mpsc::sync_channel(0);
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for chunk in chunks[lane..].iter().step_by(lanes) {
+                        if tx.send(compress(chunk, columns)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(storage)?;
+            receivers.push(rx);
+        }
+        for batch in chunks.chunks(lanes) {
+            write(&batch[0], &compress(&batch[0], columns))?;
+            for (chunk, rx) in batch[1..].iter().zip(&receivers) {
+                write(chunk, &rx.recv().map_err(storage)?)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Result<Index> {
@@ -375,10 +454,15 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
         let key = format!("{name}/0");
         for section in chunks.chunk_by(|a, b| a.period == b.period) {
             let period = section[0].period;
-            for chunk in section {
-                let rows: Vec<_> = (0..chunk.len()).map(|i| chunk.cells(i)).collect();
-                tx.block(period, &key, &rows, &plan.columns)?;
-            }
+            let workers =
+                if section.len() > 1 && section.iter().map(|c| c.len()).sum::<usize>() >= 8192 {
+                    compression_workers()
+                } else {
+                    1
+                };
+            compress_ordered(section, &plan.columns, workers, |chunk, data| {
+                tx.append_block(period, &key, chunk.min, chunk.max, data)
+            })?;
             if let Some(levels) = &plan.summaries {
                 levels.write(
                     name,
@@ -387,6 +471,11 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
                     &mut tails,
                     |key, rows, columns| tx.block(period, key, rows, columns),
                 )?;
+            }
+            if let Some(grouped) = &plan.grouped {
+                grouped.write(name, section, s.max_block_rows, |key, rows, columns| {
+                    tx.block(period, key, rows, columns)
+                })?;
             }
             if let Some((dim, val, levels)) = &plan.rollup {
                 let schema = summary_columns();
@@ -429,4 +518,59 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
     tx.next.commits += 1;
     tx.next.publish(&dataset.root)?;
     Ok(tx.next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::datasets::buffer;
+
+    #[test]
+    fn parallel_blocks_are_byte_identical_and_release_helpers_on_write_failure() {
+        let schema =
+            crate::engine::columns(&[("time", "timestamp with time zone"), ("label", "text")]);
+        let mut chunks = vec![];
+        let profile: super::super::Profile = serde_json::from_value(json!({
+            "version":1,"lifecycle":"continuous",
+            "settings":{"flush_ms":60000,"flush_rows":50000,"flush_bytes":8388608},
+            "tables":{"check":[["time","timestamp_us",false],["label","text",true]]}
+        }))
+        .unwrap();
+        let plans = profile.compile().unwrap();
+        let rows = (0..10001)
+            .map(|i| {
+                vec![
+                    json!(i * 31 % 10001),
+                    json!((i % 5 != 0).then(|| format!("key-{}", i % 71))),
+                ]
+            })
+            .collect();
+        let batch = buffer::prepare(&plans["check"], rows, false).unwrap();
+        buffer::append(&mut chunks, batch, 512);
+        let encode = |workers| {
+            let mut blocks = vec![];
+            compress_ordered(&chunks, &schema, workers, |chunk, data| {
+                blocks.push((chunk.min, chunk.max, data.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            blocks
+        };
+        let serial = encode(1);
+        assert_eq!(serial.len(), 20);
+        for workers in [2, 3, 8] {
+            let mut count = 0;
+            let error = compress_ordered(&chunks, &schema, workers, |_, _| {
+                count += 1;
+                if count == 2 {
+                    return Err("write failure".into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error, "write failure");
+            assert_eq!(count, 2);
+            assert_eq!(encode(workers), serial);
+        }
+    }
 }

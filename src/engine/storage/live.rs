@@ -77,6 +77,10 @@ impl ReadIndex {
 pub(crate) struct PackedRaw { pub(crate) time:i64, pub(crate) series:i32, values:[Option<i32>;5] }
 impl PackedRaw {
     pub(super) fn value(&self,col:usize)->Option<i64> {match col {0=>Some(self.time),1=>Some(self.series as i64),_=>self.values[col-2].map(i64::from)}}
+    pub(crate) fn stats_values(&self) -> [Option<i32>; 5] {
+        let [sent, received, connect, latency, response] = self.values;
+        [response, latency, connect, received, sent]
+    }
     pub(crate) fn response(&self)->Option<i32> {self.values[4]}
     pub(crate) fn from_borrowed(r:&[Option<&[u8]>],series:i32)->Self {Self {time:i64::from_be_bytes(r[0].unwrap().try_into().unwrap()),series,values:[6,7,9,10,11].map(|i|r[i].map(i32v))}}
     pub(crate) fn from_full(r:&Row,series:i32)->Self {Self {time:int64(&r[0]),series,values:[6,7,9,10,11].map(|i|r[i].as_ref().map(|v|i32v(v)))}}
@@ -1499,6 +1503,21 @@ mod read_index_tests {
 
 #[cfg(test)] mod packing_tests {
     use super::*;
+    #[test]
+    fn borrowed_requests_reuse_the_wire_values_in_stats_order() {
+        let mut row = vec![None; 12];
+        row[0] = i64cell(123456789);
+        for (i, n) in [(6, i32::MAX), (7, 0), (9, -1), (10, 4), (11, 12)] {
+            row[i] = i32cell(n);
+        }
+        for i in [8, 6, 11, 9, 7, 10] {
+            row[i] = None;
+            let cells: Vec<_> = row.iter().map(Option::as_deref).collect();
+            let packed = PackedRaw::from_borrowed(&cells, 0);
+            let expected = [11, 10, 9, 7, 6].map(|i| cells[i].map(i32v));
+            assert_eq!(packed.stats_values(), expected);
+        }
+    }
     #[test] fn packed_cells_and_projection_preserve_null_zero_and_extremes() {
         let row=vec![i64cell(123456789),i32cell(42),None,i32cell(0),i32cell(i32::MIN),i32cell(-1),i32cell(i32::MAX)];
         let packed=PackedRaw::from_row(&row);assert_eq!(packed.row(None),row);

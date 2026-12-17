@@ -9,15 +9,15 @@ const PLAIN: u8 = 1;
 const RUNS: u8 = 2;
 const DICT_RUNS: u8 = 3;
 
-fn plain(rows: &[Row], col: usize, rle: bool) -> Vec<u8> {
+fn plain(rows: &[Option<&[u8]>], rle: bool) -> Vec<u8> {
     let mut out = vec![if rle { RUNS } else { PLAIN }];
     let mut i = 0;
     while i < rows.len() {
-        let value = &rows[i][col];
+        let value = &rows[i];
         i += 1;
         if rle {
             let start = i - 1;
-            while i < rows.len() && &rows[i][col] == value {
+            while i < rows.len() && &rows[i] == value {
                 i += 1;
             }
             put((i - start) as u64, &mut out);
@@ -26,13 +26,83 @@ fn plain(rows: &[Row], col: usize, rle: bool) -> Vec<u8> {
             None => put(0, &mut out),
             Some(bytes) => {
                 put(bytes.len() as u64 + 1, &mut out);
-                out.extend(bytes);
+                out.extend_from_slice(bytes);
             }
         }
     }
     out
 }
 
+// Wire numbers are big-endian. Hashing them as little-endian leaves the
+// low bucket bits identical for nearby timestamps and small integers.
+// A final fold also spreads timestamps aligned to whole seconds.
+#[derive(PartialEq, Eq)]
+struct Key<'a>(&'a [u8]);
+impl std::hash::Hash for Key<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let n = match self.0.len() {
+            4 => u32::from_be_bytes(self.0.try_into().unwrap()) as u64,
+            8 => u64::from_be_bytes(self.0.try_into().unwrap()),
+            _ => return self.0.hash(state),
+        };
+        let mixed = n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        state.write_u64(mixed ^ (mixed >> 32));
+    }
+}
+
+// Assign first-seen IDs once per run. Both dictionary formats share the
+// same prefix. Build their references directly instead of decoding them.
+fn dictionaries(rows: &[Option<&[u8]>]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut ids = HashMap::<Key<'_>, u64, super::FxBuild>::default();
+    let mut entries = Vec::new();
+    let mut references = Vec::with_capacity(rows.len());
+    let mut runs = Vec::new();
+    let mut values = vec![RUNS];
+    let mut i = 0;
+    while i < rows.len() {
+        let start = i;
+        let value = rows[i];
+        i += 1;
+        while i < rows.len() && rows[i] == value {
+            i += 1;
+        }
+        let count = i - start;
+        put(count as u64, &mut values);
+        let id = if let Some(bytes) = value {
+            put(bytes.len() as u64 + 1, &mut values);
+            values.extend_from_slice(bytes);
+            let next = ids.len() as u64 + 1;
+            *ids.entry(Key(bytes)).or_insert_with(|| {
+                put(bytes.len() as u64, &mut entries);
+                entries.extend_from_slice(bytes);
+                next
+            })
+        } else {
+            values.push(0);
+            0
+        };
+        put(count as u64, &mut runs);
+        put(id, &mut runs);
+        if id < 128 {
+            references.resize(references.len() + count, id as u8);
+        } else {
+            for _ in 0..count {
+                put(id, &mut references);
+            }
+        }
+    }
+    let frame = |tag, tail: &[u8]| {
+        let mut data = Vec::with_capacity(3 + entries.len() + tail.len());
+        data.push(tag);
+        put(ids.len() as u64, &mut data);
+        data.extend_from_slice(&entries);
+        data.extend_from_slice(tail);
+        data
+    };
+    (frame(0, &references), frame(DICT_RUNS, &runs), values)
+}
+
+#[cfg(test)]
 fn dictionary_runs(dict: &[u8]) -> Vec<u8> {
     let mut src = &dict[1..];
     for _ in 0..get(&mut src) {
@@ -62,16 +132,20 @@ fn dictionary_runs(dict: &[u8]) -> Vec<u8> {
     out
 }
 
-fn best(rows: &[Row], col: usize, kind: &str, level: i32) -> (Vec<u8>, Vec<u8>) {
-    choose(rows, col, kind, level, false)
-}
-
-fn choose(rows: &[Row], col: usize, kind: &str, level: i32, container: bool) -> (Vec<u8>, Vec<u8>) {
-    let initial = encode(rows, col, kind);
-    let numeric = initial[0] != 0;
+fn choose(
+    rows: &[Option<&[u8]>],
+    col: usize,
+    kind: &str,
+    level: i32,
+    container: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let (dictionary, runs, values) = dictionaries(rows);
+    let (initial, dict) = if matches!(kind, "integer" | "bigint" | "timestamp with time zone") {
+        (encode_cells(rows.iter().copied(), kind), Some(dictionary))
+    } else {
+        (dictionary, None)
+    };
     let mut compressed = zstd::encode_all(initial.as_slice(), level).unwrap();
-    let dict = numeric.then(|| encode(rows, col, "text"));
-    let runs = dictionary_runs(dict.as_deref().unwrap_or(&initial));
     let mut winner = initial;
     let mut consider = |data: Vec<u8>| {
         let z = zstd::encode_all(data.as_slice(), level).unwrap();
@@ -83,13 +157,13 @@ fn choose(rows: &[Row], col: usize, kind: &str, level: i32, container: bool) -> 
     if let Some(data) = dict {
         consider(data);
     }
-    consider(plain(rows, col, false));
-    consider(plain(rows, col, true));
+    consider(plain(rows, false));
+    consider(values);
     consider(runs);
     if container && col == 0 && kind == "timestamp with time zone" {
-        timestamps::candidates(rows, col, consider);
+        timestamps::candidates(rows, consider);
     } else if container {
-        numbers::candidates(rows, col, kind, consider);
+        numbers::candidates(rows, kind, consider);
     }
     (winner, compressed)
 }
@@ -110,16 +184,31 @@ pub(in crate::engine) fn write_block(
     level: i32,
     container: bool,
 ) {
-    assert!(!rows.is_empty() && rows.len() <= 8192);
+    write_projected(f, rows.len(), columns, level, container, |i, cells| {
+        cells.extend(rows.iter().map(|row| row[i].as_deref()));
+    });
+}
+
+/// Borrow just one column at a time. Every candidate sees the same contiguous
+/// slice of references, including nulls, in the original sample order.
+pub(in crate::engine) fn write_projected<'a>(
+    f: &mut impl Write,
+    count: usize,
+    columns: &[(String, String)],
+    level: i32,
+    container: bool,
+    mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>),
+) {
+    assert!((1..=8192).contains(&count));
     f.write_all(b"BTC4").unwrap();
-    f.write_all(&u32b(rows.len())).unwrap();
+    f.write_all(&u32b(count)).unwrap();
     f.write_all(&u32b(columns.len())).unwrap();
+    let mut cells = Vec::with_capacity(count);
     for (i, (_, kind)) in columns.iter().enumerate() {
-        let (b, z) = if container {
-            choose(rows, i, kind, level, true)
-        } else {
-            best(rows, i, kind, level)
-        };
+        cells.clear();
+        project(i, &mut cells);
+        assert_eq!(cells.len(), count);
+        let (b, z) = choose(&cells, i, kind, level, container);
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
@@ -251,6 +340,32 @@ pub(super) fn read(f: &mut impl Read, consume: &mut impl FnMut(Row)) {
 mod tests {
     use super::*;
     #[test]
+    fn fused_candidates_match_independent_encoders_byte_for_byte() {
+        for run in [1, 2, 127, 128, 8192] {
+            let data: Vec<_> = (0..8192u64)
+                .map(|i| {
+                    let k = (i / run) % 521;
+                    match k % 7 {
+                        0 => None,
+                        1 => Some(Vec::new()),
+                        2 => Some((k as u32).to_be_bytes().to_vec()),
+                        3 => Some((k * 1_000_000).to_be_bytes().to_vec()),
+                        4 => Some(k.to_be_bytes().to_vec()),
+                        5 => Some(vec![k as u8; 128]),
+                        _ => Some(vec![0]),
+                    }
+                })
+                .collect();
+            let cells: Vec<_> = data.iter().map(Option::as_deref).collect();
+            let expected = encode_cells(cells.iter().copied(), "text");
+            let (dict, ids, values) = dictionaries(&cells);
+            assert_eq!(dict, expected);
+            assert_eq!(ids, dictionary_runs(&expected));
+            assert_eq!(values, plain(&cells, true));
+        }
+    }
+
+    #[test]
     fn all_forms_round_trip_and_choose_smallest_compressed_payload() {
         for run in [1, 11, 257, 8192] {
             let rows: Vec<Row> = (0..8192)
@@ -267,15 +382,16 @@ mod tests {
                 })
                 .collect();
             for (col, kind) in [(0, "text"), (1, "bigint"), (1, "timestamp with time zone")] {
+                let cells: Vec<_> = rows.iter().map(|r| r[col].as_deref()).collect();
                 let dict = encode(&rows, col, "text");
                 let candidates = [
                     encode(&rows, col, kind),
-                    plain(&rows, col, false),
-                    plain(&rows, col, true),
+                    plain(&cells, false),
+                    plain(&cells, true),
                     dictionary_runs(&dict),
                     dict,
                 ];
-                let (data, frame) = best(&rows, col, kind, 3);
+                let (data, frame) = choose(&cells, col, kind, 3, false);
                 assert_eq!(zstd::decode_all(frame.as_slice()).unwrap(), data);
                 assert!(candidates.contains(&data));
                 for bytes in candidates {

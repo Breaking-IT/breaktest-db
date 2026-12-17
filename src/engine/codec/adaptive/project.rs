@@ -206,16 +206,17 @@ mod tests {
     #[test]
     fn all_adaptive_double_encodings() {
         let rows = samples();
+        let cells: Vec<_> = rows.iter().map(|r| r[1].as_deref()).collect();
         let dict = encode(&rows, 1, "double precision");
         for data in [
             &dict,
             &dictionary_runs(&dict),
-            &plain(&rows, 1, false),
-            &plain(&rows, 1, true),
+            &plain(&cells, false),
+            &plain(&cells, true),
         ] {
             check(data, &rows);
         }
-        numbers::candidates(&rows, 1, "double precision", |data| check(&data, &rows));
+        numbers::candidates(&cells, "double precision", |data| check(&data, &rows));
     }
 
     #[test]

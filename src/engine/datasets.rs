@@ -35,6 +35,8 @@ struct Profile {
     rollups: BTreeMap<String, Rollup>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     aggregate_rollups: BTreeMap<String, rollup::Spec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grouped_rollups: BTreeMap<String, rollup::GroupedSpec>,
     // Reproduce the original field order for historical catalog fingerprints.
     // Discard the stamp immediately after verifying the catalog.
     #[serde(
@@ -97,6 +99,7 @@ struct Plan {
     required: Vec<bool>,
     rollup: Option<(usize, usize, Vec<i64>)>,
     summaries: Option<rollup::Levels>,
+    grouped: Option<rollup::GroupedLevels>,
 }
 
 fn valid(name: &str) -> bool {
@@ -109,7 +112,9 @@ fn valid(name: &str) -> bool {
 
 impl Profile {
     fn layout(&self) -> u32 {
-        if !self.aggregate_rollups.is_empty() {
+        if !self.grouped_rollups.is_empty() {
+            4
+        } else if !self.aggregate_rollups.is_empty() {
             3
         } else if self.settings.partition.is_some() {
             2
@@ -134,10 +139,11 @@ impl Profile {
             || !(1..=1_000_000).contains(&s.flush_rows)
             || !(1024..=64 << 20).contains(&s.flush_bytes)
             || !(1..=64).contains(&self.tables.len())
-            || (!self.aggregate_rollups.is_empty() && s.partition.is_none())
+            || (self.layout() >= 3 && s.partition.is_none())
             || self
                 .aggregate_rollups
                 .keys()
+                .chain(self.grouped_rollups.keys())
                 .any(|k| !self.tables.contains_key(k))
             || self.rollups.keys().any(|k| !self.tables.contains_key(k))
         {
@@ -220,6 +226,11 @@ impl Profile {
                 name.clone(),
                 Plan {
                     time,
+                    grouped: self
+                        .grouped_rollups
+                        .get(name)
+                        .map(|spec| spec.compile(&columns, time))
+                        .transpose()?,
                     summaries: self
                         .aggregate_rollups
                         .get(name)
@@ -317,7 +328,7 @@ impl Dataset {
             serde_json::from_slice(&fs::read(root.join("profile.json")).map_err(storage)?)
                 .map_err(storage)?;
         // Unversioned profiles predate the field. Their partition setting identifies the layout.
-        if (!profile.aggregate_rollups.is_empty() && profile.storage_format_version.is_none())
+        if (profile.layout() >= 3 && profile.storage_format_version.is_none())
             || profile
                 .storage_format_version
                 .is_some_and(|v| v != profile.layout())
