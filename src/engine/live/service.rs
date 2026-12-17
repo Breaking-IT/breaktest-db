@@ -492,10 +492,9 @@ impl Service {
             if !authorized { return Err("403 token outside run scope".into()); }
         }
 
-        let sealed_key = if admin && parts[3..] == ["query"] {
-            let v = json()?;
-            Some(serde_json::to_string(&v).unwrap()).filter(|k| k.len() <= 4096 && immutable_reduction(&v))
-        } else {None};
+        let query = (admin && parts[3..] == ["query"]).then(json).transpose()?;
+        let sealed_key = query.as_ref().filter(|v| immutable_reduction(v))
+            .map(Value::to_string).filter(|k| k.len() <= 4096);
         if let Some(key) = &sealed_key {
             let identity = bundle::locate(&self.root.join(id)).and_then(|d| directory_identity(&d));
             if let Some(answer) = identity.and_then(|i| self.sealed_answers.lock().unwrap().get(id, i, key)) {
@@ -503,8 +502,7 @@ impl Service {
             }
         }
         let run = self.load(id)?;
-        if admin && parts[3..]==["query"] {
-            let q=json()?;
+        if let Some(q) = query.as_ref() {
             if metric_charts::spec(q["table"].as_str().unwrap_or("")).is_some() {
                 // Do not queue behind a seal: also check the view while waiting,
                 // covering the race where finalization acquired state first.
@@ -545,7 +543,7 @@ impl Service {
             drop(wait);
             let _read=crate::engine::profile::span("query_read");
             if s.halted { return Err("503 run halted; restart required".into()); }
-            let v = json()?;
+            let v = match query { Some(q) => q, None => json()? };
             let _table=crate::engine::profile::span(match v["table"].as_str().unwrap_or("") {
                 "requests_aggregated_1s"=>"q_requests_aggregated_1s","requests_reduced"=>"q_requests_reduced",
                 "virtual_users"=>"q_virtual_users","virtual_users_totals"=>"q_virtual_users_totals","jvm_chart"=>"q_jvm_chart","hardware_chart"=>"q_hardware_chart","requests_error"=>"q_requests_error","error_groups"=>"q_error_groups",
@@ -555,9 +553,8 @@ impl Service {
             // Immutable-run reductions only, keyed by the complete request.
             // Eight entries of at most 256 KiB (2 MiB serialized maximum); no raw/sampler cache and no
             // stale live results. Replacing the bundle replaces this Run too.
-            let key=serde_json::to_string(&v).unwrap();
-            let cacheable=s.sealed && key.len()<=4096 &&
-                immutable_reduction(&v);
+            let cacheable = s.sealed && sealed_key.is_some();
+            let key = sealed_key.unwrap_or_default();
             if cacheable {
                 let mut cache=run.summary_cache.lock().unwrap();
                 if let Some(index)=cache.iter().position(|(k,_)|k==&key) {
@@ -590,7 +587,7 @@ impl Service {
                     }
                 }
             }
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read(&v)}))
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read_into(&v, if cacheable {None} else {wire})}))
                 .unwrap_or_else(|_| Err("503 storage read failed".into()));
             if cacheable {
                 if let Ok(value)=&result {
@@ -1040,8 +1037,10 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
     }
     let vary = if dataset_read { "Vary: Accept-Encoding\r\n" } else { "" };
     let socket=r.get_mut();
-    let sent=write!(socket,"HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"})
-        .and_then(|_|bytes.send(socket));
+    // Format once. Writing each format fragment to TCP separately adds syscalls
+    // and can split a small response across several packets.
+    let header=format!("HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"});
+    let sent=socket.write_all(header.as_bytes()).and_then(|_|bytes.send(socket));
     keep_alive && sent.is_ok()
 }
 

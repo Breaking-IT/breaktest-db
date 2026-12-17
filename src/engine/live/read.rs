@@ -148,6 +148,49 @@ impl State {
         json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()})
     }
     pub(super) fn read(&self, v: &Value) -> Result<Value> {
+        self.read_into(v, None)
+    }
+
+    // The chart cache already orders closed seconds and labels. Both that
+    // iterator and merged disk groups use the same public row schema.
+    fn scalar_chart(
+        &self,
+        rows: impl Iterator<Item = (i64, u32, ChartStats)>,
+        wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
+        let labels = &self.engine.as_ref().unwrap().labels;
+        let columns: Vec<_> = crate::schema::REQUEST_VIEW.iter().map(|c| c.0).collect();
+        let coverage = self.stream_coverage();
+        let rows = rows.map(|(t, id, s)| {
+            use std::borrow::Cow;
+            let (name, parent) = match labels.get(&id) {
+                Some(label) => {
+                    let text = |i: usize| label[i].as_deref().map(|b| std::str::from_utf8(b).unwrap());
+                    (text(0).map(Cow::Borrowed), text(1))
+                }
+                None => (Some(Cow::Owned(id.to_string())), None),
+            };
+            (t, name, parent, s.count, s.errors, s.successful, s.sum, s.n, s.min, s.max, (), ())
+        });
+        if let Some(out) = wire {
+            // Serialize the iterator once, without a Value tree per cell.
+            use serde::Serializer;
+            out.extend_from_slice(br#"{"columns":"#);
+            serde_json::to_writer(&mut *out, &columns).unwrap();
+            out.extend_from_slice(br#","coverage":"#);
+            serde_json::to_writer(&mut *out, &coverage).unwrap();
+            out.extend_from_slice(br#","rows":"#);
+            serde_json::Serializer::new(&mut *out).collect_seq(rows).unwrap();
+            out.push(b'}');
+            return Ok(Value::Null);
+        }
+        let mut result = json!({"columns": columns, "rows": null});
+        result["rows"] = Value::Array(rows.map(|r| serde_json::to_value(r).unwrap()).collect());
+        result["coverage"] = coverage;
+        Ok(result)
+    }
+
+    pub(super) fn read_into(&self, v: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
         if v["table"] == "pooled_timings" {
             if !self.sealed { return Err("409 seal before pooled timings".into()); }
             if v.get("start_us").is_some() || v.get("end_us").is_some() {
@@ -247,6 +290,19 @@ impl State {
                         .chart_cache
                         .first_key_value()
                         .is_some_and(|(&t, _)| start >= t * 1_000_000));
+            // Closed cached seconds are disjoint and already merged, including
+            // late corrections. Partial/open windows still use the general merge.
+            if cached && end <= self.frontier * 1_000_000 && !collapse
+                && !v["metrics_bucket_us"].is_i64() && !v["sampler_bucket_us"].is_i64()
+                && v["final_statistics"] != true
+                && (v["correct_connect"] != true || self.config["connect_null_aggregates"] == true)
+            {
+                let seconds = (start + 999_999) / 1_000_000..(end + 999_999) / 1_000_000;
+                let rows = self.chart_cache.range(seconds).flat_map(|(&second, states)| {
+                    states.iter().map(move |(&id, &s)| (second * 1_000_000, id, s))
+                });
+                return self.scalar_chart(rows, wire);
+            }
             if cached {
                 for (&second, states) in self
                     .chart_cache
@@ -259,11 +315,19 @@ impl State {
                     }
                 }
             } else {
-                engine.scan_range("aggregate_state", start, end, |r| {
-                    groups
-                        .entry(key(int64(&r[0]), i32v(r[1].as_ref().unwrap()) as u32))
-                        .or_default()
-                        .merge(&Stats::from_row(&r, false));
+                // Decode numeric cells directly. Late fragments can contribute
+                // more than one row per (second, label), even in sealed runs.
+                const COLUMNS: [usize; 17] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                engine.scan_numeric("aggregate_state", start, end, &COLUMNS, |r| {
+                    let k = key(r[0].unwrap(), r[1].unwrap() as u32);
+                    groups.entry(k).or_default().merge_scalar(&Stats {
+                        count: r[2].unwrap(), errors: r[3].unwrap(), successful: r[4].unwrap(),
+                        sum: std::array::from_fn(|i| r[5 + 2*i].unwrap()),
+                        n: std::array::from_fn(|i| r[6 + 2*i].unwrap()),
+                        min: r[15].map(|x| i32::try_from(x).unwrap()),
+                        max: r[16].map(|x| i32::try_from(x).unwrap()),
+                        ..Default::default()
+                    });
                 });
             }
             if hist {
@@ -340,6 +404,10 @@ impl State {
                         if n==0 {0.0}else{sum as f64/n as f64},stats::percentiles(&s.success)]));
                 }
             } else {
+            if !hist {
+                let rows = groups.into_iter().map(|((t, id), s)| (t, id, ChartStats::from(&s)));
+                return self.scalar_chart(rows, wire);
+            }
             // Sealed reads can run in a fresh worker. Use the same static view
             // as the registry without initializing all input and monitoring schemas.
             columns = Value::Array(crate::schema::REQUEST_VIEW.iter()
