@@ -149,19 +149,19 @@ impl std::hash::Hasher for FxHasher {
 }
 pub(crate) type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
 #[derive(Default)]
-struct Dict {
+struct Dict<R = Vec<Row>> {
     ids: HashMap<Row, u32, FxBuild>,
-    rows: Vec<Row>,
+    rows: R,
 }
-impl Dict {
+impl<R: Extend<Row>> Dict<R> {
     fn intern(&mut self, r: Row) -> u32 {
         if let Some(id) = self.ids.get(&r) {
             return *id;
         }
-        let id = u32::try_from(self.rows.len()).unwrap();
+        let id = u32::try_from(self.ids.len()).unwrap();
         assert!(id < i32::MAX as u32);
         self.ids.insert(r.clone(), id);
-        self.rows.push(r);
+        self.rows.extend([r]);
         id
     }
 }

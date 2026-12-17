@@ -1,0 +1,35 @@
+# BreakTest DB documentation
+
+BreakTest DB stores performance test results and time series on disk. Run it as an HTTP service for several clients or open a directory from Rust. Both use the same storage engine.
+
+## Get started
+
+1. [Install BreakTest DB](install.md) with Cargo or Docker and check that it accepts requests.
+2. [Create your first dataset](first-dataset.md) and read back four checkout timings.
+3. [Query the dataset](queries.md) to find which route slowed down, count failures and check whether a chart uses stored summaries.
+
+For a Rust application, [embed the database](embedded.md) and run the same queries without a server.
+
+## Work with BreakTest results
+
+A **run** collects requests, errors, transactions and virtual users from one test. BreakTest supplies the schema. You can chart results while the test runs and calculate final percentiles once the controller seals it.
+
+- [Read a run](runs.md) to inspect slow requests, chart throughput and calculate P95 using a sample with 100 requests.
+- [Connect a load generator](api.md#performance-runs) to a standalone service and finalize a run.
+
+## Choose where to store data
+
+| I want to… | Use |
+| --- | --- |
+| Keep a portable performance test result | A [native run](runs.md) |
+| Define my own columns for a finite import | A [bounded dataset](datasets.md#generic-datasets) and seal it after the last append |
+| Keep collecting sensor readings or application events | A [continuous dataset](continuous-storage.md) |
+| Monitor generators or containers | [Host metrics](queries.md#monitoring-history) |
+| Track queue depth by queue name | A [custom gauge](api.md#runtime-monitoring-schemas) |
+| Compare scheduled checks for a customer | [Synthetic monitoring](queries.md#monitoring-history) |
+
+## Reference
+
+- [HTTP and embedded API](api.md) · [Field types](datasets.md#field-types) · [Rollup selection](datasets.md#automatic-rollup-selection)
+- [Operations, backups and compatibility](operations.md) · [Continuous storage](continuous-storage.md)
+- [Architecture and proposed changes](architecture.md) · [Schema benchmarks](schema-benchmark.md) · [Error storage study](error-storage-study.md)

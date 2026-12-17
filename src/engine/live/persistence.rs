@@ -26,10 +26,18 @@ impl State {
     }
     fn checkpoint_state(&self)->Value {
         let state_span=crate::engine::profile::span("checkpoint_state");
-        let state = json!({"chart_aggregates_v1":self.chart_aggregates,"config":self.config,"sources":self.sources.iter().map(|s|json!({"seq":s.seq,"watermark":s.watermark,"retired":s.retired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
+        let mut state = json!({"chart_aggregates_v1":self.chart_aggregates,"config":self.config,"sources":self.sources.iter().map(|s|json!({"seq":s.seq,"watermark":s.watermark,"retired":s.retired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
             "receipts":self.receipts.values().collect::<Vec<_>>(),"pending_count":self.pending.values().sum::<usize>(),
             "closed":self.closed.iter().map(|(s,b)|json!({"second":s,"empty":b.file.is_none(),"missing":b.missing,"revision":b.revision})).collect::<Vec<_>>(),
             "frontier":self.frontier,"gaps":self.gaps,"unknown":self.unknown,"sealed":self.sealed,"normal_closures":self.normal_closures,"corrections":self.corrections,"bound_exceeded":self.bound_exceeded});
+        // Only the final checkpoint carries this optional, immutable index.
+        // Regular checkpoints stay small, and a restarted writer never saves
+        // partial history as if it covered the entire run.
+        if self.sealed {
+            if let Some(index) = self.transaction_index.as_ref().and_then(|i| i.encode()) {
+                state["transaction_seconds_v1"] = index;
+            }
+        }
         drop(state_span);
         state
     }
@@ -88,9 +96,6 @@ impl State {
             s.engine.as_mut().unwrap().restore_checked(writable)
         }))
         .map_err(|_| "503 invalid unified checkpoint")?;
-        // Optional query accelerator, not persisted truth. A restored run uses
-        // the exact raw path until a future persisted aggregate index exists.
-        if loaded.is_some() {s.transaction_index=None;}
         let Some(p) = loaded else {
             if !writable {
                 return Err("409 unpublished bundle".into());
@@ -120,6 +125,11 @@ impl State {
         s.gaps = p["gaps"].as_array().unwrap().clone();
         s.unknown = p["unknown"].as_bool().unwrap();
         s.sealed = p["sealed"].as_bool().unwrap();
+        s.transaction_index = if s.sealed {
+            transaction_summary::LiveIndex::decode(&p["transaction_seconds_v1"])
+        } else {
+            None
+        };
         s.normal_closures = p["normal_closures"].as_u64().unwrap();
         s.corrections = p["corrections"].as_u64().unwrap();
         s.bound_exceeded = p["bound_exceeded"].as_bool().unwrap();

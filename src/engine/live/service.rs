@@ -1,6 +1,8 @@
 //! Multi-run BreakTest DB service. Each producer token is scoped to one
 //! immutable run/source binding; application operations require the admin token.
 use super::*;
+#[cfg(feature="server")]
+mod influx_http;
 use std::sync::RwLock;
 #[cfg(windows)]
 use crate::platform::windows::directory_identity;
@@ -286,18 +288,34 @@ impl Service {
             }
             return Ok(response);
         }
-        crate::engine::memory::encode(&self.dispatch(path, headers, body)?).map(readers::Body::Bytes)
+        let mut bytes = Vec::new();
+        let value = self.dispatch_into(path, headers, body, Some(&mut bytes))?;
+        if bytes.is_empty() {
+            bytes = crate::engine::memory::encode(&value)?;
+        }
+        Ok(readers::Body::Bytes(bytes))
     }
 
     fn dispatch(&self, path: &str, h: &HashMap<String, String>, body: &[u8]) -> Result<Value> {
+        self.dispatch_into(path, h, body, None)
+    }
+
+    // Embedded callers consume Values. HTTP queries can emit their response
+    // directly into the private buffer after the same authorization checks.
+    fn dispatch_into(&self, path: &str, h: &HashMap<String, String>, body: &[u8], wire: Option<&mut Vec<u8>>) -> Result<Value> {
         let token = h
             .get("authorization")
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or("401 bearer token required")?;
         let admin = equal(token, &self.admin);
         if path.starts_with("/datasets/") {
-            if !admin {return Err("403 admin required".into());}
-            return self.datasets.get_or_init(Default::default).dispatch(&self.root,path,body,self.readonly);
+            if !admin {
+                #[cfg(feature="server")]
+                if !dataset_reader(path,token){return Err("403 admin required".into());}
+                #[cfg(not(feature="server"))]
+                return Err("403 admin required".into());
+            }
+            return self.datasets.get_or_init(Default::default).dispatch(&self.root,path,body,self.readonly,wire);
         }
         #[cfg(feature = "server")]
         if path.starts_with("/monitoring/") || path == "/ingest/batch" || path.starts_with("/upsert/") {
@@ -474,10 +492,9 @@ impl Service {
             if !authorized { return Err("403 token outside run scope".into()); }
         }
 
-        let sealed_key = if admin && parts[3..] == ["query"] {
-            let v = json()?;
-            Some(serde_json::to_string(&v).unwrap()).filter(|k| k.len() <= 4096 && immutable_reduction(&v))
-        } else {None};
+        let query = (admin && parts[3..] == ["query"]).then(json).transpose()?;
+        let sealed_key = query.as_ref().filter(|v| immutable_reduction(v))
+            .map(Value::to_string).filter(|k| k.len() <= 4096);
         if let Some(key) = &sealed_key {
             let identity = bundle::locate(&self.root.join(id)).and_then(|d| directory_identity(&d));
             if let Some(answer) = identity.and_then(|i| self.sealed_answers.lock().unwrap().get(id, i, key)) {
@@ -485,8 +502,7 @@ impl Service {
             }
         }
         let run = self.load(id)?;
-        if admin && parts[3..]==["query"] {
-            let q=json()?;
+        if let Some(q) = query.as_ref() {
             if metric_charts::spec(q["table"].as_str().unwrap_or("")).is_some() {
                 // Do not queue behind a seal: also check the view while waiting,
                 // covering the race where finalization acquired state first.
@@ -527,7 +543,7 @@ impl Service {
             drop(wait);
             let _read=crate::engine::profile::span("query_read");
             if s.halted { return Err("503 run halted; restart required".into()); }
-            let v = json()?;
+            let v = match query { Some(q) => q, None => json()? };
             let _table=crate::engine::profile::span(match v["table"].as_str().unwrap_or("") {
                 "requests_aggregated_1s"=>"q_requests_aggregated_1s","requests_reduced"=>"q_requests_reduced",
                 "virtual_users"=>"q_virtual_users","virtual_users_totals"=>"q_virtual_users_totals","jvm_chart"=>"q_jvm_chart","hardware_chart"=>"q_hardware_chart","requests_error"=>"q_requests_error","error_groups"=>"q_error_groups",
@@ -537,9 +553,8 @@ impl Service {
             // Immutable-run reductions only, keyed by the complete request.
             // Eight entries of at most 256 KiB (2 MiB serialized maximum); no raw/sampler cache and no
             // stale live results. Replacing the bundle replaces this Run too.
-            let key=serde_json::to_string(&v).unwrap();
-            let cacheable=s.sealed && key.len()<=4096 &&
-                immutable_reduction(&v);
+            let cacheable = s.sealed && sealed_key.is_some();
+            let key = sealed_key.unwrap_or_default();
             if cacheable {
                 let mut cache=run.summary_cache.lock().unwrap();
                 if let Some(index)=cache.iter().position(|(k,_)|k==&key) {
@@ -572,7 +587,7 @@ impl Service {
                     }
                 }
             }
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read(&v)}))
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read_into(&v, if cacheable {None} else {wire})}))
                 .unwrap_or_else(|_| Err("503 storage read failed".into()));
             if cacheable {
                 if let Ok(value)=&result {
@@ -879,9 +894,47 @@ impl Service {
         }
     }
 }
+#[cfg(feature="server")]
+fn scoped_token(key:&str,token:&str)->bool{
+    std::env::var(key).is_ok_and(|value|value.len()>=32 && equal(&value,token))
+}
+
+#[cfg(feature="server")]
+fn dataset_reader(path:&str,token:&str)->bool{
+    let Ok(id)=std::env::var("BREAKTEST_DB_INFLUX_BUCKET") else{return false};
+    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"))
+        && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN",token)
+}
+
+#[cfg(feature = "server")]
+fn accepts_gzip(header: &str) -> bool {
+    header.split(',').any(|entry| {
+        let mut parts = entry.trim().split(';');
+        parts.next().unwrap().trim().eq_ignore_ascii_case("gzip")
+            && parts.all(|parameter| {
+                parameter.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().is_ok_and(|q| q > 0. && q <= 1.)
+                })
+            })
+    })
+}
+
+#[cfg(feature = "server")]
+fn gzip_if_smaller(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 1024 { return None; }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    let encoded = encoder.finish().ok()?;
+    (encoded.len() < bytes.len()).then_some(encoded)
+}
+
 #[cfg(feature = "server")]
 fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -> bool {
     let mut keep_alive=false;
+    let mut dataset_read=false;
+    let mut influx=false;
+    let mut gzip=false;
     let _ = r.get_mut().set_read_timeout(Some(Duration::from_secs(10)));
     let _ = r.get_mut().set_write_timeout(Some(Duration::from_secs(30)));
     let result = (|| -> Result<readers::Body> {
@@ -896,6 +949,7 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
         }
         let path = words[1].to_string();
         let http11=words[2]=="HTTP/1.1";
+        influx=path.starts_with("/api/v2/write?") || path.starts_with("/write?");
         let mut headers = HashMap::new();
         let mut size = line.len();
         loop {
@@ -914,15 +968,21 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             }
             let (k, v) = line.split_once(':').ok_or("400 header")?;
             let k=k.to_lowercase();
-            if k=="transfer-encoding" || (k=="content-length" && headers.contains_key(&k)) {return Err("400 ambiguous body framing".into());}
+            if k.trim()!=k || (matches!(k.as_str(),"content-length"|"transfer-encoding"|"authorization"|"content-encoding") && headers.contains_key(&k))
+                || (k=="transfer-encoding" && !(influx && http11 && v.trim().eq_ignore_ascii_case("chunked"))) {
+                return Err("400 ambiguous body framing".into());
+            }
             headers.insert(k, v.trim().into());
         }
-        let len = headers
+        let chunked=headers.contains_key("transfer-encoding");
+        if chunked && headers.contains_key("content-length"){return Err("400 ambiguous body framing".into())}
+        let len = if chunked {0} else {headers
             .get("content-length")
             .and_then(|n: &String| n.parse::<usize>().ok())
-            .ok_or("400 content length")?;
+            .ok_or("400 content length")?};
         // Bodies are read before authorization: never size an allocation from
         // an unchecked client header. Producers split work into many batches.
+        if influx && len>8<<20 {return Err("413 write budget".into());}
         if len > full::FULL_WIRE {
             return Err("413 body budget".into());
         }
@@ -931,24 +991,56 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             let _=std::io::copy(&mut r.by_ref().take(len as u64),&mut std::io::sink());
             return Err(error);
         }
-        let mut body = vec![0; len];
-        r.read_exact(&mut body).map_err(|_| "400 body")?;
+        let body=if chunked{influx_http::chunks(r)?}else{
+            let mut body=vec![0;len];
+            r.read_exact(&mut body).map_err(|_| "400 body")?;
+            body
+        };
         keep_alive=http11 && remaining>1 && !headers.get("connection").is_some_and(|v:&String|v.split(',').any(|x|x.trim().eq_ignore_ascii_case("close")));
+        if influx {
+            if service.readonly {return Err("403 read-only".into())}
+            let bucket=std::env::var("BREAKTEST_DB_INFLUX_BUCKET").map_err(|_|"404 write endpoint disabled")?;
+            let auth=headers.get("authorization").ok_or("401 token required")?;
+            let supplied=auth.strip_prefix("Token ").or_else(||auth.strip_prefix("Bearer ")).ok_or("401 token required")?;
+            if !scoped_token("BREAKTEST_DB_INFLUX_TOKEN",supplied){return Err("403 write token required".into())}
+            let encoding=headers.get("content-encoding").map(String::as_str).unwrap_or("");
+            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,&bucket)?;
+            return Ok(readers::Body::Bytes(Vec::new()));
+        }
+        dataset_read = path.starts_with("/datasets/") &&
+            (path.ends_with("/query") || path.ends_with("/aggregate"));
+        gzip = dataset_read && headers.get("accept-encoding").is_some_and(|v| accepts_gzip(v));
         service.response_body(&path, &headers, &body)
     })();
-    let (code, bytes) = match result {
-        Ok(v) => (200, v),
+    let (code, mut bytes) = match result {
+        Ok(v) => (if influx {204} else {200}, v),
         Err(e) => (
             e.get(..3).and_then(|c| c.parse().ok()).unwrap_or(503),
-            readers::Body::Bytes(serde_json::to_vec(&json!({"error":e})).unwrap()),
+            readers::Body::Bytes(serde_json::to_vec(&if influx{
+                json!({"code":if e.starts_with('5'){"internal error"}else{"invalid"},"message":e})
+            }else{json!({"error":e})}).unwrap()),
         ),
     };
     operations::response(code);
     // Protocol errors close the connection; a complete application response can be reused.
+    if code==204{
+        return write!(r.get_mut(),"HTTP/1.1 204 No Content\r\nConnection: {}\r\n\r\n",if keep_alive {"keep-alive"}else{"close"}).is_ok() && keep_alive;
+    }
     keep_alive &= code==200;
+    let mut encoding = "";
+    if code == 200 && gzip
+        && let readers::Body::Bytes(raw) = &bytes
+        && let Some(encoded) = gzip_if_smaller(raw)
+    {
+        bytes = readers::Body::Bytes(encoded);
+        encoding = "Content-Encoding: gzip\r\n";
+    }
+    let vary = if dataset_read { "Vary: Accept-Encoding\r\n" } else { "" };
     let socket=r.get_mut();
-    let sent=write!(socket,"HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"})
-        .and_then(|_|bytes.send(socket));
+    // Format once. Writing each format fragment to TCP separately adds syscalls
+    // and can split a small response across several packets.
+    let header=format!("HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"});
+    let sent=socket.write_all(header.as_bytes()).and_then(|_|bytes.send(socket));
     keep_alive && sent.is_ok()
 }
 
@@ -1194,6 +1286,71 @@ pub(super) fn main(a: &[String]) {
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
+    #[test]
+    fn dataset_gzip_negotiation_and_roundtrip() {
+        assert!(accepts_gzip("br, GZip; q=0.5"));
+        assert!(!accepts_gzip("gzip;q=0, br"));
+        assert!(!accepts_gzip("xgzip, identity"));
+        assert!(gzip_if_smaller(b"{}").is_none());
+        let payload = vec![b'a'; 8192];
+        let wire = gzip_if_smaller(&payload).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&wire[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn aggregate_wire_matches_embedded_and_profiles_only_on_request() {
+        let root = std::env::temp_dir().join(format!("bt-aggregate-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let admin = "a".repeat(48);
+        let service = Service {
+            datasets: Default::default(), readers: None, root: root.clone(),
+            admin: admin.clone(), readonly: false, runs: Mutex::new(HashMap::new()),
+            open_gates: Default::default(), sealed_answers: Default::default(),
+        };
+        let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+        let call = |op: &str, body: &Value| {
+            let path = format!("/datasets/demo/{op}");
+            let input = serde_json::to_vec(body).unwrap();
+            let readers::Body::Bytes(bytes) = service.response_body(&path, &headers, &input).unwrap()
+                else { panic!("expected JSON") };
+            let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+            (decoded, bytes.len())
+        };
+        call("create", &json!({"version":1,"lifecycle":"continuous",
+            "tables":{"points":[["time","timestamp_s",false],["meter","text",true],["v","float64",true]]},
+            "settings":{"flush_ms":60000,"flush_bytes":65536,"flush_rows":500},
+            "grouped_rollups":{"points":{"dimensions":["meter"],"fields":["v"],"intervals":[10]}}}));
+        call("append", &json!({"table":"points","rows":[[1,"a\"\n",0.0],[3,null,-0.0],[23,"b",null]]}));
+        call("flush", &json!({}));
+        call("append", &json!({"table":"points","rows":[[2,"a\"\n",2.0]]}));
+        let path = "/datasets/demo/aggregate";
+        for grouped in [true,false] {
+            for start in [0,50] {
+                let mut q = json!({"table":"points","start":start,"end":60,"interval":10,
+                    "aggregates":[["avg","v"],["min","v"],["count","*"]],"explain":true});
+                if grouped { q["group_by"] = json!(["meter"]); }
+                let embedded = service.dispatch(path,&headers,&serde_json::to_vec(&q).unwrap()).unwrap();
+                let (plain, size) = call("aggregate", &q);
+                assert_eq!(plain.to_string(),embedded.to_string());
+                assert!(plain.get("profile").is_none());
+                q["profile"] = json!(true);
+                let (mut measured,_) = call("aggregate",&q);
+                let profile = measured.as_object_mut().unwrap().remove("profile").unwrap();
+                assert_eq!(profile["response_bytes"],size);
+                for key in ["prepare_us","read_us","result_us","serialization_us","summary_merge_us"] {
+                    assert!(profile[key].is_u64());
+                }
+                assert_eq!(measured.to_string(),plain.to_string());
+                q["profile"] = json!("true");
+                assert!(service.dispatch(path,&headers,&serde_json::to_vec(&q).unwrap()).is_err());
+            }
+        }
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // Run alone: the production server's shutdown counters are process-global.
     #[test]
 #[cfg(feature = "server")]

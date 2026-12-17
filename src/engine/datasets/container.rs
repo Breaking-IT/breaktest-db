@@ -42,6 +42,8 @@ struct Part {
 pub(super) struct Index {
     schema: String,
     pub commits: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<super::wal::Checkpoint>,
     partitions: BTreeMap<u32, Vec<Part>>,
     #[serde(skip)]
     tails: super::rollup::Tails,
@@ -516,6 +518,9 @@ pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Resul
     sync_directory(&dataset.root).map_err(storage)?;
     tx.next.tails = tails;
     tx.next.commits += 1;
+    if let Some(mark) = &buffer.checkpoint {
+        tx.next.checkpoint = Some(mark.clone());
+    }
     tx.next.publish(&dataset.root)?;
     Ok(tx.next)
 }

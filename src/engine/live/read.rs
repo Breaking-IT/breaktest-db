@@ -77,6 +77,24 @@ impl State {
         match table {
             "request_analysis" => request_analysis::plan(self, v).map(Some),
             "transaction_analysis" => transaction_analysis::plan(self, v).map(Some),
+            "requests_raw" if v["distinct"] != true
+                && !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
+                let p = projection(v, table)?;
+                let mut plan = engine.plan_projected(table, start, end, &p.physical);
+                let series = engine.series.rows.clone();
+                let coverage = self.stream_coverage();
+                Ok(Some(Box::new(move || {
+                    if let Some(name) = q["filters"]["sampler_name"].as_str() {
+                        plan.restrict_sampler(&series, name);
+                    }
+                    let rows = project_requests(&series, &q, &p, |consume| plan.scan_numeric(consume));
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("columns".into(), p.columns);
+                    fields.insert("rows".into(), Value::Array(rows));
+                    fields.insert("coverage".into(), coverage);
+                    Ok(Value::Object(fields))
+                })))
+            }
             "requests_raw" | "transactions" if v["distinct"] == true
                 && v["columns"] == json!(["location"]) && v["latest"] != true
                 && v["filters"].as_object().is_none_or(|filters| filters.is_empty()) => {
@@ -125,12 +143,27 @@ impl State {
             "transaction_live" => {
                 let origin=transaction_summary::bucket_origin(v)?;
                 let indexed=self.transaction_index.as_ref().filter(|_|v["bucket_us"].as_i64().is_some_and(|w|transaction_summary::index_aligned(w,origin)));
-                let left=((start+999_999)/1_000_000*1_000_000).min(end);let right=(end/1_000_000*1_000_000).max(left);
+                let (left, right) = transaction_summary::whole_seconds(start, end);
                 let index=indexed.map(|i|i.snapshot(left,right));
                 let ranges=if indexed.is_some() {vec![(start,left),(right,end)]}else{vec![(start,end)]};
                 let plans:Vec<_>=ranges.into_iter().filter(|(a,b)|a<b).map(|(a,b)|engine.plan_projected("transactions",a,b,&transaction_summary::LIVE_COLUMNS)).collect();
                 let coverage = json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown});
                 Ok(Some(Box::new(move || transaction_summary::live_with(&q, &mut |l, r, c| {for plan in &plans {plan.scan(l,r,&mut *c);}}, coverage,index))))
+            }
+            "transactions" if v["columns"] == json!(["time","response_time","success"])
+                && v["distinct"] != true && v["compact_series"] != true
+                && v["filters"].as_object().is_some_and(|f| f.len() == 1 && f.get("transaction_name").is_some_and(Value::is_string))
+                && v["limit"].is_u64() => {
+                let p = projection(v, table)?;
+                let plan = engine.plan_transaction_scatter(start, end, &p.physical,
+                    v["filters"]["transaction_name"].as_str().unwrap(), v["limit"].as_u64().unwrap());
+                let coverage = self.stream_coverage();
+                Ok(Some(Box::new(move || {
+                    let plan = plan();
+                    let rows = stream_rows(&q, "transactions", start, end, &p,
+                        &mut |l, r, c| plan.scan(l, r, c), None)?;
+                    Ok(json!({"columns":p.columns,"rows":rows,"coverage":coverage}))
+                })))
             }
             "requests_error" if !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
                 let p = projection(v, table)?;
@@ -148,6 +181,49 @@ impl State {
         json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()})
     }
     pub(super) fn read(&self, v: &Value) -> Result<Value> {
+        self.read_into(v, None)
+    }
+
+    // The chart cache already orders closed seconds and labels. Both that
+    // iterator and merged disk groups use the same public row schema.
+    fn scalar_chart(
+        &self,
+        rows: impl Iterator<Item = (i64, u32, ChartStats)>,
+        wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
+        let labels = &self.engine.as_ref().unwrap().labels;
+        let columns: Vec<_> = crate::schema::REQUEST_VIEW.iter().map(|c| c.0).collect();
+        let coverage = self.stream_coverage();
+        let rows = rows.map(|(t, id, s)| {
+            use std::borrow::Cow;
+            let (name, parent) = match labels.get(&id) {
+                Some(label) => {
+                    let text = |i: usize| label[i].as_deref().map(|b| std::str::from_utf8(b).unwrap());
+                    (text(0).map(Cow::Borrowed), text(1))
+                }
+                None => (Some(Cow::Owned(id.to_string())), None),
+            };
+            (t, name, parent, s.count, s.errors, s.successful, s.sum, s.n, s.min, s.max, (), ())
+        });
+        if let Some(out) = wire {
+            // Serialize the iterator once, without a Value tree per cell.
+            use serde::Serializer;
+            out.extend_from_slice(br#"{"columns":"#);
+            serde_json::to_writer(&mut *out, &columns).unwrap();
+            out.extend_from_slice(br#","coverage":"#);
+            serde_json::to_writer(&mut *out, &coverage).unwrap();
+            out.extend_from_slice(br#","rows":"#);
+            serde_json::Serializer::new(&mut *out).collect_seq(rows).unwrap();
+            out.push(b'}');
+            return Ok(Value::Null);
+        }
+        let mut result = json!({"columns": columns, "rows": null});
+        result["rows"] = Value::Array(rows.map(|r| serde_json::to_value(r).unwrap()).collect());
+        result["coverage"] = coverage;
+        Ok(result)
+    }
+
+    pub(super) fn read_into(&self, v: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
         if v["table"] == "pooled_timings" {
             if !self.sealed { return Err("409 seal before pooled timings".into()); }
             if v.get("start_us").is_some() || v.get("end_us").is_some() {
@@ -247,6 +323,19 @@ impl State {
                         .chart_cache
                         .first_key_value()
                         .is_some_and(|(&t, _)| start >= t * 1_000_000));
+            // Closed cached seconds are disjoint and already merged, including
+            // late corrections. Partial/open windows still use the general merge.
+            if cached && end <= self.frontier * 1_000_000 && !collapse
+                && !v["metrics_bucket_us"].is_i64() && !v["sampler_bucket_us"].is_i64()
+                && v["final_statistics"] != true
+                && (v["correct_connect"] != true || self.config["connect_null_aggregates"] == true)
+            {
+                let seconds = (start + 999_999) / 1_000_000..(end + 999_999) / 1_000_000;
+                let rows = self.chart_cache.range(seconds).flat_map(|(&second, states)| {
+                    states.iter().map(move |(&id, &s)| (second * 1_000_000, id, s))
+                });
+                return self.scalar_chart(rows, wire);
+            }
             if cached {
                 for (&second, states) in self
                     .chart_cache
@@ -254,16 +343,24 @@ impl State {
                 {
                     for (&id, state) in states {
                         if second * 1_000_000 >= start && second * 1_000_000 < end {
-                            groups.entry(key(second * 1_000_000, id)).or_default().merge(state);
+                            groups.entry(key(second * 1_000_000, id)).or_default().merge_scalar(&state.stats());
                         }
                     }
                 }
             } else {
-                engine.scan_range("aggregate_state", start, end, |r| {
-                    groups
-                        .entry(key(int64(&r[0]), i32v(r[1].as_ref().unwrap()) as u32))
-                        .or_default()
-                        .merge(&Stats::from_row(&r, false));
+                // Decode numeric cells directly. Late fragments can contribute
+                // more than one row per (second, label), even in sealed runs.
+                const COLUMNS: [usize; 17] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                engine.scan_numeric("aggregate_state", start, end, &COLUMNS, |r| {
+                    let k = key(r[0].unwrap(), r[1].unwrap() as u32);
+                    groups.entry(k).or_default().merge_scalar(&Stats {
+                        count: r[2].unwrap(), errors: r[3].unwrap(), successful: r[4].unwrap(),
+                        sum: std::array::from_fn(|i| r[5 + 2*i].unwrap()),
+                        n: std::array::from_fn(|i| r[6 + 2*i].unwrap()),
+                        min: r[15].map(|x| i32::try_from(x).unwrap()),
+                        max: r[16].map(|x| i32::try_from(x).unwrap()),
+                        ..Default::default()
+                    });
                 });
             }
             if hist {
@@ -340,6 +437,10 @@ impl State {
                         if n==0 {0.0}else{sum as f64/n as f64},stats::percentiles(&s.success)]));
                 }
             } else {
+            if !hist {
+                let rows = groups.into_iter().map(|((t, id), s)| (t, id, ChartStats::from(&s)));
+                return self.scalar_chart(rows, wire);
+            }
             // Sealed reads can run in a fresh worker. Use the same static view
             // as the registry without initializing all input and monitoring schemas.
             columns = Value::Array(crate::schema::REQUEST_VIEW.iter()
@@ -466,6 +567,15 @@ pub(super) fn projection(v:&Value,table:&str)->Result<Projection> {
 /// Read request samples directly from numeric columns. Series predicates are
 /// constant for each dictionary entry, including null transaction names.
 fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i64, p: &Projection) -> Vec<Value> {
+    project_requests(&engine.series.rows, v, p, |consume| {
+        engine.scan_numeric("requests_raw", start, end, &p.physical, consume)
+    })
+}
+
+fn project_requests(
+    dictionary: &storage::live::SeriesRows, v: &Value, p: &Projection,
+    scan: impl FnOnce(&mut dyn FnMut(&[Option<i64>])),
+) -> Vec<Value> {
     enum Field { Series(usize), Number(usize) }
     let field = |i: usize| match i {
         1..=5 => Field::Series([6, 4, 1, 0, 2][i - 1]),
@@ -491,11 +601,11 @@ fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i
     let limit = v["limit"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
     let mut rows = Vec::new();
     // Bound per-query scratch even for runs with millions of distinct series.
-    let mut allowed = vec![None; if series_filters.is_empty() { 0 } else { engine.series.rows.len().min(4096) }];
-    engine.scan_numeric("requests_raw", start, end, &p.physical, |values| {
+    let mut allowed = vec![None; if series_filters.is_empty() { 0 } else { dictionary.len().min(4096) }];
+    scan(&mut |values| {
         if rows.len() >= limit { return; }
         let id = values[1].unwrap() as usize;
-        let series = &engine.series.rows[id];
+        let series = &dictionary[id];
         if !series_filters.is_empty() {
             let check = || series_filters.iter().all(|&(i, j, wanted)| {
                 matches(wanted, cell(&series[j], &p.c[i].1))
@@ -522,7 +632,7 @@ fn request_rows(engine: &storage::live::LiveFiles, v: &Value, start: i64, end: i
 type Scanner<'a>=dyn FnMut(i64,i64,&mut dyn FnMut(Row))+'a;
 /// Filters, limits and orders stream rows from any scanner: the engine under the
 /// lock, or a `ScanPlan` after it is released.
-pub(super) fn stream_rows(v:&Value,table:&str,start:i64,end:i64,p:&Projection,scanner:&mut Scanner,series:Option<&Vec<Row>>)->Result<Vec<Value>> {
+pub(super) fn stream_rows(v:&Value,table:&str,start:i64,end:i64,p:&Projection,scanner:&mut Scanner,series:Option<&storage::live::SeriesRows>)->Result<Vec<Value>> {
             let c=&p.c;let selected=&p.selected;let needed=&p.needed;
             let limit = v["limit"].as_u64().map_or(usize::MAX,|n|usize::try_from(n).unwrap_or(usize::MAX));
             let latest=v["latest"]==true;
@@ -660,5 +770,83 @@ fn numeric_requests_match_projected_rows_across_checkpoints() {
     store.checkpoint(json!({}));
     check(&store);
     drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deferred_scatter_pins_chunks_series_and_coverage_across_publication() {
+    let dir = std::env::temp_dir().join(format!("bt-scatter-cut-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"scatter", "origin_us":0, "block_seconds":10
+    })).unwrap();
+    s.checkpoint().unwrap();
+    s.enable_async_checkpoints();
+    let insert = |s: &mut State, time: i64, sampler: usize| {
+        let row = vec![
+            i64cell(time), Some(b"scatter".to_vec()), None, None,
+            Some(sampler.to_string().into_bytes()), Some(vec![1]), None, None,
+            Some(b"200".to_vec()), None, None, (time % 3 != 0).then(|| 42i32.to_be_bytes().to_vec()),
+        ];
+        s.engine.as_mut().unwrap().raw_full(0, 0, &row);
+    };
+    insert(&mut s, 12, 0);
+    s.engine.as_mut().unwrap().checkpoint(json!({}));
+    for n in 0..4101 { insert(&mut s, n, n as usize % 130); }
+    let q = json!({"table":"requests_raw","start_us":10,"end_us":4100,
+        "columns":["time","response_time","success","response_code"],
+        "filters":{"sampler_name":["0","1","129"],"transaction_name":null}});
+    let before = s.read(&q).unwrap();
+    assert!(before["rows"].as_array().unwrap().len() > 90);
+    let read = s.read_deferred(&q).unwrap().unwrap();
+    insert(&mut s, 100, 0);
+    insert(&mut s, 42, 131);
+    s.frontier += 1;
+    let engine = s.engine.as_mut().unwrap();
+    assert!(engine.begin_checkpoint(json!({})));
+    let pending = s.read_deferred(&q).unwrap().unwrap();
+    let after = s.read(&q).unwrap();
+    assert_ne!(before["rows"], after["rows"]);
+    s.engine.as_mut().unwrap().finish_checkpoint(true);
+    assert_eq!(read().unwrap(), before);
+    assert_eq!(pending().unwrap(), after);
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn transaction_scatter_preserves_filter_limit_and_snapshot_order() {
+    let dir = std::env::temp_dir().join(format!("bt-tx-cut-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"scatter", "origin_us":0, "block_seconds":10
+    })).unwrap();
+    s.checkpoint().unwrap();
+    s.enable_async_checkpoints();
+    let add = |s: &mut State, times: &[i64]| {
+        let rows = times.iter().map(|&time| vec![
+            i64cell(time), Some(b"scatter".to_vec()), None,
+            Some(if time == 40 { b"other".to_vec() } else { b"call".to_vec() }),
+            Some(vec![1]), None, None, i32cell(time as i32),
+        ]).collect();
+        let columns = crate::schema::builtins().get("transactions").unwrap().layout();
+        s.engine.as_mut().unwrap().auxiliary("transactions", rows, columns);
+    };
+    add(&mut s, &[1, 21, 100]);
+    s.engine.as_mut().unwrap().checkpoint(json!({}));
+    add(&mut s, &[40, 35, 18, 12, 14]);
+    let query = json!({"table":"transactions","start_us":10,"end_us":100,"limit":3,
+        "columns":["time","response_time","success"],"filters":{"transaction_name":"call"}});
+    let before = s.read(&query).unwrap();
+    assert_eq!(before["rows"], json!([[18,18,true],[21,21,true],[35,35,true]]));
+    let read = s.read_deferred(&query).unwrap().unwrap();
+    s.engine.as_mut().unwrap().begin_checkpoint(json!({}));
+    add(&mut s, &[15, 16]);
+    let pending = s.read_deferred(&query).unwrap().unwrap();
+    let expected = s.read(&query).unwrap();
+    s.engine.as_mut().unwrap().finish_checkpoint(true);
+    assert_eq!(read().unwrap(), before);
+    assert_eq!(pending().unwrap(), expected);
+    drop(s);
     fs::remove_dir_all(dir).unwrap();
 }

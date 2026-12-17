@@ -27,6 +27,49 @@ pub struct RequestTiming {
 }
 
 impl Embedded {
+    /// Append nonempty (Unix microseconds, required float64 fields) rows to a
+    /// continuous calendar table in schema order. Maximum 65,536 rows and 8 MiB.
+    /// Like the JSON route, acceptance precedes durability. Flush before closing.
+    pub fn append_f64_us<const N: usize>(
+        &self,
+        id: &str,
+        table: &str,
+        rows: &[(i64, [f64; N])],
+    ) -> Result<()> {
+        if self.0.readonly {
+            return Err("403 read-only".into());
+        }
+        self.0
+            .datasets
+            .get_or_init(Default::default)
+            .append_f64(&self.0.root, id, table, rows)
+    }
+
+    /// Read persisted rows from a continuous calendar table in storage order,
+    /// excluding in-memory rows. Bounds are Unix microseconds, end exclusive.
+    /// Requires a read-only handle, no legacy history and the same schema and
+    /// result size limits as append_f64_us.
+    pub fn committed_f64_us<const N: usize>(
+        &self,
+        id: &str,
+        table: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<(i64, [f64; N])>> {
+        if !self.0.readonly {
+            return Err("409 read-only handle required".into());
+        }
+        self.0.datasets.get_or_init(Default::default).committed_f64(
+            &self.0.root,
+            id,
+            table,
+            start,
+            end,
+        )
+    }
+}
+
+impl Embedded {
     pub fn open(root: &Path, admin: String, readonly: bool) -> Result<Self> {
         if !readonly {
             fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -376,7 +419,7 @@ impl Embedded {
             if picked.iter().all(Option::is_none) {
                 return;
             }
-            engine.scan_numeric("requests_raw", start, end, &[0, 1, 6], |r| {
+            engine.scan_series_timings(start, end, &picked, |r| {
                 if let Some(Some(ok)) = picked.get(r[1].unwrap() as usize) {
                     visit(r[0].unwrap(), *ok, r[2]);
                 }

@@ -26,6 +26,47 @@ pub(super) struct Report {
     full_raw_fallback: bool,
 }
 
+impl Report {
+    // Replay complete output buckets in raw order, including any overlapping
+    // partial edges exactly once. Bound seeks for fragmented late writes.
+    fn raw_ranges(
+        &mut self,
+        q: &Query<'_>,
+        lo: i64,
+        hi: i64,
+        replay: &BTreeSet<i64>,
+    ) -> Vec<(i64, i64)> {
+        self.replayed_buckets = replay.len();
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let mut add = |a: i64, b: i64| {
+            if a >= b {
+                return;
+            }
+            if let Some((_, last)) = ranges.last_mut()
+                && a <= *last
+            {
+                *last = b.max(*last);
+            } else {
+                ranges.push((a, b));
+            }
+        };
+        add(q.start, lo);
+        for &time in replay {
+            add(
+                time.max(q.start),
+                time.saturating_add(q.interval).min(q.end),
+            );
+        }
+        add(hi, q.end);
+        if ranges.len() > 64 || ranges.as_slice() == [(q.start, q.end)] {
+            self.full_raw_fallback = true;
+            self.interval = None;
+            return vec![(q.start, q.end)];
+        }
+        ranges
+    }
+}
+
 impl Query<'_> {
     fn choose(&self, dimensions: Option<&[usize]>) -> Option<Choice> {
         if self.metrics.iter().any(|m| matches!(m.op, First | Last)) {
@@ -153,12 +194,17 @@ impl Query<'_> {
                             Max => s.max,
                             _ => 1.,
                         };
+                        // Each partial keeps its first tied extremum. Only
+                        // opposite zero signs can make their merge ambiguous.
+                        // Raw edges and legacy dimensions lack that evidence.
+                        let conflicting_zero = state.count != 0
+                            && state.float == 0.
+                            && state.float.is_sign_negative() != v.is_sign_negative();
                         if v == 0.
-                            && (matches!(choice.source, Source::Dimension(_))
-                                || (choice.width != self.interval
-                                    && (v.is_sign_negative()
-                                        || time < choice.lo
-                                        || time.saturating_add(self.interval) > choice.hi)))
+                            && (conflicting_zero
+                                || matches!(choice.source, Source::Dimension(_))
+                                || time < choice.lo
+                                || time.saturating_add(self.interval) > choice.hi)
                         {
                             replay.insert(time);
                         }
@@ -391,38 +437,19 @@ impl Query<'_> {
                     }
                 }
             }
-            report.replayed_buckets = replay.len();
-            // Coalesce adjacent retries with one another and the raw edges.
-            let mut add = |a: i64, b: i64| {
-                if a >= b {
-                    return;
-                }
-                if let Some((_, last)) = ranges.last_mut()
-                    && a <= *last
-                {
-                    *last = b.max(*last);
-                } else {
-                    ranges.push((a, b));
-                }
-            };
-            add(start, lo);
-            for time in replay {
-                let slot = self.buckets[&time];
-                for m in &mut self.metrics {
-                    m.states[slot] = State::default();
-                }
-                add(time.max(start), time.saturating_add(self.interval).min(end));
-            }
-            add(hi, end);
-            // Bound seek amplification for heavily fragmented late data.
-            if ranges.len() > 64 || ranges.as_slice() == [(start, end)] {
+            ranges = report.raw_ranges(self, lo, hi, &replay);
+            if report.full_raw_fallback {
                 self.buckets.clear();
                 for m in &mut self.metrics {
                     m.states.clear();
                 }
-                ranges = vec![(start, end)];
-                report.full_raw_fallback = true;
-                report.interval = None;
+            } else {
+                for time in replay {
+                    let slot = self.buckets[&time];
+                    for m in &mut self.metrics {
+                        m.states[slot] = State::default();
+                    }
+                }
             }
         } else {
             ranges.push((start, end));
