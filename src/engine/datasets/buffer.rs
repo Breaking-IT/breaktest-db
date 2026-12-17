@@ -70,6 +70,33 @@ pub(super) struct Chunk {
     pub max: i64,
 }
 impl Chunk {
+    // A cut can cross one sealed chunk. Copy just that chunk without
+    // invalidating snapshots or decoding nullable variable-length cells.
+    fn slice(&self, lo: usize, hi: usize) -> Arc<Self> {
+        let times = self.times[lo..hi].to_vec();
+        let columns: Vec<_> = self
+            .columns
+            .iter()
+            .map(|source| {
+                let mut column = Column::default();
+                column.extend(source, lo, hi);
+                column
+            })
+            .collect();
+        Arc::new(Self {
+            period: self.period,
+            min: *times.iter().min().unwrap(),
+            max: *times.iter().max().unwrap(),
+            bytes: 8 * times.len()
+                + columns
+                    .iter()
+                    .map(|c| c.data.len() + 4 * c.ends.len())
+                    .sum::<usize>(),
+            times,
+            columns,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.times.len()
     }
@@ -152,8 +179,17 @@ pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prep
             .collect(),
         rows: Vec::with_capacity(rows.len()),
     };
+    // A UTC day belongs to one calendar partition. Dense streams rarely
+    // need a second calendar conversion within the same batch.
+    let mut previous_day = None;
+    let mut period = 0;
     for row in rows {
         let t = row[0].as_i64().ok_or("400 time")?;
+        let day = t / (plan.time.0 * 86400);
+        if previous_day != Some(day) {
+            period = plan.time.period(t, monthly)?;
+            previous_day = Some(day);
+        }
         let mut bytes = 8;
         for ((column, value), (_, kind)) in batch
             .columns
@@ -165,7 +201,36 @@ pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prep
             column.push(value, kind)?;
             bytes += 4 + column.data.len() - before;
         }
-        batch.rows.push((plan.time.period(t, monthly)?, t, bytes));
+        batch.rows.push((period, t, bytes));
+    }
+    Ok(batch)
+}
+
+pub(super) fn prepare_f64<const N: usize>(
+    plan: &Plan,
+    rows: &[(i64, [f64; N])],
+    monthly: bool,
+) -> Result<Prepared> {
+    let mut batch = Prepared {
+        columns: (0..N)
+            .map(|_| Column {
+                data: Vec::with_capacity(rows.len() * 8),
+                ends: Vec::with_capacity(rows.len()),
+            })
+            .collect(),
+        rows: Vec::with_capacity(rows.len()),
+    };
+    for (t, values) in rows {
+        if *t < 0 || !values.iter().all(|v| v.is_finite()) {
+            return Err("400 invalid dense row".into());
+        }
+        batch
+            .rows
+            .push((plan.time.period(*t, monthly)?, *t, 8 + 12 * N));
+        for (c, v) in batch.columns.iter_mut().zip(values) {
+            c.data.extend_from_slice(&v.to_be_bytes());
+            c.ends.push(c.data.len() as u32);
+        }
     }
     Ok(batch)
 }
@@ -203,6 +268,37 @@ pub(super) fn append(chunks: &mut Vec<Arc<Chunk>>, batch: Prepared, limit: usize
         }
         start = end;
     }
+}
+
+// Keep only a contiguous suffix. If the last bucket overlaps older
+// out-of-order batches, decline the cut instead of reordering any samples.
+pub(super) fn take_tail(chunks: &mut Vec<Arc<Chunk>>, width: i64, origin: i64) -> Vec<Arc<Chunk>> {
+    let Some(last) = chunks.last() else {
+        return vec![];
+    };
+    let t = i128::from(*last.times.last().unwrap());
+    let boundary = t - (t - i128::from(origin)).rem_euclid(i128::from(width));
+    let Ok(boundary) = i64::try_from(boundary) else {
+        return vec![];
+    };
+    let i = chunks.iter().position(|c| c.max >= boundary).unwrap();
+    if chunks[i + 1..].iter().any(|c| c.min < boundary) {
+        return vec![];
+    }
+    let c = &chunks[i];
+    if c.min >= boundary {
+        return chunks.split_off(i);
+    }
+    let cut = c.times.iter().position(|&x| x >= boundary).unwrap();
+    if c.times[cut..].iter().any(|&x| x < boundary) {
+        return vec![];
+    }
+    let prefix = c.slice(0, cut);
+    let suffix = c.slice(cut, c.len());
+    chunks[i] = suffix;
+    let tail = chunks.split_off(i);
+    chunks.push(prefix);
+    tail
 }
 
 #[cfg(test)]

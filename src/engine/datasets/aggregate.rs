@@ -5,6 +5,53 @@ use super::*;
 use crate::engine::{codec::adaptive::project, memory};
 use std::io::Read;
 
+#[derive(Default, Serialize)]
+struct Timings {
+    prepare_us: u128,
+    read_us: u128,
+    summary_scan_us: u128,
+    summary_decode_us: u128,
+    summary_merge_us: u128,
+    result_us: u128,
+}
+
+// A grouped HTTP response serializes rows as they are built. Its result
+// construction is included in serialization_us, without timing every cell.
+fn finish_response(
+    mut result: Value,
+    profile: Option<Timings>,
+    finishing: Option<Instant>,
+    wire: Option<&mut Vec<u8>>,
+) -> Result<Value> {
+    let Some(out) = wire else {
+        if let (Some(mut p), Some(t)) = (profile, finishing) {
+            p.result_us = t.elapsed().as_micros();
+            result["profile"] = json!(p);
+        }
+        return Ok(result);
+    };
+    let mut profile = profile;
+    let mut encoding = finishing;
+    if out.is_empty() {
+        if let (Some(p), Some(t)) = (&mut profile, finishing) {
+            p.result_us = t.elapsed().as_micros();
+            encoding = Some(Instant::now());
+        }
+        serde_json::to_writer(&mut *out, &result).map_err(storage)?;
+    }
+    if let (Some(p), Some(t)) = (profile, encoding) {
+        let elapsed = t.elapsed().as_micros();
+        let mut stats = json!(p);
+        stats["serialization_us"] = json!(elapsed);
+        stats["response_bytes"] = json!(out.len());
+        out.pop();
+        out.extend_from_slice(br#","profile":"#);
+        serde_json::to_writer(&mut *out, &stats).map_err(storage)?;
+        out.push(b'}');
+    }
+    Ok(Value::Null)
+}
+
 const MAX_CELLS: usize = 500_000;
 const MAX_PAYLOAD: usize = 32 << 20;
 const LIMIT: &str = "400 narrow dataset aggregation";
@@ -25,6 +72,7 @@ struct Metric {
     op: Op,
     float: bool,
     states: Vec<State>,
+    spread: Option<bool>,
 }
 
 #[derive(Default)]
@@ -139,6 +187,7 @@ struct Query<'a> {
     origin: i64,
     mask: u64,
     columns: Vec<String>,
+    columnar: bool,
     fields: Vec<Vec<usize>>,
     metrics: Vec<Metric>,
     buckets: BTreeMap<i64, usize>,
@@ -155,8 +204,11 @@ impl<'a> Query<'a> {
                 "table"
                     | "aggregates"
                     | "group_by"
+                    | "filters"
+                    | "format"
                     | "use_rollups"
                     | "explain"
+                    | "profile"
                     | "start"
                     | "end"
                     | "interval"
@@ -198,7 +250,7 @@ impl<'a> Query<'a> {
                 "count" => Count,
                 "sum" => Sum,
                 "avg" => Avg,
-                "min" => Min,
+                "min" | "delta" | "rate" => Min,
                 "max" => Max,
                 "first" => First,
                 "last" => Last,
@@ -231,11 +283,22 @@ impl<'a> Query<'a> {
             columns.push(label);
             mask |= 1 << col;
             fields[col].push(metrics.len());
+            let spread = matches!(name, "delta" | "rate").then_some(name == "rate");
             metrics.push(Metric {
                 op,
                 float,
                 states: vec![],
+                spread,
             });
+            if spread.is_some() {
+                fields[col].push(metrics.len());
+                metrics.push(Metric {
+                    op: Max,
+                    float,
+                    states: vec![],
+                    spread: None,
+                });
+            }
         }
         Ok(Self {
             plan,
@@ -245,6 +308,7 @@ impl<'a> Query<'a> {
             origin,
             mask,
             columns,
+            columnar: columnar(q)?,
             fields,
             metrics,
             buckets: BTreeMap::new(),
@@ -440,14 +504,127 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
+    // A counter range is two ordinary extrema, so the raw and summary
+    // planners share exactly the same null handling and selection rules.
+    fn results(&mut self, slot: usize, row: &mut Row) -> Result<()> {
+        let mut metrics = self.metrics.iter_mut();
+        while let Some(m) = metrics.next() {
+            let low = &mut m.states[slot];
+            let Some(rate) = m.spread else {
+                row.push(low.result(m.op, m.float)?);
+                continue;
+            };
+            let high = &metrics.next().unwrap().states[slot];
+            if low.count == 0 {
+                row.push(Value::Null);
+                continue;
+            }
+            // Subtract before float conversion to preserve small changes in
+            // large uint64 counters. An integer range always fits uint64.
+            let mut value = if m.float {
+                high.float - low.float
+            } else {
+                let delta = u64::try_from(high.integer - low.integer)
+                    .map_err(|_| "400 invalid counter range")?;
+                if !rate {
+                    row.push(json!(delta));
+                    continue;
+                }
+                delta as f64
+            };
+            if rate {
+                value /= self.interval as f64 / self.plan.time.0 as f64;
+            }
+            if !value.is_finite() {
+                return Err("400 aggregate result overflow".into());
+            }
+            row.push(json!(value));
+        }
+        Ok(())
+    }
+
+    // Sparse output: each time and each dimension tuple appears once.
+    // Offsets index occupied cells, so missing groups cost no null padding.
+    fn columnar_result<'k>(
+        &mut self,
+        result: &mut Value,
+        dims: &[usize],
+        slots: impl Iterator<Item = (i64, &'k [Option<Vec<u8>>], usize)>,
+    ) -> Result<()> {
+        let mut ids = std::collections::HashMap::new();
+        let mut groups = vec![];
+        let mut times = vec![];
+        let mut offsets = vec![Value::from(0)];
+        let n = slots.size_hint().0;
+        let mut group_ids = Vec::with_capacity(n);
+        let mut dictionary = Vec::new();
+        let mut predicted = 0;
+        let mut values: Vec<Vec<Value>> = (0..self.columns.len() - 1 - dims.len())
+            .map(|_| Vec::with_capacity(n))
+            .collect();
+        let mut row = Vec::with_capacity(values.len());
+        let mut last = None;
+        for (time, key, slot) in slots {
+            if last != Some(time) {
+                if last.is_some() {
+                    offsets.push(Value::from(group_ids.len()));
+                }
+                times.push(Value::from(time));
+                last = Some(time);
+                predicted = 0;
+            }
+            // Sorted dimension tuples usually repeat in the next bucket.
+            // Compare the full key and fall back to the dictionary for gaps.
+            let id = if dictionary.get(predicted) == Some(&key) {
+                predicted
+            } else if let Some(&id) = ids.get(key) {
+                id
+            } else {
+                let id = groups.len();
+                groups.push(Value::Array(
+                    key.iter()
+                        .zip(dims)
+                        .map(|(v, &col)| segments::value(v.clone(), &self.plan.columns[col].1))
+                        .collect(),
+                ));
+                dictionary.push(key);
+                ids.insert(key, id);
+                id
+            };
+            predicted = id + 1;
+            group_ids.push(Value::from(id));
+            self.results(slot, &mut row)?;
+            for (column, v) in values.iter_mut().zip(row.drain(..)) {
+                column.push(v);
+            }
+        }
+        if last.is_some() {
+            offsets.push(Value::from(group_ids.len()));
+        }
+        result["times"] = Value::Array(times);
+        result["offsets"] = Value::Array(offsets);
+        result["groups"] = Value::Array(groups);
+        result["group_ids"] = Value::Array(group_ids);
+        result["values"] = Value::Array(values.into_iter().map(Value::Array).collect());
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<Value> {
+        if self.columnar {
+            let mut result = json!({"columns":self.columns});
+            let buckets = std::mem::take(&mut self.buckets);
+            self.columnar_result(
+                &mut result,
+                &[],
+                buckets.into_iter().map(|(t, s)| (t, &[][..], s)),
+            )?;
+            return Ok(result);
+        }
         let mut rows = Vec::with_capacity(self.buckets.len());
-        for (time, slot) in self.buckets {
+        for (time, slot) in std::mem::take(&mut self.buckets) {
             let mut row = Vec::with_capacity(self.columns.len());
             row.push(json!(time));
-            for m in &mut self.metrics {
-                row.push(m.states[slot].result(m.op, m.float)?);
-            }
+            self.results(slot, &mut row)?;
             rows.push(Value::Array(row));
         }
         let mut result = json!({"columns":self.columns});
@@ -457,7 +634,12 @@ impl<'a> Query<'a> {
 }
 
 impl Dataset {
-    pub(super) fn aggregate(&self, q: &Value) -> Result<Value> {
+    pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        let started = match q.get("profile") {
+            Some(Value::Bool(true)) => Some(Instant::now()),
+            None | Some(Value::Bool(false)) => None,
+            _ => return Err("400 invalid profile".into()),
+        };
         let table = q["table"].as_str().ok_or("400 table")?;
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let mut query = Query::compile(plan, q)?;
@@ -469,10 +651,30 @@ impl Dataset {
         let use_rollups = flag("use_rollups", true)?;
         let explain = flag("explain", false)?;
         let snapshot = self.snapshot(table);
-        if let Some(keys) = q.get("group_by") {
-            let names: Vec<String> =
-                serde_json::from_value(keys.clone()).map_err(|_| "400 expected group_by array")?;
-            return query.grouped(self, table, &snapshot, names, use_rollups, explain);
+        let mut profile = started.map(|s| Timings {
+            prepare_us: s.elapsed().as_micros(),
+            ..Default::default()
+        });
+        let reading = started.map(|_| Instant::now());
+        if q.get("group_by").is_some() || q.get("filters").is_some() {
+            let names: Vec<String> = match q.get("group_by") {
+                None => vec![],
+                Some(keys) => serde_json::from_value::<Vec<String>>(keys.clone())
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("400 expected nonempty group_by array")?,
+            };
+            return query.grouped(
+                self,
+                table,
+                &snapshot,
+                names,
+                q.get("filters"),
+                use_rollups,
+                explain,
+                profile,
+                wire,
+            );
         }
         let report = query.persisted(self, table, &snapshot, use_rollups)?;
         let Snapshot {
@@ -504,10 +706,15 @@ impl Dataset {
                 query.pending(&times, |col, i| part[i][col].clone())?;
             }
         }
+        let finishing = reading.map(|t| {
+            profile.as_mut().unwrap().read_us = t.elapsed().as_micros();
+            Instant::now()
+        });
         let mut result = query.finish()?;
+
         if explain {
             result["plan"] = json!(report);
         }
-        Ok(result)
+        finish_response(result, profile, finishing, wire)
     }
 }
