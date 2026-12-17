@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    branches: ['codex/release-*'] # Rehearse before merging the workflow.
+    tags: ['v*']
+  workflow_dispatch: {} # Build and test without publishing.
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+             [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Expected a stable tag matching Cargo.toml (v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y rpm cpio dpkg-dev
+      - if: matrix.runner == 'ubuntu-22.04'
+        run: cargo +stable test --release --locked -- --test-threads=1
+      - if: matrix.runner != 'ubuntu-22.04'
+        run: |
+          # The CLI test holds 300 simultaneous connections.
+          ulimit -Sn 1024
+          cargo +stable test --release --locked --test cli -- --test-threads=1
+      - run: cargo +stable build --release --locked --bin breaktest-db
+      - run: bash tools/release/package.sh "${{ needs.version.outputs.version }}"
+      - name: Smoke-test the native installation
+        shell: bash
+        run: |
+          if [[ $RUNNER_OS == macOS ]]; then
+            sudo installer -pkg dist/*.pkg -target /
+            binary=/usr/local/bin/breaktest-db
+          else
+            sudo dpkg -i dist/*.deb
+            binary=/usr/bin/breaktest-db
+          fi
+          test "$("$binary" --version)" = "BreakTest DB ${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-ubuntu-*
+          merge-multiple: true
+          path: dist
+      - run: |
+          for arch in amd64 arm64; do
+            mkdir -p "image/$arch"
+            tar -xzf "dist/breaktest-db-$VERSION-linux-$arch.tar.gz" -C "image/$arch"
+          done
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: image
+          file: Dockerfile
+          target: packaged
+          platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+          push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Publish installers, archives and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sha256sum *.deb *.rpm *.pkg *.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "BreakTest DB $VERSION" --generate-notes \
+            --notes "Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"

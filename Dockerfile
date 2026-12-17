@@ -44,10 +44,19 @@ RUN pip install --no-cache-dir psycopg2-binary==2.9.11 pymongo==4.16.0 zstandard
 COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db
 ENTRYPOINT ["python3", "-u", "/migration/auto.py"]
 
-FROM debian:trixie-slim
-COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db
+FROM debian:trixie-slim AS runtime
 # Bound glibc arena retention under concurrent ingestion and live queries.
 ENV MALLOC_ARENA_MAX=2
 # New named volumes inherit ownership for the unprivileged storage services.
 RUN mkdir /data && chown 1000:1000 /data
 ENTRYPOINT ["breaktest-db"]
+
+# Release jobs supply the tested archive contents as the build context.
+FROM runtime AS packaged
+ARG TARGETARCH
+ARG VERSION
+COPY ${TARGETARCH}/breaktest-db /usr/local/bin/breaktest-db
+RUN test "$(breaktest-db --version)" = "BreakTest DB $VERSION"
+
+FROM runtime AS server
+COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db
