@@ -15,6 +15,8 @@ BreakTest DB is an embedded and standalone time-series database for performance 
 
 ## Quick start
 
+For prebuilt Linux and macOS binaries, installers and Docker images, see the [release guide](docs/releases.md).
+
 From the repository root on Linux or macOS, use stable Rust, a C compiler, OpenSSL and curl. For Docker, see [Installation](docs/install.md#run-with-docker).
 
 ```sh
