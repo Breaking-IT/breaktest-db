@@ -273,7 +273,7 @@ impl Rule {
             .collect()
     }
 }
-pub(super) fn scalar(v: &Value) -> Result<String> {
+fn scalar(v: &Value) -> Result<String> {
     match v {
         Value::String(s) => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),

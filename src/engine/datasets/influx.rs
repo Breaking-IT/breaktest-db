@@ -1,5 +1,5 @@
 //! Schema-bound Influx line protocol. Only an explicitly configured bucket
-//! can receive writes. Unknown columns require a nullable influx_extra JSON column.
+//! can receive writes. Unmapped keys require a JSON overflow column.
 use super::*;
 use influxdb_line_protocol::{FieldValue, parse_lines};
 use std::io::Read;
@@ -42,7 +42,8 @@ fn options(path: &str) -> Result<(&str, i64)> {
 #[serde(deny_unknown_fields)]
 struct Route {
     token: String,
-    hosts: BTreeSet<String>,
+    #[serde(default)]
+    allow: BTreeMap<String, BTreeSet<String>>,
     tables: BTreeMap<String, Mapping>,
     #[serde(default)]
     projections: Vec<Projection>,
@@ -200,13 +201,12 @@ fn batch(
                     .iter()
                     .position(|(n, _)| n == key)
                     .map(|i| &row[i])
-                    .ok_or("503 unknown projection field")
+                    .ok_or("503 unknown route column")
             };
-            if !get("host")?
-                .as_str()
-                .is_some_and(|host| r.hosts.contains(host))
-            {
-                return Err("403 host not allowed".into());
+            for (column, permitted) in &r.allow {
+                if !get(column)?.as_str().is_some_and(|v| permitted.contains(v)) {
+                    return Err("403 column value not allowed".into());
+                }
             }
             for p in r.projections.iter().filter(|p| p.source == name) {
                 if p.matches
@@ -225,15 +225,13 @@ fn batch(
                 let mut projected = vec![json!(tick)];
                 for (field, (_, kind)) in p.fields.iter().zip(&dest.columns[1..]) {
                     let value = get(field)?;
-                    projected.push(if kind == "bigint" && value.is_string() {
-                        json!(
-                            derived::scalar(value)?
-                                .parse::<i64>()
-                                .map_err(|_| "400 projection overflow")?
-                        )
-                    } else {
-                        value.clone()
-                    });
+                    projected.push(
+                        if let ("bigint", Some(text)) = (kind.as_str(), value.as_str()) {
+                            json!(text.parse::<i64>().map_err(|_| "400 projection overflow")?)
+                        } else {
+                            value.clone()
+                        },
+                    );
                 }
                 rows.entry(p.target.clone()).or_default().push(projected);
             }

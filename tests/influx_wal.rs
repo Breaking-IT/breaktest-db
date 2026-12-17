@@ -237,7 +237,7 @@ fn crash_replay_checkpoint_retries_and_permissions() {
 fn routed_points_and_materialized_windows_survive_retries() {
     let mut s = dataset(false);
     let dir = s.root.join(".datasets/dataset-demo");
-    let routes = json!({"alias":{"token":"b".repeat(48),"hosts":["a"],
+    let routes = json!({"alias":{"token":"b".repeat(48),"allow":{"host":["a"]},
         "tables":{"cpu":{"aliases":{"percent":"idle"}}}}});
     fs::write(s.root.join("routes.json"), routes.to_string()).unwrap();
     let now = std::time::SystemTime::now()
@@ -294,7 +294,7 @@ fn routed_projections_are_atomic_and_preserve_integer_precision() {
     let spec = json!({"version":1,"lifecycle":"continuous",
     "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536},
     "tables":{
-        "disk":[["time","timestamp_us",false],["host","text",false],["used","decimal",false],["metadata","json",true]],
+        "disk":[["time","timestamp_us",false],["site","text",false],["used","decimal",false],["metadata","json",true]],
         "selected":[["time","timestamp_us",false],["used","int64",false]]
     }});
     s.post(
@@ -304,27 +304,29 @@ fn routed_projections_are_atomic_and_preserve_integer_precision() {
         spec.to_string().as_bytes(),
         200,
     );
-    let routes = json!({"west":{"token":"w".repeat(48),"hosts":["a","b"],
+    let routes = json!({"west":{"token":"w".repeat(48),"allow":{"site":["a","b"]},
         "tables":{"disk":{"extra":"metadata"}},
-        "projections":[{"source":"disk","target":"selected","matches":{"host":"a"},"fields":["used"]}]},
-        "east":{"token":"e".repeat(48),"hosts":["c"],"tables":{"disk":{}}}});
+        "projections":[{"source":"disk","target":"selected","matches":{"site":"a"},"fields":["used"]}]},
+        "east":{"token":"e".repeat(48),"allow":{"site":["c"]},"tables":{"disk":{}}}});
     fs::write(s.root.join("routes.json"), routes.to_string()).unwrap();
     s.reboot();
     let path = "/write?db=west&precision=us";
-    s.post(path, "e", false, b"disk,host=a used=1i 1", 403);
+    s.post(path, "e", false, b"disk,site=a used=1i 1", 403);
+    s.post(path, "w", false, b"disk,site=c used=1i 1", 403);
+    s.post(path, "w", false, b"disk used=1i 1", 403);
     s.post(path, "w", false, b"selected used=1i 1", 403);
     s.post(
         path,
         "w",
         false,
-        b"disk,host=a used=1i 1\ndisk,host=a used=18446744073709551615u 2",
+        b"disk,site=a used=1i 1\ndisk,site=a used=18446744073709551615u 2",
         400,
     );
     s.post(
         path,
         "w",
         false,
-        b"disk,host=a used=9007199254740993u,extra=2i 3\ndisk,host=b used=4i 4",
+        b"disk,site=a used=9007199254740993u,extra=2i 3\ndisk,site=b used=4i 4",
         204,
     );
     let read = |table: &str| {
@@ -343,5 +345,23 @@ fn routed_projections_are_atomic_and_preserve_integer_precision() {
     assert_eq!(
         read("disk"),
         json!([[3,"a","9007199254740993",{"extra":2}],[4,"b","4",{}]])
+    );
+}
+
+#[test]
+fn routed_writer_can_send_untagged_points_without_a_host_column() {
+    let mut s = dataset(false);
+    let path = "/api/v2/write?bucket=metrics&precision=us";
+    let config = s.root.join("routes.json");
+    let mut routes = json!({"metrics":{"token":"b".repeat(48),"tables":{"net":{}}}});
+    fs::write(&config, routes.to_string()).unwrap();
+    s.reboot();
+    s.post(path, "b", false, b"net bytes=42u 100", 204);
+    routes["metrics"]["unexpected"] = json!(true);
+    fs::write(&config, routes.to_string()).unwrap();
+    s.post(path, "b", false, b"net bytes=43u 101", 503);
+    assert_eq!(
+        s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
+        1
     );
 }

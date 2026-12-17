@@ -71,7 +71,7 @@ Changing this setting leaves the storage profile and format version unchanged. T
 
 ### Ingestion and queries
 
-**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log](telegraf-live.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
+**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log](influx-write.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
 
 Queries include pending rows. Use `start` inclusive and `end` exclusive for bounds in the declared table ticks, with `interval` for a configured rollup. The aliases `start_us`, `end_us` and `interval_us` always mean microseconds. Conversion must be exact and fit the target unit. Use one pair of bounds. Omit the interval for raw rows. Returned times are always in table ticks. For nanoseconds and other large integers use a lossless JSON client. Each table may summarize one numeric field per required text dimension at up to eight intervals. Each larger interval must be a multiple of the previous one. Buckets align to zero. The query combines count, sum, min and max across flushes, including late arrivals, and computes the average from sum and count. Sums use double precision. Partial buckets read raw data.
 
@@ -250,3 +250,30 @@ Rollup alignment requires `durable_writes` to be disabled. A batch that crosses 
 published in parts. A crash before a successful explicit flush can leave only
 the earlier part persisted. There is no write-ahead log or automatic retry
 deduplication. Use an explicit flush for a durability barrier.
+
+## Materialize completed windows
+
+Create the target tables in the profile. Place a file named `windows.json` in the dataset directory before the writer opens it. The example uses a sample Unix timestamp in microseconds. Choose the first aligned window that still needs to be produced.
+
+```json
+{
+  "start_us": 1800000000000000,
+  "width_us": 300000000,
+  "delay_us": 180000000,
+  "rules": [
+    {
+      "source": "cpu",
+      "target": "cpu_5m",
+      "dimensions": ["host"],
+      "present": "usage_idle",
+      "metrics": [["avg", "usage_idle"], ["min", "usage_idle"]]
+    }
+  ]
+}
+```
+
+Source and target tables use microsecond timestamps. Output columns are the start of the half-open window, text dimensions in order, then one column per metric. Rules can filter by exact text `matches` or require a non-null `present` field. Aggregates ignore nulls and support `avg`, `min`, `max` and `delta` (maximum minus minimum). Use float64 for floating results, decimal for high-precision numeric results and int64 only for integral results that fit. Keep each source window within raw query limits and each output within one append batch. Each rule needs a distinct target that is never a window source.
+
+After the configured delay the maintenance worker flushes the dataset and advances `windows-through.json`. This can shorten the buffered write interval. Status exposes `windows.through_us` and `windows.error`. Recovery checks previously written results and stops at a conflicting window. A `windows.paused` file in the same directory holds processing during migrations. Remove it once raw data has been verified. Data arriving after finalization stays available in raw tables and requires separate reconciliation for closed windows.
+
+For monitoring servers where floating-point approximation is acceptable, `BREAKTEST_DB_APPROXIMATE_DECIMAL=1` enables decimal arithmetic in ad hoc aggregate queries via float64. This applies to the whole process and can lose precision for large counters. Stored decimal values and decimal window calculations retain their own precision.

@@ -1,4 +1,4 @@
-//! Telegraf streams gzip bodies with HTTP/1.1 chunked framing.
+//! Read HTTP/1.1 chunked requests, including streamed gzip bodies.
 //! No trailers, chunk extensions or mixed framing on this write-only path.
 use std::io::{BufRead, Read};
 
