@@ -71,3 +71,60 @@ python3 tools/endurance_24h.py /path/to/candidate crash.json --block-seconds 10 
 ```
 
 The optional restart case kills the harness's temporary server after the last live checkpoint, checks both charts on recovery and verifies that the interrupted run reports a coverage gap.
+
+## Losing one of four producers after one hour
+
+A simulated 24-hour run started with four independently authenticated producers
+at 50 requests and one transaction per second each. At second 3,600 the fourth
+producer stopped sending everything, including its finish barrier. The other
+three continued during the timeout and through hour 24. Throughput fell from
+200 to 150 requests/s. The run retained 13,140,000 requests, 86,400 errors and
+262,800 transactions.
+
+The two local release binaries ran sequentially with 10-second storage blocks,
+one batch per producer per simulated minute and an explicit checkpoint after each
+minute. The accelerated test used a 20 ms grace period for closing seconds and
+a 3 s receiver timeout for retirement. The harness slowed four batch intervals
+to 900 ms each at the failure so that the timer observed continued activity.
+The previous PR head needed an explicit incomplete finalize. With retirement
+enabled the ordinary finalize call succeeded after the other three producers
+finished. Both results were incomplete. The updated database retained one
+`producer_timeout` gap beginning at second 3,600 after sealing and reopening.
+
+| Database measurement | Before (273b471) | Retirement (b2e4b8a) |
+| --- | ---: | ---: |
+| Full live request chart at 1 h | 1.64 ms | 1.70 ms |
+| Full live request chart at 6 h | 142.20 ms | 5.33 ms |
+| Full live request chart at 12 h | 274.97 ms | 2.19 ms |
+| Full live request chart at 24 h | 569.19 ms | 7.56 ms |
+| Slowest of four concurrent reads at 24 h | 1760.17 ms | 6.73 ms |
+| RSS sampled after hour-24 reads | 954.72 MiB | 39.33 MiB |
+| Live data files | 36.89 MB | 37.25 MB |
+| Ingest and checkpoint calls | 36.45 s | 65.70 s |
+| Child CPU time | 30.74 s | 21.89 s |
+| Finalize | 2471.87 ms | 2790.23 ms |
+| Sealed data files | 36.91 MB | 37.29 MB |
+| First summary bounds after reopening | 136.98 ms | 197.72 ms |
+| Next full saved request chart | 509.35 ms | 3.13 ms |
+
+The full live chart at 24 hours was 75.3× faster. Minute summaries resume
+for the remaining producers. Minutes closed while waiting for the lost producer
+still use the underlying seconds. All 16 result digests matched across the two
+builds for the overview, zoom, transaction chart and histogram. The saved
+request and transaction charts also matched their live results.
+
+These are single observations from accelerated loopback traffic on an Apple
+M4 Pro. Reads ran between writes. RSS is a point sample. The test simulates
+a silent producer at the DB boundary and excludes Cloud scheduling, browser
+rendering and the effects of running for a day in real time.
+
+Use the [application profile](https://github.com/Breaking-IT/breaktest/blob/3db4168d/crates/bt-writer-db/src/run-profile.json)
+with Python 3.14 and the harness from b2e4b8a.
+
+```sh
+python3 tools/endurance_24h.py /path/to/273b471 before.json --block-seconds 10 --crash-profile run-profile.json
+python3 tools/endurance_24h.py /path/to/b2e4b8a after.json --block-seconds 10 --crash-profile run-profile.json --retirement --compare before.json
+```
+
+See [producer retirement](operations.md#retiring-an-unresponsive-producer)
+for the opt-in setting and heartbeat contract.
