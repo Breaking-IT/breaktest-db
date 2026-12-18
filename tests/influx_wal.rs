@@ -462,6 +462,8 @@ token_env = "SECOND_WRITER"
         point,
         204,
     );
+    // TOML writers still suppress exact batch retries before WAL recovery.
+    s.post("/api/v2/write?bucket=west&precision=us", "w", false, point, 204);
     let wal = dir.join("write-00000000000000000001.wal");
     assert!(wal.exists());
     s.configure("[storage]\ndurability='buffered'\nflush_interval='100ms'\n[ingestion.influxdb]\nenabled=false");
