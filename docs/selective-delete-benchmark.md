@@ -105,3 +105,16 @@ One 101M trial sustained 1,382,434 accepted rows/s over a two-second baseline an
 ## Smaller TimescaleDB check
 
 A disposable local PostgreSQL 18.6 cluster with TimescaleDB 2.31.0-dev used a 5M-row uncompressed hypertable, default time index, 30-day chunks, no name index and the same value distribution. The hypertable occupied 543,252,480 bytes. Grouping by name with min/max/count took 204 ms, counting the 90 names via ANY(ARRAY(SELECT ...)) took 1,327 ms, DELETE with the same predicate took 5,416 ms for 540 rows and ordinary VACUUM took 5,655 ms. The 5M BreakTest fixture measured 119 ms discovery, 1,022 ms preview, 47 ms commit and 884 ms compaction. This is a functionality and timing check only. The query plans, indexes, cache state, durability and reclamation semantics differ. No compressed TimescaleDB or production comparison was run.
+
+## Review regression checks
+
+Run `python3 tools/delete_bench.py --matchers "$scratch/roll"` against the 50M fixture above. Each predicate selects the same 5,040 rows. The table shows median HTTP preview latency across three requests per predicate, including repair.
+
+| Predicate | 8843199 | Review build |
+|---|---:|---:|
+| 90-name IN | 1,602 ms | 1,869 ms |
+| Anchored regex | 11,232 ms | 2,000 ms |
+
+The six requests consumed 37.76 and 10.24 seconds of server CPU respectively. Local builds and tests overlapped some measurements. The IN results warrant a repeat on an idle host before drawing conclusions. The regex cache helps repeated short tags and offers no similar guarantee for high cardinality.
+
+A separate single maintenance run checked aggregate results against raw counts and grouped results before and after compaction. Sparse repair took 635 ms and a purge with no retired files took 0.26 ms (13.82 ms before the change). January raw-only retention committed in 17 ms and recovered 16,560,128 allocated bytes after compaction and purge. Forced sparse compaction took 4.34 s and **increased** allocated space by 1,773,568 bytes relative to the original fixture. Prefer adaptive compaction for sparse corrections.

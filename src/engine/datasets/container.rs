@@ -637,11 +637,11 @@ fn compress_ordered(
 }
 
 pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Result<Index> {
-    commit_repaired(dataset, index, buffer, &[])
+    commit_repaired(dataset, index.clone(), buffer, &[])
 }
 pub(super) fn commit_repaired(
     dataset: &Dataset,
-    index: &Index,
+    index: Index,
     buffer: &Buffer,
     repairs: &[super::repair::Frame],
 ) -> Result<Index> {
@@ -649,7 +649,7 @@ pub(super) fn commit_repaired(
     let mut tx = Transaction {
         root: &dataset.root,
         limit: s.max_file_bytes,
-        next: index.clone(),
+        next: index,
         active: None,
     };
     for frame in repairs {
@@ -789,9 +789,12 @@ mod tests {
 // complete even after publication. Only an explicit offline purge unlinks it.
 impl Dataset {
     pub(super) fn compact(&self, index: &Index, bytes: &[u8]) -> Result<serde_json::Value> {
-        let q: serde_json::Value = serde_json::from_slice(bytes).map_err(storage)?;
-        let mut next = index.clone();
+        let q: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
         if q == json!({"purge_retired":true,"readers_stopped":true}) {
+            if index.retired.is_empty() {
+                return Ok(json!({"unlinked_bytes":0}));
+            }
+            let mut next = index.clone();
             // A retry after a failed directory sync must make the new catalog
             // durable before removing any file referenced by its predecessor.
             sync_directory(&self.root).map_err(storage)?;
@@ -810,6 +813,7 @@ impl Dataset {
         if !adaptive && q != json!({"confirm":true}) {
             return Err("400 compact confirmation required".into());
         }
+        let mut next = index.clone();
         let mut written = 0;
         let mut retired = 0;
         let mut skipped = 0;

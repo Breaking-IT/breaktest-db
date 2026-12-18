@@ -94,16 +94,54 @@ pub(in crate::engine) fn visit_bytes(
     if !matches!(tag, 0 | PLAIN | RUNS | DICT_RUNS) {
         return cells(data, n, |i, value| visit(i, value.as_deref()));
     }
+    visit_encoded(data, n, |v| v, visit)
+}
+
+/// Evaluate expensive matchers once per dictionary entry or run.
+pub(in crate::engine) fn filter_bytes(
+    data: &[u8],
+    keep: &mut [bool],
+    mut matches: impl FnMut(Option<&[u8]>) -> bool,
+) -> Result<(), String> {
+    if !matches!(data[0], 0 | PLAIN | RUNS | DICT_RUNS) {
+        return cells(data, keep.len(), |i, value| {
+            if keep[i] {
+                keep[i] = matches(value.as_deref());
+            }
+            Ok(())
+        });
+    }
+    if data[0] == PLAIN {
+        return visit_bytes(data, keep.len(), |i, value| {
+            if keep[i] {
+                keep[i] = matches(value);
+            }
+            Ok(())
+        });
+    }
+    visit_encoded(data, keep.len(), matches, |i, hit| {
+        keep[i] &= hit;
+        Ok(())
+    })
+}
+
+fn visit_encoded<'a, T: Copy>(
+    data: &'a [u8],
+    n: usize,
+    mut map: impl FnMut(Option<&'a [u8]>) -> T,
+    mut visit: impl FnMut(usize, T) -> Result<(), String>,
+) -> Result<(), String> {
+    let tag = data[0];
     let mut src = &data[1..];
     let mut dict = Vec::new();
     if matches!(tag, 0 | DICT_RUNS) {
         let size = get(&mut src) as usize;
         assert!(size <= n);
         dict.reserve(size + 1);
-        dict.push(None);
+        dict.push(map(None));
         for _ in 0..size {
             let len = get(&mut src) as usize;
-            dict.push(Some(take(&mut src, len)));
+            dict.push(map(Some(take(&mut src, len))));
         }
     }
     let mut i = 0;
@@ -116,7 +154,7 @@ pub(in crate::engine) fn visit_bytes(
         assert!((1..=n - i).contains(&run));
         let code = get(&mut src) as usize;
         let value = if dict.is_empty() {
-            (code != 0).then(|| take(&mut src, code - 1))
+            map((code != 0).then(|| take(&mut src, code - 1)))
         } else {
             dict[code]
         };

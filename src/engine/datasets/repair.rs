@@ -105,6 +105,9 @@ fn project_rows(
     let mask = cols.iter().fold(1u64, |m, c| m | (1 << c));
     let mut times = vec![];
     let mut rows = vec![];
+    // A small compressed dictionary can expand into many copies of a large
+    // dimension. Bound allocations before cloning, even for duplicate keys.
+    let mut remaining = LIMIT;
     decoder.scan(
         project::Block::VerifiedContainer(data),
         width,
@@ -112,16 +115,24 @@ fn project_rows(
         |c, n, bytes| {
             if c == 0 {
                 times = project::times(bytes, n);
-                rows = times
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &t)| include(i, t).then(|| vec![None; width]))
-                    .collect();
+                for (i, &t) in times.iter().enumerate() {
+                    if include(i, t) {
+                        remaining = remaining
+                            .checked_sub(width * size_of::<Option<Vec<u8>>>())
+                            .ok_or("400 narrow rollup projection")?;
+                        rows.push(Some(vec![None; width]));
+                    } else {
+                        rows.push(None);
+                    }
+                }
                 return Ok(());
             }
             project::visit_bytes(bytes, n, |i, v| {
-                if let Some(row) = &mut rows[i] {
-                    row[c] = v.map(<[u8]>::to_vec)
+                if let (Some(row), Some(value)) = (&mut rows[i], v) {
+                    remaining = remaining
+                        .checked_sub(value.len())
+                        .ok_or("400 narrow rollup projection")?;
+                    row[c] = Some(value.to_vec());
                 }
                 Ok(())
             })

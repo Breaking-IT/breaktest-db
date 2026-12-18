@@ -144,7 +144,7 @@ impl Windows {
         self.next.load(Ordering::Acquire)
     }
     pub fn maintain(&self, db: &Dataset) {
-        let Ok(_maintenance) = db.preview.try_lock() else {
+        let Ok(mut pending) = db.preview.try_lock() else {
             return;
         };
         let now = now_us();
@@ -160,6 +160,11 @@ impl Windows {
         }
         let result = self.finish(db, start, end);
         if let Err(e) = &result {
+            // Some targets may already be buffered or durable even though
+            // the checkpoint has not moved. A source repair must rescan them.
+            if pending.as_ref().is_some_and(|p| p.through.is_some()) {
+                *pending = None;
+            }
             self.retry.store(now + 10_000_000, Ordering::Relaxed);
             eprintln!("window materialization: {e}");
         }

@@ -8,12 +8,17 @@ use std::collections::HashMap;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_filters")]
     filters: Option<Value>,
     #[serde(default, deserialize_with = "bound")]
     start: Option<i64>,
     #[serde(default, deserialize_with = "bound")]
     end: Option<i64>,
+}
+fn present_filters<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Vec::<Value>::deserialize(d).map(|items| Some(Value::Array(items)))
 }
 // An explicit null must not silently expand the deletion range.
 fn bound<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<i64>, D::Error> {
@@ -84,7 +89,7 @@ pub(super) struct Preview {
     estimate: u64,
     pub(super) replacements: Buffer,
     #[cfg(feature = "server")]
-    through: Option<i64>,
+    pub(super) through: Option<i64>,
 }
 
 impl Dataset {
@@ -99,6 +104,21 @@ impl Dataset {
         let (a, b) = s.bounds()?;
         let mut cols = vec![];
         let tests = filters::filters(plan, s.filters.as_ref(), &mut cols, true)?;
+        let mut by_column: Vec<Vec<_>> = (0..plan.columns.len()).map(|_| Vec::new()).collect();
+        for (pos, test) in tests {
+            by_column[cols[pos]].push(test);
+        }
+        // Plain frames can repeat the same tags across millions of rows.
+        // Keep a small per-column cache only for expensive regex predicates.
+        let mut caches: Vec<_> = by_column
+            .iter()
+            .map(|tests| {
+                tests
+                    .iter()
+                    .any(|test| matches!(test, filters::Test::Pattern(_)))
+                    .then(HashMap::<Vec<u8>, bool>::new)
+            })
+            .collect();
         let mask = cols.iter().fold(1u64, |m, c| m | (1 << c));
         let mut decoder = project::Decoder::new().map_err(storage)?;
         index.blocks(&self.root, table, 0, a, b, |data, deleted, addr| {
@@ -119,13 +139,23 @@ impl Dataset {
                             .collect();
                         return Ok(());
                     }
-                    let checks: Vec<_> =
-                        tests.iter().filter(|(pos, _)| cols[*pos] == col).collect();
-                    project::visit_bytes(bytes, n, |i, v| {
-                        if keep[i] {
-                            keep[i] = checks.iter().all(|(_, test)| test.matches(v));
+                    let checks = &by_column[col];
+                    let matches = |v: Option<&[u8]>| checks.iter().all(|test| test.matches(v));
+                    let Some(cache) = &mut caches[col] else {
+                        return project::filter_bytes(bytes, &mut keep, matches);
+                    };
+                    project::filter_bytes(bytes, &mut keep, |v| {
+                        let Some(key) = v.filter(|k| k.len() <= 128) else {
+                            return matches(v);
+                        };
+                        if let Some(&hit) = cache.get(key) {
+                            return hit;
                         }
-                        Ok(())
+                        let hit = matches(v);
+                        if cache.len() < 2048 {
+                            cache.insert(key.to_vec(), hit);
+                        }
+                        hit
                     })
                 },
             )?;
@@ -202,7 +232,7 @@ impl Dataset {
         Ok(json!({"total":total,"rows":rows}))
     }
 
-    fn preview_delete(&self, index: &Index, q: Delete, bytes: &[u8]) -> Result<Preview> {
+    fn preview_delete(&self, q: Delete, bytes: &[u8]) -> Result<Preview> {
         if !q.dry_run
             || q.tables.is_empty()
             || (q.selection.filters.is_none()
@@ -240,9 +270,7 @@ impl Dataset {
             if units.replace(plan.time.0).is_some_and(|u| u != plan.time.0) {
                 return Err("400 mixed time units".into());
             }
-            if raw_only && !index.clean(table, start, end) {
-                return Err("409 raw_only requires valid summaries".into());
-            }
+            filters::filters(plan, q.selection.filters.as_ref(), &mut Vec::new(), true)?;
             let target = format!("{table}_5m");
             #[cfg(feature = "server")]
             if let Some(w) = &self.windows {
@@ -299,11 +327,33 @@ impl Dataset {
                 tables.insert(target);
             }
         }
+        self.persist(false)?;
+        // A flush after this snapshot must never carry a sum from a bucket
+        // we may replace. Release the flush gate before scanning any blocks.
+        let snapshot = {
+            let _gate = self.flush.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            let index = state
+                .index
+                .as_mut()
+                .ok_or("409 calendar storage required")?;
+            if !raw_only {
+                let current = Arc::make_mut(index);
+                for table in &tables {
+                    current.reset_tails(table);
+                }
+            }
+            index.clone()
+        };
+        let index = snapshot.as_ref();
         #[cfg(feature = "server")]
         let mut window_us = 0u128;
         #[cfg(not(feature = "server"))]
         let window_us = 0u128;
         for table in tables {
+            if raw_only && !index.clean(&table, start, end) {
+                return Err("409 raw_only requires valid summaries".into());
+            }
             let mut count = 0u64;
             #[cfg(feature = "server")]
             let mut windows = BTreeSet::new();
@@ -424,8 +474,12 @@ impl Dataset {
         let index = current()?;
         let mut result = if op == "compact" {
             let _gate = self.flush.lock().unwrap();
-            *pending = None;
-            self.compact(current()?.as_ref(), bytes)?
+            let before = current()?;
+            let result = self.compact(&before, bytes);
+            if current()?.commits != before.commits {
+                *pending = None;
+            }
+            result?
         } else if op == "delete"
             && let Ok(q) = serde_json::from_slice::<Execute>(bytes)
         {
@@ -466,31 +520,24 @@ impl Dataset {
                 report["committed_at"] = json!(std::time::SystemTime::now());
                 next.audit.insert(p.id.clone(), report.clone());
                 let next =
-                    container::commit_repaired(self, &next, &p.replacements, &p.repair.frames)?;
+                    container::commit_repaired(self, next, &p.replacements, &p.repair.frames)?;
                 self.state.lock().unwrap().index = Some(Arc::new(next));
                 *pending = None;
                 sync_directory(&self.root).map_err(storage)?;
                 eprintln!("dataset deletion {:?} {report}", self.root);
                 report
             }
-        } else {
+        } else if op == "distinct" {
+            let q = serde_json::from_slice(bytes).map_err(|e| format!("400 distinct: {e}"))?;
             self.persist(false)?;
-            let index = current()?;
-            if op == "distinct" {
-                self.distinct(
-                    &index,
-                    serde_json::from_slice(bytes).map_err(|e| format!("400 distinct: {e}"))?,
-                )?
-            } else {
-                let p = self.preview_delete(
-                    &index,
-                    serde_json::from_slice(bytes).map_err(|e| format!("400 delete: {e}"))?,
-                    bytes,
-                )?;
-                let report = p.report.clone();
-                *pending = Some(p);
-                report
-            }
+            self.distinct(current()?.as_ref(), q)?
+        } else {
+            drop(index);
+            let q = serde_json::from_slice(bytes).map_err(|e| format!("400 delete: {e}"))?;
+            let p = self.preview_delete(q, bytes)?;
+            let report = p.report.clone();
+            *pending = Some(p);
+            report
         };
         result["elapsed_us"] = json!(started.elapsed().as_micros());
         Ok(result)

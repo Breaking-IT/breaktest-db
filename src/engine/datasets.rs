@@ -1214,12 +1214,17 @@ impl Store {
             self.wake();
             return Ok(answer);
         }
+        if matches!(op, "distinct" | "delete" | "compact") {
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err("400 expected object".into());
+            }
+            return dataset.maintenance(op, bytes);
+        }
         let body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
         if !body.is_object() {
             return Err("400 expected object".into());
         }
         match op {
-            "distinct" | "delete" | "compact" => dataset.maintenance(op, bytes),
             "aggregate" => dataset.aggregate(&body, wire),
             "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
             "flush" | "seal" => {

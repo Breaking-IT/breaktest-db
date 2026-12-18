@@ -556,6 +556,7 @@ fn selective_delete_snapshot_and_restart() {
     g["filters"] = json!([["state", "not_in", ["keep"]], ["state", "ends_with", "-a"]]);
     for bad in [
         json!({"tables":["points"],"dry_run":true}),
+        json!({"tables":["points"],"filters":null,"end":10,"dry_run":true}),
         json!({"tables":["points"],"filters":[],"dry_run":true}),
         json!({"tables":["points"],"filters":[["state","not_in",[]]],"dry_run":true}),
         json!({"tables":["points"],"filters":[["state","eq","keep"]],"strat":1,"dry_run":true}),
@@ -743,4 +744,49 @@ fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
     .unwrap();
     drop(db);
     assert_eq!(call(&dir.db(true), "query", &query).unwrap()["rows"], kept);
+}
+
+#[test]
+fn preview_isolates_float_continuations_from_later_retention() {
+    let dir = Temp::new("preview-float");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[1, 100.0, "drop"], [2, 2.0, "keep"]]));
+    let cascade = json!({"tables":["points"],"dry_run":true,"filters":[["state","eq","drop"]]});
+    let preview = call(&db, "delete", &cascade).unwrap();
+    assert!(call(&db, "compact", &json!({"confirm":false})).is_err());
+    let purge = json!({"purge_retired":true,"readers_stopped":true});
+    assert_eq!(call(&db, "compact", &purge).unwrap()["unlinked_bytes"], 0);
+    assert!(call(&db, "delete", &json!([false, preview["confirmation"]])).is_err());
+    append(&db, json!([[3, 3.0, "late"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    let confirm = |p: Value| {
+        call(
+            &db,
+            "delete",
+            &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+        )
+        .unwrap();
+    };
+    confirm(preview);
+    let q = json!({"table":"points","start":0,"end":10,"interval":10,"aggregates":[["sum","watts"],["count","*"]]});
+    let expected = json!([[0, 5.0, 2]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    confirm(
+        call(
+            &db,
+            "delete",
+            &json!({"tables":["points"],"dry_run":true,"mode":"raw_only","end":10}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    drop(db);
+    assert_eq!(
+        call(&dir.db(false), "aggregate", &q).unwrap()["rows"],
+        expected
+    );
 }

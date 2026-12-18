@@ -611,3 +611,38 @@ fn delete_recomputes_partial_materialized_window_and_survives_kill() {
         json!([])
     );
 }
+
+#[test]
+fn failed_window_checkpoint_invalidates_pending_source_delete() {
+    let mut s = dataset(true);
+    let dir = s.root.join(".datasets/dataset-demo");
+    let cfg = json!({"start_us":0,"width_us":300000000,"delay_us":0,"rules":[{"source":"cpu","target":"means","metrics":[["avg","idle"]]}]});
+    fs::write(dir.join("windows.json"), cfg.to_string()).unwrap();
+    fs::write(dir.join("windows.paused"), "").unwrap();
+    fs::create_dir(dir.join(".windows-through.tmp")).unwrap();
+    s.reboot();
+    let append = json!({"table":"cpu","rows":[[1,"a",1,null],[2,"a",5,null]]});
+    s.post(
+        "/datasets/demo/append",
+        "a",
+        false,
+        append.to_string().as_bytes(),
+        200,
+    );
+    let preview = json!({"dry_run":true,"include_rollups":true,"tables":["cpu"],"end":2});
+    let path = "/datasets/demo/delete";
+    let p = s.post(path, "a", false, preview.to_string().as_bytes(), 200);
+    fs::remove_file(dir.join("windows.paused")).unwrap();
+    for _ in 0..150 {
+        let status = s.post("/datasets/demo/status", "r", false, b"{}", 200);
+        if status["windows"]["error"].is_string() {
+            assert_eq!(status["windows"]["through_us"], 0);
+            let execute = json!({"dry_run":false,"confirmation":p["confirmation"]});
+            s.post(path, "a", false, execute.to_string().as_bytes(), 409);
+            s.post(path, "a", false, preview.to_string().as_bytes(), 409);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("expected window checkpoint failure");
+}

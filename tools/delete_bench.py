@@ -194,7 +194,25 @@ def maintenance(source):
         run_server(source, exercise)
 
 
+def matchers(source):
+    def exercise(root, call):
+        results = {}
+        for op, value in [('in', [f'container-{i}' for i in range(1000, 1090)]),
+                          ('regex', '^container-10[0-8][0-9]$')]:
+            results[op] = []
+            for _ in range(3):
+                preview, ms = call('delete', tables=['cpu'], dry_run=True,
+                                   filters=[['container_name', op, value]])
+                assert preview['total'] == 5040
+                results[op].append(dict(preview_ms=ms, repair_us=preview['repair_us']))
+        return results
+    run_server(source, exercise)
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--matchers']:
+        matchers(pathlib.Path(sys.argv[2]))
+        sys.exit()
     if sys.argv[1:2] == ['--maintenance']:
         maintenance(pathlib.Path(sys.argv[2]))
         sys.exit()
