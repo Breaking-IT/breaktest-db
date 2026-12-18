@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Only replace branch rehearsals. Never interrupt a publication or manual run.
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
 jobs:
   version:
     runs-on: ubuntu-latest

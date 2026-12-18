@@ -1,80 +1,141 @@
 name: Database
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
 permissions:
   contents: read
 
+# Supersede stale PR checks, including duplicate events on stacked branches.
+# Keep every main, release and manual run independent.
+concurrency:
+  group: database-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   embedded:
+    # Keep debug assertions and overflow checks. CI does not ship test symbols.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, "${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}", windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}
+          cache-bin: false
       - run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets --test aggregation --test automatic_rollups
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked --no-default-features --lib -- --test-threads=1
       - run: cargo +stable test --locked --no-default-features --features serde_json/preserve_order --lib sealed_checkpoints_have_enterprise_checksums
+
   service:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
       - run: cargo +stable test --locked --release -- --test-threads=1
       # This exercises the server's process-wide admission counters in isolation.
       - run: cargo +stable test --locked --release --lib query_admission_with_32_blocked_writers -- --ignored --test-threads=1
-      - run: cargo +stable build --locked --release
-      - run: cargo +stable run --release --locked --example schema_bench
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - run: sudo apt-get update && sudo apt-get install -y zstd
-      - run: python tools/roundtrip.py target/release/breaktest-db
-      - run: python tools/recovery_compat.py target/release/breaktest-db
-      - run: python tools/continuous_compat.py target/release/breaktest-db
-      - run: python tools/continuous_bench.py target/release/breaktest-db --years 1 --aggregate
-      - run: python tools/dataset_bench.py target/release/breaktest-db --rounds 1
-      - run: python tools/monitor_bench.py target/release/breaktest-db target/release/breaktest-db --rounds 1
 
-  run-performance:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [pin, candidate]
+    runs-on: ubuntu-latest
+    steps:
+      # Keep the reference independent of code under test. Refresh it only
+      # after the two products have adopted a new common DB revision.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.variant == 'pin' && '55596d90be94976be4eb3ebf683ddc8a5423bad3' || github.sha }}
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.variant }}
+          cache-bin: false
+      - name: Build release binaries
+        run: |
+          set -euo pipefail
+          mkdir binaries
+          cargo +stable -V > binaries/compiler.txt
+          rustc +stable -vV >> binaries/compiler.txt
+          cargo +stable build --release --locked --example schema_bench --bin breaktest-db
+          cp target/release/examples/schema_bench binaries/embedded
+          cp target/release/breaktest-db binaries/server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.variant }}
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+          overwrite: true
+
+  verify:
+    name: ${{ matrix.check }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [compatibility, run-performance]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Keep the reference independent of code under test. Refresh it only
-      # after the two products have adopted a new common DB revision.
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
         with:
-          ref: 55596d90be94976be4eb3ebf683ddc8a5423bad3
-          path: reference
-          persist-credentials: false
-      - uses: actions/setup-python@v5
+          name: pin
+          path: pin
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate
+          path: candidate
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - run: sudo apt-get update && sudo apt-get install -y zstd
-      - run: rustup update stable --no-self-update
-      - name: Build both versions with the same compiler
+      - run: command -v zstd || (sudo apt-get update && sudo apt-get install -y zstd)
+      - name: Check compiler parity before comparing on one runner
         run: |
           set -euo pipefail
-          mkdir -p results pin candidate
-          cargo +stable -V > results/compiler.txt
-          rustc +stable -vV >> results/compiler.txt
-          for variant in pin candidate; do
-            source=.
-            if [ "$variant" = pin ]; then source=reference; fi
-            cargo +stable build --release --locked --manifest-path "$source/Cargo.toml" --example schema_bench --bin breaktest-db
-            cp "$source/target/release/examples/schema_bench" "$variant/embedded"
-            cp "$source/target/release/breaktest-db" "$variant/server"
-          done
+          mkdir results
+          diff -u pin/compiler.txt candidate/compiler.txt
+          cp candidate/compiler.txt results/compiler.txt
+          chmod +x {pin,candidate}/{server,embedded}
           sha256sum {pin,candidate}/{server,embedded} > results/binaries.txt
           python tools/benchmark_profile.py > results/profile.json
-          python tools/test_run_performance.py
+      - name: Service compatibility and dataset benchmarks
+        if: matrix.check == 'compatibility'
+        run: |
+          set -euo pipefail
+          candidate/embedded
+          python tools/roundtrip.py candidate/server
+          python tools/recovery_compat.py candidate/server
+          python tools/continuous_compat.py candidate/server
+          python tools/continuous_bench.py candidate/server --years 1 --aggregate
+          python tools/dataset_bench.py candidate/server --rounds 1
+          python tools/monitor_bench.py candidate/server candidate/server --rounds 1
       - name: Verify payloads, recovery and independent producers
+        if: matrix.check == 'compatibility'
         run: |
           set -euo pipefail
           python tools/recovery_compat.py candidate/server --previous pin/server --profile results/profile.json
@@ -85,14 +146,17 @@ jobs:
           python tools/sustained_run_bench.py pin/server candidate/server candidate/embedded \
             results/profile.json --seconds 10 --pairs 1 --probe-every 3 > results/mixed.json
       - name: Compare release performance
+        if: matrix.check == 'run-performance'
         run: |
           set -euo pipefail
+          python tools/test_run_performance.py
           BT_BENCH_BLOCK_SECONDS=10 python tools/run_profile_bench.py pin --candidate candidate \
             --baseline-profile --profile results/profile.json --rounds 24 --live-repeats 12 \
             --record-payload-variation > results/comparison.json
           python tools/check_run_performance.py results/comparison.json | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: native-performance
+          name: ${{ matrix.check == 'run-performance' && 'native-performance' || 'native-compatibility' }}
           path: results/
+          overwrite: true

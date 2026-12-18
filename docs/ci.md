@@ -18,3 +18,24 @@ in seconds.
 A runner capacity cancellation is an incomplete sample. Record it separately.
 For investigation, inspect the individual jobs and steps with
 `gh run view RUN_ID --attempt N --json jobs` and check cache restore logs.
+
+## Workflow layout
+
+An open PR runs the Database workflow on its merge commit. A newer event for
+the same PR cancels obsolete checks. Pushes to main and version tags still run
+independently. For a branch without a PR, use the manual Database workflow
+once this workflow is on main. Release branch pushes also rehearse packaging.
+Only a newer push to the same rehearsal branch cancels a rehearsal.
+
+Embedded tests run on Linux, Windows and Intel macOS on PRs. Pushes to main,
+version tags and manual runs use ARM64 macOS in place of Intel. Packaging
+tests both Mac architectures. The embedded test profile omits debug symbols
+and keeps debug assertions. Service tests use the release profile.
+
+Cargo caches keep dependencies separate by job, platform and benchmark variant.
+The two build jobs upload fresh release executables. Both downstream jobs
+verify the compiler versions before using the binaries. The compatibility job
+runs the service checks and fixed-layout workload. The performance job runs
+the [paired comparison](schema-benchmark.md) on its own Linux runner.
+Rerun all jobs if the intermediate binaries have expired after seven days.
+The release workflow builds its own packages independently of CI artifacts.
