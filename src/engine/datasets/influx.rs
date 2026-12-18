@@ -298,9 +298,35 @@ impl Dataset {
     }
 }
 
+type Routes = BTreeMap<String, Route>;
+
+pub(super) struct RouteCache {
+    bytes: Vec<u8>,
+    routes: Arc<Routes>,
+}
+
 impl Store {
     pub(crate) fn write_limit(&self) -> usize {
         self.runtime.as_ref().map_or(LIMIT, |r| r.limit)
+    }
+
+    fn load_routes(&self, path: &Path) -> Result<Arc<Routes>> {
+        // Check the actual contents on every request. Revocations can have
+        // the same file length and modification time as the previous rules.
+        let bytes = fs::read(path).map_err(|_| "503 route file unavailable")?;
+        let mut cache = self.routes.lock().unwrap();
+        if let Some(entry) = cache.as_ref()
+            && entry.bytes == bytes
+        {
+            return Ok(entry.routes.clone());
+        }
+        let routes: Arc<Routes> =
+            Arc::new(serde_json::from_slice(&bytes).map_err(|_| "503 invalid route file")?);
+        *cache = Some(RouteCache {
+            bytes,
+            routes: routes.clone(),
+        });
+        Ok(routes)
     }
 
     pub(crate) fn influx_write(
@@ -332,11 +358,7 @@ impl Store {
                 return Err("503 invalid destination".into());
             }
             if let Some(path) = std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES") {
-                let map: BTreeMap<String, Route> = serde_json::from_slice(
-                    &fs::read(path).map_err(|_| "503 route file unavailable")?,
-                )
-                .map_err(|_| "503 invalid route file")?;
-                routes = Some(map);
+                routes = Some(self.load_routes(Path::new(&path))?);
                 let r = routes
                     .as_ref()
                     .unwrap()

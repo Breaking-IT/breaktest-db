@@ -101,6 +101,7 @@ fn dataset(durable: bool) -> Server {
     let s = server();
     let spec = json!({"version":1,"lifecycle":"continuous","settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,"durable_writes":durable},
  "tables":{"cpu":[["time","timestamp_us",false],["host","text",false],["idle","float64",false],["influx_extra","json",true]],
+ "means":[["time","timestamp_us",false],["average","decimal",false]],
  "net":[["time","timestamp_us",false],["bytes","uint64",false]]}});
     s.post(
         "/datasets/demo/create",
@@ -253,7 +254,8 @@ fn routed_points_and_materialized_windows_survive_retries() {
         .as_micros() as i64;
     let start = (now / 10_000_000 - 1) * 10_000_000;
     let cfg = json!({"start_us":start,"width_us":10_000_000,"delay_us":0,
-        "rules":[{"source":"cpu","target":"net","metrics":[["delta","idle"]]}]});
+        "rules":[{"source":"cpu","target":"net","metrics":[["delta","idle"]]},
+                 {"source":"cpu","target":"means","metrics":[["avg","idle"]]}]});
     fs::write(dir.join("windows.json"), cfg.to_string()).unwrap();
     fs::write(dir.join("windows.paused"), "").unwrap();
     s.reboot();
@@ -292,6 +294,11 @@ fn routed_points_and_materialized_windows_survive_retries() {
             200
         )["rows"],
         json!([[start, 5]])
+    );
+    let means = json!({"table":"means","start":start,"end":start+10_000_000});
+    assert_eq!(
+        s.post("/datasets/demo/query", "r", false, means.to_string().as_bytes(), 200)["rows"],
+        json!([[start, "12.5"]])
     );
 }
 
@@ -364,9 +371,15 @@ fn routed_writer_can_send_untagged_points_without_a_host_column() {
     fs::write(&config, routes.to_string()).unwrap();
     s.reboot();
     s.post(path, "b", false, b"net bytes=42u 100", 204);
+    routes["metrics"]["token"] = json!("c".repeat(48));
+    fs::write(&config, routes.to_string()).unwrap();
+    s.post(path, "b", false, b"net bytes=43u 101", 403);
+    s.post(path, "c", false, b"net bytes=42u 100", 204);
     routes["metrics"]["unexpected"] = json!(true);
     fs::write(&config, routes.to_string()).unwrap();
-    s.post(path, "b", false, b"net bytes=43u 101", 503);
+    s.post(path, "c", false, b"net bytes=43u 101", 503);
+    fs::remove_file(&config).unwrap();
+    s.post(path, "c", false, b"net bytes=43u 101", 503);
     assert_eq!(
         s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
         1

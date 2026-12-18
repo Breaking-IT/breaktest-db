@@ -51,6 +51,17 @@ fn column(plan: &Plan, name: &str) -> Result<usize> {
         .ok_or_else(|| format!("503 unknown window field {name}"))
 }
 
+fn integer(kind: &str) -> bool {
+    matches!(
+        kind,
+        "smallint" | "integer" | "bigint" | "uint32" | "uint64"
+    )
+}
+
+fn numeric(kind: &str) -> bool {
+    integer(kind) || matches!(kind, "real" | "double precision" | "decimal")
+}
+
 impl Windows {
     pub fn open(root: &Path, plans: &BTreeMap<String, Plan>) -> Result<Option<Self>> {
         let file = root.join("windows.json");
@@ -80,14 +91,37 @@ impl Windows {
             {
                 return Err("503 invalid window projection".into());
             }
-            for n in r
-                .dimensions
-                .iter()
-                .chain(r.matches.keys())
-                .chain(&r.present)
-                .chain(r.metrics.iter().map(|m| &m.1))
+            if let Some(name) = &r.present {
+                column(from, name)?;
+            }
+            for name in r.matches.keys() {
+                if from.columns[column(from, name)?].1 != "text" {
+                    return Err(format!("503 window match {name} requires text"));
+                }
+            }
+            for (i, name) in r.dimensions.iter().enumerate() {
+                if from.columns[column(from, name)?].1 != "text" || to.columns[i + 1].1 != "text" {
+                    return Err(format!(
+                        "503 window dimension {name} requires text input and output"
+                    ));
+                }
+            }
+            for ((op, name), (field, kind)) in
+                r.metrics.iter().zip(&to.columns[1 + r.dimensions.len()..])
             {
-                column(from, n)?;
+                let input = &from.columns[column(from, name)?].1;
+                if !numeric(input) || !numeric(kind) {
+                    return Err(format!(
+                        "503 window metric {}.{name} -> {}.{field} requires numeric columns",
+                        r.source, r.target
+                    ));
+                }
+                if matches!(op, Operation::Avg) && integer(kind) {
+                    return Err(format!(
+                        "503 window avg target {}.{field} must be float32, float64 or decimal",
+                        r.target
+                    ));
+                }
             }
         }
         let checkpoint = root.join("windows-through.json");
@@ -216,7 +250,7 @@ impl Rule {
                 for &(op, i) in &metrics {
                     let ty = dest.columns[out.len()].1.as_str();
                     let mut values = rows.iter().map(|r| &r[i]).filter(|v| !v.is_null());
-                    if ty == "double precision" {
+                    if matches!(ty, "real" | "double precision") {
                         let mut nums = Vec::new();
                         for v in values {
                             nums.push(
@@ -263,6 +297,8 @@ impl Rule {
                         let s = x.normalized().to_plain_string();
                         out.push(if ty == "decimal" {
                             Value::String(s)
+                        } else if matches!(ty, "uint32" | "uint64") {
+                            json!(s.parse::<u64>().map_err(storage)?)
                         } else {
                             json!(s.parse::<i64>().map_err(storage)?)
                         });
@@ -278,5 +314,44 @@ fn scalar(v: &Value) -> Result<String> {
         Value::String(s) => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
         _ => Err("400 expected numeric value".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_types_are_checked_before_materialization() {
+        let root =
+            std::env::temp_dir().join(format!("bt-windows-{}-{}", std::process::id(), now_us()));
+        fs::create_dir(&root).unwrap();
+        let check = |input: &str, dimension: &str, result: &str, op: &str, filter: &str| {
+            let profile: Profile = serde_json::from_value(json!({
+                "version":1,"lifecycle":"continuous",
+                "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536},
+                "tables":{
+                    "raw":[["time","timestamp_us",false],["host","text",false],["x",input,false]],
+                    "out":[["time","timestamp_us",false],["host",dimension,false],["y",result,false]]
+                }
+            })).unwrap();
+            let config = json!({"start_us":0,"width_us":1000000,"delay_us":0,
+                "rules":[{"source":"raw","target":"out","dimensions":["host"],
+                "matches":{(filter):"a"},"metrics":[[op,"x"]]}]});
+            fs::write(root.join("windows.json"), config.to_string()).unwrap();
+            Windows::open(&root, &profile.compile().unwrap()).map(|_| ())
+        };
+        for ty in ["int16", "int32", "int64", "uint32", "uint64"] {
+            assert!(check("int64", "text", ty, "avg", "host").is_err(), "{ty}");
+            check("int64", "text", ty, "max", "host").unwrap();
+        }
+        for ty in ["float32", "float64", "decimal"] {
+            check("int64", "text", ty, "avg", "host").unwrap();
+        }
+        assert!(check("text", "text", "float64", "min", "host").is_err());
+        assert!(check("int64", "text", "boolean", "max", "host").is_err());
+        assert!(check("int64", "int64", "decimal", "avg", "host").is_err());
+        assert!(check("int64", "text", "decimal", "avg", "x").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }
