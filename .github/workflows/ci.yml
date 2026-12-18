@@ -23,7 +23,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, "${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}", windows-latest]
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+          # Intel Macs avoid ARM queue pressure but take longer to compile.
+          # Split their two largest test targets across independent runners.
+          - os: &mac ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-latest' }}
+            suite: integration
+          - os: *mac
+            suite: library
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -32,12 +40,15 @@ jobs:
       - run: rustup update stable --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.os }}
+          key: ${{ matrix.os }}-${{ matrix.suite }}
+          prefix-key: database-v1
           cache-bin: false
-      - run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets --test aggregation --test automatic_rollups
-      - if: runner.os != 'Windows'
-        run: cargo +stable test --locked --no-default-features --lib -- --test-threads=1
-      - run: cargo +stable test --locked --no-default-features --features serde_json/preserve_order --lib sealed_checkpoints_have_enterprise_checksums
+      - if: matrix.suite != 'library'
+        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets --test aggregation --test automatic_rollups
+      - if: runner.os != 'Windows' && matrix.suite != 'integration'
+        run: cargo +stable test --locked --no-default-features --lib -- --test-threads=4
+      - if: matrix.suite != 'library'
+        run: cargo +stable test --locked --no-default-features --features serde_json/preserve_order --lib sealed_checkpoints_have_enterprise_checksums
 
   service:
     runs-on: ubuntu-latest
@@ -48,6 +59,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: database-v1
           cache-bin: false
       - run: cargo +stable test --locked --release -- --test-threads=1
       # This exercises the server's process-wide admission counters in isolation.
@@ -70,6 +82,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.variant }}
+          prefix-key: database-v1
           cache-bin: false
       - name: Build release binaries
         run: |

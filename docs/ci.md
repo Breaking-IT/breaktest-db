@@ -29,8 +29,11 @@ Only a newer push to the same rehearsal branch cancels a rehearsal.
 
 Embedded tests run on Linux, Windows and Intel macOS on PRs. Pushes to main,
 version tags and manual runs use ARM64 macOS in place of Intel. Packaging
-tests both Mac architectures. The embedded test profile omits debug symbols
-and keeps debug assertions. Service tests use the release profile.
+tests both Mac architectures. The two Mac jobs split the integration and library
+tests. The integration job also checks checksums with JSON insertion order
+preserved. The embedded test profile omits debug symbols and keeps debug
+assertions. Embedded library tests use four threads. Service tests keep the
+single-threaded release profile run to isolate process-wide state.
 
 Cargo caches keep dependencies separate by job, platform and benchmark variant.
 The two build jobs upload fresh release executables. Both downstream jobs
