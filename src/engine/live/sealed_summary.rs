@@ -198,7 +198,7 @@ pub(super) fn publish(s:&State)->Result<()> {
         v.as_object_mut().unwrap().remove("metrics_1s");
     }
     let mut raw=SummaryBuffer(vec![]);serde_json::to_writer(&mut raw,&v).map_err(|_|"503 summary encoding")?;
-    let compressed=zstd::encode_all(raw.0.as_slice(),3).map_err(|_|"503 summary compress")?;
+    let compressed=crate::engine::codec::compress_block(&raw.0, 3).map_err(|_|"503 summary compress")?;
     let tmp=s.root.join(format!("{NAME}.tmp"));
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_|"503 stale summary staging")?;}
     let mut file=File::options().create_new(true).write(true).open(&tmp).map_err(|_|"503 summary staging")?;

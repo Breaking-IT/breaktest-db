@@ -26,7 +26,7 @@ impl Files {
         let mut total = 0;
         for (stream, blocks) in by_stream {
             let raw = serde_json::to_vec(&blocks).unwrap();
-            let encoded = zstd::encode_all(raw.as_slice(), 3).unwrap();
+            let encoded = crate::engine::codec::compress_block(&raw, 3).unwrap();
             let name = format!("index-{stream}.json.zstd");
             let mut f = File::options()
                 .write(true)

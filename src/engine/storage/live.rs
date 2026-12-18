@@ -524,11 +524,17 @@ pub(crate) fn delta_path(root: &Path, n: u64) -> PathBuf {
 }
 pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
     payload.sort_all_objects();
-    let encoded = serde_json::to_vec(&payload).unwrap();
-    let wrapped = serde_json::to_vec(
-        &json!({"sha256":hex::encode(Sha256::digest(&encoded)),"payload":payload}),
-    ).unwrap();
-    zstd::encode_all(wrapped.as_slice(), 3).unwrap()
+    // Serialize the canonical payload once, directly into its envelope.
+    // Release the JSON tree before allocating compression scratch space.
+    let mut wrapped = br#"{"payload":"#.to_vec();
+    let start = wrapped.len();
+    serde_json::to_writer(&mut wrapped, &payload).unwrap();
+    drop(payload);
+    let digest = hex::encode(Sha256::digest(&wrapped[start..]));
+    wrapped.extend_from_slice(br#","sha256":""#);
+    wrapped.extend_from_slice(digest.as_bytes());
+    wrapped.extend_from_slice(br#""}"#);
+    crate::engine::codec::compress_block(&wrapped, 3).unwrap()
 }
 
 pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
@@ -1863,6 +1869,8 @@ mod read_index_tests {
         });
         let digest = hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));
         let mut envelope = json!({"payload": payload, "sha256": digest});
+        let encoded = encode_delta(payload.clone());
+        assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), serde_json::to_vec(&envelope).unwrap());
         let mut expected = payload.clone();
         expected.as_object_mut().unwrap().remove("state");
         for raw in [serde_json::to_vec(&envelope).unwrap(), serde_json::to_vec_pretty(&envelope).unwrap()] {

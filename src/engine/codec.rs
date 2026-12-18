@@ -215,7 +215,7 @@ pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:
         let base=if delta {0} else {(0..n).filter_map(|r|value(r,col)).min().unwrap_or(0)};
         if !delta {b.extend(base.to_be_bytes());}let mut previous=0i64;
         for r in 0..n {match value(r,col) {None=>b.push(0),Some(x)=>{b.push(1);put(if delta {zig(x.wrapping_sub(previous))} else {(x as i128-base as i128) as u64},&mut b);previous=x;}}}
-        let z=zstd::encode_all(b.as_slice(),level).unwrap();
+        let z = compress_block(&b, level).unwrap();
         (b.len(),Sha256::digest(&b),z)
     };
     let mut emit=|(len,hash,z):(usize,_,Vec<u8>)| {out.extend(u32b(len));out.extend(u32b(z.len()));out.extend(hash);out.extend(z);};
@@ -246,6 +246,16 @@ pub fn write(f: &mut impl Write, rows: &[Row], columns: &[(String, String)], lev
     write_columns(f, rows, columns, level);
 }
 
+/// Size zstd's workspace for the actual input on small in-memory blocks.
+/// Keep streaming large inputs to avoid a worst-case output reservation.
+pub(super) fn compress_block(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+    if bytes.len() <= 1 << 20 {
+        zstd::bulk::compress(bytes, level)
+    } else {
+        zstd::encode_all(bytes, level)
+    }
+}
+
 fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)], level: i32) {
     if rows.is_empty() {
         return;
@@ -256,7 +266,7 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
     f.write_all(&u32b(columns.len())).unwrap();
     for (i, (_, kind)) in columns.iter().enumerate() {
         let b = encode(rows, i, kind);
-        let z = zstd::encode_all(b.as_slice(), level).unwrap();
+        let z = compress_block(&b, level).unwrap();
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
