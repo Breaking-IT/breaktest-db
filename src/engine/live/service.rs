@@ -1043,6 +1043,15 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
     // and can split a small response across several packets.
     let header=format!("HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"});
     let sent=socket.write_all(header.as_bytes()).and_then(|_|bytes.send(socket));
+    if code == 413 && sent.is_ok() {
+        // Send FIN before closing. On Linux, closing with queued request bytes
+        // can reset the connection and discard the client's 413 response.
+        // Never block on an absent body or drain an unbounded upload.
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+        if socket.set_nonblocking(true).is_ok() {
+            let _ = std::io::copy(&mut socket.take(64 * 1024), &mut std::io::sink());
+        }
+    }
     keep_alive && sent.is_ok()
 }
 
@@ -1419,13 +1428,19 @@ mod tests {
     fn oversized_bodies_are_refused_before_allocation_or_authorization() {
         let service=Service{datasets: Default::default(),readers:None,root:std::env::temp_dir().join(format!("bt-body-{}",now_inc())),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        // 1 TiB claimed by an unauthenticated client on the public ingest route.
-        write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: 1099511627776\r\n\r\n").unwrap();
-        let mut reader=BufReader::new(listener.accept().unwrap().0);
-        assert!(!connection(&mut reader,&service,100));drop(reader);
-        let mut response=String::new();client.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 413"),"{response}");
+        // A tiny reader leaves the sent body queued at the socket on Linux.
+        // Also check a header-only rejection without waiting for a body.
+        for body in [&[][..], &[b'x'; 1025][..]] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: 1099511627776\r\n\r\n").unwrap();
+            client.write_all(body).unwrap();
+            let mut reader = BufReader::with_capacity(32, listener.accept().unwrap().0);
+            assert!(!connection(&mut reader, &service, 100));
+            drop(reader);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        }
     }
 
     #[test]
