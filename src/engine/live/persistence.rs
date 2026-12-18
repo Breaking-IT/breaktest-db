@@ -170,6 +170,9 @@ impl State {
         s.prepared_charts.reset_through(s.sources.iter().map(|s|s.last_time).max().unwrap_or(0));
         let recent = if let Some(ranges) = p["closed"].get("ranges_v1") {
             s.missing = serde_json::from_value(ranges.clone()).map_err(|_| "503 missing source ranges")?;
+            if !s.missing.validate(s.sources.len(), s.frontier) {
+                return Err("503 invalid missing source ranges".into());
+            }
             &p["closed"]["recent"]
         } else { &p["closed"] };
         if !writable {
@@ -192,11 +195,16 @@ impl State {
         assert_eq!(restored, p["pending_count"].as_u64().unwrap());
         for b in recent.as_array().ok_or("503 closed seconds")? {
             let sec = b["second"].as_i64().unwrap();
+            let missing: Vec<usize> = serde_json::from_value(b["missing"].clone())
+                .map_err(|_| "503 missing source indices")?;
+            if missing.iter().any(|&i| i >= s.sources.len()) {
+                return Err("503 invalid missing source index".into());
+            }
             s.closed.insert(
                 sec,
                 Bucket {
                     groups: BTreeMap::new(),
-                    missing: serde_json::from_value(b["missing"].clone()).unwrap(),
+                    missing,
                     revision: b["revision"].as_u64().unwrap(),
                     // Older checkpoints omitted the flag and require the ordinary disk lookup.
                     file: (b["empty"] != true).then(|| format!("@{sec}")),

@@ -357,6 +357,18 @@ pub(super) struct Minutes {
 }
 
 impl Minutes {
+    // A payload rewrite moves all blocks to the last generation. Replay the
+    // original cuts first so an uncovered block still disables this index.
+    pub(super) fn rewrite(index: &mut Option<Self>, delta: &mut Value, last: bool) {
+        if index.as_mut().is_some_and(|m| !m.restore(delta)) {
+            *index = None;
+        }
+        delta.as_object_mut().unwrap().remove(MINUTES);
+        if last && let Some(encoded) = index.take().and_then(|m| m.index.encode()) {
+            delta[MINUTES] = encoded;
+        }
+    }
+
     fn update(&mut self, rows: &[Row]) -> bool {
         for row in rows {
             let key = (int64(&row[0]).div_euclid(MINUTE) * MINUTE, text(&row[3]));

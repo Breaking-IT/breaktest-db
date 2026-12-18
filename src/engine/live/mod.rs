@@ -22,6 +22,7 @@ const WIRE: usize = 64 * 1024;
 const DECODED: usize = 256 * 1024;
 const LIVE_FORMAT: u32 = 1;
 const RECORD_CHARGE: usize = 512;
+const EVENT_LIMIT: usize = 64;
 const MAX_GROUPS: usize = 4096;
 const MAX_RECEIPTS: usize = 8192;
 const MAX_SECONDS: i64 = i64::MAX / 1_000_000 - 1;
@@ -451,10 +452,24 @@ impl State {
 "cursor":self.event,
 "second":second,
 "kind":kind}));
-        while self.events.len() > 64 {
+        while self.events.len() > EVENT_LIMIT {
             self.events.pop_front();
         }
     }
+    fn notify_completeness(&mut self, ranges: &[std::ops::Range<i64>]) {
+        // Preserve cursor gaps for expired subscribers without constructing
+        // an event per second of an outage that can span days.
+        let mut remaining: i64 = ranges.iter().map(|r| r.end - r.start).sum();
+        for r in ranges {
+            let skip = (remaining - EVENT_LIMIT as i64).clamp(0, r.end - r.start);
+            self.event += skip as u64;
+            remaining -= r.end - r.start;
+            for sec in r.start + skip..r.end {
+                self.notify(sec, "completeness");
+            }
+        }
+    }
+
     fn write(&mut self, prefix: &str, rows: &[Row], cols: &[(String, String)]) -> Result<String> {
         if self.fault.as_deref() == Some("io_error") {
             return Err("503 injected write failure".into());
@@ -641,9 +656,8 @@ impl State {
             }
             self.close(self.frontier, missing)?;
         }
-        for range in self.missing.advance(&self.sources) {
-            for sec in range { self.notify(sec, "completeness"); }
-        }
+        let ranges = self.missing.advance(&self.sources);
+        self.notify_completeness(&ranges);
         // Backfill progress can prove an incomplete second complete, without reaggregating it.
         let mut changed = vec![];
         for (&second, b) in &mut self.closed {

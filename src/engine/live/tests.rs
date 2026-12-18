@@ -1573,7 +1573,12 @@ fn endurance_rollups_survive_rotation_restart_and_seal() {
         if !s.sealed {
             assert_eq!(s.read_deferred(&tx).unwrap().unwrap()().unwrap(), minutes);
         }
+        let mut uneven = q.clone();
+        uneven["metrics_bucket_us"] = json!(90_000_000);
+        uneven["start_us"] = json!(0);
+        let mixed = s.read(&uneven).unwrap();
         let overview = std::mem::take(&mut s.overview);
+        assert_eq!(mixed, s.read(&uneven).unwrap());
         assert_eq!(result, s.read(&q).unwrap());
         s.overview = overview;
         s.config["transaction_minutes_v1"] = json!(false);
@@ -1596,6 +1601,20 @@ fn endurance_rollups_survive_rotation_restart_and_seal() {
     let mut s = State::restore(&dir, config.clone()).unwrap();
     assert_eq!(raw(&mut s), expected);
     assert_eq!(s.frontier, 180);
+    // Simulate power loss after rolling the inventory but before publishing
+    // the next cut. Recovery must accept an already rolled generation.
+    let rolled = s.generation - 2;
+    drop(s);
+    storage::live::rotate_inventory(&dir, rolled).unwrap();
+    let rolled_path = storage::live::delta_path(&dir, rolled);
+    let original = fs::read(&rolled_path).unwrap();
+    let mut s = State::restore(&dir, config.clone()).unwrap();
+    let recovered = s.generation;
+    s.checkpoint().unwrap();
+    assert_eq!(s.generation, recovered + 1);
+    assert_eq!(fs::read(&rolled_path).unwrap(), original);
+    assert_eq!(storage::live::read_delta(&dir, rolled)["rolled_v1"], true);
+    assert_eq!(raw(&mut s), expected);
     s.control(
         "/seal",
         json!({"incarnation":s.inc,"before_us":180_000_000,
@@ -1609,6 +1628,13 @@ fn endurance_rollups_survive_rotation_restart_and_seal() {
     let bounds = s.read(&json!({"table":"summary_bounds"})).unwrap();
     assert_eq!(bounds["min_us"], 1);
     assert_eq!(bounds["max_us"], 179_999_999);
+    assert!(s.transaction_minutes.is_some());
+    let cleared = dir.with_extension("cleared");
+    optimize::clear_with_space(&dir, &cleared, "long", &["requests_raw".into()], u64::MAX).unwrap();
+    let mut after = State::restore_mode(&cleared, s.config.clone(), false).unwrap();
+    assert!(after.transaction_minutes.is_some());
+    assert_eq!(raw(&mut after), expected);
+    fs::remove_dir_all(cleared).unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1658,4 +1684,42 @@ fn endurance_disconnected_source_is_compact_and_accepts_exact_backfill() {
         23.
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn endurance_outage_events_keep_only_the_exact_cursor_tail() {
+    let dir = std::env::temp_dir().join(format!("bt-events-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({"epochs":[1]})).unwrap();
+    s.notify(-1, "checkpoint");
+    s.notify_completeness(&[0..86_400, 90_000..90_010]);
+    assert_eq!(s.event, 86_411);
+    assert_eq!(s.events.len(), 64);
+    for (i, second) in (86_346..86_400).chain(90_000..90_010).enumerate() {
+        assert_eq!(s.events[i], json!({"cursor":86_348+i,"second":second,"kind":"completeness"}));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn checkpoint_survives_reader_denying_inventory_replacement() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("bt-roll-lock-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let config = json!({"epochs":[1],"run_id":"locked"});
+    let mut s = State::empty(&dir, config.clone()).unwrap();
+    s.checkpoint().unwrap();
+    s.checkpoint().unwrap();
+    let path = storage::live::delta_path(&dir, 0);
+    // FILE_SHARE_READ allows reading the inventory but denies replacement.
+    let reader = File::options().read(true).share_mode(1).open(&path).unwrap();
+    s.checkpoint().unwrap();
+    drop(reader);
+    assert!(storage::live::read_delta(&dir, 0).get("state").is_some());
+    assert!(!path.with_extension("roll.tmp").exists());
+    drop(s);
+    assert_eq!(storage::live::delta_count(&dir), 3);
+    State::restore(&dir, config).unwrap();
+    fs::remove_dir_all(dir).unwrap();
 }

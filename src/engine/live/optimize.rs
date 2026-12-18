@@ -137,9 +137,15 @@ pub(super) fn rewrite(source:&Path,dest:&Path,mode:&str,level:i32,keep:&dyn Fn(&
         for f in man["files"].as_array().unwrap(){let name=f["file"].as_str().unwrap();fs::copy(source.join(name),dest.join(name)).unwrap();}
     }
     let deps:Vec<_>=files.entries.iter().map(|(stream,p)| {let bytes=fs::metadata(p).unwrap().len();json!({"stream":stream,"file":p.file_name().unwrap().to_str().unwrap(),"bytes":bytes,"sha256":storage::live::range_hash(p,0,bytes)})}).collect();
+    let mut minutes = Some(transaction_summary::Minutes::default());
     for n in 0..generation {
         let mut delta=storage::live::read_delta(source,n);
-        if payload {delta["blocks"]=if n+1==generation {json!(files.blocks)} else {json!([])};delta["files"]=if n+1==generation {json!(deps)}else{json!([])};}
+        if payload {
+            let last = n + 1 == generation;
+            transaction_summary::Minutes::rewrite(&mut minutes, &mut delta, last);
+            delta["blocks"] = if last { json!(files.blocks) } else { json!([]) };
+            delta["files"] = if last { json!(deps) } else { json!([]) };
+        }
         delta.sort_all_objects();
         let raw=serde_json::to_vec(&delta).unwrap();let wrapped=json!({"sha256":hex::encode(Sha256::digest(&raw)),"payload":delta});
         let encoded=zstd::encode_all(serde_json::to_vec(&wrapped).unwrap().as_slice(),3).unwrap();fs::write(storage::live::delta_path(dest,n),encoded).unwrap();

@@ -18,6 +18,22 @@ impl History {
         self.0.is_empty()
     }
 
+    pub(super) fn validate(&self, sources: usize, frontier: i64) -> bool {
+        let mut previous_end = 0;
+        for (&start, span) in &self.0 {
+            if start < previous_end
+                || start >= span.end
+                || span.end > frontier
+                || span.missing.is_empty()
+                || span.missing.iter().any(|&i| i >= sources)
+            {
+                return false;
+            }
+            previous_end = span.end;
+        }
+        true
+    }
+
     fn find(&self, sec: i64) -> Option<(i64, &Span)> {
         self.0
             .range(..=sec)
@@ -83,7 +99,7 @@ impl History {
             if sources[i].terminal() {
                 i64::MAX
             } else {
-                sources[i].watermark / 1_000_000
+                sources[i].watermark.div_euclid(1_000_000)
             }
         };
         let mut changed = Vec::new();
@@ -131,4 +147,21 @@ impl History {
         }
         changed
     }
+}
+
+#[test]
+fn restored_ranges_are_disjoint_and_reference_existing_sources() {
+    let valid = |end: i64, missing: Vec<usize>| {
+        let history: History = serde_json::from_value(json!({
+            "0":{"end":end,"missing":missing,"revision":0},
+            "2":{"end":4,"missing":[1],"revision":1}
+        }))
+        .unwrap();
+        history.validate(2, 4)
+    };
+    assert!(valid(2, vec![0, 1]));
+    assert!(!valid(3, vec![0]));
+    assert!(!valid(0, vec![0]));
+    assert!(!valid(1, vec![]));
+    assert!(!valid(1, vec![2]));
 }

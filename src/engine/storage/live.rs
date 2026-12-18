@@ -537,6 +537,34 @@ pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
     crate::engine::codec::compress_metadata(&wrapped).unwrap()
 }
 
+// The newer recovery head is already durable. A crash can leave this
+// generation rolled even when the next checkpoint never became visible.
+pub(in crate::engine) fn rotate_inventory(root: &Path, n: u64) -> std::io::Result<()> {
+    let mut inventory = read_inventory(root, n);
+    if inventory["rolled_v1"] == true {
+        return Ok(());
+    }
+    inventory.as_object_mut().unwrap().remove("schemas");
+    inventory["rolled_v1"] = json!(true);
+    let path = delta_path(root, n);
+    let tmp = path.with_extension("roll.tmp");
+    let mut file = File::options().write(true).create_new(true).open(&tmp)?;
+    file.write_all(&encode_delta(inventory))?;
+    file.sync_all()?;
+    drop(file);
+    match crate::platform::publish(&tmp, &path) {
+        // A Windows reader can deny replacement. The original, verified
+        // checkpoint remains valid. Never suppress errors on the new head.
+        #[cfg(windows)]
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && path.is_file() => {
+            fs::remove_file(tmp)?;
+            eprintln!("Skipped inventory rotation for generation {n}: {e}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
     load_delta(root, n, true)
 }
@@ -1034,17 +1062,7 @@ impl LiveFiles {
         // before syncing this cut, so both renames share directory barriers.
         // Either representation is valid after an interrupted rotation.
         if self.next_delta >= 2 && p.state["config"]["run_id"].is_string() {
-            let n = self.next_delta - 2;
-            let mut inventory = read_inventory(&self.files.out, n);
-            inventory.as_object_mut().unwrap().remove("schemas");
-            inventory["rolled_v1"] = json!(true);
-            let path = delta_path(&self.files.out, n);
-            let tmp = path.with_extension("roll.tmp");
-            let mut file = File::options().write(true).create_new(true).open(&tmp).unwrap();
-            file.write_all(&encode_delta(inventory)).unwrap();
-            file.sync_data().unwrap();
-            drop(file);
-            crate::platform::publish(tmp, path).unwrap();
+            rotate_inventory(&self.files.out, self.next_delta - 2).unwrap();
         }
         let compressed = encode_delta(payload);
         let dest = delta_path(&self.files.out, self.next_delta);

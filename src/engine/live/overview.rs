@@ -97,13 +97,18 @@ impl Overview {
     pub(super) fn restore(&mut self, records: &Value) {
         if let Some(rows) = records.as_array() {
             for row in rows {
+                let time = row[0].as_i64().unwrap();
+                let count = row[1].as_i64().unwrap();
+                assert!(
+                    (0..=i64::MAX - MINUTE).contains(&time) && time % MINUTE == 0 && count >= 0
+                );
                 let mut m = Metric::default();
                 m.merge(
-                    row[1].as_i64().unwrap(),
+                    count,
                     &serde_json::from_value(row[2].clone()).unwrap(),
                     &serde_json::from_value(row[3].clone()).unwrap(),
                 );
-                self.insert(row[0].as_i64().unwrap(), m);
+                self.insert(time, m);
             }
         }
     }
@@ -220,5 +225,32 @@ fn endurance_hierarchy_preserves_decimal_weighting_and_holes() {
         assert_eq!(hour.count, direct.count);
         assert_eq!(hour.response.decimal(), direct.response.decimal());
         assert_eq!(hour.connect.decimal(), direct.connect.decimal());
+    }
+}
+
+#[test]
+fn evicted_minutes_remain_available_at_both_coarser_levels() {
+    let mut cache = Overview::default();
+    for minute in 0..SLOTS as i64 + 60 {
+        cache.insert(
+            minute * MINUTE,
+            Metric {
+                count: 1,
+                ..Metric::default()
+            },
+        );
+    }
+    assert_eq!(cache.levels[0].len(), SLOTS);
+    assert!(!cache.levels[0].contains_key(&0));
+    let mut state = State::empty(
+        Path::new("."),
+        json!({"epochs":[1],"storage_engine":"legacy","connect_null_aggregates":true}),
+    )
+    .unwrap();
+    state.overview = cache;
+    for n in [10, 60] {
+        let q = json!({"metrics_bucket_us": n * MINUTE});
+        let answer = query(&state, &q, 0, n * MINUTE).unwrap().unwrap();
+        assert_eq!(answer["rows"][0][1], n);
     }
 }
