@@ -34,7 +34,7 @@ For a server with several existing writers, set `BREAKTEST_DB_INFLUX_BUCKET` to 
 }
 ```
 
-If upgrading from the experimental routing build, replace each `"hosts": [...]` entry with `"allow": {"host": [...]}` when switching binaries. Keep the existing values. An unknown configuration key rejects writes.
+If upgrading from the experimental routing build, replace each `"hosts": [...]` entry with `"allow": {"host": [...]}` when switching binaries. Keep the existing values. The server reads the route file on each write and reuses parsed rules only for identical contents. A missing or malformed file, including an unknown key, rejects writes. Replace the file atomically when rotating tokens.
 
 The optional `allow` map restricts writes by the values of text columns after alias mapping. Every listed column must be present and match an allowed value. These values come from the client. Use separate tokens for independent writers. Omit `allow` for schemas without these restrictions, including measurements with no tags. Map external keys to existing column names through `aliases`. An optional JSON column specified by `extra` holds unmapped keys. A projection copies the source timestamp and the listed values, in order, into a separate table in the same batch. Use equal time units. Decimal strings projected into int64 columns must fit exactly. Keep projection targets out of the input allowlist.
 

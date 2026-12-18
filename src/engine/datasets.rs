@@ -953,6 +953,8 @@ struct Catalog {
 #[derive(Default)]
 pub(crate) struct Store {
     catalog: Arc<Catalog>,
+    #[cfg(feature = "server")]
+    routes: Mutex<Option<influx::RouteCache>>,
     worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
 }
 

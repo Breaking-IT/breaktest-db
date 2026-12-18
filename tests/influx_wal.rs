@@ -364,9 +364,15 @@ fn routed_writer_can_send_untagged_points_without_a_host_column() {
     fs::write(&config, routes.to_string()).unwrap();
     s.reboot();
     s.post(path, "b", false, b"net bytes=42u 100", 204);
+    routes["metrics"]["token"] = json!("c".repeat(48));
+    fs::write(&config, routes.to_string()).unwrap();
+    s.post(path, "b", false, b"net bytes=43u 101", 403);
+    s.post(path, "c", false, b"net bytes=42u 100", 204);
     routes["metrics"]["unexpected"] = json!(true);
     fs::write(&config, routes.to_string()).unwrap();
-    s.post(path, "b", false, b"net bytes=43u 101", 503);
+    s.post(path, "c", false, b"net bytes=43u 101", 503);
+    fs::remove_file(&config).unwrap();
+    s.post(path, "c", false, b"net bytes=43u 101", 503);
     assert_eq!(
         s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
         1
