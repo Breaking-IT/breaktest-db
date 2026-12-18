@@ -14,6 +14,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets --test aggregation --test automatic_rollups
+      - if: runner.os == 'Windows'
+        run: cargo +stable test --locked --no-default-features --lib checkpoint_survives_reader_denying_inventory_replacement
       - if: runner.os != 'Windows'
         run: cargo +stable test --locked --no-default-features --lib -- --test-threads=1
       - run: cargo +stable test --locked --no-default-features --features serde_json/preserve_order --lib sealed_checkpoints_have_enterprise_checksums
