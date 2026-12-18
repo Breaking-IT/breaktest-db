@@ -56,6 +56,7 @@ impl Run {
     }
 }
 
+mod compact;
 mod embedded;
 pub use embedded::{Embedded, RequestTiming};
 #[cfg(feature = "server")]

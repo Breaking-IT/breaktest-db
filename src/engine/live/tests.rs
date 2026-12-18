@@ -1480,3 +1480,54 @@ fn retained_frames_preserve_split_rows_and_exact_bucket_means() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn idle_intervals_skip_only_unchanged_checkpoints() {
+    let root = std::env::temp_dir().join(format!("bt-idle-{}", now_inc()));
+    fs::create_dir(&root).unwrap();
+    let mut s = State::empty(&root, json!({
+        "run_id":"idle", "epochs":[1,1], "origin_us":0, "checkpoint_ms":0
+    })).unwrap();
+    s.checkpoint().unwrap();
+    let first = s.generation;
+    for _ in 0..10 { s.tick().unwrap(); }
+    assert_eq!(s.generation, first);
+
+    // One source advances without closing a second or contributing bytes.
+    mark(&mut s, 0, 100).unwrap();
+    s.tick().unwrap();
+    mark(&mut s, 0, 100).unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.generation, first + 1);
+    let mut row = vec![Value::Null; 21];
+    row[0] = json!(1);
+    row[1] = json!("idle");
+    monitoring::ingest(&mut s, &json!({"rows":[row]})).unwrap();
+    s.tick().unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.generation, first + 2);
+
+    // Changes arriving while a cut is publishing must survive its completion.
+    s.enable_async_checkpoints();
+    mark(&mut s, 0, 200).unwrap();
+    s.tick().unwrap();
+    assert!(s.checkpoint_cut.is_some());
+    mark(&mut s, 0, 300).unwrap();
+    s.sources[0].finished = true;
+    s.checkpoint_soon().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.generation < first + 4 {
+        assert!(Instant::now() < until);
+        s.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    s.tick().unwrap();
+    assert!(s.checkpoint_cut.is_none());
+    let last = storage::live::read_delta(&root, s.generation - 1);
+    assert_eq!(last["state"]["sources"][0]["watermark"], 300);
+    assert_eq!(last["state"]["sources"][0]["finished"], true);
+    s.checkpoint().unwrap();
+    assert_eq!(s.generation, first + 5, "explicit checkpoints still work");
+    drop(s);
+    fs::remove_dir_all(root).unwrap();
+}

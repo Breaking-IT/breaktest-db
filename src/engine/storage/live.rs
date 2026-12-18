@@ -478,23 +478,78 @@ fn writer(root: &Path) -> Files {
 pub(crate) fn delta_path(root: &Path, n: u64) -> PathBuf {
     root.join(format!("delta-{n:012}.json.zstd"))
 }
-pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
-        let _profile=crate::engine::profile::span("delta_decode");
-    let bytes = if root.join(super::checkpoints::NAME).exists(){super::checkpoints::read(root,n)}else{fs::read(delta_path(root, n)).unwrap()};
-    let mut raw = vec![];
-    zstd::stream::read::Decoder::new(bytes.as_slice())
-        .unwrap()
+pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
+    payload.sort_all_objects();
+    // Serialize the canonical payload once, directly into its envelope.
+    // Release the JSON tree before allocating compression scratch space.
+    let mut wrapped = br#"{"payload":"#.to_vec();
+    let start = wrapped.len();
+    serde_json::to_writer(&mut wrapped, &payload).unwrap();
+    drop(payload);
+    let digest = hex::encode(Sha256::digest(&wrapped[start..]));
+    wrapped.extend_from_slice(br#","sha256":""#);
+    wrapped.extend_from_slice(digest.as_bytes());
+    wrapped.extend_from_slice(br#""}"#);
+    crate::engine::codec::compress_metadata(&wrapped).unwrap()
+}
 
-        .read_to_end(&mut raw)
-        .unwrap();
+pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
+    load_delta(root, n, true)
+}
+
+pub(crate) fn read_inventory(root: &Path, n: u64) -> Value {
+    load_delta(root, n, false)
+}
+
+fn load_delta(root: &Path, n: u64, include_state: bool) -> Value {
+    let _profile = crate::engine::profile::span("delta_decode");
+    let bytes = if root.join(super::checkpoints::NAME).exists() {
+        super::checkpoints::read(root, n)
+    } else {
+        fs::read(delta_path(root, n)).unwrap()
+    };
+    let raw = zstd::stream::decode_all(bytes.as_slice()).unwrap();
     crate::engine::memory::allocation(raw.len().saturating_mul(8));
-    let w: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(
-        w["sha256"],
-        hex::encode(Sha256::digest(serde_json::to_vec(&w["payload"]).unwrap()))
-    );
-    assert_eq!(w["payload"]["generation"], n);
-    w["payload"].clone()
+    decode_delta(&raw, n, include_state)
+}
+
+fn decode_delta(raw: &[u8], n: u64, include_state: bool) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+        sha256: String,
+    }
+
+    // State is a cumulative snapshot. Only the last one is needed on restore,
+    // but every generation contributes blocks, dictionaries and file extents.
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        #[serde(rename = "state", default)]
+        _state: serde::de::IgnoredAny,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    }
+
+    let envelope: Envelope = serde_json::from_slice(raw).unwrap();
+    let payload = envelope.payload.get();
+    // The writer embeds the canonical payload verbatim. Check the entire
+    // snapshot even when the caller only needs its inventory.
+    let delta = if hex::encode(Sha256::digest(payload.as_bytes())) != envelope.sha256 {
+        // Older or reformatted envelopes may require canonical serialization.
+        let mut full: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(serde_json::to_vec(&full).unwrap())), envelope.sha256);
+        if !include_state {
+            full.as_object_mut().unwrap().remove("state");
+        }
+        full
+    } else if include_state {
+        serde_json::from_str(payload).unwrap()
+    } else {
+        Value::Object(serde_json::from_str::<Inventory>(payload).unwrap().fields)
+    };
+    assert_eq!(delta["generation"], n);
+    delta
 }
 pub(crate) fn delta_count(root: &Path) -> u64 {
     super::checkpoints::validate_bundle_version(root);
@@ -919,14 +974,8 @@ impl LiveFiles {
         }).collect();
         drop(sync_span);
         let _encode_span=crate::engine::profile::span("checkpoint_encode_publish");
-        let mut payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
-        payload.sort_all_objects();
-        let encoded = serde_json::to_vec(&payload).unwrap();
-        let wrapped = serde_json::to_vec(
-            &json!({"sha256":hex::encode(Sha256::digest(&encoded)),"payload":payload}),
-        )
-        .unwrap();
-        let compressed = zstd::encode_all(wrapped.as_slice(), 3).unwrap();
+        let payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
+        let compressed = encode_delta(payload);
         let dest = delta_path(&self.files.out, self.next_delta);
         let tmp = dest.with_extension("tmp");
         let mut f = File::options()
@@ -966,7 +1015,7 @@ impl LiveFiles {
         self.read_index = ReadIndex::default();
         // Validate once on open, then retain bounded metadata for reads.
         for n in 0..self.next_delta {
-            let d = read_delta(&self.files.out, n);
+            let mut d = load_delta(&self.files.out, n, n + 1 == self.next_delta);
             self.read_index.extend(d["blocks"].as_array().unwrap());
             assert_eq!(
                 d["series_base"].as_u64().unwrap() as usize,
@@ -1012,7 +1061,9 @@ impl LiveFiles {
                         .insert(name.clone(), serde_json::from_value(c.clone()).unwrap());
                 }
             }
-            state = Some(d["state"].clone());
+            if n + 1 == self.next_delta {
+                state = Some(d["state"].take());
+            }
         }
         self.published_series = self.series.rows.len();
         self.published_labels.extend(self.labels.keys());
@@ -1078,7 +1129,7 @@ impl LiveFiles {
         let fallback = self.read_index.overflow || self.read_index.omitted.iter().any(|s| relevant(s));
         if fallback {
             for n in 0..self.next_delta {
-                scan(read_delta(&self.files.out, n)["blocks"].as_array().unwrap());
+                scan(read_inventory(&self.files.out, n)["blocks"].as_array().unwrap());
             }
         }
         scan(&self.files.blocks);
@@ -1111,7 +1162,7 @@ pub(crate) fn reader_manifest(root: &Path, mut manifest: Value) -> (Value, Vec<R
     let mut files = vec![];
     let mut labels = groups();
     for n in 0..delta_count(root) {
-        let d = read_delta(root, n);
+        let d = read_inventory(root, n);
         blocks.extend(d["blocks"].as_array().unwrap().iter().cloned());
         files.extend(d["files"].as_array().unwrap().iter().cloned());
         manifest["schemas"] = d["schemas"].clone();
@@ -1138,7 +1189,7 @@ pub(crate) fn inspect(root: &Path) -> Value {
     let mut series = Vec::<Row>::new();
     let mut fingerprint = Finger::default();
     for n in 0..delta_count(root) {
-        let d = read_delta(root, n);
+        let d = read_inventory(root, n);
         let added: Vec<Row> = decoded_series(&d);
         series.extend(added);
         for b in d["blocks"].as_array().unwrap() {
@@ -1181,7 +1232,7 @@ impl LiveFiles {
         let label_ids: HashMap<(&Option<Vec<u8>>, &Option<Vec<u8>>), u32> =
             self.labels.iter().map(|(&id, g)| ((&g[0], &g[1]), id)).collect();
         for n in 0..self.next_delta {
-            let d = read_delta(&self.files.out, n);
+            let d = read_inventory(&self.files.out, n);
             for b in d["blocks"].as_array().unwrap() {
                 let kind = match b["stream"].as_str().unwrap() {
                     "requests_raw" => 0,
@@ -1398,7 +1449,7 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {add(read_delta(&self.files.out,n)["blocks"].as_array().unwrap());}
+            for n in 0..self.next_delta {add(read_inventory(&self.files.out,n)["blocks"].as_array().unwrap());}
             add(&self.files.blocks);
         } else {
             add(&self.files.blocks);
@@ -1452,7 +1503,7 @@ impl LiveFiles {
         };
         if self.read_index.needs_manifest(name) {
             for n in 0..self.next_delta {
-                let d = read_delta(&self.files.out, n);
+                let d = read_inventory(&self.files.out, n);
                 scan(d["blocks"].as_array().unwrap());
             }
             scan(&self.files.blocks);
@@ -1528,7 +1579,7 @@ impl LiveFiles {
         };
         if self.read_index.needs_manifest(name) {
             for n in 0..self.next_delta {
-                let d = read_delta(&self.files.out, n);
+                let d = read_inventory(&self.files.out, n);
                 scan(d["blocks"].as_array().unwrap());
             }
             scan(&self.files.blocks);
@@ -1717,6 +1768,30 @@ pub(crate) fn sealed_config(root: &Path) -> Value {
 #[cfg(test)]
 mod read_index_tests {
     use super::*;
+
+    #[test]
+    fn inventory_checks_skipped_state_and_accepts_reformatted_checkpoints() {
+        let payload = json!({
+            "generation": 7, "files": [], "blocks": [{"offset": 42}],
+            "labels": [[1, ["ab", null]]], "series_base": 3,
+            "state": {"receipts": [{"seq": 123, "source": 2}]}
+        });
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));
+        let mut envelope = json!({"payload": payload, "sha256": digest});
+        let encoded = encode_delta(payload.clone());
+        assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), serde_json::to_vec(&envelope).unwrap());
+        let mut expected = payload.clone();
+        expected.as_object_mut().unwrap().remove("state");
+        for raw in [serde_json::to_vec(&envelope).unwrap(), serde_json::to_vec_pretty(&envelope).unwrap()] {
+            assert_eq!(decode_delta(&raw, 7, true), payload);
+            assert_eq!(decode_delta(&raw, 7, false), expected);
+            assert!(std::panic::catch_unwind(|| decode_delta(&raw, 8, false)).is_err());
+        }
+        envelope["payload"]["state"]["receipts"][0]["seq"] = json!(124);
+        let corrupt = serde_json::to_vec(&envelope).unwrap();
+        assert!(std::panic::catch_unwind(|| decode_delta(&corrupt, 7, false)).is_err());
+    }
+
     #[test]
     fn correction_groups_index_matches_streaming_and_block_histograms_sum_exactly() {
         let root=std::env::temp_dir().join(format!("bt-group-index-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

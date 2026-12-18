@@ -44,7 +44,7 @@ pub(super) fn snapshot_hardware(s:&State, stats:&Value) -> Result<()> {
 fn load(s:&State)->Result<Value> {
     let bytes=fs::read(s.root.join(NAME)).map_err(|_|"503 sealed summary read")?;
     let mut raw=vec![];
-    zstd::stream::read::Decoder::new(bytes.as_slice()).map_err(|_|"503 summary compression")?
+    zstd::stream::read::Decoder::with_buffer(bytes.as_slice()).map_err(|_|"503 summary compression")?
         .read_to_end(&mut raw).map_err(|_|"503 summary decode")?;
     let v:Value=serde_json::from_slice(&raw).map_err(|_|"503 summary JSON")?;
     if v["format"]!="breaktest-sealed-summary-v1" || v["run_id"]!=s.config["run_id"] || v["generation"]!=s.generation {
@@ -187,7 +187,7 @@ pub(super) fn publish(s:&State)->Result<()> {
     let peaks=run_peaks::calculate(s)?;
     let v=json!({"transactions_run_aggregated":transactions,"run_peaks":peaks,"format":"breaktest-sealed-summary-v1","run_id":s.config["run_id"],"generation":s.generation,"queries":queries,"metrics_1s":metrics});
     let mut raw=SummaryBuffer(vec![]);serde_json::to_writer(&mut raw,&v).map_err(|_|"503 summary encoding")?;
-    let compressed=zstd::encode_all(raw.0.as_slice(),3).map_err(|_|"503 summary compress")?;
+    let compressed=crate::engine::codec::compress_metadata(&raw.0).map_err(|_|"503 summary compress")?;
     let tmp=s.root.join(format!("{NAME}.tmp"));
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_|"503 stale summary staging")?;}
     let mut file=File::options().create_new(true).write(true).open(&tmp).map_err(|_|"503 summary staging")?;

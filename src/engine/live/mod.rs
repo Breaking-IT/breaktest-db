@@ -215,6 +215,8 @@ struct State {
     last_checkpoint: Instant,
     // A finish barrier asked for a checkpoint that was coalesced with others.
     checkpoint_due: bool,
+    // Changes since the last checkpoint cut, including writes that carry no sample bytes.
+    checkpoint_dirty: bool,
     checkpoint_frontier:i64,
     bound_exceeded: bool,
     event: u64,
@@ -321,6 +323,7 @@ impl State {
             oldest: None,
             last_checkpoint: Instant::now(),
             checkpoint_due: false,
+            checkpoint_dirty: true,
             checkpoint_frontier:origin / 1_000_000,
             bound_exceeded: false,
             event: 0,
@@ -556,6 +559,7 @@ impl State {
         self.cache_chart(second);
         self.normal_closures += 1;
         self.frontier = second + 1;
+        self.checkpoint_dirty = true;
         if let Some(engine) = &mut self.engine {
             // Late corrections may target older physical blocks. Coalesce them
             // until the next block boundary instead of rewriting tiny deltas
@@ -847,6 +851,7 @@ impl State {
 "max_second":max}),
         );
         self.sources[source].seq = seq;
+        self.checkpoint_dirty = true;
         if n>0 {self.chart_changes.note(min*1_000_000,(max+1)*1_000_000);}
         for sec in provisional_seconds {
             self.notify(sec, "provisional");
@@ -984,6 +989,7 @@ b)|json!({
         self.exposure = 0;
         self.oldest = None;
         self.checkpoint_due = false;
+        self.checkpoint_dirty = false;
         self.last_checkpoint = Instant::now();
         self.notify(-1, "checkpoint");
         Ok(())
@@ -1429,6 +1435,13 @@ b)|json!({
 "halted":self.halted,
 "recovered":self.recovered})
     }
+    fn periodic_checkpoint_due(&self) -> bool {
+        self.coalesced_checkpoint_due()
+            || ((self.checkpoint_dirty || self.checkpoint_due)
+                && (self.last_checkpoint.elapsed().as_millis() >= self.setting("checkpoint_ms", 10_000) as u128
+                    || self.exposure as u64 >= self.setting("checkpoint_exposure_bytes", u64::MAX)))
+    }
+
     fn tick(&mut self) -> Result<()> {
         self.poll_checkpoint();
         if self.sealed || self.halted {
@@ -1465,10 +1478,7 @@ b)|json!({
             .is_some_and(|t| t.elapsed().as_millis() > self.setting("hard_age_ms", 60_000) as u128);
         if !self.checkpoint_paused
             && self.sources.iter().all(|s| s.reconciled)
-            && (self.last_checkpoint.elapsed().as_millis()
-                >= self.setting("checkpoint_ms", 10_000) as u128
-                || self.coalesced_checkpoint_due()
-                || self.exposure as u64 >= self.setting("checkpoint_exposure_bytes", u64::MAX))
+            && self.periodic_checkpoint_due()
         {
             self.request_checkpoint()?;
         }
@@ -1550,6 +1560,7 @@ b)|json!({
                 {
                     return Err("409 invalid or unaccepted barrier".into());
                 }
+                self.checkpoint_dirty |= self.sources[i].watermark != t as i64;
                 self.sources[i].watermark = t as i64;
                 self.advance()?;
                 // A watermark makes 1s results visible immediately. Checkpoint at

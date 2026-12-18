@@ -183,7 +183,7 @@ mod codec_experiment;
 pub fn run_cli() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--help") | Some("-h") => println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."),
+        Some("--help") | Some("-h") => println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | compact ROOT RUN_ID | optimize-copy ..."),
         Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
         Some("sealed-reader") | Some("serve") | Some("service") => engine::serve(&args[1..]),
         Some("monitor-segment") => {
@@ -206,6 +206,15 @@ pub fn run_cli() {
         #[cfg(feature = "histogram-bench")]
         Some("histogram-cardinality") => engine::histogram_cardinality(&args[2..]),
         Some("inspect") => { assert_eq!(args.len(), 3); println!("{}", engine::inspect(Path::new(&args[2]))); }
+        Some("compact") if args.len() == 4 => {
+            match Embedded::compact(Path::new(&args[2]), &args[3]) {
+                Ok(report) => println!("{report}"),
+                Err(error) => {
+                    eprintln!("compact: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some("optimize-copy") => engine::optimize(&args[1..]),
         #[cfg(feature = "experiments")]
         Some("v2") => checkpoint_experiment::main(),
@@ -213,7 +222,7 @@ pub fn run_cli() {
         Some("v3") => engine::experiment::main(),
         #[cfg(feature = "experiments")]
         Some(_) => codec_experiment::main(),
-        _ => { eprintln!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."); std::process::exit(2); }
+        _ => { eprintln!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | compact ROOT RUN_ID | optimize-copy ..."); std::process::exit(2); }
     }
 }
 
