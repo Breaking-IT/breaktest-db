@@ -120,12 +120,9 @@ impl Grouped<'_> {
             return Ok(());
         }
         for (pos, test) in &self.filters {
-            let value = &row[self.project[*pos]];
-            if !test.matches(if value.is_null() {
-                None
-            } else {
-                Some(value.as_str().unwrap_or("").as_bytes())
-            }) {
+            let col = self.project[*pos];
+            let value = segments::cell(&row[col], &self.query.plan.columns[col].1)?;
+            if !test.matches(value.as_deref()) {
                 return Ok(());
             }
         }
@@ -145,6 +142,7 @@ impl Grouped<'_> {
         &mut self,
         decoder: &mut project::Decoder,
         bytes: &[u8],
+        deleted: container::Deleted,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
@@ -180,6 +178,7 @@ impl Grouped<'_> {
                         counts.reserve(n);
                         slots.reserve(n);
                         ticks = project::times(data, n);
+                        deleted.hide(&mut ticks);
                         keys = vec![vec![None; self.project.len()]; n];
                         return Ok(());
                     }
@@ -270,9 +269,9 @@ impl Grouped<'_> {
                 choice.width,
                 choice.lo,
                 choice.hi,
-                |block, _, _| {
+                |block, deleted, _| {
                     report.summary_blocks += 1;
-                    self.summary(&mut decoder, block, &choice, &mut replay)
+                    self.summary(&mut decoder, block, deleted, &choice, &mut replay)
                 },
             )?;
             if let Some(t) = scanning {
@@ -305,6 +304,14 @@ impl Grouped<'_> {
                     }
                 }
             }
+        }
+        if !self.query.retained.is_empty()
+            && snapshot
+                .index
+                .as_ref()
+                .is_some_and(|index| ranges.iter().any(|&(a, b)| index.retained(table, a, b)))
+        {
+            return Err("409 requested aggregate requires expired raw data".into());
         }
         for (a, b) in ranges {
             if a >= b {
@@ -421,7 +428,9 @@ impl Grouped<'_> {
                 if floats[col].is_empty() {
                     test.matches(columns[col][i].as_deref())
                 } else {
-                    test.matches((!floats[col][i].is_nan()).then_some(&[]))
+                    test.matches(
+                        (!floats[col][i].is_nan()).then_some(&floats[col][i].to_be_bytes()),
+                    )
                 }
             }) {
                 continue;

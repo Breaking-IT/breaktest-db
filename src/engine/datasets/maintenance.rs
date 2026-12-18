@@ -47,6 +47,8 @@ struct Discover {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Delete {
+    #[serde(default)]
+    mode: Mode,
     tables: Vec<String>,
     dry_run: bool,
     #[serde(default)]
@@ -61,9 +63,20 @@ struct Execute {
     confirmation: String,
 }
 
+#[derive(Default, Copy, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Cascade,
+    RawOnly,
+}
+
 #[derive(Default)]
 pub(super) struct Preview {
     id: String,
+    mode: Mode,
+    pub(super) sizes: BTreeMap<container::Address, (usize, u64)>,
+    pub(super) repair: repair::Repairs,
     report: Value,
     pub(super) masks: BTreeMap<container::Address, Vec<u8>>,
     ranges: BTreeMap<String, (i64, i64)>,
@@ -190,8 +203,13 @@ impl Dataset {
     }
 
     fn preview_delete(&self, index: &Index, q: Delete, bytes: &[u8]) -> Result<Preview> {
-        if !q.dry_run || q.tables.is_empty() || q.selection.filters.is_none() {
-            return Err("400 require filters, tables and dry_run true".into());
+        if !q.dry_run
+            || q.tables.is_empty()
+            || (q.selection.filters.is_none()
+                && q.selection.end.is_none()
+                && q.selection.start.unwrap_or(0) == 0)
+        {
+            return Err("400 require filters or time bounds, tables and dry_run true".into());
         }
         let mut tables: BTreeSet<_> = q.tables.iter().cloned().collect();
         if tables.len() != q.tables.len() {
@@ -206,7 +224,14 @@ impl Dataset {
         {
             return Err("409 windows require server".into());
         }
-        let mut p = Preview::default();
+        let raw_only = q.mode == Mode::RawOnly;
+        if raw_only && q.include_rollups {
+            return Err("400 raw_only conflicts with include_rollups".into());
+        }
+        let mut p = Preview {
+            mode: q.mode,
+            ..Default::default()
+        };
         let mut counts = BTreeMap::new();
         let mut units = None;
         let (start, end) = q.selection.bounds()?;
@@ -215,6 +240,9 @@ impl Dataset {
             if units.replace(plan.time.0).is_some_and(|u| u != plan.time.0) {
                 return Err("400 mixed time units".into());
             }
+            if raw_only && !index.clean(table, start, end) {
+                return Err("409 raw_only requires valid summaries".into());
+            }
             let target = format!("{table}_5m");
             #[cfg(feature = "server")]
             if let Some(w) = &self.windows {
@@ -222,11 +250,23 @@ impl Dataset {
                     return Err("409 select window source".into());
                 }
                 if w.is_source(table) {
+                    if raw_only {
+                        continue;
+                    }
                     if !q.include_rollups {
                         return Err("409 include_rollups required".into());
                     }
                     continue;
                 }
+            }
+            if raw_only {
+                if self
+                    .plans
+                    .contains_key(table.strip_suffix("_5m").unwrap_or(""))
+                {
+                    return Err("409 select raw source".into());
+                }
+                continue;
             }
             if self.plans.contains_key(&target) {
                 #[cfg(feature = "server")]
@@ -259,6 +299,10 @@ impl Dataset {
                 tables.insert(target);
             }
         }
+        #[cfg(feature = "server")]
+        let mut window_us = 0u128;
+        #[cfg(not(feature = "server"))]
+        let window_us = 0u128;
         for table in tables {
             let mut count = 0u64;
             #[cfg(feature = "server")]
@@ -276,14 +320,15 @@ impl Dataset {
                         hi = hi.max(t);
                         n += 1;
                         #[cfg(feature = "server")]
-                        if let Some(w) = &self.windows
+                        if !raw_only
+                            && let Some(w) = &self.windows
                             && w.is_source(&table)
                         {
                             windows.insert(w.bucket(t));
                         }
                     }
                 }
-                p.partitions.insert(addr.0);
+                p.sizes.insert(addr, (times.len(), data.len() as u64));
                 p.masks.insert(addr, mask);
                 let range = p.ranges.entry(table.clone()).or_insert((lo, hi));
                 range.0 = range.0.min(lo);
@@ -292,15 +337,49 @@ impl Dataset {
                 count += n;
                 Ok(())
             })?;
+            #[cfg(feature = "server")]
+            if raw_only
+                && let Some(w) = &self.windows
+                && w.is_source(&table)
+                && p.ranges
+                    .get(&table)
+                    .is_some_and(|&(_, last)| last >= w.through())
+            {
+                return Err("409 raw_only requires completed windows".into());
+            }
+            if !raw_only && index.retained(&table, start, end) {
+                return Err("409 cascade overlaps retained history".into());
+            }
             counts.insert(table.clone(), count);
             #[cfg(feature = "server")]
             if let Some(w) = &self.windows
                 && !windows.is_empty()
             {
+                let started = Instant::now();
                 p.through = Some(w.through());
-                w.rebuild(self, index, &table, &windows, &mut p, &mut counts)?;
+                w.rebuild(
+                    self,
+                    index,
+                    &table,
+                    &windows,
+                    q.selection.filters.is_none().then_some((start, end)),
+                    &mut p,
+                    &mut counts,
+                )?;
+                window_us += started.elapsed().as_micros();
             }
         }
+        let repair_started = Instant::now();
+        if !raw_only {
+            for (table, (lo, hi)) in p.ranges.clone() {
+                let complete = (q.selection.filters.is_none() && q.tables.contains(&table))
+                    .then_some((start, end));
+                repair::prepare(self, index, &table, lo, hi, complete, &mut p)?;
+            }
+        }
+        p.partitions.extend(p.masks.keys().map(|addr| addr.0));
+        p.partitions
+            .extend(p.repair.frames.iter().map(|frame| frame.period));
         let mut digest = Sha256::new();
         digest.update(bytes);
         digest.update(
@@ -314,7 +393,9 @@ impl Dataset {
         );
         let id = hex::encode(digest.finalize());
         p.report = json!({
-            "dry_run":true,"confirmation":id,"matched_rows":counts,
+            "dry_run":true,"confirmation":id,"matched_rows":counts,"mode":q.mode,
+            "repair_us":repair_started.elapsed().as_micros()+window_us,"summary_rows_removed":p.repair.removed,
+            "summary_rows_written":p.repair.written,"summary_bytes":p.repair.bytes,
             "total":counts.values().sum::<u64>(),"affected_segments":p.masks.len(),
             "partitions":p.partitions,"estimated_bytes":p.estimate,
             "replacement_rows":p.replacements.count,
@@ -368,16 +449,24 @@ impl Dataset {
                 let _gate = self.flush.lock().unwrap();
                 let mut next = (*current()?).clone();
                 for (&addr, bits) in &p.masks {
-                    next.remove(addr, bits);
+                    let (rows, len) = p.sizes[&addr];
+                    next.remove(addr, bits, rows, len);
                 }
-                for (table, &(lo, hi)) in &p.ranges {
-                    next.mark(table, lo, hi);
+                if p.mode == Mode::RawOnly {
+                    for (table, &(lo, hi)) in &p.ranges {
+                        next.retain(table, lo, hi);
+                    }
+                } else {
+                    for table in p.ranges.keys() {
+                        next.reset_tails(table);
+                    }
                 }
                 let mut report = p.report.clone();
                 report["dry_run"] = json!(false);
                 report["committed_at"] = json!(std::time::SystemTime::now());
                 next.audit.insert(p.id.clone(), report.clone());
-                let next = container::commit(self, &next, &p.replacements)?;
+                let next =
+                    container::commit_repaired(self, &next, &p.replacements, &p.repair.frames)?;
                 self.state.lock().unwrap().index = Some(Arc::new(next));
                 *pending = None;
                 sync_directory(&self.root).map_err(storage)?;
@@ -410,7 +499,6 @@ impl Dataset {
 #[cfg(feature = "server")]
 impl Preview {
     pub(super) fn mark(&mut self, table: &str, addr: container::Address, i: usize, t: i64) {
-        self.partitions.insert(addr.0);
         let bits = self.masks.entry(addr).or_default();
         if bits.len() <= i / 8 {
             bits.resize(i / 8 + 1, 0);

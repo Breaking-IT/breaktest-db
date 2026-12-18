@@ -114,14 +114,14 @@ pub(super) enum Partial {
 }
 
 impl Kind {
-    fn empty(self) -> Partial {
+    pub(super) fn empty(self) -> Partial {
         match self {
             Kind::F32 | Kind::F64 => Partial::Float(Stats::default()),
             _ => Partial::Integer(Stats::default()),
         }
     }
 
-    fn push(self, state: &mut Partial, data: &[u8]) {
+    pub(super) fn push(self, state: &mut Partial, data: &[u8]) {
         match state {
             Partial::Integer(s) => s.push(match self {
                 Kind::I16 => i16::from_be_bytes(data.try_into().unwrap()) as i128,
@@ -177,7 +177,7 @@ impl Kind {
 }
 
 impl Partial {
-    fn encode(self) -> Vec<u8> {
+    pub(super) fn encode(self) -> Vec<u8> {
         match self {
             Self::Float(s) => {
                 let mut out = Vec::with_capacity(if s.prior == 0 { 32 } else { 40 });
@@ -247,15 +247,7 @@ impl Levels {
         tails: &mut Tails,
         mut emit: impl FnMut(&str, &[crate::Row], &Schema) -> Result<()>,
     ) -> Result<()> {
-        let mut schema = vec![
-            ("time".into(), "timestamp with time zone".into()),
-            ("rows".into(), "bigint".into()),
-        ];
-        schema.extend(
-            self.fields
-                .iter()
-                .map(|(i, _)| (i.to_string(), "binary".into())),
-        );
+        let schema = self.schema();
         // Bound memory even for sparse data and a very wide table.
         let limit = max_rows.min((4 << 20) / (128 + 96 * self.fields.len()));
         for &width in &self.widths {
@@ -332,7 +324,7 @@ pub(super) struct GroupedSpec {
 pub(super) struct GroupedLevels {
     pub dimensions: Vec<usize>,
     pub measures: Levels,
-    schema: Schema,
+    pub(super) schema: Schema,
 }
 
 pub(super) fn dimensions(names: &[String], columns: &Schema) -> Result<Vec<usize>> {
@@ -470,5 +462,20 @@ impl GroupedLevels {
             }
         }
         Ok(())
+    }
+}
+
+impl Levels {
+    pub(super) fn schema(&self) -> Schema {
+        let mut schema = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("rows".into(), "bigint".into()),
+        ];
+        schema.extend(
+            self.fields
+                .iter()
+                .map(|(i, _)| (i.to_string(), "binary".into())),
+        );
+        schema
     }
 }

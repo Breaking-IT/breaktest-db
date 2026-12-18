@@ -534,7 +534,6 @@ fn invalid_config_fails_before_creating_data_directory() {
     }
 }
 
-
 #[test]
 fn delete_recomputes_partial_materialized_window_and_survives_kill() {
     let mut s = dataset(true);
@@ -588,5 +587,27 @@ fn delete_recomputes_partial_materialized_window_and_survives_kill() {
             json!({"table":"cpu","start":0,"end":300000000})
         )["rows"],
         json!([[2, "a", 5.0, null], [3, "b", 9.0, null]])
+    );
+
+    let p = send(
+        &s,
+        "delete",
+        json!({"tables":["cpu"],"end":300000000,"dry_run":true,"include_rollups":true}),
+    );
+    assert_eq!(p["matched_rows"], json!({"cpu":2,"means":1}));
+    assert_eq!(p["replacement_rows"], 0);
+    send(
+        &s,
+        "delete",
+        json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    );
+    s.reboot();
+    assert_eq!(
+        send(
+            &s,
+            "query",
+            json!({"table":"means","start":0,"end":300000000})
+        )["rows"],
+        json!([])
     );
 }

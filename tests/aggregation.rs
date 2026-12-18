@@ -690,3 +690,57 @@ fn selective_delete_multitable_failure_retry_and_restore() {
         json!([[0, 3, "tmp"], [300, 2, "keep"]])
     );
 }
+
+#[test]
+fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = Temp::new("dead-leaf");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!([
+            [0, 1, "drop"],
+            [1, 2, "drop"],
+            [2, 3, "keep"],
+            [3, 4, "keep"]
+        ]),
+    );
+    let p = call(
+        &db,
+        "delete",
+        &json!({"dry_run":true,"tables":["points"],"end":2}),
+    )
+    .unwrap();
+    assert_eq!(p["total"], 2);
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    )
+    .unwrap();
+    // Only the first block in this disposable shard is dead. Its payload
+    // checksum would reject a reader that still touched the obsolete bytes.
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.dataset().join("period-197000-0000.breaktest-db"))
+        .unwrap();
+    f.seek(SeekFrom::Start(40)).unwrap();
+    f.write_all(b"dead").unwrap();
+    drop(f);
+    let query = json!({"table":"points","start":0,"end":10});
+    let kept = json!([[2, 3, "keep"], [3, 4, "keep"]]);
+    assert_eq!(call(&db, "query", &query).unwrap()["rows"], kept);
+    let result = call(&db, "compact", &json!({"confirm":true,"adaptive":true})).unwrap();
+    assert!(
+        result["bytes_retired"].as_u64().unwrap() > result["bytes_published"].as_u64().unwrap()
+    );
+    call(
+        &db,
+        "compact",
+        &json!({"purge_retired":true,"readers_stopped":true}),
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(call(&dir.db(true), "query", &query).unwrap()["rows"], kept);
+}

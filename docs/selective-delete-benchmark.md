@@ -1,5 +1,56 @@
 # Historical deletion measurements
 
+## Rollup repair, raw retention and reclamation
+
+These measurements use the updated deletion engine and BTCONT03 catalogs. Each cell is a median of three independent local HTTP trials. The 50M-row fixture starts in January 1970, covers four monthly partitions and adds five-minute global and per-host summaries of usage. Its initial allocated size was 65,728,512 bytes. The predictable inputs compress well. The benchmark measures engine costs on a narrow synthetic table, without production traffic.
+
+```sh
+cargo build --locked --release --bin breaktest-db --example delete_fixture
+scratch=$(mktemp -d)
+target/release/examples/delete_fixture "$scratch/roll" 50000000 rollups
+for run in 1 2 3; do
+  python3 tools/delete_bench.py --maintenance "$scratch/roll" > "$scratch/run$run.jsonl"
+done
+```
+
+The sparse case matches 90 infrequent container names. The numeric case selects usage ≥ 90 in a 500,000-row interval. January expiry selects the first 31 days. Half selects the first 25M samples and cuts through one five-minute bucket.
+
+| Operation | Raw matches | Summary fragments removed | Summary rows written | Preview ms | Repair within preview ms | Commit ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Sparse cascade | 5,040 | 8,109 | 8,064 | 1,630.78 | 595.93 | 53.18 |
+| Numeric cascade | 50,050 | 4,368 | 4,342 | 103.33 | 74.28 | 27.34 |
+| January cascade | 13,392,000 | 116,727 | 0 | 101.20 | 9.76 | 20.54 |
+| January raw_only | 13,392,000 | 0 | 0 | 89.78 | 0.005 | 59.39 |
+| Half cascade | 25,000,000 | 217,898 | 13 | 185.63 | 23.85 | 18.60 |
+
+A single corrected group can replace several old fragments. Sparse repair staged 70,979 compressed bytes. Half rebuilt just one global row and twelve host rows. The raw_only count remained 50M with automatic rollups and fell to 36,608,000 when reading raw samples. Commit timings include filesystem sync. The raw_only commits ranged from 19.41 to 107.42 ms. Small differences should not be interpreted as stable rankings.
+
+| Operation | Compact ms | Purge ms | Shard bytes written | Net allocated MiB freed | Server CPU s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Sparse adaptive | 0.37 | 19.46 | 0 | −0.08 | 1.91 | 16.8 |
+| Sparse forced | 4,730.34 | 32.92 | 65,922,116 | −0.20 | 5.68 | 18.9 |
+| Numeric adaptive | 0.29 | 22.90 | 0 | −0.02 | 0.37 | 13.2 |
+| January cascade | 17.10 | 15.77 | 0 | 16.80 | 0.29 | 12.2 |
+| January raw_only | 24.84 | 19.78 | 1,052,940 | 15.79 | 0.29 | 11.9 |
+| Half cascade | 24.09 | 18.56 | 644,635 | 31.34 | 0.33 | 18.4 |
+
+Shard bytes exclude the catalog and preview replacements. Net space is initial minus final allocation of all dataset files after purge, measured via st_blocks × 512. Negative values mean growth. This metric cannot account for external filesystem snapshots or shared extents. CPU and peak RSS cover each entire server trial. Adaptive mode skipped all four sparse shards. Fully expiring January retired its partition directly. Keeping the same month's summaries required copying them to a new shard. Forcing sparse compaction took seconds and consumed more space.
+
+| Operation | Full count before / after / purged, ms | Forced raw count after, ms | Host chart before / after / purged, ms |
+|---|---:|---:|---:|
+| Sparse cascade | 2.38 / 2.53 / 2.46 | 132.41 | 1.10 / 1.35 / 1.14 |
+| Numeric cascade | 2.20 / 2.31 / 2.28 | 123.94 | 1.27 / 1.56 / 1.39 |
+| January cascade | 2.41 / 1.94 / 1.83 | 91.41 | 1.07 / 0.38 / 0.33 |
+| January raw_only | 2.33 / 2.34 / 2.23 | 92.51 | 1.11 / 1.17 / 1.02 |
+| Half cascade | 2.29 / 1.47 / 1.42 | 63.39 | 1.05 / 0.39 / 0.31 |
+
+The harness checks a full count and a chart of count, minimum and maximum by host over 100 five-minute buckets. Automatic counts after deletion and the chart queries used zero raw blocks. For cascade the chart must equal the forced raw result. For raw_only it must equal the original chart. The January and half cascades leave the tested chart window empty. The harness verifies results again after purge.
+
+## Earlier benchmarks without rollups
+
+The following baseline predates persisted repair and adaptive compaction. It uses the original draft with calendar storage and no materialized summaries.
+
+
 One local macOS arm64 release build, 48 GiB RAM, loopback HTTP, one run per case. Other builds and tests shared the machine. These are engineering measurements, not percentiles or production projections. The fixture has 2,000 names across 12 hosts, one numeric field, monotone timestamps and 8,192-row blocks. Every 900th sample rotates through 1,000 infrequent names. The remaining samples rotate through 1,000 common names. The 50M and 101M roots cover four and eight monthly partitions. This is a narrow, highly compressible approximation of the reported workload. It does not measure seven wide Telegraf tables, rollup fallback or window repair.
 
 ## Reproduce on a disposable root

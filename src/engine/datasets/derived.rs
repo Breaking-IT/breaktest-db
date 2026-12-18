@@ -378,6 +378,7 @@ impl Windows {
         index: &Index,
         table: &str,
         windows: &BTreeSet<i64>,
+        whole: Option<(i64, i64)>,
         p: &mut maintenance::Preview,
         counts: &mut BTreeMap<String, u64>,
     ) -> Result<()> {
@@ -396,7 +397,48 @@ impl Windows {
                 .map(|(n, v)| Ok((column(src, n)?, v.as_bytes())))
                 .collect::<Result<Vec<_>>>()?;
             let present = rule.present.as_ref().map(|n| column(src, n)).transpose()?;
+            // Time-only expiry can retire complete groups from the target
+            // stream in one projected scan. Reduce just the two clipped edges.
+            let complete = |t: i64| {
+                whole.is_some_and(|(lo, hi)| {
+                    t >= lo
+                        && t >= self.cfg.start_us
+                        && t.checked_add(self.cfg.width_us)
+                            .is_some_and(|end| end <= hi)
+                })
+            };
+            if let Some((lo, hi)) = whole {
+                let mut decoder =
+                    crate::engine::codec::adaptive::project::Decoder::new().map_err(storage)?;
+                index.blocks(&db.root, target, 0, lo, hi, |data, deleted, addr| {
+                    use crate::engine::codec::adaptive::project;
+                    decoder.scan(
+                        project::Block::VerifiedContainer(data),
+                        db.plans[target].columns.len(),
+                        1,
+                        |_, n, column| {
+                            for (i, t) in project::times(column, n).into_iter().enumerate() {
+                                if !deleted.has(i) && complete(t) && windows.contains(&t) {
+                                    if t >= self.through() {
+                                        return Err("409 unfinished materialized window".into());
+                                    }
+                                    p.sizes.insert(addr, (n, data.len() as u64));
+                                    p.mark(target, addr, i, t);
+                                    count += 1;
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                })?;
+            }
             for &start in windows {
+                if complete(start) {
+                    continue;
+                }
+                if index.retained(table, start, start.saturating_add(self.cfg.width_us)) {
+                    return Err("409 window overlaps retained history".into());
+                }
                 if start < self.cfg.start_us {
                     continue;
                 }
@@ -447,6 +489,13 @@ impl Windows {
                             && t < end
                             && affected.contains(&row[1..1 + dims.len()])
                         {
+                            p.sizes.insert(
+                                addr,
+                                (
+                                    u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize,
+                                    data.len() as u64,
+                                ),
+                            );
                             p.mark(target, addr, i, t);
                             count += 1;
                             found = true;

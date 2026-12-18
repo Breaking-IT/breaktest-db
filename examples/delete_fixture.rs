@@ -7,12 +7,17 @@ fn main() {
     let count = args.next().unwrap().parse::<i64>().unwrap();
     std::fs::create_dir(&root).unwrap();
     let db = Embedded::open(&root, "fixture".repeat(8), false).unwrap();
-    let spec = json!({
+    let mut spec = json!({
         "version":1,"lifecycle":"continuous",
         "tables":{"cpu":[["time","timestamp_us",false],["container_name","text",false],
                          ["host","text",false],["usage","float64",false]]},
         "settings":{"partition":"month","flush_ms":60000,"flush_bytes":33554432,"flush_rows":250000}
     });
+    if args.next().as_deref() == Some("rollups") {
+        spec["aggregate_rollups"] = json!({"cpu":{"fields":["usage"],"intervals":[300000000]}});
+        spec["grouped_rollups"] =
+            json!({"cpu":{"dimensions":["host"],"fields":["usage"],"intervals":[300000000]}});
+    }
     db.admin("/datasets/demo/create", &spec).unwrap();
     for start in (0..count).step_by(16384) {
         let rows: Vec<_> = (start..count.min(start + 16384))

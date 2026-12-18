@@ -80,6 +80,7 @@ struct State {
     count: u64,
     integer: i128,
     float: f64,
+    prefix: f64,
     time: i64,
     selected: Value,
     bytes: usize,
@@ -183,6 +184,7 @@ struct Span {
 }
 
 struct Query<'a> {
+    retained: Vec<(i64, i64)>,
     plan: &'a Plan,
     start: i64,
     end: i64,
@@ -308,6 +310,7 @@ impl<'a> Query<'a> {
             }
         }
         Ok(Self {
+            retained: vec![],
             plan,
             start,
             end,
@@ -665,6 +668,14 @@ impl Dataset {
         let use_rollups = flag("use_rollups", true)?;
         let explain = flag("explain", false)?;
         let snapshot = self.snapshot(table);
+        if use_rollups && let Some(index) = &snapshot.index {
+            query.retained = index
+                .retained_ranges(table)
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < query.end && b >= query.start)
+                .collect();
+        }
         let use_rollups = use_rollups
             && snapshot
                 .index

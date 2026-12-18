@@ -34,17 +34,43 @@ selection='{
 preview=$(post_dataset delete "$selection") && printf '%s\n' "$preview" | jq .
 ```
 
-Inspect matched_rows for every table, total, affected_segments (raw blocks), partitions, estimated_bytes, replacement_rows and elapsed_us. The estimate prorates compressed frames by matched rows. It cannot predict actual space savings. A rebuilt window contributes the old rows being replaced to total. Review every expanded table before confirming.
+Inspect matched_rows for every table, total, affected_segments (raw and summary blocks), partitions, estimated_bytes, replacement_rows and elapsed_us. The estimate prorates compressed frames by matched rows. It cannot predict actual space savings. The separate summary_rows_removed and summary_rows_written counts describe internal fragments. summary_bytes measures encoded replacement frames. repair_us measures preparation of built-in summaries and managed windows within preview. A rebuilt window contributes the old rows being replaced to total. Review every expanded table before confirming.
 
-Both requests accept optional start inclusive and end exclusive, in native table ticks. One request requires matching units. Omitted bounds cover nonnegative timestamps below signed 64-bit maximum. Filters use AND, for example `[["host","eq","build01"],["container_name","starts_with","bt-"]]`. Delete requires at least one filter. Up to 32 predicates fit in an 8 MiB request.
+Both requests accept optional start inclusive and end exclusive, in native table ticks. One request requires matching units. Omitted bounds cover nonnegative timestamps below signed 64-bit maximum. Filters use AND, for example `[["host","eq","build01"],["container_name","starts_with","bt-"]]`. Without filters, delete requires an explicit end or a positive start. Both bounds can be used together. An empty filter list is invalid. Up to 32 predicates fit in an 8 MiB request.
 
 * eq, ne, in and not_in accept typed scalar values or lists of 1–65,536 values for list operators. Comparisons use normalized stored bytes. Only is_null and is_not_null select by nullness.
-* Text supports starts_with, not_starts_with and ends_with. Regex is unsupported. Text lists and suffixes also work on aggregate. Query retains its original semantics.
+* Text supports starts_with, not_starts_with, ends_with and regex. Regex uses regex-lite, searches within the string and defaults to case-sensitive matching. Anchor with ^ and $ for a full match. Patterns are limited to 4,096 bytes, 64 levels of nesting and a 256 KiB compiled size.
+* Use gt, gte, lt or lte on numeric columns. Supply JSON numbers for integers and floats, and decimal strings for decimal columns. Integer comparison preserves all 64 bits. Use a client that preserves large JSON integers for nanosecond bounds and uint64 predicates. These filters also work on aggregate. Query retains its original semantics.
 * Negative conditions may match almost all data. Prefer an explicit allowlist of names to remove and add a host predicate where names recur.
+
+## Correction or retention
+
+The default mode is `cascade`. Correct erroneous samples and their summaries together. For example, preview a ten-minute range of high values from temporary containers on a timestamp_us table.
+
+```sh
+post_dataset delete '{
+  "tables":["cpu"],"mode":"cascade","dry_run":true,
+  "start":1767225600000000,"end":1767226200000000,
+  "filters":[["container_name","regex","^bt-(clean|cpu)-"],["usage","gte",90]]
+}' | jq .
+```
+
+Use `raw_only` to expire detail while keeping the summaries that already exist. Omit include_rollups. For example, preview removal of all raw rows before a cutoff on a timestamp_ns table.
+
+```sh
+post_dataset delete '{
+  "tables":["cpu"],"mode":"raw_only","dry_run":true,
+  "end":1767225600000000000
+}' | jq .
+```
+
+Check which levels exist before confirming. This mode does not create missing summaries. The catalog protects the span from first through last selected timestamp per table, including gaps. A later cascade intersecting that span or needing an overlapping bucket returns 409. Managed windows must have completed for the selected samples. Independent imported summaries remain queryable by their own table names.
+
+Raw query and distinct show surviving rows. Automatic aggregate requests can use retained summaries for compatible complete buckets. If the requested operation, resolution, filters or clipped edges require expired raw samples, the server returns 409. For example, first and last require raw samples. Use `"use_rollups":false` on aggregate to explicitly compute over surviving samples only. Independent floating-point fragments are combined at summary precision when replay is unavailable, so the final rounding can differ from raw order. Counts and integer sums remain exact.
 
 ## Confirm and verify
 
-Only execute after reviewing the preview. The confirmation applies to the saved positions. Execution accepts no replacement predicates.
+Run the preview you intend to execute last and capture its response in `preview`. Only execute after reviewing it. The confirmation applies to the saved positions. Execution accepts no replacement predicates.
 
 ```sh
 execution=$(printf '%s\n' "$preview" | jq -ce 'select(.total>0) | {dry_run:false,confirmation}')
@@ -65,18 +91,20 @@ Expect no matches unless new samples arrived. Distinct and preview checkpoint pe
 
 Time bounds prune index trees. The reader verifies each selected compressed frame and projects timestamp and predicate columns with the existing dictionary decoder. Discovery also projects the requested column. There is no global tag index. Unbounded discovery reads all compressed frames for the selected table.
 
-Deletion adds a bitmap only to touched blocks. Offsets and row numbers stay stable across append. A checksummed, zstd-compressed BTCONT02 catalog publishes masks, audit records, the previous WAL checkpoint and any replacement windows together. No new daemon is needed. Old binaries reject this catalog. Subsequent flushes serialize the catalog again, so cost grows with masks and audit history.
+Deletion adds a bitmap only to touched blocks. Offsets and row numbers stay stable across append. A checksummed, zstd-compressed BTCONT03 catalog publishes masks, audit records, the previous WAL checkpoint and any replacement windows together. No new daemon is needed. Old binaries reject this catalog. Readers also accept BTCONT01 and the earlier draft BTCONT02. Existing invalidated spans from BTCONT02 continue using raw replay and cannot be retained independently. Subsequent flushes serialize the catalog again, so cost grows with masks and audit history.
 
-* Built-in dimension, grouped and global rollups automatically fall back to surviving raw rows for queries overlapping the first through last deleted tick per table. This recomputes partial buckets correctly but can slow wide Grafana ranges. Compaction retains this fallback and old internal summary bytes.
-* With windows.json use include_rollups and specify source tables. Completed windows are reduced again for affected dimension keys using the configured operations. A changed checkpoint invalidates the preview. Repair is bounded to 100,000 rows per window and 64 MiB of replacement batches. It reads affected windows separately. Avoid direct writes to managed targets.
+* For built-in dimension, grouped and global rollups, cascade masks old fragments and persists corrected buckets in the same commit. Complete time buckets are removed directly. For predicate matches the engine checks the affected dimension tuples and can discard fully covered counted groups without recalculation. It reads surviving samples for partial groups. The preview limits estimated group storage to 128 MiB per stream and encoded replacement frames to 128 MiB per request. Narrow the request on a limit error.
+* With windows.json use include_rollups and specify source tables. Completed windows are reduced again for affected dimension keys using the configured operations. A changed checkpoint invalidates the preview. Repair is bounded to 100,000 rows per window and 64 MiB of replacement batches. Whole windows selected by time alone use one projected target scan. Partially affected windows are read separately. Avoid direct writes to managed targets.
 * For ordinary imported tables, include_rollups also selects an existing source_5m sibling. Use this convention only for UTC-aligned five-minute tables where the same text tags identify complete groups. Bounds must align to five minutes. Without a rule the server cannot infer reducers or grouping keys. Do not select by a metric that represents only part of a group. Other independent summary tables must be listed explicitly.
 
 ## Reclamation and recovery
 
-For sparse cleanup leave the masks in place. Compaction holds the flush lock, copies untouched blocks and re-encodes surviving rows in affected shards. Budget free space for a second copy of those shards. Backpressure can produce 429 during long compactions. Use a quiet period. Compression changes can increase total size.
+For sparse cleanup leave the masks in place. Readers skip entirely dead blocks before reading their payloads. Compaction holds the flush lock, copies untouched blocks and re-encodes surviving rows in affected shards. Budget free space for a second copy of those shards. Backpressure can produce 429 during long compactions. Use a quiet period. Use adaptive mode to retire wholly expired monthly or yearly partitions without rewriting their shards. All streams in a partition must be expired. Raw-only retention can leave live summaries in a mixed shard. The adaptive policy skips mixed shards below 10% estimated dead bytes and discards a candidate if it would not shrink the original shard. This threshold is a heuristic. The original forced operation with only confirm=true still rewrites every affected shard and can increase total size.
+
+The result reports partitions_dropped, shards_skipped, bytes_written (including rejected candidates), bytes_published and bytes_retired. These are shard lengths, excluding catalog and filesystem overhead. Actual space is released at purge.
 
 ```sh
-post_dataset compact '{"confirm":true}' | jq .
+post_dataset compact '{"confirm":true,"adaptive":true}' | jq .
 ```
 
 Verify queries again. Retired files preserve earlier snapshots. Drain all reads and stop separate readers and backup jobs before the following optional purge. The server relies on this operator assertion. Keep the writer serving only the maintenance connection.

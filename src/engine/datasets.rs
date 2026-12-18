@@ -12,6 +12,7 @@ mod filters;
 #[cfg(feature = "server")]
 mod influx;
 mod maintenance;
+mod repair;
 mod rollup;
 mod time;
 mod wal;
@@ -924,6 +925,9 @@ impl Dataset {
             let mut scan = |width, lo, hi| {
                 if lo >= hi {
                     return Ok(());
+                }
+                if width == 0 && interval.is_some() && index.retained(table, lo, hi) {
+                    return Err("409 raw data expired for partial bucket".into());
                 }
                 index.scan(&self.root, table, width, plan, lo, hi, |r| {
                     accept(r, width != 0)

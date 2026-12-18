@@ -184,8 +184,10 @@ The example combines both transactions. The result columns are `time`, `scenario
 An aggregate may supply 1–32 ANDed `filters` with or without `group_by`.
 For example, to group by host while filtering a separate interface dimension, use
 `"group_by":["host"],"filters":[["interface","ne","lo"],["interface","not_starts_with","veth"]]`.
-Text supports case-sensitive `eq`, `ne`, `starts_with` and `not_starts_with`.
-All four exclude nulls. Use `["column","is_null"]` or `["column","is_not_null"]`
+Use `eq`, `ne`, `in` and `not_in` for typed values and lists. Text also supports
+`starts_with`, `not_starts_with`, `ends_with` and `regex`. Numeric comparisons
+use `gt`, `gte`, `lt` and `lte`. See [filter limits and retention](selective-delete.md).
+These predicates exclude nulls. Use `["column","is_null"]` or `["column","is_not_null"]`
 for presence checks on any non-time column. Use start and end for time bounds.
 Grouped summaries must include all predicate columns as dimensions. Otherwise the engine reads raw rows.
 

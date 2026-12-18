@@ -181,10 +181,23 @@ impl Query<'_> {
                     if matches!(m.op, Sum | Avg) {
                         // Each continuation covers a subset of earlier samples
                         // in this exact bucket. Equal counts prove full coverage.
-                        if state.count != s.prior {
-                            replay.insert(time);
+                        let retained = self
+                            .retained
+                            .iter()
+                            .any(|&(a, b)| time <= b && time.saturating_add(self.interval) > a);
+                        if retained {
+                            // A zero prior begins a new independent chain. A continuation
+                            // replaces that chain's sum without losing earlier chains.
+                            if s.prior == 0 {
+                                state.prefix = state.float;
+                            }
+                            state.float = state.prefix + s.sum;
+                        } else {
+                            if state.count != s.prior {
+                                replay.insert(time);
+                            }
+                            state.float = s.sum;
                         }
-                        state.float = s.sum;
                         state.count += s.count;
                     } else {
                         // Different signed zeros compare equal. Reordering
@@ -223,6 +236,7 @@ impl Query<'_> {
         &mut self,
         decoder: &mut project::Decoder,
         bytes: &[u8],
+        deleted: container::Deleted,
         levels: &Levels,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
@@ -241,12 +255,14 @@ impl Query<'_> {
             mask,
             |column, n, data| {
                 if column == 0 {
-                    for tick in project::times(data, n) {
-                        slots.push(if (choice.lo..choice.hi).contains(&tick) {
-                            Some(self.slot(tick)?)
-                        } else {
-                            None
-                        });
+                    for (i, tick) in project::times(data, n).into_iter().enumerate() {
+                        slots.push(
+                            if !deleted.has(i) && (choice.lo..choice.hi).contains(&tick) {
+                                Some(self.slot(tick)?)
+                            } else {
+                                None
+                            },
+                        );
                     }
                     return Ok(());
                 }
@@ -279,6 +295,7 @@ impl Query<'_> {
         decoder: &mut project::Decoder,
         block: project::Block<'_>,
         col: usize,
+        deleted: container::Deleted,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
@@ -296,6 +313,7 @@ impl Query<'_> {
                 match i {
                     0 => {
                         times = project::times(data, n);
+                        deleted.hide(&mut times);
                         stats.resize_with(n, Stats::default);
                     }
                     3 => project::cells(data, n, |j, cell| {
@@ -405,9 +423,9 @@ impl Query<'_> {
                         width,
                         lo,
                         hi,
-                        |data, _, _| {
+                        |data, deleted, _| {
                             report.summary_blocks += 1;
-                            self.wide(&mut decoder, data, levels, &choice, &mut replay)
+                            self.wide(&mut decoder, data, deleted, levels, &choice, &mut replay)
                         },
                     )?;
                 }
@@ -425,18 +443,20 @@ impl Query<'_> {
                                 &mut decoder,
                                 project::Block::Segment(&data),
                                 col,
+                                Default::default(),
                                 &choice,
                                 &mut replay,
                             )
                         })?;
                     }
                     if let Some(index) = &snapshot.index {
-                        index.blocks(&dataset.root, table, width, lo, hi, |data, _, _| {
+                        index.blocks(&dataset.root, table, width, lo, hi, |data, deleted, _| {
                             report.summary_blocks += 1;
                             self.dimension(
                                 &mut decoder,
                                 project::Block::VerifiedContainer(data),
                                 col,
+                                deleted,
                                 &choice,
                                 &mut replay,
                             )
@@ -460,6 +480,14 @@ impl Query<'_> {
             }
         } else {
             ranges.push((start, end));
+        }
+        if !self.retained.is_empty()
+            && snapshot
+                .index
+                .as_ref()
+                .is_some_and(|index| ranges.iter().any(|&(a, b)| index.retained(table, a, b)))
+        {
+            return Err("409 requested aggregate requires expired raw data".into());
         }
         for (a, b) in ranges {
             if a >= b {
