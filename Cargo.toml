@@ -18,7 +18,7 @@ parquet = { optional = true, version = "60.0.0", default-features = false, featu
 num-bigint = "0.5.1"
 num-traits = "0.2.19"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.10.9"
 zstd = "0.13.3"
 hex = "0.4"

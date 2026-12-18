@@ -266,6 +266,16 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
 pub fn read(path: &Path, mut consume: impl FnMut(Row)) {
     read_stream(File::open(path).unwrap(), &mut consume);
 }
+/// Checkpoint metadata is already in memory. Size zstd's workspace for
+/// small snapshots, and avoid worst-case reservations for large ones.
+pub(super) fn compress_metadata(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    if bytes.len() <= 1 << 20 {
+        zstd::bulk::compress(bytes, 3)
+    } else {
+        zstd::encode_all(bytes, 3)
+    }
+}
+
 fn read_column(f: &mut impl Read) -> Vec<u8> {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
@@ -278,7 +288,7 @@ fn read_column(f: &mut impl Read) -> Vec<u8> {
     let mut z = vec![0; len];
     f.read_exact(&mut z).unwrap();
     let mut b = Vec::new();
-    zstd::stream::read::Decoder::new(z.as_slice())
+    zstd::stream::read::Decoder::with_buffer(z.as_slice())
         .unwrap()
         .take(raw as u64 + 1)
         .read_to_end(&mut b)
@@ -471,7 +481,7 @@ fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:
             assert!(f.stream_position().unwrap()+len as u64<=end,"truncated column");
             if selected.binary_search(&i).is_err() {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
             crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();let mut b=Vec::new();
-            zstd::stream::read::Decoder::new(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
+            zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
             assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);columns.push(ColumnCursor::new(b,n));
         }
         consume(Projected::Columns(columns,n));
@@ -564,7 +574,7 @@ pub fn numeric_block(f: &mut File, selected: &[usize]) -> (Vec<Vec<Option<i64>>>
         let mut hash=[0;32];f.read_exact(&mut hash).unwrap();bytes+=40;
         if !selected.contains(&i) {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
         crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();bytes+=len as u64;
-        let mut decoded=vec![];zstd::stream::read::Decoder::new(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut decoded).unwrap();
+        let mut decoded=vec![];zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut decoded).unwrap();
         assert_eq!(raw,decoded.len());assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
         let mut b=decoded.as_slice();let tag=take(&mut b,1)[0];assert!([4,8,9].contains(&tag));
         let base=if tag==8 {0}else{i64v(take(&mut b,8))};let mut previous=0i64;

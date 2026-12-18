@@ -22,6 +22,6 @@ pub(super) fn ingest(s:&mut State,v:&Value)->Result<Value> {
     }
     let range=rows.iter().map(|r|int64(&r[0])).fold(None,|range:Option<(i64,i64)>,t|Some(range.map_or((t,t.saturating_add(1)),|(a,b)|(a.min(t),b.max(t.saturating_add(1))))));
     s.engine.as_mut().ok_or("409 shared engine")?.auxiliary("load_generator_metrics",rows,columns());
-    if let Some((a,b))=range {s.chart_changes.note(a,b);}
+    if let Some((a,b))=range {s.checkpoint_dirty = true; s.chart_changes.note(a,b);}
     Ok(json!({"accepted":input.len()}))
 }

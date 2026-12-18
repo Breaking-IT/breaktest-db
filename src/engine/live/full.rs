@@ -196,9 +196,7 @@ impl State {
         // checkpoints progress from the ingestion owner before rejecting a
         // batch for exposure that a checkpoint would release.
         if !self.checkpoint_paused && self.sources.iter().all(|s|s.reconciled)
-            && (self.exposure as u64 >= self.setting("checkpoint_exposure_bytes",u64::MAX)
-                || self.last_checkpoint.elapsed().as_millis() >= self.setting("checkpoint_ms",10000) as u128
-                || self.coalesced_checkpoint_due()) {
+            && self.periodic_checkpoint_due() {
             self.request_checkpoint()?;
         }
         self.poll_checkpoint();

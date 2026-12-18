@@ -20,13 +20,14 @@ impl State {
         self.oldest = None;
         self.last_checkpoint = Instant::now();
         self.checkpoint_due = false;
+        self.checkpoint_dirty = false;
         self.checkpoint_frontier=self.frontier;
         self.notify(-1, "checkpoint");
         Ok(())
     }
-    fn checkpoint_state(&self)->Value {
+    fn checkpoint_state(&mut self)->Value {
         let state_span=crate::engine::profile::span("checkpoint_state");
-        let mut state = json!({"chart_aggregates_v1":self.chart_aggregates,"config":self.config,"sources":self.sources.iter().map(|s|json!({"seq":s.seq,"watermark":s.watermark,"retired":s.retired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
+        let mut state = json!({"chart_aggregates_v1":self.chart_aggregates,"config":self.config,"sources":self.sources.iter().map(|s|json!({"seq":s.seq,"watermark":s.watermark,"retired":s.retired,"expired":s.expired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
             "receipts":self.receipts.values().collect::<Vec<_>>(),"pending_count":self.pending.values().sum::<usize>(),
             "closed":self.closed.iter().map(|(s,b)|json!({"second":s,"empty":b.file.is_none(),"missing":b.missing,"revision":b.revision})).collect::<Vec<_>>(),
             "frontier":self.frontier,"gaps":self.gaps,"unknown":self.unknown,"sealed":self.sealed,"normal_closures":self.normal_closures,"corrections":self.corrections,"bound_exceeded":self.bound_exceeded});
@@ -38,6 +39,14 @@ impl State {
                 state["transaction_seconds_v1"] = index;
             }
         }
+        if !self.missing.is_empty() {
+            // A distinct shape makes older writable readers fail closed
+            // instead of silently forgetting which backfills are admissible.
+            let recent = state["closed"].take();
+            state["closed"] = json!({"recent":recent,"ranges_v1":self.missing});
+        }
+        self.overview.cut(&mut state);
+        if let Some(minutes) = &mut self.transaction_minutes { minutes.cut(&mut state); }
         drop(state_span);
         state
     }
@@ -84,6 +93,8 @@ impl State {
         if self.engine.as_mut().unwrap().begin_checkpoint(state) {
             self.checkpoint_cut=Some((coverage,self.exposure,self.frontier));
             self.checkpoint_due=false;
+            // Clear at the cut, never on completion: later writes belong to the next cut.
+            self.checkpoint_dirty = false;
         }
         Ok(())
     }
@@ -93,7 +104,12 @@ impl State {
     pub(super) fn restore_mode(root: &Path, config: Value, writable: bool) -> Result<Self> {
         let mut s = Self::empty(root, config.clone())?;
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            s.engine.as_mut().unwrap().restore_checked(writable)
+            s.engine.as_mut().unwrap().restore_with(writable, |d| {
+                s.overview.restore(&d["overview_v1"]);
+                if let Some(minutes) = &mut s.transaction_minutes {
+                    if !minutes.restore(d) { s.transaction_minutes = None; }
+                }
+            })
         }))
         .map_err(|_| "503 invalid unified checkpoint")?;
         let Some(p) = loaded else {
@@ -137,6 +153,7 @@ impl State {
             s.sources[i].seq = v["seq"].as_u64().unwrap();
             s.sources[i].watermark = v["watermark"].as_i64().unwrap();
             s.sources[i].retired = v["retired"].as_bool().unwrap();
+            s.sources[i].expired = v["expired"] == true;
             s.sources[i].finished = v["finished"].as_bool().unwrap_or(false);
             s.sources[i].last_time = v["last_time"].as_i64().unwrap_or(s.sources[i].watermark);
             s.checkpoint_seq[i] = s.sources[i].seq;
@@ -151,6 +168,13 @@ impl State {
             );
         }
         s.prepared_charts.reset_through(s.sources.iter().map(|s|s.last_time).max().unwrap_or(0));
+        let recent = if let Some(ranges) = p["closed"].get("ranges_v1") {
+            s.missing = serde_json::from_value(ranges.clone()).map_err(|_| "503 missing source ranges")?;
+            if !s.missing.validate(s.sources.len(), s.frontier) {
+                return Err("503 invalid missing source ranges".into());
+            }
+            &p["closed"]["recent"]
+        } else { &p["closed"] };
         if !writable {
             if !s.sealed || p["pending_count"] != 0 {
                 return Err("409 bundle is not sealed".into());
@@ -169,13 +193,18 @@ impl State {
             restored += 1;
         });
         assert_eq!(restored, p["pending_count"].as_u64().unwrap());
-        for b in p["closed"].as_array().unwrap() {
+        for b in recent.as_array().ok_or("503 closed seconds")? {
             let sec = b["second"].as_i64().unwrap();
+            let missing: Vec<usize> = serde_json::from_value(b["missing"].clone())
+                .map_err(|_| "503 missing source indices")?;
+            if missing.iter().any(|&i| i >= s.sources.len()) {
+                return Err("503 invalid missing source index".into());
+            }
             s.closed.insert(
                 sec,
                 Bucket {
                     groups: BTreeMap::new(),
-                    missing: serde_json::from_value(b["missing"].clone()).unwrap(),
+                    missing,
                     revision: b["revision"].as_u64().unwrap(),
                     // Older checkpoints omitted the flag and require the ordinary disk lookup.
                     file: (b["empty"] != true).then(|| format!("@{sec}")),

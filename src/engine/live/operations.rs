@@ -34,7 +34,7 @@ pub(super) fn disk(root:&Path)->Value {
 }
 pub(super) fn run(s:&State)->Value {
     let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as i64-946684800_000000;
-    json!({"sealed":s.sealed,"halted":s.halted,"recovered":s.recovered,"unknown_coverage":s.unknown,"gap_count":s.gaps.len(),"pending_samples":s.pending.values().sum::<usize>(),"open_seconds":s.open_groups.len(),"exposure_bytes":s.exposure,"checkpoint_age_seconds":s.last_checkpoint.elapsed().as_secs_f64(),"frontier_us":s.frontier*1_000_000,"watermark_lag_seconds":if s.sealed {Value::Null}else{json!((now-s.frontier*1_000_000).max(0) as f64/1e6)},"sources":s.sources.iter().enumerate().map(|(i,x)|json!({"source":i,"accepted_sequence":x.seq,"checkpoint_sequence":s.checkpoint_seq[i],"finished":x.finished,"watermark_us":x.watermark})).collect::<Vec<_>>()})
+    json!({"sealed":s.sealed,"halted":s.halted,"recovered":s.recovered,"unknown_coverage":s.unknown,"gap_count":s.gaps.len(),"pending_samples":s.pending.values().sum::<usize>(),"open_seconds":s.open_groups.len(),"exposure_bytes":s.exposure,"checkpoint_age_seconds":s.last_checkpoint.elapsed().as_secs_f64(),"frontier_us":s.frontier*1_000_000,"watermark_lag_seconds":if s.sealed {Value::Null}else{json!((now-s.frontier*1_000_000).max(0) as f64/1e6)},"sources":s.sources.iter().enumerate().map(|(i,x)|json!({"source":i,"accepted_sequence":x.seq,"checkpoint_sequence":s.checkpoint_seq[i],"finished":x.finished,"lifecycle":x.lifecycle(s.producer_timeout),"watermark_us":x.watermark})).collect::<Vec<_>>()})
 }
 
 pub(super) fn probe() {

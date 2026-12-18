@@ -141,6 +141,7 @@ impl State {
                 Ok(Some(Box::new(move || error_groups::from_scan(&q,&mut |a,b,c|plan.scan(a,b,c),coverage))))
             }
             "transaction_live" => {
+                if let Some(plan)=transaction_summary::minute_plan(self,v)? {return Ok(Some(plan));}
                 let origin=transaction_summary::bucket_origin(v)?;
                 let indexed=self.transaction_index.as_ref().filter(|_|v["bucket_us"].as_i64().is_some_and(|w|transaction_summary::index_aligned(w,origin)));
                 let (left, right) = transaction_summary::whole_seconds(start, end);
@@ -177,7 +178,7 @@ impl State {
             _ => Ok(None),
         }
     }
-    fn stream_coverage(&self) -> Value {
+    pub(super) fn stream_coverage(&self) -> Value {
         json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()})
     }
     pub(super) fn read(&self, v: &Value) -> Result<Value> {
@@ -265,6 +266,9 @@ impl State {
             return raw_metrics(self,v,start,end);
         }
         if let Some(answer)=request_totals::query(self,v)? {return Ok(answer);}
+        if table == "requests_aggregated_1s" {
+            if let Some(answer) = overview::query(self, v, start, end)? { return Ok(answer); }
+        }
         if let Some(answer)=sealed_summary::answer(self,v)? {return Ok(answer);}
         if table=="sampler_response" {return sampler_response::query(self,v);}
         if table=="error_groups" {return error_groups::query(self,v);}
