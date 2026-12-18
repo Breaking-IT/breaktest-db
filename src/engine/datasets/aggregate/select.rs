@@ -399,10 +399,17 @@ impl Query<'_> {
                         .as_ref()
                         .ok_or("503 missing rollup catalog")?;
                     let levels = self.plan.summaries.as_ref().unwrap();
-                    index.blocks(&dataset.root, &format!("@{table}"), width, lo, hi, |data| {
-                        report.summary_blocks += 1;
-                        self.wide(&mut decoder, data, levels, &choice, &mut replay)
-                    })?;
+                    index.blocks(
+                        &dataset.root,
+                        &format!("@{table}"),
+                        width,
+                        lo,
+                        hi,
+                        |data, _, _| {
+                            report.summary_blocks += 1;
+                            self.wide(&mut decoder, data, levels, &choice, &mut replay)
+                        },
+                    )?;
                 }
                 Source::Dimension(col) => {
                     let columns = container::summary_columns();
@@ -424,7 +431,7 @@ impl Query<'_> {
                         })?;
                     }
                     if let Some(index) = &snapshot.index {
-                        index.blocks(&dataset.root, table, width, lo, hi, |data| {
+                        index.blocks(&dataset.root, table, width, lo, hi, |data, _, _| {
                             report.summary_blocks += 1;
                             self.dimension(
                                 &mut decoder,
@@ -466,13 +473,21 @@ impl Query<'_> {
                     }
                     report.raw_blocks += 1;
                     let data = read_segment(source)?;
-                    self.block(&mut decoder, project::Block::Segment(&data))
+                    self.block(
+                        &mut decoder,
+                        project::Block::Segment(&data),
+                        Default::default(),
+                    )
                 })?;
             }
             if let Some(index) = &snapshot.index {
-                index.blocks(&dataset.root, table, 0, a, b, |data| {
+                index.blocks(&dataset.root, table, 0, a, b, |data, deleted, _| {
                     report.raw_blocks += 1;
-                    self.block(&mut decoder, project::Block::VerifiedContainer(data))
+                    self.block(
+                        &mut decoder,
+                        project::Block::VerifiedContainer(data),
+                        deleted,
+                    )
                 })?;
             }
         }

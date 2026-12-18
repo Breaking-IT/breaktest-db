@@ -144,6 +144,9 @@ impl Windows {
         self.next.load(Ordering::Acquire)
     }
     pub fn maintain(&self, db: &Dataset) {
+        let Ok(_maintenance) = db.preview.try_lock() else {
+            return;
+        };
         let now = now_us();
         let start = self.through();
         let Some(end) = start.checked_add(self.cfg.width_us) else {
@@ -207,6 +210,9 @@ impl Dataset {
 
 impl Rule {
     fn reduce(&self, db: &Dataset, start: i64, end: i64) -> Result<Vec<Row>> {
+        self.reduce_rows(db, start, db.range(&self.source, start, end)?)
+    }
+    fn reduce_rows(&self, db: &Dataset, start: i64, input: Vec<Row>) -> Result<Vec<Row>> {
         let src = &db.plans[&self.source];
         let dest = &db.plans[&self.target];
         let dims = self
@@ -226,7 +232,7 @@ impl Rule {
             .map(|(op, n)| Ok((*op, column(src, n)?)))
             .collect::<Result<Vec<_>>>()?;
         let mut groups = BTreeMap::<Vec<Option<String>>, Vec<Row>>::new();
-        for row in db.range(&self.source, start, end)? {
+        for row in input {
             if filters.iter().any(|(i, v)| row[*i] != **v)
                 || present.is_some_and(|i| row[i].is_null())
             {
@@ -353,5 +359,140 @@ mod tests {
         assert!(check("int64", "int64", "decimal", "avg", "host").is_err());
         assert!(check("int64", "text", "decimal", "avg", "x").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+impl Windows {
+    pub(super) fn is_target(&self, t: &str) -> bool {
+        self.cfg.rules.iter().any(|r| r.target == t)
+    }
+    pub(super) fn is_source(&self, t: &str) -> bool {
+        self.cfg.rules.iter().any(|r| r.source == t)
+    }
+    pub(super) fn bucket(&self, t: i64) -> i64 {
+        t - t % self.cfg.width_us
+    }
+    pub(super) fn rebuild(
+        &self,
+        db: &Dataset,
+        index: &Index,
+        table: &str,
+        windows: &BTreeSet<i64>,
+        p: &mut maintenance::Preview,
+        counts: &mut BTreeMap<String, u64>,
+    ) -> Result<()> {
+        for rule in self.cfg.rules.iter().filter(|r| r.source == table) {
+            let target = &rule.target;
+            let mut count = 0;
+            let src = &db.plans[table];
+            let dims = rule
+                .dimensions
+                .iter()
+                .map(|n| column(src, n))
+                .collect::<Result<Vec<_>>>()?;
+            let filters = rule
+                .matches
+                .iter()
+                .map(|(n, v)| Ok((column(src, n)?, v.as_bytes())))
+                .collect::<Result<Vec<_>>>()?;
+            let present = rule.present.as_ref().map(|n| column(src, n)).transpose()?;
+            for &start in windows {
+                if start < self.cfg.start_us {
+                    continue;
+                }
+                let end = start
+                    .checked_add(self.cfg.width_us)
+                    .ok_or("400 invalid window")?;
+                // Only replace keys that actually lost contributing samples. Other
+                // groups can contain historical values predating late arrivals.
+                let mut affected = BTreeSet::<crate::Row>::new();
+                let mut input = vec![];
+                index.blocks(&db.root, table, 0, start, end, |data, deleted, addr| {
+                    let mut i = 0;
+                    crate::engine::codec::read_stream(data, |row| {
+                        let t = crate::i64v(row[0].as_ref().unwrap());
+                        let pos = i;
+                        i += 1;
+                        if deleted.has(pos)
+                            || t < start
+                            || t >= end
+                            || filters.iter().any(|&(c, v)| row[c].as_deref() != Some(v))
+                            || present.is_some_and(|c| row[c].is_none())
+                        {
+                            return;
+                        }
+                        if p.masks.get(&addr).is_some_and(|bits| {
+                            bits.get(pos / 8).is_some_and(|b| b & (1 << (pos % 8)) != 0)
+                        }) {
+                            affected.insert(dims.iter().map(|&c| row[c].clone()).collect());
+                        } else {
+                            input.push(row);
+                        }
+                    });
+                    if input.len() + affected.len() > 100000 {
+                        return Err("400 narrow window".into());
+                    }
+                    Ok(())
+                })?;
+                if affected.is_empty() {
+                    continue;
+                }
+                let mut found = false;
+                index.blocks(&db.root, target, 0, start, end, |data, deleted, addr| {
+                    let mut i = 0;
+                    crate::engine::codec::read_stream(data, |row| {
+                        let t = crate::i64v(row[0].as_ref().unwrap());
+                        if !deleted.has(i)
+                            && t >= start
+                            && t < end
+                            && affected.contains(&row[1..1 + dims.len()])
+                        {
+                            p.mark(target, addr, i, t);
+                            count += 1;
+                            found = true;
+                        }
+                        i += 1;
+                    });
+                    Ok(())
+                })?;
+                if start >= self.through() {
+                    if found {
+                        return Err("409 unfinished materialized window".into());
+                    }
+                    continue;
+                }
+                let mut input: Vec<Row> = input
+                    .into_iter()
+                    .filter(|row| {
+                        affected
+                            .contains(&dims.iter().map(|&c| row[c].clone()).collect::<crate::Row>())
+                    })
+                    .map(|row| {
+                        row.into_iter()
+                            .zip(&src.columns)
+                            .map(|(v, (_, k))| segments::value(v, k))
+                            .collect()
+                    })
+                    .collect();
+                input.sort_by_key(|r| r[0].as_i64());
+                let mut rows = rule.reduce_rows(db, start, input)?;
+                if !rows.is_empty() {
+                    db.validate(target, &mut rows)?;
+                    let size = serde_json::to_vec(&rows).map_err(storage)?.len();
+                    if p.replacements.bytes + size > 64 << 20 {
+                        return Err("400 narrow window repair".into());
+                    }
+                    let n = rows.len();
+                    let prepared = buffer::prepare(
+                        &db.plans[target],
+                        rows,
+                        db.profile.settings.partition.as_deref() == Some("month"),
+                    )?;
+                    db.push_table(&mut p.replacements, target, vec![], Some(prepared), n, size);
+                }
+            }
+            counts.insert(target.clone(), count);
+        }
+        Ok(())
     }
 }

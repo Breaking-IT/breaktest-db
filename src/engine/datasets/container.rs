@@ -17,6 +17,28 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"BTCONT01";
+// Older binaries must fail closed instead of silently ignoring deletion masks.
+const MAINTAINED: &[u8; 8] = b"BTCONT02";
+pub(super) type Address = (u32, usize, u64);
+#[derive(Default, Clone, Copy)]
+pub(super) struct Deleted<'a>(&'a [u8]);
+impl Deleted<'_> {
+    pub fn has(self, i: usize) -> bool {
+        self.0.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
+    }
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn hide(self, times: &mut [i64]) {
+        if !self.is_empty() {
+            for (i, t) in times.iter_mut().enumerate() {
+                if self.has(i) {
+                    *t = -1;
+                }
+            }
+        }
+    }
+}
 const CATALOG: &str = "catalog.bt";
 const FANOUT: usize = 16;
 const HEADER: u64 = 40;
@@ -35,11 +57,21 @@ struct Node {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Part {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deleted: BTreeMap<u64, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<String>,
     len: u64,
     trees: BTreeMap<String, Vec<Node>>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Index {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audit: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dirty: BTreeMap<String, (i64, i64)>,
     schema: String,
     pub commits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +105,14 @@ impl Index {
     }
     fn publish(&self, root: &Path) -> Result<()> {
         let data = serde_json::to_vec(self).map_err(storage)?;
+        let (magic, data) = if self.audit.is_empty() {
+            (MAGIC, data)
+        } else {
+            (
+                MAINTAINED,
+                zstd::encode_all(data.as_slice(), 1).map_err(storage)?,
+            )
+        };
         let tmp = root.join(".catalog.pending");
         let mut f = private_options()
             .write(true)
@@ -80,7 +120,7 @@ impl Index {
             .truncate(true)
             .open(&tmp)
             .map_err(storage)?;
-        f.write_all(MAGIC)
+        f.write_all(magic)
             .and_then(|_| f.write_all(&Sha256::digest(&data)))
             .and_then(|_| f.write_all(&data))
             .and_then(|_| f.sync_all())
@@ -91,19 +131,41 @@ impl Index {
     pub fn open(root: &Path, profile: &super::Profile, readonly: bool) -> Result<Self> {
         let bytes = fs::read(root.join(CATALOG)).map_err(storage)?;
         if bytes.len() < 40
-            || &bytes[..8] != MAGIC
+            || (&bytes[..8] != MAGIC && &bytes[..8] != MAINTAINED)
             || Sha256::digest(&bytes[40..]).as_slice() != &bytes[8..40]
         {
             return Err(storage("invalid container catalog"));
         }
-        let index: Self = serde_json::from_slice(&bytes[40..]).map_err(storage)?;
+        let index: Self = if &bytes[..8] == MAINTAINED {
+            serde_json::from_reader(zstd::Decoder::new(&bytes[40..]).map_err(storage)?)
+                .map_err(storage)?
+        } else {
+            serde_json::from_slice(&bytes[40..]).map_err(storage)?
+        };
         if index.schema != fingerprint(profile)? {
             return Err(storage("container schema mismatch"));
+        }
+        let valid_file = |name: &str| {
+            (name.starts_with("period-") || name.starts_with("compact-"))
+                && name.ends_with(".breaktest-db")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for name in &index.retired {
+            if !valid_file(name) || !names.insert(name.clone()) {
+                return Err(storage("invalid retired shard"));
+            }
         }
         let expected = header(&index.schema)?;
         for (&period, parts) in &index.partitions {
             for (shard, part) in parts.iter().enumerate() {
-                let file = root.join(file_name(period, shard));
+                let name = part.name(period, shard);
+                if !valid_file(&name) || !names.insert(name.clone()) {
+                    return Err(storage("invalid shard name"));
+                }
+                let file = root.join(name);
                 let mut f = private_options()
                     .read(true)
                     .write(!readonly)
@@ -142,10 +204,13 @@ impl Index {
     ) -> Result<()> {
         let summary = summary_columns();
         let columns = if width == 0 { &plan.columns } else { &summary };
-        self.blocks(root, table, width, start, end, |data| {
+        self.blocks(root, table, width, start, end, |data, deleted, _| {
+            let mut i = 0;
             let mut result = Ok(());
             codec::read_stream(data, |raw| {
-                if result.is_err() {
+                let skip = deleted.has(i);
+                i += 1;
+                if skip || result.is_err() {
                     return;
                 }
                 if raw.len() != columns.len() {
@@ -175,18 +240,34 @@ impl Index {
         width: i64,
         start: i64,
         end: i64,
-        mut visit: impl FnMut(&[u8]) -> Result<()>,
+        mut visit: impl FnMut(&[u8], Deleted, Address) -> Result<()>,
     ) -> Result<()> {
-        let key = format!("{table}/{width}");
+        self.walk(
+            root,
+            &format!("{table}/{width}"),
+            start,
+            end,
+            |data, deleted, addr, _| visit(data, deleted, addr),
+        )
+    }
+
+    fn walk(
+        &self,
+        root: &Path,
+        key: &str,
+        start: i64,
+        end: i64,
+        mut visit: impl FnMut(&[u8], Deleted, Address, &Node) -> Result<()>,
+    ) -> Result<()> {
         for (&period, parts) in &self.partitions {
             for (shard, part) in parts.iter().enumerate() {
-                let Some(trees) = part.trees.get(&key) else {
+                let Some(trees) = part.trees.get(key) else {
                     continue;
                 };
                 if !trees.iter().any(|n| n.intersects(start, end)) {
                     continue;
                 }
-                let mut f = File::open(root.join(file_name(period, shard))).map_err(storage)?;
+                let mut f = File::open(root.join(part.name(period, shard))).map_err(storage)?;
                 let mut stack: Vec<_> = trees.iter().rev().cloned().collect();
                 while let Some(node) = stack.pop() {
                     if !node.intersects(start, end) {
@@ -215,7 +296,12 @@ impl Index {
                         }
                         stack.extend(children.into_iter().rev());
                     } else {
-                        visit(&data)?;
+                        visit(
+                            &data,
+                            Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
+                            (period, shard, node.at),
+                            &node,
+                        )?;
                     }
                 }
             }
@@ -223,9 +309,38 @@ impl Index {
         Ok(())
     }
 }
+impl Part {
+    fn name(&self, period: u32, shard: usize) -> String {
+        self.replacement
+            .clone()
+            .unwrap_or_else(|| file_name(period, shard))
+    }
+}
+impl Index {
+    pub fn clean(&self, table: &str, start: i64, end: i64) -> bool {
+        self.dirty
+            .get(table)
+            .is_none_or(|&(lo, hi)| start > hi || end <= lo)
+    }
+    pub fn mark(&mut self, table: &str, lo: i64, hi: i64) {
+        let range = self.dirty.entry(table.into()).or_insert((lo, hi));
+        range.0 = range.0.min(lo);
+        range.1 = range.1.max(hi);
+    }
+    pub fn remove(&mut self, (period, shard, at): Address, mask: &[u8]) {
+        let bits = self.partitions.get_mut(&period).unwrap()[shard]
+            .deleted
+            .entry(at)
+            .or_default();
+        bits.resize(mask.len().max(bits.len()), 0);
+        for (dst, src) in bits.iter_mut().zip(mask) {
+            *dst |= *src;
+        }
+    }
+}
 impl Node {
     fn intersects(&self, start: i64, end: i64) -> bool {
-        self.hi >= start && self.lo < end
+        self.hi >= start && (self.lo < end || end == i64::MAX)
     }
     fn write(f: &mut File, lo: i64, hi: i64, depth: u8, data: &[u8]) -> Result<Self> {
         let at = f.stream_position().map_err(storage)?;
@@ -327,7 +442,9 @@ impl Transaction<'_> {
         {
             parts.push(Part::default());
         }
-        let path = self.root.join(file_name(period, parts.len() - 1));
+        let path = self
+            .root
+            .join(parts.last().unwrap().name(period, parts.len() - 1));
         if self.active.as_ref().is_none_or(|(p, _)| p != &path) {
             self.close()?;
             let part = self
@@ -577,5 +694,111 @@ mod tests {
             assert_eq!(count, 2);
             assert_eq!(encode(workers), serial);
         }
+    }
+}
+
+// A compacted shard gets a new name. Readers holding the old catalog can
+// complete even after publication. Only an explicit offline purge unlinks it.
+impl Dataset {
+    pub(super) fn compact(&self, index: &Index, bytes: &[u8]) -> Result<serde_json::Value> {
+        let q: serde_json::Value = serde_json::from_slice(bytes).map_err(storage)?;
+        let mut next = index.clone();
+        if q == json!({"purge_retired":true,"readers_stopped":true}) {
+            // A retry after a failed directory sync must make the new catalog
+            // durable before removing any file referenced by its predecessor.
+            sync_directory(&self.root).map_err(storage)?;
+            let mut removed = 0;
+            for name in next.retired.drain(..) {
+                let path = self.root.join(name);
+                if path.try_exists().map_err(storage)? {
+                    removed += path.metadata().map_err(storage)?.len();
+                    fs::remove_file(path).map_err(storage)?;
+                }
+            }
+            self.publish_compaction(next)?;
+            return Ok(json!({"unlinked_bytes":removed}));
+        }
+        if q != json!({"confirm":true}) {
+            return Err("400 compact confirmation required".into());
+        }
+        let mut written = 0;
+        let mut retired = 0;
+        for (&period, parts) in &index.partitions {
+            for (shard, old) in parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| !part.deleted.is_empty())
+            {
+                let name = old.name(period, shard);
+                let mut source = old.clone();
+                source.replacement = Some(name.clone());
+                let view = Index {
+                    partitions: BTreeMap::from([(period, vec![source])]),
+                    ..Default::default()
+                };
+                let replacement =
+                    format!("compact-{}-{period}-{shard}.breaktest-db", index.commits);
+                let path = self.root.join(&replacement);
+                let mut f = private_options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .map_err(storage)?;
+                f.write_all(&header(&index.schema)?).map_err(storage)?;
+                let part = Part {
+                    len: HEADER,
+                    replacement: Some(replacement),
+                    ..Default::default()
+                };
+                let mut tx = Transaction {
+                    root: &self.root,
+                    limit: u64::MAX,
+                    next: Index {
+                        schema: index.schema.clone(),
+                        partitions: BTreeMap::from([(period, vec![part])]),
+                        ..Default::default()
+                    },
+                    active: Some((path, f)),
+                };
+                for key in old.trees.keys() {
+                    let (table, _) = key.split_once('/').ok_or("503 invalid stream")?;
+
+                    view.walk(&self.root, key, 0, i64::MAX, |data, deleted, _, node| {
+                        if deleted.is_empty() {
+                            return tx.append_block(period, key, node.lo, node.hi, data);
+                        }
+                        let mut rows = vec![];
+                        let mut i = 0;
+                        codec::read_stream(data, |row| {
+                            if !deleted.has(i) {
+                                rows.push(row)
+                            }
+                            i += 1;
+                        });
+                        if rows.is_empty() {
+                            Ok(())
+                        } else {
+                            tx.block(period, key, &rows, &self.plans[table].columns)
+                        }
+                    })?;
+                }
+                tx.close()?;
+                let new = tx.next.partitions.remove(&period).unwrap().pop().unwrap();
+                written += new.len;
+                retired += old.len;
+                next.partitions.get_mut(&period).unwrap()[shard] = new;
+                next.retired.push(name);
+            }
+        }
+        self.publish_compaction(next)?;
+        Ok(json!({"bytes_written":written,"bytes_retired":retired}))
+    }
+    fn publish_compaction(&self, mut next: Index) -> Result<()> {
+        next.commits += 1;
+        sync_directory(&self.root).map_err(storage)?;
+        next.publish(&self.root)?;
+        self.state.lock().unwrap().index = Some(Arc::new(next));
+        sync_directory(&self.root).map_err(storage)
     }
 }

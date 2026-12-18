@@ -8,8 +8,10 @@ mod container;
 mod dense;
 #[cfg(feature = "server")]
 mod derived;
+mod filters;
 #[cfg(feature = "server")]
 mod influx;
+mod maintenance;
 mod rollup;
 mod time;
 mod wal;
@@ -430,6 +432,7 @@ struct Dataset {
     #[cfg(feature = "server")]
     points: Mutex<influx::Recent>,
     flush: Mutex<()>,
+    preview: Mutex<Option<maintenance::Preview>>,
     _owner: Option<File>,
 }
 
@@ -515,6 +518,7 @@ impl Dataset {
             plans,
             state: Mutex::new(state),
             flush: Mutex::new(()),
+            preview: Default::default(),
             _owner: owner,
         };
         if !readonly && (dataset.effective.durable_writes || has_wal) {
@@ -925,7 +929,7 @@ impl Dataset {
                     accept(r, width != 0)
                 })
             };
-            if let Some(width) = interval {
+            if let Some(width) = interval.filter(|_| index.clean(table, start, end)) {
                 let lo = start.saturating_add((width - start % width) % width);
                 let hi = end - end % width;
                 if lo < hi {
@@ -1211,6 +1215,7 @@ impl Store {
             return Err("400 expected object".into());
         }
         match op {
+            "distinct" | "delete" | "compact" => dataset.maintenance(op, bytes),
             "aggregate" => dataset.aggregate(&body, wire),
             "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
             "flush" | "seal" => {

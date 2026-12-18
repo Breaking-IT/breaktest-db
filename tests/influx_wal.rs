@@ -533,3 +533,60 @@ fn invalid_config_fails_before_creating_data_directory() {
         assert!(!data.exists());
     }
 }
+
+
+#[test]
+fn delete_recomputes_partial_materialized_window_and_survives_kill() {
+    let mut s = dataset(true);
+    let dir = s.root.join(".datasets/dataset-demo");
+    let cfg = json!({"start_us":0,"width_us":300000000,"delay_us":0,"rules":[{"source":"cpu","target":"means","metrics":[["avg","idle"]]}]});
+    fs::write(dir.join("windows.json"), cfg.to_string()).unwrap();
+    fs::write(dir.join("windows-through.json"), "300000000").unwrap();
+    fs::write(dir.join("windows.paused"), "").unwrap();
+    s.reboot();
+    let send = |s: &Server, op: &str, q: Value| {
+        s.post(
+            &format!("/datasets/demo/{op}"),
+            "a",
+            false,
+            q.to_string().as_bytes(),
+            200,
+        )
+    };
+    send(
+        &s,
+        "append",
+        json!({"table":"cpu","rows":[[1,"a",1,null],[2,"a",5,null],[3,"b",9,null]]}),
+    );
+    send(&s, "append", json!({"table":"means","rows":[[0,"5"]]}));
+    let preview = json!({"dry_run":true,"include_rollups":true,"tables":["cpu"],"filters":[["host","eq","a"]],"end":2});
+    s.post(
+        "/datasets/demo/delete",
+        "r",
+        false,
+        preview.to_string().as_bytes(),
+        403,
+    );
+    let p = send(&s, "delete", preview);
+    assert_eq!(p["matched_rows"], json!({"cpu":1,"means":1}));
+    let execute = json!({"dry_run":false,"confirmation":p["confirmation"]});
+    send(&s, "delete", execute.clone());
+    s.reboot();
+    assert_eq!(send(&s, "delete", execute)["total"], 2);
+    assert_eq!(
+        send(
+            &s,
+            "query",
+            json!({"table":"means","start":0,"end":300000000})
+        )["rows"],
+        json!([[0, "7"]])
+    );
+    assert_eq!(
+        send(
+            &s,
+            "query",
+            json!({"table":"cpu","start":0,"end":300000000})
+        )["rows"],
+        json!([[2, "a", 5.0, null], [3, "b", 9.0, null]])
+    );
+}

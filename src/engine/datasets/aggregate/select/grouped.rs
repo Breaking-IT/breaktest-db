@@ -2,86 +2,7 @@
 //! batches share the same slots. Keys preserve field boundaries and nulls.
 use super::*;
 
-enum Test {
-    Eq(String),
-    Ne(String),
-    Prefix(String),
-    Exclude(String),
-    Null(bool),
-}
-
-impl Test {
-    fn matches(&self, value: Option<&[u8]>) -> bool {
-        if let Self::Null(want) = self {
-            return value.is_none() == *want;
-        }
-        let Some(v) = value else {
-            return false;
-        };
-        match self {
-            Self::Eq(x) => v == x.as_bytes(),
-            Self::Ne(x) => v != x.as_bytes(),
-            Self::Prefix(x) => v.starts_with(x.as_bytes()),
-            Self::Exclude(x) => !v.starts_with(x.as_bytes()),
-            Self::Null(_) => unreachable!(),
-        }
-    }
-}
-
-// project starts with the requested dimensions, then hidden filter columns.
-// Only the requested prefix contributes to the output grouping key.
-fn filters(
-    plan: &Plan,
-    input: Option<&Value>,
-    project: &mut Vec<usize>,
-) -> Result<Vec<(usize, Test)>> {
-    let Some(input) = input else {
-        return Ok(vec![]);
-    };
-    let specs = input
-        .as_array()
-        .filter(|v| (1..=32).contains(&v.len()))
-        .ok_or("400 expected 1 to 32 filters")?;
-    let mut out = vec![];
-    for spec in specs {
-        let parts = spec
-            .as_array()
-            .filter(|v| matches!(v.len(), 2 | 3))
-            .ok_or("400 invalid filter")?;
-        let col = plan
-            .columns
-            .iter()
-            .position(|(name, _)| Some(name.as_str()) == parts[0].as_str())
-            .filter(|&i| i != 0)
-            .ok_or("400 unknown filter column")?;
-        let op = parts[1].as_str().ok_or("400 invalid filter operator")?;
-        let test = match (op, parts.len()) {
-            ("is_null" | "is_not_null", 2) => Test::Null(op == "is_null"),
-            (_, 3) if plan.columns[col].1 == "text" => {
-                let value = parts[2]
-                    .as_str()
-                    .filter(|v| v.len() <= 65536)
-                    .ok_or("400 expected text filter")?
-                    .to_owned();
-                match op {
-                    "eq" => Test::Eq(value),
-                    "ne" => Test::Ne(value),
-                    "starts_with" => Test::Prefix(value),
-                    "not_starts_with" => Test::Exclude(value),
-                    _ => return Err("400 unsupported filter operator".into()),
-                }
-            }
-            _ => return Err("400 invalid filter for column".into()),
-        };
-        let pos = project.iter().position(|&i| i == col).unwrap_or_else(|| {
-            project.push(col);
-            project.len() - 1
-        });
-        out.push((pos, test));
-    }
-    Ok(out)
-}
-
+use crate::engine::datasets::filters::{Test, filters};
 struct Grouped<'a> {
     query: Query<'a>,
     dims: Vec<usize>,
@@ -111,7 +32,7 @@ impl Query<'_> {
             rollup::dimensions(&names, &self.plan.columns)?
         };
         let mut project = dims.clone();
-        let filters = filters(self.plan, conditions, &mut project)?;
+        let filters = filters(self.plan, conditions, &mut project, false)?;
         if names.iter().any(|n| self.columns.contains(n)) {
             return Err("400 ambiguous group label".into());
         }
@@ -349,7 +270,7 @@ impl Grouped<'_> {
                 choice.width,
                 choice.lo,
                 choice.hi,
-                |block| {
+                |block, _, _| {
                     report.summary_blocks += 1;
                     self.summary(&mut decoder, block, &choice, &mut replay)
                 },
@@ -401,14 +322,21 @@ impl Grouped<'_> {
                             project::Block::Segment(&read_segment(source)?),
                             a,
                             b,
+                            Default::default(),
                         )
                     })?;
                 }
             }
             if let Some(index) = &snapshot.index {
-                index.blocks(&dataset.root, table, 0, a, b, |block| {
+                index.blocks(&dataset.root, table, 0, a, b, |block, deleted, _| {
                     report.raw_blocks += 1;
-                    self.raw_block(&mut decoder, project::Block::VerifiedContainer(block), a, b)
+                    self.raw_block(
+                        &mut decoder,
+                        project::Block::VerifiedContainer(block),
+                        a,
+                        b,
+                        deleted,
+                    )
                 })?;
             }
         }
@@ -443,6 +371,7 @@ impl Grouped<'_> {
         block: project::Block<'_>,
         lo: i64,
         hi: i64,
+        deleted: container::Deleted,
     ) -> Result<()> {
         memory::admit("/query")?;
         let width = self.query.plan.columns.len();
@@ -459,6 +388,7 @@ impl Grouped<'_> {
         decoder.scan(block, width, mask, |col, n, data| {
             if col == 0 {
                 times = project::times(data, n);
+                deleted.hide(&mut times);
                 return Ok(());
             }
             // A replay often needs only a few rows of the two neighboring
