@@ -187,7 +187,7 @@ pub(super) fn publish(s:&State)->Result<()> {
     let peaks=run_peaks::calculate(s)?;
     let v=json!({"transactions_run_aggregated":transactions,"run_peaks":peaks,"format":"breaktest-sealed-summary-v1","run_id":s.config["run_id"],"generation":s.generation,"queries":queries,"metrics_1s":metrics});
     let mut raw=SummaryBuffer(vec![]);serde_json::to_writer(&mut raw,&v).map_err(|_|"503 summary encoding")?;
-    let compressed=zstd::encode_all(raw.0.as_slice(),3).map_err(|_|"503 summary compress")?;
+    let compressed=crate::engine::codec::compress_block(&raw.0, 3).map_err(|_|"503 summary compress")?;
     let tmp=s.root.join(format!("{NAME}.tmp"));
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_|"503 stale summary staging")?;}
     let mut file=File::options().create_new(true).write(true).open(&tmp).map_err(|_|"503 summary staging")?;
