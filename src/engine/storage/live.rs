@@ -534,7 +534,7 @@ pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
     wrapped.extend_from_slice(br#","sha256":""#);
     wrapped.extend_from_slice(digest.as_bytes());
     wrapped.extend_from_slice(br#""}"#);
-    crate::engine::codec::compress_block(&wrapped, 3).unwrap()
+    crate::engine::codec::compress_metadata(&wrapped).unwrap()
 }
 
 pub(crate) fn read_delta(root: &Path, n: u64) -> Value {

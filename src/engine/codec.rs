@@ -215,7 +215,7 @@ pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:
         let base=if delta {0} else {(0..n).filter_map(|r|value(r,col)).min().unwrap_or(0)};
         if !delta {b.extend(base.to_be_bytes());}let mut previous=0i64;
         for r in 0..n {match value(r,col) {None=>b.push(0),Some(x)=>{b.push(1);put(if delta {zig(x.wrapping_sub(previous))} else {(x as i128-base as i128) as u64},&mut b);previous=x;}}}
-        let z = compress_block(&b, level).unwrap();
+        let z=zstd::encode_all(b.as_slice(),level).unwrap();
         (b.len(),Sha256::digest(&b),z)
     };
     let mut emit=|(len,hash,z):(usize,_,Vec<u8>)| {out.extend(u32b(len));out.extend(u32b(z.len()));out.extend(hash);out.extend(z);};
@@ -246,16 +246,6 @@ pub fn write(f: &mut impl Write, rows: &[Row], columns: &[(String, String)], lev
     write_columns(f, rows, columns, level);
 }
 
-/// Size zstd's workspace for the actual input on small in-memory blocks.
-/// Keep streaming large inputs to avoid a worst-case output reservation.
-pub(super) fn compress_block(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
-    if bytes.len() <= 1 << 20 {
-        zstd::bulk::compress(bytes, level)
-    } else {
-        zstd::encode_all(bytes, level)
-    }
-}
-
 fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)], level: i32) {
     if rows.is_empty() {
         return;
@@ -266,7 +256,7 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
     f.write_all(&u32b(columns.len())).unwrap();
     for (i, (_, kind)) in columns.iter().enumerate() {
         let b = encode(rows, i, kind);
-        let z = compress_block(&b, level).unwrap();
+        let z = zstd::encode_all(b.as_slice(), level).unwrap();
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
@@ -276,6 +266,16 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
 pub fn read(path: &Path, mut consume: impl FnMut(Row)) {
     read_stream(File::open(path).unwrap(), &mut consume);
 }
+/// Checkpoint metadata is already in memory. Size zstd's workspace for
+/// small snapshots, and avoid worst-case reservations for large ones.
+pub(super) fn compress_metadata(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    if bytes.len() <= 1 << 20 {
+        zstd::bulk::compress(bytes, 3)
+    } else {
+        zstd::encode_all(bytes, 3)
+    }
+}
+
 fn read_column(f: &mut impl Read) -> Vec<u8> {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
@@ -288,7 +288,7 @@ fn read_column(f: &mut impl Read) -> Vec<u8> {
     let mut z = vec![0; len];
     f.read_exact(&mut z).unwrap();
     let mut b = Vec::new();
-    zstd::stream::read::Decoder::new(z.as_slice())
+    zstd::stream::read::Decoder::with_buffer(z.as_slice())
         .unwrap()
         .take(raw as u64 + 1)
         .read_to_end(&mut b)
@@ -481,7 +481,7 @@ fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:
             assert!(f.stream_position().unwrap()+len as u64<=end,"truncated column");
             if selected.binary_search(&i).is_err() {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
             crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();let mut b=Vec::new();
-            zstd::stream::read::Decoder::new(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
+            zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
             assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);columns.push(ColumnCursor::new(b,n));
         }
         consume(Projected::Columns(columns,n));
@@ -574,7 +574,7 @@ pub fn numeric_block(f: &mut File, selected: &[usize]) -> (Vec<Vec<Option<i64>>>
         let mut hash=[0;32];f.read_exact(&mut hash).unwrap();bytes+=40;
         if !selected.contains(&i) {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
         crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();bytes+=len as u64;
-        let mut decoded=vec![];zstd::stream::read::Decoder::new(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut decoded).unwrap();
+        let mut decoded=vec![];zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut decoded).unwrap();
         assert_eq!(raw,decoded.len());assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
         let mut b=decoded.as_slice();let tag=take(&mut b,1)[0];assert!([4,8,9].contains(&tag));
         let base=if tag==8 {0}else{i64v(take(&mut b,8))};let mut previous=0i64;
