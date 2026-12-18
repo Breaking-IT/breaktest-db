@@ -80,6 +80,35 @@ POST /health, /ready and /status with admin credentials. The healthcheck command
 
 A batch acknowledgment is not a crash-durability guarantee. Periodic checkpoints publish in the background. Stop gracefully with SIGTERM and allow more than BT_SHUTDOWN_TIMEOUT_SECONDS (default 30) for draining. Check the exit code and logs. A restart can leave coverage gaps. Inspect source coverage and reconcile before sealing. Avoid concurrent directory replacement, trimming or deletion while making a backup.
 
+## Compacting saved runs
+
+The periodic checkpoint timer skips idle intervals. New seals keep each
+generation's incremental inventory and the final recovery state. They omit
+superseded snapshots and repeated schemas. Watermarks, finish barriers and
+monitoring updates still trigger persistence even without new request samples.
+
+For an existing run, back up the data root, stop the service and close embedded
+handles. Run the following as the storage owner, substituting the data root and
+run ID. Both `ROOT/RUN_ID/data` and direct `ROOT/RUN_ID` bundles are supported.
+
+```sh
+breaktest-db compact ROOT RUN_ID
+```
+
+The embedded equivalent is `Embedded::compact(root, id)`. This offline
+operation requires hard links and atomic directory exchange on the same
+filesystem. It reads all checkpoints and verifies segment checksums, so allow
+time for a full read and free space for the new manifest. Samples and summaries
+remain byte-identical. The command stages a replacement, validates the
+inventory and reopens it before swapping directories. It refuses unpublished
+runs. Never run it concurrently with a writer, backup or directory replacement.
+
+The JSON result reports `changed`, `before_bytes` and `after_bytes` for the
+checkpoint files. A rewrite that saves no space leaves the original in place.
+A smaller v1 bundle becomes v2. Packed v2 and retained v3 bundles keep their
+versions. Reopen the result and check coverage and totals before discarding
+the backup. Compaction preserves any gaps and incomplete-run warnings.
+
 ## Backup and restore
 
 Run these commands as the data owner. Write backups outside the data root on protected storage. Check exit status before accepting a backup. Stop writers for a consistent cut across all datasets.
@@ -137,3 +166,34 @@ python3 tools/continuous_compat.py target/release/breaktest-db \
   --previous /path/to/generation-writer \
   --calendar-previous /path/to/calendar-writer
 ```
+
+## Retiring an unresponsive producer
+
+Use this only when **every producer lane** can maintain a heartbeat, including
+during ramp-up, pauses, long requests, backpressure and final drain. One
+generator may own several lanes. Each token renews only its own lane.
+
+Set `profile.settings.producer_timeout_ms` on `/profiles/create` or
+`producer_timeout_ms` on `/runs/create`. Omit it or use zero to disable
+retirement (the default). The shared run engine accepts 1,000 to 86,400,000 ms.
+For example, with a 60,000 ms timeout, send activity every 10 seconds.
+
+- First producer contact starts the timer for every lane. The database uses
+  monotonic receiver time. Provisioning time, downtime and sample timestamps
+  do not consume the timeout. On reopen active timers start again at first contact.
+- Successful hello, accepted batches and watermarks count as activity. An idle
+  producer can POST an empty body to `/runs/<id>/heartbeat` with its bearer
+  token and current `X-Incarnation`. This changes neither sequence nor watermark.
+- Check `sources[].lifecycle` in the run snapshot. After half the timeout the
+  lane is `suspect`. Contact restores it to `active` until the timer retires it.
+  The timer normally checks every 100 ms and can be delayed by a busy writer.
+- On expiry the database checkpoints a `producer_timeout` gap starting at the
+  last promised second. The gap stays open because the lost tail is unknown.
+  Previously received data stays available. A retired lane cannot submit late
+  corrections or reconnect, even after recovery. Its token receives HTTP 409.
+  Start a new run if the original workload is required. Do not downgrade the
+  writer of a live run with expired producers.
+- The remaining lanes can close seconds and build minute summaries. Once they
+  finish, the application can finalize normally. The sealed result retains
+  `run_complete=false` and the gap. A database timeout cannot stop an external
+  generator or complete an application's separate scheduling workflow.

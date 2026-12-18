@@ -54,6 +54,7 @@ def serve(binary, root, *, crash=False):
     process = subprocess.Popen([binary, "serve", root, f"127.0.0.1:{port}"], env=env)
 
     post = local_client(port)
+    post.pid = process.pid
 
     try:
         for _ in range(200):

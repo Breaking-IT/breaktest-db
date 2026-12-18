@@ -48,13 +48,57 @@ struct ReadIndex {
     omitted: std::collections::BTreeSet<String>,
     bytes: usize,
     overflow: bool,
+    // Coarsen adjacent inventory ranges in pairs at the cap. Even after
+    // stream eviction, narrow queries can skip irrelevant persisted pages.
+    pages: Vec<(i64, i64)>,
+    stride: usize,
+    generations: usize,
+    raw_bounds: Option<(i64,i64)>,
+    raw_ids: std::collections::BTreeSet<u32>,
 }
 impl ReadIndex {
     fn needs_manifest(&self, name: &str) -> bool {
         self.overflow || self.omitted.contains(name)
     }
 
+    fn candidates(&self, start: i64, end: i64) -> impl Iterator<Item = u64> + '_ {
+        self.pages.iter().enumerate()
+            .filter(move |(_, (lo, hi))| *lo < end && *hi >= start)
+            .flat_map(|(i, _)| i * self.stride..((i + 1) * self.stride).min(self.generations))
+            .map(|n| n as u64)
+    }
+
     fn extend(&mut self, blocks: &[Value]) {
+        self.stride = self.stride.max(1);
+        if self.generations % self.stride == 0 {
+            if self.pages.len() == 8192 {
+                for i in 0..4096 {
+                    let (a,b) = (self.pages[i*2], self.pages[i*2+1]);
+                    self.pages[i] = (a.0.min(b.0), a.1.max(b.1));
+                }
+                self.pages.truncate(4096);
+                self.stride *= 2;
+            }
+            self.pages.push((i64::MAX,i64::MIN));
+        }
+        self.generations += 1;
+        let page = self.pages.last_mut().unwrap();
+        for b in blocks {
+            let lo = b["min_time"].as_i64().unwrap_or(i64::MIN);
+            let hi = b["max_time"].as_i64().unwrap_or(i64::MAX);
+            page.0 = page.0.min(lo);
+            page.1 = page.1.max(hi);
+            if b["stream"] == "requests_raw" {
+                if lo != i64::MIN && hi != i64::MAX {
+                    let (a,b) = self.raw_bounds.get_or_insert((lo,hi));
+                    *a = (*a).min(lo);
+                    *b = (*b).max(hi);
+                }
+                if let Some(ids) = b["ids"].as_array() {
+                    self.raw_ids.extend(ids.iter().map(|id| u32::try_from(id.as_u64().unwrap()).unwrap()));
+                }
+            }
+        }
         if self.overflow { return; }
         for block in blocks {
             let name = block["stream"].as_str().unwrap();
@@ -478,23 +522,106 @@ fn writer(root: &Path) -> Files {
 pub(crate) fn delta_path(root: &Path, n: u64) -> PathBuf {
     root.join(format!("delta-{n:012}.json.zstd"))
 }
-pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
-        let _profile=crate::engine::profile::span("delta_decode");
-    let bytes = if root.join(super::checkpoints::NAME).exists(){super::checkpoints::read(root,n)}else{fs::read(delta_path(root, n)).unwrap()};
-    let mut raw = vec![];
-    zstd::stream::read::Decoder::new(bytes.as_slice())
-        .unwrap()
+pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
+    payload.sort_all_objects();
+    // Serialize the canonical payload once, directly into its envelope.
+    // Release the JSON tree before allocating compression scratch space.
+    let mut wrapped = br#"{"payload":"#.to_vec();
+    let start = wrapped.len();
+    serde_json::to_writer(&mut wrapped, &payload).unwrap();
+    drop(payload);
+    let digest = hex::encode(Sha256::digest(&wrapped[start..]));
+    wrapped.extend_from_slice(br#","sha256":""#);
+    wrapped.extend_from_slice(digest.as_bytes());
+    wrapped.extend_from_slice(br#""}"#);
+    crate::engine::codec::compress_metadata(&wrapped).unwrap()
+}
 
-        .read_to_end(&mut raw)
-        .unwrap();
+// The newer recovery head is already durable. A crash can leave this
+// generation rolled even when the next checkpoint never became visible.
+pub(in crate::engine) fn rotate_inventory(root: &Path, n: u64) -> std::io::Result<()> {
+    let mut inventory = read_inventory(root, n);
+    if inventory["rolled_v1"] == true {
+        return Ok(());
+    }
+    inventory.as_object_mut().unwrap().remove("schemas");
+    inventory["rolled_v1"] = json!(true);
+    let path = delta_path(root, n);
+    let tmp = path.with_extension("roll.tmp");
+    let mut file = File::options().write(true).create_new(true).open(&tmp)?;
+    file.write_all(&encode_delta(inventory))?;
+    file.sync_all()?;
+    drop(file);
+    match crate::platform::publish(&tmp, &path) {
+        // A Windows reader can deny replacement. The original, verified
+        // checkpoint remains valid. Never suppress errors on the new head.
+        #[cfg(windows)]
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && path.is_file() => {
+            fs::remove_file(tmp)?;
+            eprintln!("Skipped inventory rotation for generation {n}: {e}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
+    load_delta(root, n, true)
+}
+
+pub(crate) fn read_inventory(root: &Path, n: u64) -> Value {
+    load_delta(root, n, false)
+}
+
+fn load_delta(root: &Path, n: u64, include_state: bool) -> Value {
+    let _profile = crate::engine::profile::span("delta_decode");
+    let bytes = if root.join(super::checkpoints::NAME).exists() {
+        super::checkpoints::read(root, n)
+    } else {
+        fs::read(delta_path(root, n)).unwrap()
+    };
+    let raw = zstd::stream::decode_all(bytes.as_slice()).unwrap();
     crate::engine::memory::allocation(raw.len().saturating_mul(8));
-    let w: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(
-        w["sha256"],
-        hex::encode(Sha256::digest(serde_json::to_vec(&w["payload"]).unwrap()))
-    );
-    assert_eq!(w["payload"]["generation"], n);
-    w["payload"].clone()
+    decode_delta(&raw, n, include_state)
+}
+
+pub(super) fn decode_delta(raw: &[u8], n: u64, include_state: bool) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+        sha256: String,
+    }
+
+    // State is a cumulative snapshot. Only the last one is needed on restore,
+    // but every generation contributes blocks, dictionaries and file extents.
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        #[serde(rename = "state", default)]
+        _state: serde::de::IgnoredAny,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    }
+
+    let envelope: Envelope = serde_json::from_slice(raw).unwrap();
+    let payload = envelope.payload.get();
+    // The writer embeds the canonical payload verbatim. Check the entire
+    // snapshot even when the caller only needs its inventory.
+    let delta = if hex::encode(Sha256::digest(payload.as_bytes())) != envelope.sha256 {
+        // Older or reformatted envelopes may require canonical serialization.
+        let mut full: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(serde_json::to_vec(&full).unwrap())), envelope.sha256);
+        if !include_state {
+            full.as_object_mut().unwrap().remove("state");
+        }
+        full
+    } else if include_state {
+        serde_json::from_str(payload).unwrap()
+    } else {
+        Value::Object(serde_json::from_str::<Inventory>(payload).unwrap().fields)
+    };
+    assert_eq!(delta["generation"], n);
+    delta
 }
 pub(crate) fn delta_count(root: &Path) -> u64 {
     super::checkpoints::validate_bundle_version(root);
@@ -651,7 +778,11 @@ impl LiveFiles {
         self.pressure();
     }
     pub fn flush(&mut self, frontier: i64) {self.flush_selected(frontier,None);}
-    /// Raw rows still in memory or being encoded, not yet in the block index.
+    /// Exact raw bounds and locations accumulated as block descriptors arrive.
+    pub(crate) fn raw_inventory(&self) -> (Option<(i64,i64)>, impl Iterator<Item = u32> + '_) {
+        (self.read_index.raw_bounds, self.read_index.raw_ids.iter().copied())
+    }
+    /// Raw rows still in memory or being encoded, outside the block index.
     pub(crate) fn raw_buffered(&self) -> bool {
         !self.inflight.is_empty() || self.packed.values().any(|rows| !rows.is_empty())
     }
@@ -920,13 +1051,20 @@ impl LiveFiles {
         drop(sync_span);
         let _encode_span=crate::engine::profile::span("checkpoint_encode_publish");
         let mut payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
-        payload.sort_all_objects();
-        let encoded = serde_json::to_vec(&payload).unwrap();
-        let wrapped = serde_json::to_vec(
-            &json!({"sha256":hex::encode(Sha256::digest(&encoded)),"payload":payload}),
-        )
-        .unwrap();
-        let compressed = zstd::encode_all(wrapped.as_slice(), 3).unwrap();
+        // Each closed minute belongs to exactly one cut. Keep it with the
+        // immutable inventory when the cumulative recovery state rotates.
+        for key in ["overview_v1", "transaction_minutes_v1"] {
+            if let Some(rows) = payload["state"].as_object_mut().and_then(|v| v.remove(key)) {
+                payload[key] = rows;
+            }
+        }
+        // The previous cut is already durable. Stage the preceding inventory
+        // before syncing this cut, so both renames share directory barriers.
+        // Either representation is valid after an interrupted rotation.
+        if self.next_delta >= 2 && p.state["config"]["run_id"].is_string() {
+            rotate_inventory(&self.files.out, self.next_delta - 2).unwrap();
+        }
+        let compressed = encode_delta(payload);
         let dest = delta_path(&self.files.out, self.next_delta);
         let tmp = dest.with_extension("tmp");
         let mut f = File::options()
@@ -948,7 +1086,6 @@ impl LiveFiles {
             .iter()
             .map(|(&id, row)| (row.clone(), id))
             .collect();
-        self.read_index.extend(&self.files.blocks);
         self.files.blocks.clear();
         self.files.entries.clear();
         let active=self.files.segment.as_ref().and_then(|p|p.file_name()).and_then(|p|p.to_str());
@@ -958,7 +1095,11 @@ impl LiveFiles {
     pub fn restore(&mut self) -> Option<Value> {
         self.restore_checked(true)
     }
+    #[cfg(any(test, feature="experiments", feature="histogram-bench"))]
     pub fn restore_checked(&mut self, writable: bool) -> Option<Value> {
+        self.restore_with(writable, |_| {})
+    }
+    pub(crate) fn restore_with(&mut self, writable: bool, mut observe: impl FnMut(&Value)) -> Option<Value> {
         self.next_delta = delta_count(&self.files.out);
         let mut state = None;
         let mut referenced = std::collections::BTreeSet::new();
@@ -966,7 +1107,8 @@ impl LiveFiles {
         self.read_index = ReadIndex::default();
         // Validate once on open, then retain bounded metadata for reads.
         for n in 0..self.next_delta {
-            let d = read_delta(&self.files.out, n);
+            let mut d = load_delta(&self.files.out, n, n + 1 == self.next_delta);
+            observe(&d);
             self.read_index.extend(d["blocks"].as_array().unwrap());
             assert_eq!(
                 d["series_base"].as_u64().unwrap() as usize,
@@ -1012,7 +1154,9 @@ impl LiveFiles {
                         .insert(name.clone(), serde_json::from_value(c.clone()).unwrap());
                 }
             }
-            state = Some(d["state"].clone());
+            if n + 1 == self.next_delta {
+                state = Some(d["state"].take());
+            }
         }
         self.published_series = self.series.rows.len();
         self.published_labels.extend(self.labels.keys());
@@ -1077,8 +1221,8 @@ impl LiveFiles {
         };
         let fallback = self.read_index.overflow || self.read_index.omitted.iter().any(|s| relevant(s));
         if fallback {
-            for n in 0..self.next_delta {
-                scan(read_delta(&self.files.out, n)["blocks"].as_array().unwrap());
+            for n in self.read_index.candidates(time,time+1) {
+                scan(read_inventory(&self.files.out, n)["blocks"].as_array().unwrap());
             }
         }
         scan(&self.files.blocks);
@@ -1111,7 +1255,7 @@ pub(crate) fn reader_manifest(root: &Path, mut manifest: Value) -> (Value, Vec<R
     let mut files = vec![];
     let mut labels = groups();
     for n in 0..delta_count(root) {
-        let d = read_delta(root, n);
+        let d = read_inventory(root, n);
         blocks.extend(d["blocks"].as_array().unwrap().iter().cloned());
         files.extend(d["files"].as_array().unwrap().iter().cloned());
         manifest["schemas"] = d["schemas"].clone();
@@ -1138,7 +1282,7 @@ pub(crate) fn inspect(root: &Path) -> Value {
     let mut series = Vec::<Row>::new();
     let mut fingerprint = Finger::default();
     for n in 0..delta_count(root) {
-        let d = read_delta(root, n);
+        let d = read_inventory(root, n);
         let added: Vec<Row> = decoded_series(&d);
         series.extend(added);
         for b in d["blocks"].as_array().unwrap() {
@@ -1180,8 +1324,8 @@ impl LiveFiles {
         // One lookup per row, not a scan of the whole dictionary.
         let label_ids: HashMap<(&Option<Vec<u8>>, &Option<Vec<u8>>), u32> =
             self.labels.iter().map(|(&id, g)| ((&g[0], &g[1]), id)).collect();
-        for n in 0..self.next_delta {
-            let d = read_delta(&self.files.out, n);
+        for n in self.read_index.candidates(frontier * 1_000_000, i64::MAX) {
+            let d = read_inventory(&self.files.out, n);
             for b in d["blocks"].as_array().unwrap() {
                 let kind = match b["stream"].as_str().unwrap() {
                     "requests_raw" => 0,
@@ -1398,7 +1542,7 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {add(read_delta(&self.files.out,n)["blocks"].as_array().unwrap());}
+            for n in self.read_index.candidates(start,end) {add(read_inventory(&self.files.out,n)["blocks"].as_array().unwrap());}
             add(&self.files.blocks);
         } else {
             add(&self.files.blocks);
@@ -1451,8 +1595,8 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {
-                let d = read_delta(&self.files.out, n);
+            for n in self.read_index.candidates(start,end) {
+                let d = read_inventory(&self.files.out, n);
                 scan(d["blocks"].as_array().unwrap());
             }
             scan(&self.files.blocks);
@@ -1527,8 +1671,8 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {
-                let d = read_delta(&self.files.out, n);
+            for n in self.read_index.candidates(start,end) {
+                let d = read_inventory(&self.files.out, n);
                 scan(d["blocks"].as_array().unwrap());
             }
             scan(&self.files.blocks);
@@ -1717,6 +1861,46 @@ pub(crate) fn sealed_config(root: &Path) -> Value {
 #[cfg(test)]
 mod read_index_tests {
     use super::*;
+
+    #[test]
+    fn endurance_index_compacts_time_ranges_and_keeps_late_writes() {
+        let mut index = ReadIndex::default();
+        for n in 0..35_000 {
+            let time = if n == 33_000 { 5 } else { n };
+            index.extend(&[json!({"stream":"requests_raw","file":"a","offset":n,"length":1,
+                                  "min_time":time,"max_time":time})]);
+        }
+        assert!(index.needs_manifest("requests_raw"));
+        assert!(index.pages.len() <= 8192);
+        let matching: Vec<_> = index.candidates(5,6).collect();
+        assert!(matching.contains(&5) && matching.contains(&33_000));
+        assert!(matching.len() <= 16);
+        assert_eq!(index.candidates(0,35_000).count(),35_000);
+    }
+
+    #[test]
+    fn inventory_checks_skipped_state_and_accepts_reformatted_checkpoints() {
+        let payload = json!({
+            "generation": 7, "files": [], "blocks": [{"offset": 42}],
+            "labels": [[1, ["ab", null]]], "series_base": 3,
+            "state": {"receipts": [{"seq": 123, "source": 2}]}
+        });
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));
+        let mut envelope = json!({"payload": payload, "sha256": digest});
+        let encoded = encode_delta(payload.clone());
+        assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), serde_json::to_vec(&envelope).unwrap());
+        let mut expected = payload.clone();
+        expected.as_object_mut().unwrap().remove("state");
+        for raw in [serde_json::to_vec(&envelope).unwrap(), serde_json::to_vec_pretty(&envelope).unwrap()] {
+            assert_eq!(decode_delta(&raw, 7, true), payload);
+            assert_eq!(decode_delta(&raw, 7, false), expected);
+            assert!(std::panic::catch_unwind(|| decode_delta(&raw, 8, false)).is_err());
+        }
+        envelope["payload"]["state"]["receipts"][0]["seq"] = json!(124);
+        let corrupt = serde_json::to_vec(&envelope).unwrap();
+        assert!(std::panic::catch_unwind(|| decode_delta(&corrupt, 7, false)).is_err());
+    }
+
     #[test]
     fn correction_groups_index_matches_streaming_and_block_histograms_sum_exactly() {
         let root=std::env::temp_dir().join(format!("bt-group-index-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
