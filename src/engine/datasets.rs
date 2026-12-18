@@ -1009,6 +1009,8 @@ pub(crate) struct Store {
     #[cfg(feature = "server")]
     runtime: Option<config::Runtime>,
     catalog: Arc<Catalog>,
+    #[cfg(feature = "server")]
+    routes: Mutex<Option<influx::RouteCache>>,
     worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
 }
 
