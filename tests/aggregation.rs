@@ -528,3 +528,310 @@ fn legacy_bounded_summary_is_checked_and_never_silently_truncated() {
     fs::write(file, []).unwrap();
     assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("503"));
 }
+
+#[test]
+fn selective_delete_snapshot_and_restart() {
+    let dir = Temp::new("deletion");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["durable_writes"] = json!(true);
+    spec["settings"]["partition"] = json!("month");
+    spec["grouped_rollups"] =
+        json!({"points":{"dimensions":["state"],"fields":["watts"],"intervals":[10]}});
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([
+            [0, 1, "tmp-a"],
+            [1, 2, "tmp-a"],
+            [2, 3, "keep"],
+            [3, 4, null],
+            [3000000, 5, "tmp-b"]
+        ]),
+    );
+    let q = json!({"table":"points","start":0,"end":10,"interval":10,"aggregates":[["count","*"],["sum","watts"]]});
+    let mut g = q.clone();
+    g["group_by"] = json!(["state"]);
+    g["filters"] = json!([["state", "not_in", ["keep"]], ["state", "ends_with", "-a"]]);
+    for bad in [
+        json!({"tables":["points"],"dry_run":true}),
+        json!({"tables":["points"],"filters":null,"end":10,"dry_run":true}),
+        json!({"tables":["points"],"filters":[],"dry_run":true}),
+        json!({"tables":["points"],"filters":[["state","not_in",[]]],"dry_run":true}),
+        json!({"tables":["points"],"filters":[["state","eq","keep"]],"strat":1,"dry_run":true}),
+        json!({"dry_run":false,"confirmation":"guess"}),
+    ] {
+        assert!(call(&db, "delete", &bad).is_err());
+    }
+    let names: Vec<_> = (0..1000)
+        .map(|i| format!("tmp-{i}"))
+        .chain(["tmp-a".to_owned(), "tmp-b".to_owned()])
+        .collect();
+    let preview = call(
+        &db,
+        "delete",
+        &json!({"tables":["points"],"filters":[["state","in",names]],"start":1,"dry_run":true}),
+    )
+    .unwrap();
+    assert_eq!(preview["total"], 2);
+    assert_eq!(preview["partitions"], json!([197001, 197002]));
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, 4, 10]])
+    );
+    append(&db, json!([[1, 77, "tmp-a"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    let execute = json!({"dry_run":false,"confirmation":preview["confirmation"]});
+    call(&db, "delete", &execute).unwrap();
+    let verify = |db: &Embedded| {
+        assert_eq!(
+            call(db, "aggregate", &q).unwrap()["rows"],
+            json!([[0, 4, 85]])
+        );
+        assert_eq!(
+            call(db, "aggregate", &g).unwrap()["rows"],
+            json!([[0, "tmp-a", 2, 78]])
+        );
+        let raw = call(
+            db,
+            "query",
+            &json!({"table":"points","start":0,"end":4000000}),
+        )
+        .unwrap();
+        assert_eq!(
+            raw["rows"],
+            json!([
+                [0, 1, "tmp-a"],
+                [1, 77, "tmp-a"],
+                [2, 3, "keep"],
+                [3, 4, null]
+            ])
+        );
+        let d = call(
+            db,
+            "distinct",
+            &json!({"table":"points","column":"state","sort":"count","descending":true,"limit":1}),
+        )
+        .unwrap();
+        assert_eq!(
+            d["rows"],
+            json!([{"value":"tmp-a","count":2,"first_seen":0,"last_seen":1}])
+        );
+    };
+    verify(&db);
+    drop(db);
+    fs::write(dir.dataset().join(".catalog.pending"), b"interrupted").unwrap();
+    let db = dir.db(false);
+    assert_eq!(call(&db, "delete", &execute).unwrap()["total"], 2);
+    verify(&db);
+    call(&db, "compact", &json!({"confirm":true})).unwrap();
+    verify(&db);
+    call(
+        &db,
+        "compact",
+        &json!({"purge_retired":true,"readers_stopped":true}),
+    )
+    .unwrap();
+    drop(db);
+    verify(&dir.db(false));
+}
+
+#[test]
+fn selective_delete_multitable_failure_retry_and_restore() {
+    let dir = Temp::new("deletion-retry");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points_5m"] = spec["tables"]["points"].clone();
+    call(&db, "create", &spec).unwrap();
+    for table in ["points", "points_5m"] {
+        call(
+            &db,
+            "append",
+            &json!({"table":table,"rows":[[0,1,"tmp"],[300,2,"keep"]]}),
+        )
+        .unwrap();
+    }
+    let mut request = json!({"tables":["points"],"dry_run":true,"filters":[["state","starts_with","tm"]],"end":300});
+    assert!(call(&db, "delete", &request).is_err());
+    request["include_rollups"] = json!(true);
+    let p = call(&db, "delete", &request).unwrap();
+    assert_eq!(p["matched_rows"], json!({"points":1,"points_5m":1}));
+    let execute = json!({"dry_run":false,"confirmation":p["confirmation"]});
+    let stage = dir.dataset().join(".catalog.pending");
+    fs::create_dir(&stage).unwrap();
+    assert!(call(&db, "delete", &execute).is_err());
+    let query = |db: &Embedded, table: &str| {
+        call(db, "query", &json!({"table":table,"start":0,"end":600})).unwrap()["rows"].clone()
+    };
+    for table in ["points", "points_5m"] {
+        assert_eq!(query(&db, table).as_array().unwrap().len(), 2)
+    }
+    fs::remove_dir(stage).unwrap();
+    call(&db, "delete", &execute).unwrap();
+    append(&db, json!([[0, 3, "tmp"]]));
+    let q = json!({"table":"points","column":"watts","filters":[["watts","in",[1,3]]]});
+    assert_eq!(
+        call(&db, "distinct", &q).unwrap()["rows"],
+        json!([{"value":3,"count":1,"first_seen":0,"last_seen":0}])
+    );
+    drop(db);
+    let copy = Temp::new("restored");
+    fs::create_dir_all(copy.dataset()).unwrap();
+    for file in fs::read_dir(dir.dataset()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            fs::copy(file.path(), copy.dataset().join(file.file_name())).unwrap();
+        }
+    }
+    let restored = copy.db(true);
+    assert_eq!(query(&restored, "points_5m"), json!([[300, 2, "keep"]]));
+    assert_eq!(
+        query(&restored, "points"),
+        json!([[0, 3, "tmp"], [300, 2, "keep"]])
+    );
+}
+
+#[test]
+fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = Temp::new("dead-leaf");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!([
+            [0, 1, "drop"],
+            [1, 2, "drop"],
+            [2, 3, "keep"],
+            [3, 4, "keep"]
+        ]),
+    );
+    let p = call(
+        &db,
+        "delete",
+        &json!({"dry_run":true,"tables":["points"],"end":2}),
+    )
+    .unwrap();
+    assert_eq!(p["total"], 2);
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    )
+    .unwrap();
+    // Only the first block in this disposable shard is dead. Its payload
+    // checksum would reject a reader that still touched the obsolete bytes.
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.dataset().join("period-197000-0000.breaktest-db"))
+        .unwrap();
+    f.seek(SeekFrom::Start(40)).unwrap();
+    f.write_all(b"dead").unwrap();
+    drop(f);
+    let query = json!({"table":"points","start":0,"end":10});
+    let kept = json!([[2, 3, "keep"], [3, 4, "keep"]]);
+    assert_eq!(call(&db, "query", &query).unwrap()["rows"], kept);
+    let result = call(&db, "compact", &json!({"confirm":true,"adaptive":true})).unwrap();
+    assert!(
+        result["bytes_retired"].as_u64().unwrap() > result["bytes_published"].as_u64().unwrap()
+    );
+    call(
+        &db,
+        "compact",
+        &json!({"purge_retired":true,"readers_stopped":true}),
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(call(&dir.db(true), "query", &query).unwrap()["rows"], kept);
+}
+
+#[test]
+fn preview_isolates_float_continuations_from_later_retention() {
+    let dir = Temp::new("preview-float");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[1, 100.0, "drop"], [2, 2.0, "keep"]]));
+    let cascade = json!({"tables":["points"],"dry_run":true,"filters":[["state","eq","drop"]]});
+    let preview = call(&db, "delete", &cascade).unwrap();
+    assert!(call(&db, "compact", &json!({"confirm":false})).is_err());
+    let purge = json!({"purge_retired":true,"readers_stopped":true});
+    assert_eq!(call(&db, "compact", &purge).unwrap()["unlinked_bytes"], 0);
+    assert!(call(&db, "delete", &json!([false, preview["confirmation"]])).is_err());
+    append(&db, json!([[3, 3.0, "late"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    let confirm = |p: Value| {
+        call(
+            &db,
+            "delete",
+            &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+        )
+        .unwrap();
+    };
+    confirm(preview);
+    let q = json!({"table":"points","start":0,"end":10,"interval":10,"aggregates":[["sum","watts"],["count","*"]]});
+    let expected = json!([[0, 5.0, 2]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    confirm(
+        call(
+            &db,
+            "delete",
+            &json!({"tables":["points"],"dry_run":true,"mode":"raw_only","end":10}),
+        )
+        .unwrap(),
+    );
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    drop(db);
+    assert_eq!(
+        call(&dir.db(false), "aggregate", &q).unwrap()["rows"],
+        expected
+    );
+}
+
+#[test]
+fn forced_compaction_keeps_masks_when_a_hole_breaks_regular_timestamps() {
+    let dir = Temp::new("compact-regular");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(8192);
+    call(&db, "create", &spec).unwrap();
+    let rows: Vec<_> = (0..8192).map(|i| json!([i, 1, "same"])).collect();
+    append(&db, Value::Array(rows));
+    let p = call(
+        &db,
+        "delete",
+        &json!({"tables":["points"],"dry_run":true,"start":4000,"end":4001}),
+    )
+    .unwrap();
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    )
+    .unwrap();
+    let catalog = dir.dataset().join("catalog.bt");
+    let original = fs::read(&catalog).unwrap();
+    let report = call(&db, "compact", &json!({"confirm":true})).unwrap();
+    assert!(report["bytes_written"].as_u64().unwrap() > 0);
+    assert_eq!(report["shards_skipped"], 1);
+    assert_eq!(report["net_shard_bytes"], 0);
+    assert_eq!(report["bytes_published"], 0);
+    assert_eq!(fs::read(catalog).unwrap(), original);
+    assert!(!fs::read_dir(dir.dataset()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("compact-")
+    }));
+    drop(db);
+    let db = dir.db(false);
+    let q = json!({"table":"points","start":3999,"end":4002});
+    assert_eq!(
+        call(&db, "query", &q).unwrap()["rows"],
+        json!([[3999, 1, "same"], [4001, 1, "same"]])
+    );
+}

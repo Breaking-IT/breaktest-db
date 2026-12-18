@@ -80,6 +80,7 @@ struct State {
     count: u64,
     integer: i128,
     float: f64,
+    prefix: f64,
     time: i64,
     selected: Value,
     bytes: usize,
@@ -183,6 +184,7 @@ struct Span {
 }
 
 struct Query<'a> {
+    retained: Vec<(i64, i64)>,
     plan: &'a Plan,
     start: i64,
     end: i64,
@@ -308,6 +310,7 @@ impl<'a> Query<'a> {
             }
         }
         Ok(Self {
+            retained: vec![],
             plan,
             start,
             end,
@@ -447,18 +450,25 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    fn block(&mut self, decoder: &mut project::Decoder, block: project::Block<'_>) -> Result<()> {
+    fn block(
+        &mut self,
+        decoder: &mut project::Decoder,
+        block: project::Block<'_>,
+        deleted: container::Deleted,
+    ) -> Result<()> {
         memory::admit("/query")?;
         let mut times = Vec::new();
         decoder.scan(block, self.fields.len(), self.mask, |col, n, data| {
             if col == 0 {
                 // Only first/last use individual timestamps after grouping.
-                if !self.metrics.iter().any(|m| matches!(m.op, First | Last))
+                if deleted.is_empty()
+                    && !self.metrics.iter().any(|m| matches!(m.op, First | Last))
                     && let Some((first, step)) = project::regular(data, n)
                 {
                     return self.regular(first, step, n);
                 }
                 times = project::times(data, n);
+                deleted.hide(&mut times);
                 return self.group(&times);
             }
             let kind = &self.plan.columns[col].1;
@@ -658,6 +668,19 @@ impl Dataset {
         let use_rollups = flag("use_rollups", true)?;
         let explain = flag("explain", false)?;
         let snapshot = self.snapshot(table);
+        if use_rollups && let Some(index) = &snapshot.index {
+            query.retained = index
+                .retained_ranges(table)
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < query.end && b >= query.start)
+                .collect();
+        }
+        let use_rollups = use_rollups
+            && snapshot
+                .index
+                .as_ref()
+                .is_none_or(|i| i.clean(table, query.start, query.end));
         let mut profile = started.map(|s| Timings {
             prepare_us: s.elapsed().as_micros(),
             ..Default::default()
