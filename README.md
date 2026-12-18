@@ -2,7 +2,7 @@
 
 BreakTest DB is an embedded and standalone time-series database for performance tests, monitoring and application-defined data. The HTTP service and in-process Rust library share a storage engine. No external database is required.
 
-**[Documentation](docs/README.md)** · [Install](docs/install.md) · [Your first dataset](docs/first-dataset.md) · [Query methods](docs/queries.md) · [BreakTest runs](docs/runs.md) · [Embed in Rust](docs/embedded.md)
+**[Documentation](docs/README.md)** · [Install](docs/install.md) · [Server configuration](docs/configuration.md) · [Your first dataset](docs/first-dataset.md) · [Query methods](docs/queries.md) · [BreakTest runs](docs/runs.md) · [Embed in Rust](docs/embedded.md)
 
 ## Choose a workload
 

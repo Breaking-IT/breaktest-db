@@ -183,7 +183,7 @@ mod codec_experiment;
 pub fn run_cli() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--help") | Some("-h") => println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."),
+        Some("--help") | Some("-h") => println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | serve --config FILE | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."),
         Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
         Some("sealed-reader") | Some("serve") | Some("service") => engine::serve(&args[1..]),
         Some("monitor-segment") => {
@@ -213,7 +213,7 @@ pub fn run_cli() {
         Some("v3") => engine::experiment::main(),
         #[cfg(feature = "experiments")]
         Some(_) => codec_experiment::main(),
-        _ => { eprintln!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."); std::process::exit(2); }
+        _ => { eprintln!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | serve --config FILE | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."); std::process::exit(2); }
     }
 }
 

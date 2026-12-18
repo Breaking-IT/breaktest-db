@@ -299,49 +299,68 @@ impl Dataset {
 }
 
 impl Store {
+    pub(crate) fn write_limit(&self) -> usize {
+        self.runtime.as_ref().map_or(LIMIT, |r| r.limit)
+    }
+
     pub(crate) fn influx_write(
         &self,
         root: &Path,
         path: &str,
         encoding: &str,
         body: &[u8],
-        allowed: &str,
         authorize: impl Fn(Option<&str>) -> bool,
     ) -> Result<()> {
         let (id, precision) = options(path)?;
-        if !valid(allowed) {
-            return Err("503 invalid destination".into());
+        let limit = self.write_limit();
+        if body.len() > limit {
+            return Err("413 write budget".into());
         }
-        let routes: Option<BTreeMap<String, Route>> =
-            std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES")
-                .map(|path| {
-                    serde_json::from_slice(
-                        &fs::read(path).map_err(|_| "503 route file unavailable")?,
-                    )
-                    .map_err(|_| "503 invalid route file")
-                })
-                .transpose()?;
-        let route = if let Some(routes) = &routes {
-            let route = routes.get(id).ok_or("403 bucket not allowed")?;
-            if !authorize(Some(&route.token)) {
+        let mut routes = None;
+        let mut route = None;
+        let destination;
+        let id = if let Some(writers) = self.runtime.as_ref().and_then(|r| r.writers.as_ref()) {
+            let (target, token) = writers.get(id).ok_or("403 bucket not allowed")?;
+            if !authorize(Some(token)) {
                 return Err("403 write token required".into());
             }
-            Some(route)
+            target.as_str()
         } else {
-            if !authorize(None) {
-                return Err("403 write token required".into());
+            destination = std::env::var("BREAKTEST_DB_INFLUX_BUCKET")
+                .map_err(|_| "404 write endpoint disabled")?;
+            if !valid(&destination) {
+                return Err("503 invalid destination".into());
             }
-            if id != allowed {
-                return Err("403 bucket not allowed".into());
+            if let Some(path) = std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES") {
+                let map: BTreeMap<String, Route> = serde_json::from_slice(
+                    &fs::read(path).map_err(|_| "503 route file unavailable")?,
+                )
+                .map_err(|_| "503 invalid route file")?;
+                routes = Some(map);
+                let r = routes
+                    .as_ref()
+                    .unwrap()
+                    .get(id)
+                    .ok_or("403 bucket not allowed")?;
+                if !authorize(Some(&r.token)) {
+                    return Err("403 write token required".into());
+                }
+                route = Some(r);
+            } else {
+                if !authorize(None) {
+                    return Err("403 write token required".into());
+                }
+                if id != destination {
+                    return Err("403 bucket not allowed".into());
+                }
             }
-            None
+            destination.as_str()
         };
-        let id = allowed;
         let mut decoded = Vec::new();
         let body = match encoding {
             "gzip" => {
                 flate2::read::MultiGzDecoder::new(body)
-                    .take(LIMIT as u64 + 1)
+                    .take(limit as u64 + 1)
                     .read_to_end(&mut decoded)
                     .map_err(|_| "400 invalid gzip")?;
                 decoded.as_slice()
@@ -349,7 +368,7 @@ impl Store {
             "" | "identity" => body,
             _ => return Err("415 unsupported encoding".into()),
         };
-        if body.len() > LIMIT {
+        if body.len() > limit {
             return Err("413 line protocol batch too large".into());
         }
         let d = {
@@ -360,6 +379,7 @@ impl Store {
                 let d = Arc::new(Dataset::open(
                     root.join(".datasets").join(format!("dataset-{id}")),
                     false,
+                    self.policy(id),
                 )?);
                 catalog.insert(id.into(), d.clone());
                 d
@@ -383,7 +403,7 @@ impl Store {
             recent = Some(cache);
         }
         if !rows.is_empty() {
-            if d.profile.settings.durable_writes {
+            if d.effective.durable_writes {
                 d.durable_batch(rows, retry, None)?;
             } else {
                 d.buffered_influx(rows, retry)?;

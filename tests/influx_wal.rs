@@ -27,8 +27,15 @@ fn start(root: &PathBuf, addr: &str) -> Child {
     if routes.exists() {
         command.env("BREAKTEST_DB_INFLUX_ROUTES", routes);
     }
+    let config = root.join("server.toml");
+    if config.exists() {
+        command
+            .args(["serve", "--config", config.to_str().unwrap()])
+            .env("SECOND_WRITER", "s".repeat(48));
+    } else {
+        command.args(["serve", root.to_str().unwrap(), addr]);
+    }
     let child = command
-        .args(["serve", root.to_str().unwrap(), addr])
         .env_remove("BREAKTEST_DB_ROLE")
         .env("BREAKTEST_DB_ADMIN_TOKEN", "a".repeat(48))
         .env("BREAKTEST_DB_INFLUX_TOKEN", "w".repeat(48))
@@ -364,4 +371,150 @@ fn routed_writer_can_send_untagged_points_without_a_host_column() {
         s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
         1
     );
+}
+
+impl Server {
+    fn configure(&mut self, policy: &str) {
+        let toml = format!(
+            "[server]\nlisten = {:?}\ndata_dir = {:?}\n{}",
+            self.addr, self.root, policy
+        );
+        fs::write(self.root.join("server.toml"), toml).unwrap();
+        self.reboot();
+    }
+}
+
+#[test]
+fn config_overlays_preserve_catalog_and_recover_pending_wal() {
+    let mut s = dataset(false);
+    let status = "/datasets/demo/status";
+    let dir = s.root.join(".datasets/dataset-demo");
+    let original = fs::read(dir.join("profile.json")).unwrap();
+    let catalog = fs::read(dir.join("catalog.bt")).unwrap();
+    s.configure(
+        r#"
+memory_limit = "512MiB"
+max_connections = 128
+[storage]
+durability = "buffered"
+flush_interval = "2m"
+flush_rows = 100
+flush_bytes = "2MiB"
+[databases.demo]
+durability = "sync"
+flush_rows = 10
+[ingestion.influxdb]
+enabled = true
+max_request_size = "1KiB"
+[databases.demo.ingestion.influxdb]
+enabled = true
+bucket = "west"
+token_env = "BREAKTEST_DB_INFLUX_TOKEN"
+[databases.other.ingestion.influxdb]
+enabled = true
+token_env = "SECOND_WRITER"
+"#,
+    );
+    let process = s.post("/status", "a", false, b"{}", 200);
+    assert!(
+        process["memory"]["admission_limit_bytes"].as_u64().unwrap() <= (512u64 << 20) / 100 * 95
+    );
+    let info = s.post(status, "a", false, b"{}", 200);
+    assert_eq!(
+        info["effective_settings"],
+        json!({"flush_ms":120000,"flush_rows":10,"flush_bytes":2097152,"durable_writes":true})
+    );
+    assert_eq!(info["profile"]["settings"]["flush_rows"], 500);
+    assert_eq!(fs::read(dir.join("catalog.bt")).unwrap(), catalog);
+    let schema = json!({"version":1,"lifecycle":"continuous","tables":{"net":[["time","timestamp_us",false],["bytes","uint64",false]]}});
+    s.post(
+        "/datasets/other/create",
+        "a",
+        false,
+        schema.to_string().as_bytes(),
+        200,
+    );
+    let other = s.post("/datasets/other/status", "a", false, b"{}", 200);
+    assert_eq!(other["effective_settings"]["flush_rows"], 100);
+    assert_eq!(other["effective_settings"]["durable_writes"], false);
+    let point = b"net bytes=42u 1000";
+    s.post("/write?db=demo", "w", false, point, 403);
+    s.post("/write?db=other", "w", false, point, 403);
+    s.post("/write?db=other", "s", false, point, 204);
+    s.post("/write?db=other", "s", false, &[b'x'; 1025], 413);
+    s.post(
+        "/api/v2/write?bucket=west&precision=us",
+        "w",
+        false,
+        point,
+        204,
+    );
+    let wal = dir.join("write-00000000000000000001.wal");
+    assert!(wal.exists());
+    s.configure("[storage]\ndurability='buffered'\nflush_interval='100ms'\n[ingestion.influxdb]\nenabled=false");
+    s.post("/write?db=demo", "w", false, point, 403);
+    let info = s.post(status, "a", false, b"{}", 200);
+    assert_eq!(info["effective_settings"]["durable_writes"], false);
+    assert_eq!(info["pending_rows"], 0);
+    assert!(!wal.exists());
+    s.post(
+        "/datasets/demo/append",
+        "a",
+        false,
+        br#"{"table":"net","rows":[[2000,43]]}"#,
+        200,
+    );
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(30));
+        if s.post(status, "a", false, b"{}", 200)["pending_rows"] == 0 {
+            break;
+        }
+    }
+    fs::remove_file(s.root.join("server.toml")).unwrap();
+    s.reboot();
+    let info = s.post(status, "a", false, b"{}", 200);
+    assert!(info.get("effective_settings").is_none());
+    assert_eq!(fs::read(dir.join("profile.json")).unwrap(), original);
+    let query = br#"{"table":"net","start":0,"end":3000}"#;
+    assert_eq!(
+        s.post("/datasets/demo/query", "a", false, query, 200)["rows"],
+        json!([[1000, 42], [2000, 43]])
+    );
+}
+
+#[test]
+fn invalid_config_fails_before_creating_data_directory() {
+    let s = server();
+    let data = s.root.join("unused");
+    let config = s.root.join("invalid.toml");
+    for bad in [
+        "memory_limit='0GiB'",
+        "[storage]\ndurability='async'",
+        "[storage]\nflush_ms=99",
+        "[databases.demo]\nflush_byte=1",
+        "[databases.example]\nflush_rows=0",
+        "[storage]\nflush_bytes='100MiB'",
+        "[storage]\nflush_interval='18446744073709551615d'",
+        "[databases.demo.ingestion.influxdb]\nenabled=true",
+        "[server_extra]\nfoo=true",
+    ] {
+        fs::write(
+            &config,
+            format!("[server]\nlisten='127.0.0.1:0'\ndata_dir={data:?}\n{bad}"),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .env_remove("BREAKTEST_DB_ADMIN_TOKEN")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{bad}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!data.exists());
+    }
 }

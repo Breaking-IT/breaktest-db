@@ -16,7 +16,7 @@ Roll out the DB first, then update the application dependency pins once a DB rev
 
 ## Generic datasets
 
-Use the [installation environment](install.md#check-readiness) over HTTP or the embedded admin method. The example uses a new ID under the storage root. IDs and table and column names accept 1–64 lowercase ASCII letters, digits or underscores. The application must enforce tenant access and choose distinct IDs. Each dataset has one writable owner and an immutable version 1 profile.
+Use the [installation environment](install.md#check-readiness) over HTTP or the embedded admin method. The example uses a new ID under the storage root. IDs and table and column names accept 1–64 lowercase ASCII letters, digits or underscores. The application must enforce tenant access and choose distinct IDs. Each dataset has one writable owner and an immutable version 1 profile. The standalone server supports [runtime overrides](configuration.md) for durability and flush thresholds.
 
 ```sh
 post_dataset() {

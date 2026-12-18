@@ -6,10 +6,16 @@ use std::{fs, sync::{OnceLock,atomic::{AtomicU64,Ordering}}, time::Instant};
 const MIB:u64=1024*1024;
 static REJECTED:AtomicU64=AtomicU64::new(0);
 
+// Set only during standalone startup, before workers or admission checks.
+#[cfg(feature="server")]
+pub(crate) static SERVER_BUDGET:OnceLock<u64>=OnceLock::new();
+
 pub(crate) fn limit()->u64 {
     static LIMIT:OnceLock<u64>=OnceLock::new();
     *LIMIT.get_or_init(|| {
         let configured=std::env::var("BT_MEMORY_LIMIT_BYTES").ok().and_then(|v|v.parse().ok());
+        #[cfg(feature="server")]
+        let configured=configured.into_iter().chain(SERVER_BUDGET.get().copied()).min();
         let container=number("/sys/fs/cgroup/memory.max").filter(|n|*n<1u64<<60);
         if let Some(limit)=configured.into_iter().chain(container).min() {return limit/100*95;}
         // Use physical capacity rather than a fixed share reserved for this service.

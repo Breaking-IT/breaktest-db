@@ -2,7 +2,7 @@
 //! No trailers, chunk extensions or mixed framing on this write-only path.
 use std::io::{BufRead, Read};
 
-pub(super) fn chunks(input: &mut impl BufRead) -> Result<Vec<u8>, String> {
+pub(super) fn chunks(input: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     let mut line = Vec::new();
     let mut ending = [0; 2];
@@ -20,7 +20,7 @@ pub(super) fn chunks(input: &mut impl BufRead) -> Result<Vec<u8>, String> {
         let n = usize::from_str_radix(std::str::from_utf8(digits).unwrap(), 16)
             .map_err(|_| "400 chunk size")?;
         let start = body.len();
-        if n > (8 << 20) - start {
+        if n > limit - start {
             return Err("413 write budget".into());
         }
         body.resize(start + n, 0);
@@ -41,7 +41,7 @@ pub(super) fn chunks(input: &mut impl BufRead) -> Result<Vec<u8>, String> {
 #[test]
 fn chunk_boundaries_and_budget() {
     let mut input = b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nnext".as_slice();
-    assert_eq!(chunks(&mut input).unwrap(), b"abcde");
+    assert_eq!(chunks(&mut input, 8 << 20).unwrap(), b"abcde");
     assert_eq!(input, b"next");
     for mut bad in [
         b"800001\r\n".as_slice(),
@@ -50,6 +50,6 @@ fn chunk_boundaries_and_budget() {
         b"+1\r\n",
         b"0\r\na:1\r\n\r\n",
     ] {
-        assert!(chunks(&mut bad).is_err());
+        assert!(chunks(&mut bad, 8 << 20).is_err());
     }
 }
