@@ -4,26 +4,7 @@ Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db se
 
 ## Docker
 
-Build the image from the repository root with `docker build -t breaktest-db:local .`. Copy the example to `breaktest-db.toml` beside this Compose file. Supply independent random tokens of at least 32 characters through the host environment.
-
-```yaml
-services:
-  db:
-    image: breaktest-db:local
-    user: "1000:1000"
-    command: ["serve", "--config", "/etc/breaktest-db.toml"]
-    stop_grace_period: 45s
-    ports:
-      - "127.0.0.1:8099:8099"
-    volumes:
-      - ./breaktest-db.toml:/etc/breaktest-db.toml:ro
-      - data:/data
-    environment:
-      - BREAKTEST_DB_ADMIN_TOKEN
-      - METRICS_WRITER_TOKEN
-volumes:
-  data:
-```
+Use the [Docker quick start](docker.md) with the [Compose example](../examples/compose.yaml) and [TOML file](../examples/breaktest-db.toml) in the same folder. Set `BT_DB_IMAGE` to select a version or a local build. Supply independent random tokens of at least 32 characters through the host environment.
 
 The example configures two databases. The application still creates each [dataset and its tables](datasets.md) through the existing API. Each `[databases.ID]` entry selects a generic dataset by its existing ID. It neither creates storage nor restricts database creation. Table definitions, partitioning, physical layout and rollup definitions stay with the application. Native performance runs, host metrics and synthetic monitoring retain their existing storage policies.
 

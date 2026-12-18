@@ -38,6 +38,8 @@ The arguments to `serve` are the data directory and listen address. To install t
 
 ## Run with Docker
 
+For a ready-to-run Compose service with persistent storage and TOML settings, follow the [standalone Docker quick start](docker.md).
+
 Use Docker with BuildKit. The development build skips the image build's test suite. The named volume keeps your data when the container stops.
 
 ```sh
