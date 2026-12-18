@@ -247,7 +247,7 @@ Median RS directory size changed from 58,782.5 to 61,561.5 bytes in the original
 
 ### Phase 2 release checks
 
-The [CI workflow](../.github/workflows/ci.yml) compares release builds from the same runner on pull requests and pushes to main. The reference is the common product dependency `55596d9`. Its source needs to remain available until both applications move to the next reference. The [generated benchmark profile](../tools/benchmark_profile.py) uses the public positional wire contract. Verify the actual product profiles separately with `tools/check_product_profiles.py`.
+The [CI workflow](../.github/workflows/ci.yml) builds both revisions in parallel, checks the compiler versions match and measures both binaries on one runner. The compatibility job uses the same two binaries on a separate runner. The reference is the common product dependency `55596d9`. Its source needs to remain available until both applications move to the next reference. The [generated benchmark profile](../tools/benchmark_profile.py) uses the public positional wire contract. Verify the actual product profiles separately with `tools/check_product_profiles.py`.
 
 The fixed-layout comparison requires exact compressed payloads and query hashes. The ten-second comparison permits differences in block boundaries. It checks query hashes independently of timings. The [performance check](../tools/check_run_performance.py) compares 24 alternating pairs. It flags a consistent adverse direction using a one-sided sign test with a Bonferroni correction across 20 metrics, at a family-wise error rate of 0.05. Ties count against an alert. At 24 pairs this requires at least 20 worse results for a metric. Correlated observations on a shared runner can distort the test. Review the paired magnitude and repeat any alert on an isolated host. A clean run cannot establish exact equivalence.
 
@@ -264,7 +264,7 @@ python3 tools/sustained_run_bench.py pin/server candidate/server candidate/embed
 python3 tools/check_run_performance.py results/comparison.json
 ```
 
-The last command reads the ten-second comparison in the workflow’s `native-performance` artifact. The two workload commands use temporary storage and local loopback services.
+The last command reads the ten-second comparison in the workflow’s `native-performance` artifact. The fixed-layout comparison and workload reports are in the `native-compatibility` artifact. The two workload commands use temporary storage and local loopback services.
 
 ### Isolating live service overhead
 
