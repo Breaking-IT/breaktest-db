@@ -30,6 +30,16 @@ impl Decoder {
         mask: u64,
         mut visit: impl FnMut(usize, usize, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.scan_frames(block, width, mask, |col, n, data, _, _| visit(col, n, data))
+    }
+
+    fn scan_frames(
+        &mut self,
+        block: Block<'_>,
+        width: usize,
+        mask: u64,
+        mut visit: impl FnMut(usize, usize, &[u8], &[u8], &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         fn size(data: &mut &[u8]) -> usize {
             u32::from_be_bytes(take(data, 4).try_into().unwrap()) as usize
         }
@@ -61,7 +71,7 @@ impl Decoder {
                 {
                     return Err("503 dataset column checksum mismatch".into());
                 }
-                visit(col, n, &self.scratch)?;
+                visit(col, n, &self.scratch, digest, frame)?;
             }
             assert!(data.is_empty());
             Ok(())
@@ -351,5 +361,101 @@ mod tests {
                 .unwrap_err()
                 .starts_with("503")
         );
+    }
+}
+
+/// Maintenance-only recompression. Keep each column's encoding and checksum,
+/// so readers do exactly the same projection and decoding work as before.
+pub(in crate::engine) struct Repacker {
+    decoder: Decoder,
+    encoder: zstd::bulk::Compressor<'static>,
+    output: Vec<u8>,
+}
+impl Repacker {
+    pub(in crate::engine) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new()?,
+            encoder: zstd::bulk::Compressor::new(6)?,
+            output: vec![],
+        })
+    }
+
+    pub(in crate::engine) fn repack(&mut self, data: &[u8]) -> Result<&[u8], String> {
+        let header = data.get(..12).ok_or("503 short block")?;
+        let width = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+        if !(1..=64).contains(&width) {
+            return Err("503 invalid block width".into());
+        }
+        let out = &mut self.output;
+        out.clear();
+        out.extend_from_slice(header);
+        self.decoder.scan_frames(
+            Block::VerifiedContainer(data),
+            width,
+            u64::MAX,
+            |_, _, raw, digest, frame| {
+                let candidate = self
+                    .encoder
+                    .compress(raw)
+                    .map_err(|e| format!("503 recompression: {e}"))?;
+                let best = if candidate.len() < frame.len() {
+                    &candidate[..]
+                } else {
+                    frame
+                };
+                out.extend_from_slice(&u32b(raw.len()));
+                out.extend_from_slice(&u32b(best.len()));
+                out.extend_from_slice(digest);
+                out.extend_from_slice(best);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod repack_tests {
+    use super::*;
+
+    #[test]
+    fn repacking_preserves_encoded_cells_and_column_checksums() {
+        let schema = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("label".into(), "text".into()),
+            ("value".into(), "double precision".into()),
+        ];
+        let rows: Vec<Row> = (0..8192i64)
+            .map(|i| {
+                vec![
+                    Some((i * 200000).to_be_bytes().to_vec()),
+                    (i % 7 != 0).then(|| format!("tag-{}", i % 1000).into_bytes()),
+                    Some(((i * 37 % 10001) as f64 / 100.0).to_be_bytes().to_vec()),
+                ]
+            })
+            .collect();
+        let mut block = vec![];
+        write_block(&mut block, &rows, &schema, 3, true);
+        let mut pack = Repacker::new().unwrap();
+        let packed = pack.repack(&block).unwrap();
+        assert!(packed.len() <= block.len());
+        let columns = |bytes: &[u8]| {
+            let mut columns = vec![];
+            Decoder::new()
+                .unwrap()
+                .scan(
+                    Block::Segment(bytes),
+                    schema.len(),
+                    u64::MAX,
+                    |_, n, data| {
+                        columns.push((n, data.to_vec()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            columns
+        };
+        assert_eq!(columns(packed), columns(&block));
+        assert!(pack.repack(&block[..block.len() - 1]).is_err());
     }
 }

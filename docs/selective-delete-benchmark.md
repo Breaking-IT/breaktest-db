@@ -1,6 +1,25 @@
 # Historical deletion measurements
 
-## Rollup repair, raw retention and reclamation
+## Forced sparse compaction with recompression
+
+The original forced rewrite grew the four affected shards by 153,483 bytes relative to the masked snapshot. A frame inspection showed that the second column of four-column frames alone grew by 122,296 bytes. This includes raw container names and grouped summary counts. Deleting occasional rows changes regular timestamp strides and repeated sequences. The replacement summaries and filesystem allocation also affect comparisons with the original fixture.
+
+The updated forced path tries zstd level 6 for each surviving column frame and retains the smaller representation. Three local runs used fresh copies of the 50M fixture below. Each deleted 5,040 rows, repaired summaries, compacted and purged. Shards fell from 65,768,633 to 50,020,044 bytes. Recompression saved 15,897,825 bytes relative to the new frames before recompression. Most of the gain comes from stronger compression of existing data, so repeating the same operation will have diminishing returns.
+
+Median allocated space including the catalog was 65,728,512 bytes initially, 69,922,816 with masks and 52,936,704 after purge. That recovers 12.20 MiB against the original and 16.20 MiB against the masked snapshot. Median forced compaction took 5.88 s plus 14 ms for purge. The old forced path took 3.50 s in a separate baseline trial. The flush lock stays held longer. Prefer adaptive mode during normal ingestion.
+
+| Query | Masked ms | After purge ms |
+|---|---:|---:|
+| Full summary count | 2.12 | 1.94 |
+| Per-host min/max chart | 0.82 | 0.83 |
+| Full raw count | 131.60 | 100.84 |
+| Full raw minimum | 776.49 | 648.40 |
+
+These are medians of three per-run medians after one warm-up, with 21 summary or five raw queries per run. Both summary queries used zero raw blocks. The harness checks identical answers before and after. The 0.01 ms chart difference falls within run-to-run variation. Other datasets, disks and concurrent loads can behave differently.
+
+Run `python3 tools/delete_bench.py --reclaim "$scratch/roll"` three times after creating the fixture below.
+
+## Rollup repair, raw retention and reclamation before recompression
 
 These measurements use the updated deletion engine and BTCONT03 catalogs. Each cell is a median of three independent local HTTP trials. The 50M-row fixture starts in January 1970, covers four monthly partitions and adds five-minute global and per-host summaries of usage. Its initial allocated size was 65,728,512 bytes. The predictable inputs compress well. The benchmark measures engine costs on a narrow synthetic table, without production traffic.
 
@@ -34,7 +53,7 @@ A single corrected group can replace several old fragments. Sparse repair staged
 | January raw_only | 24.84 | 19.78 | 1,052,940 | 15.79 | 0.29 | 11.9 |
 | Half cascade | 24.09 | 18.56 | 644,635 | 31.34 | 0.33 | 18.4 |
 
-Shard bytes exclude the catalog and preview replacements. Net space is initial minus final allocation of all dataset files after purge, measured via st_blocks × 512. Negative values mean growth. This metric cannot account for external filesystem snapshots or shared extents. CPU and peak RSS cover each entire server trial. Adaptive mode skipped all four sparse shards. Fully expiring January retired its partition directly. Keeping the same month's summaries required copying them to a new shard. Forcing sparse compaction took seconds and consumed more space.
+Shard bytes exclude the catalog and preview replacements. Net space is initial minus final allocation of all dataset files after purge, measured via st_blocks × 512. Negative values mean growth. This metric cannot account for external filesystem snapshots or shared extents. CPU and peak RSS cover each entire server trial. Adaptive mode skipped all four sparse shards. Fully expiring January retired its partition directly. Keeping the same month's summaries required copying them to a new shard. The earlier forced path consumed more space. See the updated measurements above.
 
 | Operation | Full count before / after / purged, ms | Forced raw count after, ms | Host chart before / after / purged, ms |
 |---|---:|---:|---:|
@@ -117,4 +136,4 @@ Run `python3 tools/delete_bench.py --matchers "$scratch/roll"` against the 50M f
 
 The six requests consumed 37.76 and 10.24 seconds of server CPU respectively. Local builds and tests overlapped some measurements. The IN results warrant a repeat on an idle host before drawing conclusions. The regex cache helps repeated short tags and offers no similar guarantee for high cardinality.
 
-A separate single maintenance run checked aggregate results against raw counts and grouped results before and after compaction. Sparse repair took 635 ms and a purge with no retired files took 0.26 ms (13.82 ms before the change). January raw-only retention committed in 17 ms and recovered 16,560,128 allocated bytes after compaction and purge. Forced sparse compaction took 4.34 s and **increased** allocated space by 1,773,568 bytes relative to the original fixture. Prefer adaptive compaction for sparse corrections.
+A separate single maintenance run checked aggregate results against raw counts and grouped results before and after compaction. Sparse repair took 635 ms and a purge with no retired files took 0.26 ms (13.82 ms before the change). January raw-only retention committed in 17 ms and recovered 16,560,128 allocated bytes after compaction and purge. Forced sparse compaction took 4.34 s and **increased** allocated space by 1,773,568 bytes relative to the original fixture. These figures predate the forced recompression and size guard described above.

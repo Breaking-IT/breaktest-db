@@ -99,13 +99,21 @@ Deletion adds a bitmap only to touched blocks. Offsets and row numbers stay stab
 
 ## Reclamation and recovery
 
-For sparse cleanup leave the masks in place. Readers skip entirely dead blocks before reading their payloads. Compaction holds the flush lock, copies untouched blocks and re-encodes surviving rows in affected shards. Budget free space for a second copy of those shards. Backpressure can produce 429 during long compactions. Use a quiet period. Use adaptive mode to retire wholly expired monthly or yearly partitions without rewriting their shards. All streams in a partition must be expired. Raw-only retention can leave live summaries in a mixed shard. The adaptive policy skips mixed shards below 10% estimated dead bytes and discards a candidate if it would not shrink the original shard. This threshold is a heuristic. The original forced operation with only confirm=true still rewrites every affected shard and can increase total size.
-
-The result reports partitions_dropped, shards_skipped, bytes_written (including rejected candidates), bytes_published and bytes_retired. These are shard lengths, excluding catalog and filesystem overhead. Actual space is released at purge.
+For routine cleanup use adaptive compaction. It skips mixed shards below 10% estimated dead bytes, copies intact blocks, and re-encodes surviving rows in partially deleted blocks. Readers already skip fully dead blocks. Both compaction modes retire wholly expired monthly or yearly partitions without rewriting their shards. All streams in a partition must be expired. Raw-only retention can leave live summaries in a mixed shard.
 
 ```sh
 post_dataset compact '{"confirm":true,"adaptive":true}' | jq .
 ```
+
+For sparse corrections where disk space matters more than maintenance time, force an attempt on every affected shard. This can involve most of a dataset if the matches span many months. It tries zstd level 6 on each surviving column frame and keeps the shorter compressed representation. Block boundaries, column encodings and checksums for intact blocks remain unchanged. No reader upgrade beyond the deletion-capable version is required.
+
+```sh
+post_dataset compact '{"confirm":true}' | jq .
+```
+
+Both modes discard replacements unless their file length shrinks. On Unix they also reject an increase in allocated blocks. Skipped shards keep their masks. Highly compressed data may yield no savings. The operation holds the flush lock, so schedule a quiet period and allow room for a second copy of the affected shards. Queries can continue. Ingestion backpressure can produce 429 during long compactions.
+
+The response reports partitions_dropped, shards_skipped, bytes_written (including rejected candidates), bytes_published and bytes_retired. net_shard_bytes is retired minus published bytes. recompressed_bytes_saved counts savings from stronger compression on accepted replacements alone. These figures exclude the catalog and filesystem overhead. Actual free space depends on allocation, snapshots and shared extents after purge.
 
 Verify queries again. Retired files preserve earlier snapshots. Drain all reads and stop separate readers and backup jobs before the following optional purge. The server relies on this operator assertion. Keep the writer serving only the maintenance connection.
 

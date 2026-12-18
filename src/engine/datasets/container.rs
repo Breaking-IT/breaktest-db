@@ -483,6 +483,11 @@ impl Transaction<'_> {
         rows: &[crate::Row],
         columns: &segments::Schema,
     ) -> Result<()> {
+        let (min, max, data) = Self::encode_block(rows, columns);
+        self.append_block(period, key, min, max, &data)
+    }
+
+    fn encode_block(rows: &[crate::Row], columns: &segments::Schema) -> (i64, i64, Vec<u8>) {
         let mut data = vec![];
         codec::adaptive::write_block(&mut data, rows, columns, 3, true);
         let mut min = i64::MAX;
@@ -492,7 +497,7 @@ impl Transaction<'_> {
             min = min.min(time);
             max = max.max(time);
         }
-        self.append_block(period, key, min, max, &data)
+        (min, max, data)
     }
 
     fn append_block(
@@ -819,6 +824,11 @@ impl Dataset {
         let mut skipped = 0;
         let mut dropped = Vec::new();
         let mut attempted = 0u64;
+        let mut repacker = (!adaptive)
+            .then(codec::adaptive::project::Repacker::new)
+            .transpose()
+            .map_err(storage)?;
+        let mut saved = 0u64;
         for (&period, parts) in &index.partitions {
             if parts.iter().all(|p| p.expired() || p.trees.is_empty()) {
                 for (i, p) in parts.iter().enumerate() {
@@ -871,8 +881,9 @@ impl Dataset {
                         partitions: BTreeMap::from([(period, vec![part])]),
                         ..Default::default()
                     },
-                    active: Some((path, f)),
+                    active: Some((path.clone(), f)),
                 };
+                let mut shard_saved = 0;
                 for key in old.trees.keys() {
                     let (table, _) = key.split_once('/').ok_or("503 invalid stream")?;
 
@@ -883,37 +894,58 @@ impl Dataset {
                         i64::MAX,
                         |_, _, _| true,
                         |data, deleted, _, node| {
-                            if deleted.is_empty() {
-                                return tx.append_block(period, key, node.lo, node.hi, data);
-                            }
-                            let mut rows = vec![];
-                            let mut i = 0;
-                            codec::read_stream(data, |row| {
-                                if !deleted.has(i) {
-                                    rows.push(row)
-                                }
-                                i += 1;
-                            });
-                            if rows.is_empty() {
-                                Ok(())
+                            let encoded;
+                            let (lo, hi, block) = if deleted.is_empty() {
+                                (node.lo, node.hi, data)
                             } else {
+                                let mut rows = vec![];
+                                let mut i = 0;
+                                codec::read_stream(data, |row| {
+                                    if !deleted.has(i) {
+                                        rows.push(row)
+                                    }
+                                    i += 1;
+                                });
+                                if rows.is_empty() {
+                                    return Ok(());
+                                }
                                 let schema = super::repair::schema(
                                     &self.plans[table.trim_start_matches(['@', '#'])],
                                     key,
                                 )?;
-                                tx.block(period, key, &rows, &schema)
-                            }
+                                let (lo, hi, bytes) = Transaction::encode_block(&rows, &schema);
+                                encoded = bytes;
+                                (lo, hi, encoded.as_slice())
+                            };
+                            let block = if let Some(pack) = &mut repacker {
+                                let packed = pack.repack(block)?;
+                                shard_saved += (block.len() - packed.len()) as u64;
+                                packed
+                            } else {
+                                block
+                            };
+                            tx.append_block(period, key, lo, hi, block)
                         },
                     )?;
                 }
                 tx.close()?;
                 let new = tx.next.partitions.remove(&period).unwrap().pop().unwrap();
                 attempted += new.len;
-                if adaptive && new.len >= old.len {
-                    fs::remove_file(self.root.join(new.name(period, shard))).map_err(storage)?;
+                // Sparse deletion can destroy regular strides and repeated sequences.
+                // Discard a losing candidate without retiring its masks or offsets.
+                let smaller = new.len < old.len;
+                #[cfg(unix)]
+                let smaller = smaller && {
+                    use std::os::unix::fs::MetadataExt;
+                    path.metadata().map_err(storage)?.blocks()
+                        <= self.root.join(&name).metadata().map_err(storage)?.blocks()
+                };
+                if !smaller {
+                    fs::remove_file(path).map_err(storage)?;
                     skipped += 1;
                     continue;
                 }
+                saved += shard_saved;
                 written += new.len;
                 retired += old.len;
                 next.partitions.get_mut(&period).unwrap()[shard] = new;
@@ -924,7 +956,7 @@ impl Dataset {
             self.publish_compaction(next)?;
         }
         Ok(
-            json!({"bytes_written":attempted,"bytes_published":written,"bytes_retired":retired,"partitions_dropped":dropped,"shards_skipped":skipped}),
+            json!({"recompressed_bytes_saved":saved,"net_shard_bytes":retired-written,"bytes_written":attempted,"bytes_published":written,"bytes_retired":retired,"partitions_dropped":dropped,"shards_skipped":skipped}),
         )
     }
     fn publish_compaction(&self, mut next: Index) -> Result<()> {

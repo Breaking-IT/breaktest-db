@@ -790,3 +790,48 @@ fn preview_isolates_float_continuations_from_later_retention() {
         expected
     );
 }
+
+#[test]
+fn forced_compaction_keeps_masks_when_a_hole_breaks_regular_timestamps() {
+    let dir = Temp::new("compact-regular");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(8192);
+    call(&db, "create", &spec).unwrap();
+    let rows: Vec<_> = (0..8192).map(|i| json!([i, 1, "same"])).collect();
+    append(&db, Value::Array(rows));
+    let p = call(
+        &db,
+        "delete",
+        &json!({"tables":["points"],"dry_run":true,"start":4000,"end":4001}),
+    )
+    .unwrap();
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    )
+    .unwrap();
+    let catalog = dir.dataset().join("catalog.bt");
+    let original = fs::read(&catalog).unwrap();
+    let report = call(&db, "compact", &json!({"confirm":true})).unwrap();
+    assert!(report["bytes_written"].as_u64().unwrap() > 0);
+    assert_eq!(report["shards_skipped"], 1);
+    assert_eq!(report["net_shard_bytes"], 0);
+    assert_eq!(report["bytes_published"], 0);
+    assert_eq!(fs::read(catalog).unwrap(), original);
+    assert!(!fs::read_dir(dir.dataset()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("compact-")
+    }));
+    drop(db);
+    let db = dir.db(false);
+    let q = json!({"table":"points","start":3999,"end":4002});
+    assert_eq!(
+        call(&db, "query", &q).unwrap()["rows"],
+        json!([[3999, 1, "same"], [4001, 1, "same"]])
+    );
+}

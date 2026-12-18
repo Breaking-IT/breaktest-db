@@ -209,7 +209,68 @@ def matchers(source):
     run_server(source, exercise)
 
 
+def reclaim(source):
+    """Compare warmed queries on identical logical rows before and after purge."""
+    import statistics
+
+    def exercise(root, call):
+        directory = root / '.datasets/dataset-demo'
+
+        def footprint():
+            files = [p.stat() for p in directory.iterdir() if p.is_file()]
+            return [sum(s.st_size for s in files), sum(s.st_blocks * 512 for s in files)]
+
+        result = dict(initial=footprint())
+        names = [f'container-{i}' for i in range(1000, 1090)]
+        p, _ = call('delete', tables=['cpu'], dry_run=True,
+                    filters=[['container_name', 'in', names]])
+        assert p['total'] == 5040
+        call('delete', dry_run=False, confirmation=p['confirmation'])
+        result['masked'] = footprint()
+        end = 33334 * 300000000
+        expected = {}
+
+        def measure():
+            timings = {}
+            for name, options in [
+                ('count', {}),
+                ('chart', dict(group_by=['host'], end=30000000000, interval=300000000,
+                               aggregates=[['min', 'usage'], ['max', 'usage']])),
+                ('raw_count', dict(use_rollups=False)),
+                ('raw_min', dict(use_rollups=False, aggregates=[['min', 'usage']]))
+            ]:
+                query = dict(table='cpu', start=0, end=end, interval=end,
+                             aggregates=[['count', '*']], explain=True)
+                query.update(options)
+                sample, _ = call('aggregate', **query)
+                if name in ('count', 'raw_count'):
+                    assert sample['rows'] == [[0, 50000000 - p['total']]]
+                if not name.startswith('raw'):
+                    assert sample['plan']['raw_blocks'] == 0
+                assert sample['rows'] == expected.setdefault(name, sample['rows'])
+                times = []
+                for _ in range(5 if name.startswith('raw') else 21):
+                    response, elapsed = call('aggregate', **query)
+                    assert response['rows'] == expected[name]
+                    times.append(elapsed)
+                timings[name] = statistics.median(times)
+            return timings
+
+        result['before_ms'] = measure()
+        report, result['compact_ms'] = call('compact', confirm=True)
+        result.update(report)
+        _, result['purge_ms'] = call('compact', purge_retired=True, readers_stopped=True)
+        result['final'] = footprint()
+        result['after_ms'] = measure()
+        return result
+
+    run_server(source, exercise)
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--reclaim']:
+        reclaim(pathlib.Path(sys.argv[2]))
+        sys.exit()
     if sys.argv[1:2] == ['--matchers']:
         matchers(pathlib.Path(sys.argv[2]))
         sys.exit()
