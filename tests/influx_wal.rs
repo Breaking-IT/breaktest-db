@@ -21,7 +21,13 @@ impl Drop for Server {
     }
 }
 fn start(root: &PathBuf, addr: &str) -> Child {
-    let child = Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_breaktest-db"));
+    let routes = root.join("routes.json");
+    command.env_remove("BREAKTEST_DB_INFLUX_ROUTES");
+    if routes.exists() {
+        command.env("BREAKTEST_DB_INFLUX_ROUTES", routes);
+    }
+    let child = command
         .args(["serve", root.to_str().unwrap(), addr])
         .env_remove("BREAKTEST_DB_ROLE")
         .env("BREAKTEST_DB_ADMIN_TOKEN", "a".repeat(48))
@@ -69,7 +75,7 @@ impl Server {
         }
     }
 }
-fn dataset(durable: bool) -> Server {
+fn server() -> Server {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = socket.local_addr().unwrap().to_string();
     let root = std::env::temp_dir().join(format!(
@@ -78,13 +84,17 @@ fn dataset(durable: bool) -> Server {
         socket.local_addr().unwrap().port()
     ));
     drop(socket);
-    let s = Server {
+    Server {
         child: start(&root, &addr),
         root,
         addr,
-    };
+    }
+}
+fn dataset(durable: bool) -> Server {
+    let s = server();
     let spec = json!({"version":1,"lifecycle":"continuous","settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,"durable_writes":durable},
  "tables":{"cpu":[["time","timestamp_us",false],["host","text",false],["idle","float64",false],["influx_extra","json",true]],
+ "means":[["time","timestamp_us",false],["average","decimal",false]],
  "net":[["time","timestamp_us",false],["bytes","uint64",false]]}});
     s.post(
         "/datasets/demo/create",
@@ -222,4 +232,149 @@ fn crash_replay_checkpoint_retries_and_permissions() {
     .unwrap();
     s.child = start(&s.root, &s.addr);
     s.post(status, "r", false, b"{}", 503);
+}
+
+#[test]
+fn routed_points_and_materialized_windows_survive_retries() {
+    let mut s = dataset(false);
+    let dir = s.root.join(".datasets/dataset-demo");
+    let routes = json!({"alias":{"token":"b".repeat(48),"allow":{"host":["a"]},
+        "tables":{"cpu":{"aliases":{"percent":"idle"}}}}});
+    fs::write(s.root.join("routes.json"), routes.to_string()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    let start = (now / 10_000_000 - 1) * 10_000_000;
+    let cfg = json!({"start_us":start,"width_us":10_000_000,"delay_us":0,
+        "rules":[{"source":"cpu","target":"net","metrics":[["delta","idle"]]},
+                 {"source":"cpu","target":"means","metrics":[["avg","idle"]]}]});
+    fs::write(dir.join("windows.json"), cfg.to_string()).unwrap();
+    fs::write(dir.join("windows.paused"), "").unwrap();
+    s.reboot();
+    let path = "/api/v2/write?bucket=alias&precision=us";
+    let a = format!("cpu,host=a percent=10 {start}");
+    let b = format!("cpu,host=a percent=15 {start}");
+    s.post(path, "w", false, a.as_bytes(), 403);
+    s.post(path, "b", false, b"cpu,host=x percent=2 1", 403);
+    s.post(path, "b", false, format!("{a}\n{b}\n{a}").as_bytes(), 204);
+    s.post(path, "b", false, b.as_bytes(), 204);
+    assert_eq!(
+        s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
+        2
+    );
+    fs::remove_file(dir.join("windows.paused")).unwrap();
+    for _ in 0..100 {
+        if dir.join("windows-through.json").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(dir.join("windows-through.json").exists());
+    s.reboot();
+    s.post(path, "b", false, a.as_bytes(), 204);
+    assert_eq!(
+        s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
+        0
+    );
+    let query = json!({"table":"net","start":start,"end":start+10_000_000});
+    assert_eq!(
+        s.post(
+            "/datasets/demo/query",
+            "r",
+            false,
+            query.to_string().as_bytes(),
+            200
+        )["rows"],
+        json!([[start, 5]])
+    );
+    let means = json!({"table":"means","start":start,"end":start+10_000_000});
+    assert_eq!(
+        s.post("/datasets/demo/query", "r", false, means.to_string().as_bytes(), 200)["rows"],
+        json!([[start, "12.5"]])
+    );
+}
+
+#[test]
+fn routed_projections_are_atomic_and_preserve_integer_precision() {
+    let mut s = server();
+    let spec = json!({"version":1,"lifecycle":"continuous",
+    "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536},
+    "tables":{
+        "disk":[["time","timestamp_us",false],["site","text",false],["used","decimal",false],["metadata","json",true]],
+        "selected":[["time","timestamp_us",false],["used","int64",false]]
+    }});
+    s.post(
+        "/datasets/demo/create",
+        "a",
+        false,
+        spec.to_string().as_bytes(),
+        200,
+    );
+    let routes = json!({"west":{"token":"w".repeat(48),"allow":{"site":["a","b"]},
+        "tables":{"disk":{"extra":"metadata"}},
+        "projections":[{"source":"disk","target":"selected","matches":{"site":"a"},"fields":["used"]}]},
+        "east":{"token":"e".repeat(48),"allow":{"site":["c"]},"tables":{"disk":{}}}});
+    fs::write(s.root.join("routes.json"), routes.to_string()).unwrap();
+    s.reboot();
+    let path = "/write?db=west&precision=us";
+    s.post(path, "e", false, b"disk,site=a used=1i 1", 403);
+    s.post(path, "w", false, b"disk,site=c used=1i 1", 403);
+    s.post(path, "w", false, b"disk used=1i 1", 403);
+    s.post(path, "w", false, b"selected used=1i 1", 403);
+    s.post(
+        path,
+        "w",
+        false,
+        b"disk,site=a used=1i 1\ndisk,site=a used=18446744073709551615u 2",
+        400,
+    );
+    s.post(
+        path,
+        "w",
+        false,
+        b"disk,site=a used=9007199254740993u,extra=2i 3\ndisk,site=b used=4i 4",
+        204,
+    );
+    let read = |table: &str| {
+        s.post(
+            "/datasets/demo/query",
+            "r",
+            false,
+            json!({"table":table,"start":0,"end":10})
+                .to_string()
+                .as_bytes(),
+            200,
+        )["rows"]
+            .clone()
+    };
+    assert_eq!(read("selected"), json!([[3, 9007199254740993i64]]));
+    assert_eq!(
+        read("disk"),
+        json!([[3,"a","9007199254740993",{"extra":2}],[4,"b","4",{}]])
+    );
+}
+
+#[test]
+fn routed_writer_can_send_untagged_points_without_a_host_column() {
+    let mut s = dataset(false);
+    let path = "/api/v2/write?bucket=metrics&precision=us";
+    let config = s.root.join("routes.json");
+    let mut routes = json!({"metrics":{"token":"b".repeat(48),"tables":{"net":{}}}});
+    fs::write(&config, routes.to_string()).unwrap();
+    s.reboot();
+    s.post(path, "b", false, b"net bytes=42u 100", 204);
+    routes["metrics"]["token"] = json!("c".repeat(48));
+    fs::write(&config, routes.to_string()).unwrap();
+    s.post(path, "b", false, b"net bytes=43u 101", 403);
+    s.post(path, "c", false, b"net bytes=42u 100", 204);
+    routes["metrics"]["unexpected"] = json!(true);
+    fs::write(&config, routes.to_string()).unwrap();
+    s.post(path, "c", false, b"net bytes=43u 101", 503);
+    fs::remove_file(&config).unwrap();
+    s.post(path, "c", false, b"net bytes=43u 101", 503);
+    assert_eq!(
+        s.post("/datasets/demo/status", "r", false, b"{}", 200)["pending_rows"],
+        1
+    );
 }

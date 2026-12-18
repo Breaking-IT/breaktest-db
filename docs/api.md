@@ -4,7 +4,7 @@ Start with [installation](install.md), [dataset queries](queries.md) or [reading
 
 See [application schemas and storage settings](datasets.md) and [continuous storage](continuous-storage.md) for native run profiles, timestamp units, sealing, recovery and retention ownership. For multi-field charts, see [POST /datasets/{id}/aggregate](datasets.md#ad-hoc-server-side-aggregation).
 
-For Telegraf line protocol, gzip, scoped tokens and durable writes, see [Live Telegraf ingestion](telegraf-live.md).
+See [InfluxDB-compatible writes](influx-write.md) for line protocol, gzip, scoped tokens and durable writes.
 
 JSON API requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
 

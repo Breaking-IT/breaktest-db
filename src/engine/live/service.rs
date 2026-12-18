@@ -1017,9 +1017,11 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             let bucket=std::env::var("BREAKTEST_DB_INFLUX_BUCKET").map_err(|_|"404 write endpoint disabled")?;
             let auth=headers.get("authorization").ok_or("401 token required")?;
             let supplied=auth.strip_prefix("Token ").or_else(||auth.strip_prefix("Bearer ")).ok_or("401 token required")?;
-            if !scoped_token("BREAKTEST_DB_INFLUX_TOKEN",supplied){return Err("403 write token required".into())}
             let encoding=headers.get("content-encoding").map(String::as_str).unwrap_or("");
-            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,&bucket)?;
+            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,&bucket,|token| match token {
+                Some(key)=>key.len()>=32 && equal(key,supplied),
+                None=>scoped_token("BREAKTEST_DB_INFLUX_TOKEN",supplied),
+            })?;
             return Ok(readers::Body::Bytes(Vec::new()));
         }
         dataset_read = path.starts_with("/datasets/") &&
