@@ -50,6 +50,14 @@ docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
 
 Publishing uses the repository's built-in GitHub token. The organization must allow package creation and the workflow must have write access to the package. On the first release, check the GHCR package visibility and enable public access for anonymous pulls.
 
+## Standalone Docker Hub publishing
+
+The [Compose quick start](docker.md) uses `docker.io/breakingit/breaktest-db-standalone`. Only the package version and `latest` are published there. The selfhost pipeline owns `breakingit/breaktest-db` and its migration image. The standalone workflow never writes to those repositories.
+
+1. Create the public Docker Hub repository `breakingit/breaktest-db-standalone`. Grant the publishing identity write access to this repository. Add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` to the BreakTest DB repository's Actions secrets. Use a scoped access token. Without both secrets the workflow warns and skips the Hub copy. GHCR, GitHub releases and crates.io remain independent of that copy.
+2. Run the release rehearsal. Both Linux images must pass the Compose smoke test before any image publication. The test checks readiness, access control, buffered and sync writes, then kills and recreates the container to check recovery. To run it locally, use `bash tools/release/smoke-docker.sh IMAGE ARCH` with a local image tag and either `amd64` or `arm64`. It removes its disposable project and volume.
+3. Publish a stable Git tag as described above. The Docker Hub job copies the complete GHCR index by digest, verifies the version tag, then publishes and verifies `latest`. Check the **Docker Hub** job for warnings and confirm the digest with `docker buildx imagetools inspect breakingit/breaktest-db-standalone:latest`. Publish in increasing version order. Replaying a previous release can move `latest` back.
+
 ## Publishing the Rust crate
 
 Run `cargo publish --locked --dry-run` and inspect `cargo package --list` before the first upload. The first publication requires a verified crates.io account and a token with permission to publish a new crate. Use `cargo login` locally and run `cargo publish --locked` from the reviewed checkout. Do not move an existing Git tag.

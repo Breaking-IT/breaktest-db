@@ -82,6 +82,8 @@ jobs:
 
   image:
     needs: [version, package, verify-crate]
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -108,6 +110,15 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+      - name: Test both packaged architectures before publishing
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            tag="breaktest-db:smoke-$arch"
+            docker buildx build --platform "linux/$arch" --load --target packaged \
+              --build-arg "VERSION=$VERSION" -f Dockerfile -t "$tag" image
+            bash tools/release/smoke-docker.sh "$tag" "$arch"
+          done
       - uses: docker/login-action@v3
         if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
@@ -115,6 +126,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        id: manifest
         with:
           context: image
           file: Dockerfile
@@ -129,6 +141,57 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:${{ env.VERSION }}
             ${{ env.IMAGE }}:latest
+
+  docker-hub:
+    name: Docker Hub
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    concurrency:
+      group: standalone-docker-hub
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      HUB_IMAGE: docker.io/breakingit/breaktest-db-standalone
+    steps:
+      - name: Check standalone publishing credentials
+        id: credentials
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$HUB_USER" || -z "$HUB_TOKEN" ]]; then
+            echo "::warning::Docker Hub publishing skipped. Configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Copy and verify the tested multi-platform index
+        if: steps.credentials.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          printf '%s' "$HUB_TOKEN" | skopeo login --username "$HUB_USER" --password-stdin docker.io
+          source_image="docker://ghcr.io/${GITHUB_REPOSITORY,,}@$DIGEST"
+          skopeo inspect --raw "$source_image" | jq -e '
+            [.manifests[].platform | select(.os=="linux") | .architecture] |
+            (index("amd64") != null and index("arm64") != null)'
+          for tag in "$VERSION" latest; do
+            destination="docker://$HUB_IMAGE:$tag"
+            skopeo copy --all --preserve-digests "$source_image" "$destination"
+            actual=$(skopeo inspect --raw "$destination" | sha256sum | cut -d' ' -f1)
+            test "sha256:$actual" = "$DIGEST"
+          done
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'

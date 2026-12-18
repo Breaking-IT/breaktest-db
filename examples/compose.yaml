@@ -1,0 +1,23 @@
+services:
+  db:
+    image: ${BT_DB_IMAGE:-breakingit/breaktest-db-standalone:latest}
+    user: "1000:1000"
+    command: ["serve", "--config", "/etc/breaktest-db.toml"]
+    stop_grace_period: 45s
+    ports:
+      - "127.0.0.1:${BT_DB_PORT:-8099}:8099"
+    volumes:
+      - ./breaktest-db.toml:/etc/breaktest-db.toml:ro
+      - data:/data
+    environment:
+      BREAKTEST_DB_ADMIN_TOKEN: ${BREAKTEST_DB_ADMIN_TOKEN:?Set the admin token}
+      METRICS_WRITER_TOKEN: ${METRICS_WRITER_TOKEN:?Set the writer token}
+    healthcheck:
+      test: ["CMD", "breaktest-db", "healthcheck"]
+      interval: 10s
+      start_period: 15s
+      start_interval: 1s
+      timeout: 5s
+      retries: 5
+volumes:
+  data:
