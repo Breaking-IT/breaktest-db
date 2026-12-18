@@ -15,6 +15,7 @@ For a Rust application, [embed the database](embedded.md) and run the same queri
 A **run** collects requests, errors, transactions and virtual users from one test. BreakTest supplies the schema. You can chart results while the test runs and calculate final percentiles once the controller seals it.
 
 - [Read a run](runs.md) to inspect slow requests, chart throughput and calculate P95 using a sample with 100 requests.
+- [Benchmark a 24-hour endurance run](endurance.md) and see how live checkpoints and chart summaries work.
 - [Connect a load generator](api.md#performance-runs) to a standalone service and finalize a run.
 
 ## Choose where to store data

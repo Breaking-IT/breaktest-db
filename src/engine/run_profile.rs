@@ -34,6 +34,8 @@ pub(super) struct Settings {
     pub checkpoint_ms: u64,
     pub checkpoint_exposure_bytes: u64,
     pub grace_ms: u64,
+    #[serde(default)]
+    producer_timeout_ms: u64,
 }
 
 impl Default for Settings {
@@ -44,6 +46,7 @@ impl Default for Settings {
             checkpoint_ms: 10000,
             checkpoint_exposure_bytes: 512 << 20,
             grace_ms: 2000,
+            producer_timeout_ms: 0,
         }
     }
 }
@@ -90,7 +93,10 @@ pub(super) fn compile(bytes: &[u8]) -> Result<(Value, Settings), String> {
     let request: Create =
         serde_json::from_slice(bytes).map_err(|_| "400 invalid profile request")?;
     let settings = request.profile.resolve()?;
-    let config = json!({"run_id":request.run_id,"source_tokens":request.source_tokens,
+    let mut config = json!({"run_id":request.run_id,"source_tokens":request.source_tokens,
                       "origin_us":request.origin_us,"block_seconds":settings.block_seconds});
+    if settings.producer_timeout_ms != 0 {
+        config["producer_timeout_ms"] = json!(settings.producer_timeout_ms);
+    }
     Ok((config, settings))
 }

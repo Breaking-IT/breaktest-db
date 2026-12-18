@@ -48,13 +48,57 @@ struct ReadIndex {
     omitted: std::collections::BTreeSet<String>,
     bytes: usize,
     overflow: bool,
+    // Coarsen adjacent inventory ranges in pairs at the cap. Even after
+    // stream eviction, narrow queries can skip irrelevant persisted pages.
+    pages: Vec<(i64, i64)>,
+    stride: usize,
+    generations: usize,
+    raw_bounds: Option<(i64,i64)>,
+    raw_ids: std::collections::BTreeSet<u32>,
 }
 impl ReadIndex {
     fn needs_manifest(&self, name: &str) -> bool {
         self.overflow || self.omitted.contains(name)
     }
 
+    fn candidates(&self, start: i64, end: i64) -> impl Iterator<Item = u64> + '_ {
+        self.pages.iter().enumerate()
+            .filter(move |(_, (lo, hi))| *lo < end && *hi >= start)
+            .flat_map(|(i, _)| i * self.stride..((i + 1) * self.stride).min(self.generations))
+            .map(|n| n as u64)
+    }
+
     fn extend(&mut self, blocks: &[Value]) {
+        self.stride = self.stride.max(1);
+        if self.generations % self.stride == 0 {
+            if self.pages.len() == 8192 {
+                for i in 0..4096 {
+                    let (a,b) = (self.pages[i*2], self.pages[i*2+1]);
+                    self.pages[i] = (a.0.min(b.0), a.1.max(b.1));
+                }
+                self.pages.truncate(4096);
+                self.stride *= 2;
+            }
+            self.pages.push((i64::MAX,i64::MIN));
+        }
+        self.generations += 1;
+        let page = self.pages.last_mut().unwrap();
+        for b in blocks {
+            let lo = b["min_time"].as_i64().unwrap_or(i64::MIN);
+            let hi = b["max_time"].as_i64().unwrap_or(i64::MAX);
+            page.0 = page.0.min(lo);
+            page.1 = page.1.max(hi);
+            if b["stream"] == "requests_raw" {
+                if lo != i64::MIN && hi != i64::MAX {
+                    let (a,b) = self.raw_bounds.get_or_insert((lo,hi));
+                    *a = (*a).min(lo);
+                    *b = (*b).max(hi);
+                }
+                if let Some(ids) = b["ids"].as_array() {
+                    self.raw_ids.extend(ids.iter().map(|id| u32::try_from(id.as_u64().unwrap()).unwrap()));
+                }
+            }
+        }
         if self.overflow { return; }
         for block in blocks {
             let name = block["stream"].as_str().unwrap();
@@ -493,6 +537,34 @@ pub(in crate::engine) fn encode_delta(mut payload: Value) -> Vec<u8> {
     crate::engine::codec::compress_metadata(&wrapped).unwrap()
 }
 
+// The newer recovery head is already durable. A crash can leave this
+// generation rolled even when the next checkpoint never became visible.
+pub(in crate::engine) fn rotate_inventory(root: &Path, n: u64) -> std::io::Result<()> {
+    let mut inventory = read_inventory(root, n);
+    if inventory["rolled_v1"] == true {
+        return Ok(());
+    }
+    inventory.as_object_mut().unwrap().remove("schemas");
+    inventory["rolled_v1"] = json!(true);
+    let path = delta_path(root, n);
+    let tmp = path.with_extension("roll.tmp");
+    let mut file = File::options().write(true).create_new(true).open(&tmp)?;
+    file.write_all(&encode_delta(inventory))?;
+    file.sync_all()?;
+    drop(file);
+    match crate::platform::publish(&tmp, &path) {
+        // A Windows reader can deny replacement. The original, verified
+        // checkpoint remains valid. Never suppress errors on the new head.
+        #[cfg(windows)]
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && path.is_file() => {
+            fs::remove_file(tmp)?;
+            eprintln!("Skipped inventory rotation for generation {n}: {e}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
     load_delta(root, n, true)
 }
@@ -513,7 +585,7 @@ fn load_delta(root: &Path, n: u64, include_state: bool) -> Value {
     decode_delta(&raw, n, include_state)
 }
 
-fn decode_delta(raw: &[u8], n: u64, include_state: bool) -> Value {
+pub(super) fn decode_delta(raw: &[u8], n: u64, include_state: bool) -> Value {
     #[derive(serde::Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)]
@@ -706,7 +778,11 @@ impl LiveFiles {
         self.pressure();
     }
     pub fn flush(&mut self, frontier: i64) {self.flush_selected(frontier,None);}
-    /// Raw rows still in memory or being encoded, not yet in the block index.
+    /// Exact raw bounds and locations accumulated as block descriptors arrive.
+    pub(crate) fn raw_inventory(&self) -> (Option<(i64,i64)>, impl Iterator<Item = u32> + '_) {
+        (self.read_index.raw_bounds, self.read_index.raw_ids.iter().copied())
+    }
+    /// Raw rows still in memory or being encoded, outside the block index.
     pub(crate) fn raw_buffered(&self) -> bool {
         !self.inflight.is_empty() || self.packed.values().any(|rows| !rows.is_empty())
     }
@@ -974,7 +1050,20 @@ impl LiveFiles {
         }).collect();
         drop(sync_span);
         let _encode_span=crate::engine::profile::span("checkpoint_encode_publish");
-        let payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
+        let mut payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
+        // Each closed minute belongs to exactly one cut. Keep it with the
+        // immutable inventory when the cumulative recovery state rotates.
+        for key in ["overview_v1", "transaction_minutes_v1"] {
+            if let Some(rows) = payload["state"].as_object_mut().and_then(|v| v.remove(key)) {
+                payload[key] = rows;
+            }
+        }
+        // The previous cut is already durable. Stage the preceding inventory
+        // before syncing this cut, so both renames share directory barriers.
+        // Either representation is valid after an interrupted rotation.
+        if self.next_delta >= 2 && p.state["config"]["run_id"].is_string() {
+            rotate_inventory(&self.files.out, self.next_delta - 2).unwrap();
+        }
         let compressed = encode_delta(payload);
         let dest = delta_path(&self.files.out, self.next_delta);
         let tmp = dest.with_extension("tmp");
@@ -997,7 +1086,6 @@ impl LiveFiles {
             .iter()
             .map(|(&id, row)| (row.clone(), id))
             .collect();
-        self.read_index.extend(&self.files.blocks);
         self.files.blocks.clear();
         self.files.entries.clear();
         let active=self.files.segment.as_ref().and_then(|p|p.file_name()).and_then(|p|p.to_str());
@@ -1007,7 +1095,11 @@ impl LiveFiles {
     pub fn restore(&mut self) -> Option<Value> {
         self.restore_checked(true)
     }
+    #[cfg(any(test, feature="experiments", feature="histogram-bench"))]
     pub fn restore_checked(&mut self, writable: bool) -> Option<Value> {
+        self.restore_with(writable, |_| {})
+    }
+    pub(crate) fn restore_with(&mut self, writable: bool, mut observe: impl FnMut(&Value)) -> Option<Value> {
         self.next_delta = delta_count(&self.files.out);
         let mut state = None;
         let mut referenced = std::collections::BTreeSet::new();
@@ -1016,6 +1108,7 @@ impl LiveFiles {
         // Validate once on open, then retain bounded metadata for reads.
         for n in 0..self.next_delta {
             let mut d = load_delta(&self.files.out, n, n + 1 == self.next_delta);
+            observe(&d);
             self.read_index.extend(d["blocks"].as_array().unwrap());
             assert_eq!(
                 d["series_base"].as_u64().unwrap() as usize,
@@ -1128,7 +1221,7 @@ impl LiveFiles {
         };
         let fallback = self.read_index.overflow || self.read_index.omitted.iter().any(|s| relevant(s));
         if fallback {
-            for n in 0..self.next_delta {
+            for n in self.read_index.candidates(time,time+1) {
                 scan(read_inventory(&self.files.out, n)["blocks"].as_array().unwrap());
             }
         }
@@ -1231,7 +1324,7 @@ impl LiveFiles {
         // One lookup per row, not a scan of the whole dictionary.
         let label_ids: HashMap<(&Option<Vec<u8>>, &Option<Vec<u8>>), u32> =
             self.labels.iter().map(|(&id, g)| ((&g[0], &g[1]), id)).collect();
-        for n in 0..self.next_delta {
+        for n in self.read_index.candidates(frontier * 1_000_000, i64::MAX) {
             let d = read_inventory(&self.files.out, n);
             for b in d["blocks"].as_array().unwrap() {
                 let kind = match b["stream"].as_str().unwrap() {
@@ -1449,7 +1542,7 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {add(read_inventory(&self.files.out,n)["blocks"].as_array().unwrap());}
+            for n in self.read_index.candidates(start,end) {add(read_inventory(&self.files.out,n)["blocks"].as_array().unwrap());}
             add(&self.files.blocks);
         } else {
             add(&self.files.blocks);
@@ -1502,7 +1595,7 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {
+            for n in self.read_index.candidates(start,end) {
                 let d = read_inventory(&self.files.out, n);
                 scan(d["blocks"].as_array().unwrap());
             }
@@ -1578,7 +1671,7 @@ impl LiveFiles {
             }
         };
         if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {
+            for n in self.read_index.candidates(start,end) {
                 let d = read_inventory(&self.files.out, n);
                 scan(d["blocks"].as_array().unwrap());
             }
@@ -1768,6 +1861,22 @@ pub(crate) fn sealed_config(root: &Path) -> Value {
 #[cfg(test)]
 mod read_index_tests {
     use super::*;
+
+    #[test]
+    fn endurance_index_compacts_time_ranges_and_keeps_late_writes() {
+        let mut index = ReadIndex::default();
+        for n in 0..35_000 {
+            let time = if n == 33_000 { 5 } else { n };
+            index.extend(&[json!({"stream":"requests_raw","file":"a","offset":n,"length":1,
+                                  "min_time":time,"max_time":time})]);
+        }
+        assert!(index.needs_manifest("requests_raw"));
+        assert!(index.pages.len() <= 8192);
+        let matching: Vec<_> = index.candidates(5,6).collect();
+        assert!(matching.contains(&5) && matching.contains(&33_000));
+        assert!(matching.len() <= 16);
+        assert_eq!(index.candidates(0,35_000).count(),35_000);
+    }
 
     #[test]
     fn inventory_checks_skipped_state_and_accepts_reformatted_checkpoints() {

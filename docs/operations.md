@@ -166,3 +166,34 @@ python3 tools/continuous_compat.py target/release/breaktest-db \
   --previous /path/to/generation-writer \
   --calendar-previous /path/to/calendar-writer
 ```
+
+## Retiring an unresponsive producer
+
+Use this only when **every producer lane** can maintain a heartbeat, including
+during ramp-up, pauses, long requests, backpressure and final drain. One
+generator may own several lanes. Each token renews only its own lane.
+
+Set `profile.settings.producer_timeout_ms` on `/profiles/create` or
+`producer_timeout_ms` on `/runs/create`. Omit it or use zero to disable
+retirement (the default). The shared run engine accepts 1,000 to 86,400,000 ms.
+For example, with a 60,000 ms timeout, send activity every 10 seconds.
+
+- First producer contact starts the timer for every lane. The database uses
+  monotonic receiver time. Provisioning time, downtime and sample timestamps
+  do not consume the timeout. On reopen active timers start again at first contact.
+- Successful hello, accepted batches and watermarks count as activity. An idle
+  producer can POST an empty body to `/runs/<id>/heartbeat` with its bearer
+  token and current `X-Incarnation`. This changes neither sequence nor watermark.
+- Check `sources[].lifecycle` in the run snapshot. After half the timeout the
+  lane is `suspect`. Contact restores it to `active` until the timer retires it.
+  The timer normally checks every 100 ms and can be delayed by a busy writer.
+- On expiry the database checkpoints a `producer_timeout` gap starting at the
+  last promised second. The gap stays open because the lost tail is unknown.
+  Previously received data stays available. A retired lane cannot submit late
+  corrections or reconnect, even after recovery. Its token receives HTTP 409.
+  Start a new run if the original workload is required. Do not downgrade the
+  writer of a live run with expired producers.
+- The remaining lanes can close seconds and build minute summaries. Once they
+  finish, the application can finalize normally. The sealed result retains
+  `run_complete=false` and the gap. A database timeout cannot stop an external
+  generator or complete an application's separate scheduling workflow.
