@@ -27,7 +27,7 @@ impl State {
     }
     fn checkpoint_state(&mut self)->Value {
         let state_span=crate::engine::profile::span("checkpoint_state");
-        let mut state = json!({"chart_aggregates_v1":self.chart_aggregates,"config":self.config,"sources":self.sources.iter().map(|s|json!({"seq":s.seq,"watermark":s.watermark,"retired":s.retired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
+        let mut state = json!({"chart_aggregates_v1":self.chart_aggregates,"config":self.config,"sources":self.sources.iter().map(|s|json!({"seq":s.seq,"watermark":s.watermark,"retired":s.retired,"expired":s.expired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
             "receipts":self.receipts.values().collect::<Vec<_>>(),"pending_count":self.pending.values().sum::<usize>(),
             "closed":self.closed.iter().map(|(s,b)|json!({"second":s,"empty":b.file.is_none(),"missing":b.missing,"revision":b.revision})).collect::<Vec<_>>(),
             "frontier":self.frontier,"gaps":self.gaps,"unknown":self.unknown,"sealed":self.sealed,"normal_closures":self.normal_closures,"corrections":self.corrections,"bound_exceeded":self.bound_exceeded});
@@ -153,6 +153,7 @@ impl State {
             s.sources[i].seq = v["seq"].as_u64().unwrap();
             s.sources[i].watermark = v["watermark"].as_i64().unwrap();
             s.sources[i].retired = v["retired"].as_bool().unwrap();
+            s.sources[i].expired = v["expired"] == true;
             s.sources[i].finished = v["finished"].as_bool().unwrap_or(false);
             s.sources[i].last_time = v["last_time"].as_i64().unwrap_or(s.sources[i].watermark);
             s.checkpoint_seq[i] = s.sources[i].seq;

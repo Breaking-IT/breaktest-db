@@ -718,6 +718,17 @@ impl Service {
                 if s.halted && op != "/delete" {
                     return Err("503 run halted; restart required".into());
                 }
+                if source.is_some_and(|i| s.sources[i].expired) {
+                    return Err("409 producer permanently retired".into());
+                }
+                if op == "/heartbeat" {
+                    let i = source.ok_or("403 producer token required")?;
+                    if h.get("x-incarnation") != Some(&s.inc) || s.sources[i].terminal() {
+                        return Err("409 stale or finished producer".into());
+                    }
+                    s.touch(i);
+                    return Ok(json!({"accepted_sequence":s.sources[i].seq}));
+                }
                 if op == "/hello" {
                     let i = source.ok_or("403 producer token required")?;
                     let v = json()?;
@@ -729,6 +740,7 @@ impl Service {
                         let request = json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"source_clock_us":v["source_clock_us"],"clock_contract":v["clock_contract"],"compact":true});
                         s.control("/hello", request)?;
                     }
+                    if !s.sealed { s.touch(i); }
                     return Ok(
                         json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed}),
                     );
@@ -757,6 +769,7 @@ impl Service {
                         if seq != s.sources[i].seq {
                             return Err("409 unaccepted final barrier".into());
                         }
+                        s.touch(i);
                         s.sources[i].finished = true;
                         s.sources[i].watermark =
                             (s.sources[i].last_time / 1_000_000 + 1) * 1_000_000;
@@ -792,7 +805,7 @@ impl Service {
                         }
                         v["watermark_us"]=json!(s.sources[i].watermark);
                     }
-                    if let Ok(v)=&result {operations::accepted(body.len(),samples,v["duplicate"]==true);}
+                    if let Ok(v)=&result {s.touch(i);operations::accepted(body.len(),samples,v["duplicate"]==true);}
                     return result;
                 }
                 if !admin {
@@ -851,7 +864,7 @@ impl Service {
                     return s.read(&v);
                 }
                 if op == "/finalize" || op == "/prepare-finalize" {
-                    if !s.sealed && s.sources.iter().any(|x| !x.finished) && v["allow_incomplete"] != true {
+                    if !s.sealed && s.sources.iter().any(|x| !x.terminal()) && v["allow_incomplete"] != true {
                         return Err("409 waiting for producer final barriers".into());
                     }
                     s.advance()?;
@@ -867,11 +880,11 @@ impl Service {
                     }
                     let missing_telemetry = v["telemetry_incomplete"] == true;
                     let incomplete = missing_telemetry ||
-                        s.sources.iter().any(|x| !x.finished) || !s.gaps.is_empty() || s.unknown;
+                        s.sources.iter().any(|x| !x.terminal()) || !s.gaps.is_empty() || s.unknown;
                     if !s.sealed {
                         // A watermark only closes a prefix. An absent final barrier
                         // leaves the rest of that producer's run unknown, even empty runs.
-                        if missing_telemetry || s.sources.iter().any(|x| !x.finished) { s.unknown = true; }
+                        if missing_telemetry || s.sources.iter().any(|x| !x.terminal()) { s.unknown = true; }
                         let request = json!({"incarnation":s.inc,"before_us":s.frontier*1_000_000,"allow_incomplete":incomplete,"compact":true});
                         s.control("/seal", request)?;
                     }
@@ -1425,6 +1438,80 @@ mod tests {
         }
         let duplicate=String::from_utf8(valid.to_vec()).unwrap().replace("Content-Length", "Authorization: Bearer producer\r\nContent-Length");
         assert!(!reserved_read_headers(duplicate.as_bytes(),"secret"));
+    }
+
+    #[test]
+    fn heartbeat_renews_only_its_source_and_expiry_fences_producer_routes() {
+        let root = std::env::temp_dir().join(format!("bt-heartbeat-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let service = Service {
+            datasets: Default::default(),
+            readers: None,
+            root: root.clone(),
+            admin: "a".repeat(48),
+            readonly: false,
+            runs: Mutex::new(HashMap::new()),
+            open_gates: Default::default(),
+            sealed_answers: Default::default(),
+        };
+        let admin = HashMap::from([("authorization".into(), format!("Bearer {}", service.admin))]);
+        let config = json!({"run_id":"leases","source_tokens":["b".repeat(48),"c".repeat(48)],"origin_us":0,"producer_timeout_ms":60000});
+        let created = service
+            .dispatch(
+                "/runs/create",
+                &admin,
+                &serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+        let mut headers = HashMap::from([
+            ("authorization".into(), format!("Bearer {}", "b".repeat(48))),
+            ("x-incarnation".into(), "stale".into()),
+            ("x-sequence".into(), "0".into()),
+        ]);
+        let run = service.load("leases").unwrap();
+        assert!(
+            service
+                .dispatch("/runs/leases/heartbeat", &headers, b"")
+                .is_err()
+        );
+        assert!(!run.state.read().unwrap().leases_started);
+        headers.insert(
+            "x-incarnation".into(),
+            created["incarnation"].as_str().unwrap().into(),
+        );
+        service
+            .dispatch("/runs/leases/heartbeat", &headers, b"")
+            .unwrap();
+        for src in &mut run.state.write().unwrap().sources {
+            src.last_contact = Some(Instant::now() - Duration::from_secs(61));
+        }
+        service
+            .dispatch("/runs/leases/heartbeat", &headers, b"")
+            .unwrap();
+        run.state.write().unwrap().tick().unwrap();
+        assert!(
+            service
+                .dispatch("/runs/leases/prepare-finalize", &admin, b"{}")
+                .is_err()
+        );
+        service
+            .dispatch("/runs/leases/finish", &headers, b"")
+            .unwrap();
+        headers.insert("authorization".into(), format!("Bearer {}", "c".repeat(48)));
+        for op in ["hello", "heartbeat", "watermark", "ingest/batch", "finish"] {
+            let err = service
+                .dispatch(&format!("/runs/leases/{op}"), &headers, b"{}")
+                .unwrap_err();
+            assert!(err.contains("permanently retired"), "{op}: {err}");
+        }
+        let result = service
+            .dispatch("/runs/leases/finalize", &admin, b"{}")
+            .unwrap();
+        assert_eq!(result["run_complete"], false);
+        assert_eq!(result["gaps"][0]["source"], 1);
+        drop(run);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

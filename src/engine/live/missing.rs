@@ -80,7 +80,7 @@ impl History {
 
     pub(super) fn advance(&mut self, sources: &[Source]) -> Vec<std::ops::Range<i64>> {
         let through = |i: usize| {
-            if sources[i].finished {
+            if sources[i].terminal() {
                 i64::MAX
             } else {
                 sources[i].watermark / 1_000_000
