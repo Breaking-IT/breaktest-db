@@ -8,6 +8,8 @@ BreakTest DB stores performance test results and time series on disk. Run it as 
 2. [Create your first dataset](first-dataset.md) and read back four checkout timings.
 3. [Query the dataset](queries.md) to find which route slowed down, count failures and check whether a chart uses stored summaries.
 
+For a standalone server, [configure global defaults and per-database overrides](configuration.md).
+
 For a Rust application, [embed the database](embedded.md) and run the same queries without a server.
 
 ## Work with BreakTest results

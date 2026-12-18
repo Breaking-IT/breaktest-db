@@ -11,6 +11,7 @@ description = "Embedded and standalone storage for performance tests and monitor
 repository = "https://github.com/Breaking-IT/breaktest-db"
 
 [dependencies]
+toml = { version = "1", optional = true, default-features = false, features = ["parse", "serde"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 parquet = { optional = true, version = "60.0.0", default-features = false, features = ["zstd"] }
@@ -33,7 +34,7 @@ opt-level = 3
 
 [features]
 default = ["server"]
-server = ["dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]
+server = ["dep:toml", "dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]
 histogram-bench = []
 # Historical offline codecs and prototype servers; excluded from release images.
 experiments = ["server", "dep:parquet"]

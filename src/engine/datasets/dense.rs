@@ -43,6 +43,7 @@ impl Store {
                 let d = Arc::new(Dataset::open(
                     root.join(".datasets").join(format!("dataset-{id}")),
                     false,
+                    self.policy(id),
                 )?);
                 catalog.insert(id.to_owned(), d.clone());
                 d
@@ -51,7 +52,7 @@ impl Store {
         let p = plan::<N>(&dataset, table)?;
         dataset.check_append(&dataset.state.lock().unwrap())?;
         let monthly = dataset.profile.settings.partition.as_deref() == Some("month");
-        if dataset.profile.settings.durable_writes {
+        if dataset.effective.durable_writes {
             let batch = rows
                 .iter()
                 .map(|(t, fields)| {
@@ -88,7 +89,11 @@ impl Store {
         if !valid(id) || !(1..=63).contains(&N) || start < 0 || end <= start {
             return Err("400 invalid dense query".into());
         }
-        let dataset = Dataset::open(root.join(".datasets").join(format!("dataset-{id}")), true)?;
+        let dataset = Dataset::open(
+            root.join(".datasets").join(format!("dataset-{id}")),
+            true,
+            self.policy(id),
+        )?;
         plan::<N>(&dataset, table)?;
         let state = dataset.state.lock().unwrap();
         if !state.generations.is_empty() {

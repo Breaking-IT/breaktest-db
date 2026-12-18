@@ -997,7 +997,8 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             .ok_or("400 content length")?};
         // Bodies are read before authorization: never size an allocation from
         // an unchecked client header. Producers split work into many batches.
-        if influx && len>8<<20 {return Err("413 write budget".into());}
+        let limit=service.datasets.get().map_or(8<<20,|s|s.write_limit());
+        if influx && len>limit {return Err("413 write budget".into());}
         if len > full::FULL_WIRE {
             return Err("413 body budget".into());
         }
@@ -1006,7 +1007,7 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             let _=std::io::copy(&mut r.by_ref().take(len as u64),&mut std::io::sink());
             return Err(error);
         }
-        let body=if chunked{influx_http::chunks(r)?}else{
+        let body=if chunked{influx_http::chunks(r,limit)?}else{
             let mut body=vec![0;len];
             r.read_exact(&mut body).map_err(|_| "400 body")?;
             body
@@ -1014,11 +1015,10 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
         keep_alive=http11 && remaining>1 && !headers.get("connection").is_some_and(|v:&String|v.split(',').any(|x|x.trim().eq_ignore_ascii_case("close")));
         if influx {
             if service.readonly {return Err("403 read-only".into())}
-            let bucket=std::env::var("BREAKTEST_DB_INFLUX_BUCKET").map_err(|_|"404 write endpoint disabled")?;
             let auth=headers.get("authorization").ok_or("401 token required")?;
             let supplied=auth.strip_prefix("Token ").or_else(||auth.strip_prefix("Bearer ")).ok_or("401 token required")?;
             let encoding=headers.get("content-encoding").map(String::as_str).unwrap_or("");
-            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,&bucket,|token| match token {
+            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,|token| match token {
                 Some(key)=>key.len()>=32 && equal(key,supplied),
                 None=>scoped_token("BREAKTEST_DB_INFLUX_TOKEN",supplied),
             })?;
@@ -1058,6 +1058,15 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
     // and can split a small response across several packets.
     let header=format!("HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"});
     let sent=socket.write_all(header.as_bytes()).and_then(|_|bytes.send(socket));
+    if code == 413 && sent.is_ok() {
+        // Send FIN before closing. On Linux, closing with queued request bytes
+        // can reset the connection and discard the client's 413 response.
+        // Never block on an absent body or drain an unbounded upload.
+        let _ = socket.shutdown(std::net::Shutdown::Write);
+        if socket.set_nonblocking(true).is_ok() {
+            let _ = std::io::copy(&mut socket.take(64 * 1024), &mut std::io::sink());
+        }
+    }
     keep_alive && sent.is_ok()
 }
 
@@ -1152,7 +1161,8 @@ fn serve(listener:TcpListener, service:Arc<Service>, timeout:Duration)->Duration
     // than accepting and silently resetting them, or dropping reusable sockets.
     let connection_budget = std::env::var("BREAKTEST_DB_CONNECTION_BUFFER_BYTES")
         .ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(64*1024*1024);
-    let connection_slots = (connection_budget / (16*1024)).max(37);
+    let connection_slots = service.datasets.get().and_then(|store| store.max_connections())
+        .unwrap_or_else(|| (connection_budget / (16*1024)).max(37));
     // accept() failing for another reason (EMFILE/ENFILE) leaves the listener
     // readable; pause it briefly instead of spinning on poll.
     let mut accept_paused_until:Option<Instant>=None;
@@ -1243,12 +1253,26 @@ pub(super) fn main(a: &[String]) {
         readers::serve(a).expect("sealed reader");
         return;
     }
-    assert_eq!(a.len(), 3, "serve ROOT ADDRESS");
-    let root = PathBuf::from(&a[1]);
+    let datasets = std::sync::OnceLock::new();
+    let (root, address, shutdown) = match a {
+        [_,flag,path] if flag=="--config" => {
+            let (server,store)=crate::engine::datasets::Store::configured(path).unwrap_or_else(|e|{
+                eprintln!("BreakTest DB configuration error: {e}");
+                std::process::exit(2)
+            });
+            if let Some(bytes)=server.memory_limit {
+                crate::engine::memory::SERVER_BUDGET.set(bytes).expect("one server per process");
+            }
+            datasets.get_or_init(||store);
+            (server.data_dir,server.listen,server.shutdown_timeout_seconds)
+        }
+        [_,root,address] if root!="--config" => (PathBuf::from(root),address.clone(),None),
+        _=>{eprintln!("Usage: breaktest-db serve ROOT ADDRESS | serve --config FILE");std::process::exit(2)}
+    };
     fs::create_dir_all(&root).unwrap();
     let token = std::env::var("BREAKTEST_DB_ADMIN_TOKEN").expect("admin token required");
     assert!(token.len() >= 32);
-    let service = Arc::new(Service { datasets: Default::default(), readers: Some(readers::Pool::default()),
+    let service = Arc::new(Service { datasets, readers: Some(readers::Pool::default()),
         root,
         admin: token,
         readonly: std::env::var("BREAKTEST_DB_ROLE").is_ok_and(|r| r == "main"),
@@ -1282,8 +1306,8 @@ pub(super) fn main(a: &[String]) {
             }
         }
     });
-    let timeout=Duration::from_secs(std::env::var("BT_SHUTDOWN_TIMEOUT_SECONDS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(30).clamp(1,300));
-    let remaining=serve(TcpListener::bind(&a[2]).unwrap(),service.clone(),timeout);
+    let timeout=Duration::from_secs(shutdown.or_else(||std::env::var("BT_SHUTDOWN_TIMEOUT_SECONDS").ok()?.parse().ok()).unwrap_or(30).clamp(1,300));
+    let remaining=serve(TcpListener::bind(&address).unwrap(),service.clone(),timeout);
     let (done,wait)=std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize> {
@@ -1419,13 +1443,19 @@ mod tests {
     fn oversized_bodies_are_refused_before_allocation_or_authorization() {
         let service=Service{datasets: Default::default(),readers:None,root:std::env::temp_dir().join(format!("bt-body-{}",now_inc())),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client=TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        // 1 TiB claimed by an unauthenticated client on the public ingest route.
-        write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: 1099511627776\r\n\r\n").unwrap();
-        let mut reader=BufReader::new(listener.accept().unwrap().0);
-        assert!(!connection(&mut reader,&service,100));drop(reader);
-        let mut response=String::new();client.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 413"),"{response}");
+        // A tiny reader leaves the sent body queued at the socket on Linux.
+        // Also check a header-only rejection without waiting for a body.
+        for body in [&[][..], &[b'x'; 1025][..]] {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: 1099511627776\r\n\r\n").unwrap();
+            client.write_all(body).unwrap();
+            let mut reader = BufReader::with_capacity(32, listener.accept().unwrap().0);
+            assert!(!connection(&mut reader, &service, 100));
+            drop(reader);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! Publication is atomic across all tables and levels of a flush.
 mod aggregate;
 mod buffer;
+#[cfg(feature = "server")]
+mod config;
 mod container;
 mod dense;
 #[cfg(feature = "server")]
@@ -382,7 +384,43 @@ fn raw_segment(path: &Path, table: &str) -> Result<Option<PathBuf>> {
     Ok(Some(raw))
 }
 
+// Keep the catalog fingerprint and the original embedded-client defaults
+// stable even when the standalone writer uses different runtime settings.
+#[derive(Clone, Copy, Default)]
+struct Policy {
+    ms: Option<u64>,
+    rows: Option<usize>,
+    bytes: Option<usize>,
+    durable: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct Effective {
+    flush_ms: u64,
+    flush_rows: usize,
+    flush_bytes: usize,
+    durable_writes: bool,
+}
+
+impl Policy {
+    fn apply(self, s: &Settings) -> Result<Effective> {
+        let durable_writes = self.durable.unwrap_or(s.durable_writes);
+        if durable_writes && (s.partition.is_none() || s.align_rollups) {
+            return Err(
+                "400 sync durability requires calendar storage without aligned rollups".into(),
+            );
+        }
+        Ok(Effective {
+            flush_ms: self.ms.unwrap_or(s.flush_ms),
+            flush_rows: self.rows.unwrap_or(s.flush_rows),
+            flush_bytes: self.bytes.unwrap_or(s.flush_bytes),
+            durable_writes,
+        })
+    }
+}
+
 struct Dataset {
+    effective: Effective,
     root: PathBuf,
     profile: Profile,
     plans: BTreeMap<String, Plan>,
@@ -396,7 +434,7 @@ struct Dataset {
 }
 
 impl Dataset {
-    fn open(root: PathBuf, readonly: bool) -> Result<Self> {
+    fn open(root: PathBuf, readonly: bool, policy: Policy) -> Result<Self> {
         if !root.is_dir() {
             return Err("404 dataset".into());
         }
@@ -425,9 +463,15 @@ impl Dataset {
             return Err("409 unsupported dataset storage format version".into());
         }
         let plans = profile.compile().map_err(storage)?;
+        let effective = policy.apply(&profile.settings)?;
+        let mut has_wal = false;
         let mut state = State::default();
         for e in fs::read_dir(&root).map_err(storage)? {
             let path = e.map_err(storage)?.path();
+            has_wal |= path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("write-") && n.ends_with(".wal"));
             if path
                 .file_name()
                 .unwrap()
@@ -457,6 +501,7 @@ impl Dataset {
             state.sealed = true;
         }
         let dataset = Self {
+            effective,
             #[cfg(feature = "server")]
             windows: if readonly {
                 None
@@ -472,8 +517,18 @@ impl Dataset {
             flush: Mutex::new(()),
             _owner: owner,
         };
-        if !readonly && dataset.profile.settings.durable_writes {
+        if !readonly && (dataset.effective.durable_writes || has_wal) {
+            if dataset.profile.settings.partition.is_none()
+                || dataset.profile.settings.align_rollups
+            {
+                return Err("503 WAL incompatible with dataset layout".into());
+            }
             dataset.recover_wal()?;
+            // Complete the previous sync writer's checkpoint before admitting
+            // any buffered requests, even when starting without a config.
+            if !dataset.effective.durable_writes {
+                dataset.persist(false)?;
+            }
         }
         Ok(dataset)
     }
@@ -483,8 +538,8 @@ impl Dataset {
             return Err("409 sealed or sealing".into());
         }
         if state.error.is_some()
-            || state.active.bytes >= (self.profile.settings.flush_bytes * 2)
-            || state.active.count >= self.profile.settings.flush_rows * 2
+            || state.active.bytes >= (self.effective.flush_bytes * 2)
+            || state.active.count >= self.effective.flush_rows * 2
         {
             return Err("429 dataset flush backlog".into());
         }
@@ -516,7 +571,7 @@ impl Dataset {
         if rows.is_empty() || rows.len() > 65536 || bytes > 8 << 20 {
             return Err("400 invalid batch size".into());
         }
-        if self.profile.settings.durable_writes {
+        if self.effective.durable_writes {
             return self.durable_batch(BTreeMap::from([(table.to_owned(), rows)]), false, None);
         }
         self.validate(table, &mut rows)?;
@@ -579,7 +634,7 @@ impl Dataset {
     fn due(&self) -> bool {
         let state = self.state.lock().unwrap();
         let a = &state.active;
-        let s = &self.profile.settings;
+        let s = &self.effective;
         state.frozen.is_some()
             || a.count >= s.flush_rows
             || a.bytes >= s.flush_bytes
@@ -679,10 +734,9 @@ impl Dataset {
                 let active = &mut state.active;
                 let mut frozen = if background
                     && settings.align_rollups
-                    && active
-                        .since
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(settings.flush_ms))
-                {
+                    && active.since.is_some_and(|t| {
+                        t.elapsed() < Duration::from_millis(self.effective.flush_ms)
+                    }) {
                     active.freeze_aligned(&self.plans)
                 } else {
                     std::mem::take(active)
@@ -952,6 +1006,8 @@ struct Catalog {
 
 #[derive(Default)]
 pub(crate) struct Store {
+    #[cfg(feature = "server")]
+    runtime: Option<config::Runtime>,
     catalog: Arc<Catalog>,
     #[cfg(feature = "server")]
     routes: Mutex<Option<influx::RouteCache>>,
@@ -963,6 +1019,25 @@ fn snapshot(catalog: &Catalog) -> Vec<Arc<Dataset>> {
 }
 
 impl Store {
+    fn parse_profile(&self, _id: &str, bytes: &[u8]) -> Result<Profile> {
+        #[cfg(feature = "server")]
+        if self.runtime.is_some() {
+            return config::create_profile(bytes, self.policy(_id));
+        }
+        serde_json::from_slice(bytes).map_err(|_| "400 dataset profile".into())
+    }
+
+    fn policy(&self, _id: &str) -> Policy {
+        #[cfg(feature = "server")]
+        if let Some(runtime) = &self.runtime {
+            return runtime
+                .policies
+                .get(_id)
+                .copied()
+                .unwrap_or(runtime.defaults);
+        }
+        Policy::default()
+    }
     fn wake(&self) {
         let (tx, _) = self.worker.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -1031,8 +1106,7 @@ impl Store {
             if bytes.len() > 128 * 1024 {
                 return Err("413 profile".into());
             }
-            let mut profile: Profile =
-                serde_json::from_slice(bytes).map_err(|_| "400 dataset profile")?;
+            let mut profile = self.parse_profile(id, bytes)?;
             if profile.lifecycle == "continuous" {
                 profile
                     .settings
@@ -1043,6 +1117,7 @@ impl Store {
                 return Err("400 storage versions are assigned by BreakTest DB".into());
             }
             profile.compile()?;
+            self.policy(id).apply(&profile.settings)?;
             profile.stamp();
             if dir.try_exists().map_err(storage)? {
                 return Err("409 dataset exists".into());
@@ -1074,7 +1149,7 @@ impl Store {
                 dataset.persist(false)?;
                 catalog.remove(id);
             }
-            let mut dataset = Dataset::open(dir.clone(), false)?;
+            let mut dataset = Dataset::open(dir.clone(), false, Policy::default())?;
             if dataset.profile.lifecycle != "continuous" {
                 return Err("409 only continuous datasets can upgrade".into());
             }
@@ -1095,11 +1170,11 @@ impl Store {
             return Ok(json!({"upgraded":true}));
         }
         let dataset = if readonly {
-            Arc::new(Dataset::open(dir, readonly)?)
+            Arc::new(Dataset::open(dir, readonly, self.policy(id))?)
         } else if let Some(d) = catalog.get(id) {
             d.clone()
         } else {
-            let d = Arc::new(Dataset::open(dir, readonly)?);
+            let d = Arc::new(Dataset::open(dir, readonly, self.policy(id))?);
             catalog.insert(id.into(), d.clone());
             d
         };
@@ -1108,7 +1183,7 @@ impl Store {
         if dataset.windows.is_some() {
             self.wake();
         }
-        if !readonly && dataset.profile.settings.durable_writes {
+        if !readonly && dataset.effective.durable_writes {
             self.wake();
         }
         if op == "append" {
@@ -1150,13 +1225,18 @@ impl Store {
                 );
                 #[cfg(not(feature = "server"))]
                 let windows = Value::Null;
-                Ok(
-                    json!({"windows":windows,"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
+                let status = json!({"windows":windows,"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
                     "legacy_generations":state.generations.len(),
                     "container_files":state.index.as_ref().map_or(0,|i|i.files()),
                     "container_bytes":state.index.as_ref().map_or(0,|i|i.bytes()),
-                    "pending_rows":state.active.count+state.frozen.as_ref().map_or(0,|f|f.count),"error":state.error}),
-                )
+                    "pending_rows":state.active.count+state.frozen.as_ref().map_or(0,|f|f.count),"error":state.error});
+                #[cfg(feature = "server")]
+                if self.runtime.is_some() {
+                    let mut status = status;
+                    status["effective_settings"] = json!(&dataset.effective);
+                    return Ok(status);
+                }
+                Ok(status)
             }
             _ => Err("404 dataset operation".into()),
         }

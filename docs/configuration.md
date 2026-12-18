@@ -1,0 +1,65 @@
+# Configure the standalone server
+
+Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db serve --config /etc/breaktest-db.toml`. Settings load at startup. Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
+
+## Docker
+
+Build the image from the repository root with `docker build -t breaktest-db:local .`. Copy the example to `breaktest-db.toml` beside this Compose file. Supply independent random tokens of at least 32 characters through the host environment.
+
+```yaml
+services:
+  db:
+    image: breaktest-db:local
+    user: "1000:1000"
+    command: ["serve", "--config", "/etc/breaktest-db.toml"]
+    stop_grace_period: 45s
+    ports:
+      - "127.0.0.1:8099:8099"
+    volumes:
+      - ./breaktest-db.toml:/etc/breaktest-db.toml:ro
+      - data:/data
+    environment:
+      - BREAKTEST_DB_ADMIN_TOKEN
+      - METRICS_WRITER_TOKEN
+volumes:
+  data:
+```
+
+The example configures two databases. The application still creates each [dataset and its tables](datasets.md) through the existing API. Each `[databases.ID]` entry selects a generic dataset by its existing ID. It neither creates storage nor restricts database creation. Table definitions, partitioning, physical layout and rollup definitions stay with the application. Native performance runs, host metrics and synthetic monitoring retain their existing storage policies.
+
+## How settings are resolved
+
+For each field, the server uses the first available value in this order.
+
+1. `[databases.ID]`
+2. `[storage]`
+3. The dataset's creation profile
+
+For example, the sample gives both databases a 100,000-row threshold. The metrics database uses a ten-minute flush interval and buffered writes. The events database uses 30 seconds and sync writes. A global durability setting also affects existing datasets, so leave it out to preserve their current choices.
+
+| Storage key | Values |
+| --- | --- |
+| `durability` | `"buffered"` or `"sync"` |
+| `flush_interval` or `flush_ms` | 100 ms through seven days. Use integer milliseconds or a whole number followed by `ms`, `s`, `m`, `h` or `d`. |
+| `flush_rows` | 1 through 1,000,000 |
+| `flush_bytes` | 1 KiB through 64 MiB. Size settings accept integer bytes or whole numbers with `B`, `KiB`, `MiB` or `GiB`. |
+
+A buffered write is visible before disk persistence. A crash can lose data since the last completed flush. The oldest pending row's age, row count and byte count each trigger background flushing. Explicit flushes, shutdown and materialized windows can flush sooner. These thresholds do not guarantee disk completion by a deadline.
+
+Sync mode syncs the write-ahead log before acknowledging each batch. Flush thresholds still control when blocks are published. Sync requires a continuous dataset with calendar partitions and `align_rollups` disabled. An incompatible global policy requires an explicit buffered override for the affected database. The server validates existing profiles at startup and checks new profiles at creation.
+
+## Changing settings
+
+Edit TOML and restart the writer gracefully. Allow more than the configured shutdown timeout. Keep the same data directory and never edit `profile.json` or `catalog.bt`. The catalog fingerprint keeps the original profile for compatibility. Changes to runtime policy require no data migration. On first writable open, the server recovers pending WAL records and checkpoints them before it accepts buffered writes. Recovery errors block that dataset. Before downgrading to an older binary, explicitly flush and verify a clean shutdown with the current binary.
+
+With TOML enabled, `POST /datasets/ID/status` returns the active thresholds and `durable_writes` under `effective_settings`. The original settings remain under `profile.settings`. A create request can omit any flush threshold supplied by TOML. For omitted thresholds the stored compatibility defaults are 60 seconds, 50,000 rows and 8 MiB. If the application omits `durable_writes`, the stored fallback is buffered. Removing TOML overrides restores these stored values.
+
+## Server and ingestion
+
+- `[server]` requires `listen` and `data_dir`. Relative paths resolve from the working directory. The built-in healthcheck probes loopback port 8099.
+- Optional `max_connections` accepts at least 37 connections, including reserved capacity. It overrides the connection count derived from `BREAKTEST_DB_CONNECTION_BUFFER_BYTES`.
+- Optional `memory_limit` sets the process admission budget. The smallest of this value, `BT_MEMORY_LIMIT_BYTES` and the container limit applies, with 5% headroom. Use Docker for a hard memory limit.
+- Optional `shutdown_timeout_seconds` accepts 1 through 300 and overrides `BT_SHUTDOWN_TIMEOUT_SECONDS`.
+- Without `[ingestion.influxdb]`, existing environment-based [InfluxDB routing](influx-write.md) remains active. Adding the section replaces environment-based write routing. Set `enabled = false` to disable writes through these endpoints. The optional `max_request_size` applies before and after gzip decoding and cannot exceed 8 MiB.
+- Enable both the global endpoint and each database writer. Supply a unique bucket name (defaults to the dataset ID) and a `token_env` variable name. A writer can write to the dataset's tables. Reader and administrator credentials remain separate.
+- TOML writers deduplicate retries of the same ordered batch with explicit timestamps. They do not deduplicate individual points across different batches. For per-point deduplication, field aliases, column allowlists or projections, omit the TOML ingestion sections and use [JSON routes](influx-write.md#route-multiple-buckets-into-one-dataset). Other TOML settings still apply.

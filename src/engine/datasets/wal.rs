@@ -39,7 +39,7 @@ impl Dataset {
         retry: bool,
         recovery: Option<u64>,
     ) -> Result<Value> {
-        if !self.profile.settings.durable_writes {
+        if recovery.is_none() && !self.effective.durable_writes {
             return Err("409 durable_writes required".into());
         }
         let mut count = 0;
