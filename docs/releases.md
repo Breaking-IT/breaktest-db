@@ -9,10 +9,10 @@ Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest
 | macOS | `.pkg` | `/usr/local/bin/breaktest-db` |
 | Linux or macOS | `.tar.gz` | Extract and run `./breaktest-db` |
 
-Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.2.0, run the following.
+Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.3.0, run the following.
 
 ```sh
-file=breaktest-db-0.2.0-linux-arm64.tar.gz
+file=breaktest-db-0.3.0-linux-arm64.tar.gz
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$file"
 ./breaktest-db --version
@@ -30,12 +30,12 @@ db_pid=$!
 
 ## Docker
 
-The image supports Linux AMD64 and ARM64. Set the token above, then use a published version tag for reproducible deployments. For example, after the 0.2.0 release, run the following.
+The image supports Linux AMD64 and ARM64. Set the token above, then use a published version tag for reproducible deployments. For example, after the 0.3.0 release, run the following.
 
 ```sh
 docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
   -p 127.0.0.1:8099:8099 -e BREAKTEST_DB_ADMIN_TOKEN \
-  -v bt-db-tutorial:/data ghcr.io/breaking-it/breaktest-db:0.2.0 \
+  -v bt-db-tutorial:/data ghcr.io/breaking-it/breaktest-db:0.3.0 \
   serve /data 0.0.0.0:8099
 ```
 
@@ -45,7 +45,7 @@ docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
 
 1. Set the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock`, and commit both with the release changes. Confirm CI passes on the intended commit.
 2. Pushes to branches matching `codex/release-*` automatically rehearse the release. To rehearse manually after the workflow reaches the default branch, run **Actions → Release → Run workflow** on the branch. This tests the packages and both Docker architectures without publishing. Package artifacts remain available for seven days.
-3. From the reviewed commit, push a matching stable tag. For version 0.2.0, use `git tag -a v0.2.0 -m "BreakTest DB 0.2.0"` and `git push origin v0.2.0`. Keep historical tags unchanged.
+3. From the reviewed commit, push a matching stable tag. For version 0.3.0, use `git tag -a v0.3.0 -m "BreakTest DB 0.3.0"` and `git push origin v0.3.0`. Keep historical tags unchanged.
 4. Verify the [workflow](../.github/workflows/release.yml), release assets and image pulls. The workflow publishes both the version and `latest` to GHCR before creating the GitHub Release. Each successful image push moves `latest`, so publish versions in ascending order. If only release creation fails, rerun the failed job.
 
 Publishing uses the repository's built-in GitHub token. The organization must allow package creation and the workflow must have write access to the package. On the first release, check the GHCR package visibility and enable public access for anonymous pulls.
