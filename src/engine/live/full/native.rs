@@ -90,7 +90,14 @@ pub(in crate::engine::live) fn decode_native(
         };
         for (name, rows) in tables {
             auxiliary(run, &name, &rows)?;
-            d.tables.entry(name).or_default().extend(rows);
+            match d.tables.entry(name) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(rows);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().extend(rows)
+                }
+            }
         }
 
         // Separate worker dictionaries may contain the same series. Resolve
@@ -99,8 +106,17 @@ pub(in crate::engine::live) fn decode_native(
         let mut labels = HashMap::new();
         let mut series_labels = Vec::new();
         let mut ids = vec![None; batch.series.len()];
+        // Keep only the most recent second per hot key. A late row goes
+        // straight into the ordered map, so advancing never overwrites it.
+        // Bound both caches independently of untrusted dictionary sizes.
+        const HOT: usize = 256;
+        let mut stats = Vec::<(i64, Stats)>::new();
+        let mut locations = Vec::<(i64, (i64, i64))>::new();
+        let mut numeric = BTreeMap::<(i64, i32), (i64, i64)>::new();
         for r in &batch.requests {
             crate::engine::memory::row();
+            let second = r.time.div_euclid(1_000_000);
+            let start = second * 1_000_000;
             let index = r.series as usize;
             let s = &batch.series[index];
             let id = *ids[index].get_or_insert_with(|| {
@@ -111,6 +127,9 @@ pub(in crate::engine::live) fn decode_native(
                         .entry((&s.sampler, &s.transaction))
                         .or_insert_with(|| {
                             let label = d.labels.len() as u32;
+                            if stats.len() < HOT {
+                                stats.push((second, Stats::default()));
+                            }
                             d.labels.push(vec![sampler.clone(), transaction.clone()]);
                             label
                         });
@@ -126,6 +145,9 @@ pub(in crate::engine::live) fn decode_native(
                     d.series_hash
                         .push(storage::live::key_hash(key.iter().map(Option::as_deref)));
                     d.series.push(key);
+                    if locations.len() < HOT {
+                        locations.push((start, (0, 0)));
+                    }
                     series_labels.push(label);
                     id
                 })
@@ -141,16 +163,54 @@ pub(in crate::engine::live) fn decode_native(
                     Some(r.elapsed),
                 ],
             );
-            d.groups
-                .entry(r.time.div_euclid(1_000_000))
-                .or_default()
-                .entry(series_labels[id as usize])
-                .or_default()
-                .add_values(packed.stats_values(), Some(s.success));
+            let label = series_labels[id as usize];
+            let group = match stats.get_mut(label as usize) {
+                Some((time, group)) if second >= *time => {
+                    if second != *time {
+                        d.groups
+                            .entry(*time)
+                            .or_default()
+                            .insert(label, std::mem::take(group));
+                        *time = second;
+                    }
+                    group
+                }
+                _ => d
+                    .groups
+                    .entry(second)
+                    .or_default()
+                    .entry(label)
+                    .or_default(),
+            };
+            group.add_values(packed.stats_values(), Some(s.success));
+
+            // Native elapsed values are non-null. Fold chart preparation
+            // into this pass instead of scanning the packed rows again.
+            let loc = match locations.get_mut(id as usize) {
+                Some((time, loc)) if start >= *time => {
+                    if start != *time {
+                        numeric.insert((*time, id), std::mem::take(loc));
+                        *time = start;
+                    }
+                    loc
+                }
+                _ => numeric.entry((start, id)).or_default(),
+            };
+            loc.0 += i64::from(r.elapsed);
+            loc.1 += 1;
             d.packed.push(packed);
         }
-        d.charts = chart_aggregates::prepare(
-            &d.packed,
+        for (label, (second, group)) in stats.into_iter().enumerate() {
+            d.groups
+                .entry(second)
+                .or_default()
+                .insert(label as u32, group);
+        }
+        for (id, (time, loc)) in locations.into_iter().enumerate() {
+            numeric.insert((time, id as i32), loc);
+        }
+        d.charts = chart_aggregates::finish_prepared(
+            numeric,
             &d.series,
             d.tables.get("transactions").map_or(&[], Vec::as_slice),
         );
@@ -167,6 +227,74 @@ pub(in crate::engine::live) fn decode_native(
 mod tests {
     use super::*;
     use bt_ingest::Request;
+
+    #[test]
+    fn native_hot_and_overflow_keys_match_reference_for_late_rows() {
+        let mut batch = Batch::default();
+        for i in 0..300 {
+            batch.series.push(Series {
+                run_id: "r".into(),
+                location: "east".into(),
+                sampler: format!("s{i}"),
+                success: i % 2 == 0,
+                ..Series::default()
+            });
+        }
+        // A duplicate dictionary key, then a different series sharing its label.
+        batch.series.push(batch.series[0].clone());
+        batch.series.push(Series {
+            success: false,
+            location: "west".into(),
+            ..batch.series[0].clone()
+        });
+        let mut expected = BTreeMap::<(i64, u32), Stats>::new();
+        for (i, time) in [
+            1_000_000, 1_000_010, 3_000_000, 999_999, 2_000_000, 4_000_000, 1_000_001, -1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (id, s) in batch.series.iter().enumerate() {
+                let elapsed = (i + id) as i32;
+                let label = if id >= 300 { 0 } else { id as u32 };
+                let connect = (i % 2 == 0).then_some(-1);
+                batch.requests.push(Request {
+                    time,
+                    series: id as u32,
+                    elapsed,
+                    connect,
+                    latency: 5,
+                    sent: 11,
+                    received: 13,
+                });
+                expected
+                    .entry((time.div_euclid(1_000_000), label))
+                    .or_default()
+                    .add_values(
+                        [Some(elapsed), Some(5), connect, Some(13), Some(11)],
+                        Some(s.success),
+                    );
+            }
+        }
+        let wire = bt_ingest::encode(&batch).unwrap();
+        for local in [Some(&batch), None] {
+            let (_, d) = decode_native("r", &wire, local).unwrap();
+            assert_eq!(
+                d.charts,
+                chart_aggregates::prepare(&d.packed, &d.series, &[])
+            );
+            assert_eq!(
+                d.groups.values().map(BTreeMap::len).sum::<usize>(),
+                expected.len()
+            );
+            for (&(sec, label), group) in &expected {
+                assert_eq!(
+                    d.groups[&sec][&label].row(sec, label, true),
+                    group.row(sec, label, true)
+                );
+            }
+        }
+    }
 
     #[test]
     fn native_and_copy_share_one_run_and_retry_history() {

@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod cache;
 pub(super) mod jvm;
 pub(super) mod adaptive;
+mod requests;
 pub(super) const MAX_ROWS: usize = 1_000_000;
 fn put(mut x: u64, b: &mut Vec<u8>) {
     while x >= 128 {
@@ -192,11 +193,10 @@ impl ColumnCursor {
         }
     }
     fn next_number(&mut self)->Option<i64> {
-        assert!(matches!(self.tag,4|8|9));let mut b=&self.data[self.pos..];
-        let present=take(&mut b,1)[0];assert!(present<=1);
-        let value=if present==0 {None}else{let v=get(&mut b);let x=if self.tag==8 {self.previous.wrapping_add(unzig(v))}else{i64::try_from(self.base as i128+v as i128).unwrap()};
-            if self.tag==4 {i32::try_from(x).unwrap();}self.previous=x;Some(x)};
-        self.pos=self.data.len()-b.len();value
+        let mut input = &self.data[self.pos..];
+        let value = requests::number(&mut input, self.tag, self.base, &mut self.previous);
+        self.pos = self.data.len() - input.len();
+        value
     }
     fn finished(&self) {assert_eq!(self.pos,self.data.len());}
 }
@@ -414,6 +414,9 @@ pub fn read_numeric_range(path: &Path, offset: u64, end: u64, selected: &[usize]
         let Projected::Columns(mut columns, count) = block else {
             panic!("numeric projection requires numeric columns");
         };
+        if requests::scan(&columns, count, &mut consume) {
+            return;
+        }
         let mut values = vec![None; columns.len()];
         for _ in 0..count {
             crate::engine::memory::row();

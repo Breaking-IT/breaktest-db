@@ -156,35 +156,59 @@ fn request_tiles(
         .collect()
 }
 
+// A transaction dictionary can change on each block. Borrow names for
+// lookup, owning just one copy per distinct label over the whole scan.
+#[derive(Default)]
+struct TransactionGroups {
+    named: BTreeMap<String, Group>,
+    unnamed: Group,
+}
+
+impl TransactionGroups {
+    fn add(
+        &mut self,
+        name: Option<&str>,
+        success: Option<bool>,
+        duration: Option<i64>,
+        successful_only: bool,
+    ) {
+        match name {
+            None => self.unnamed.add(success, duration, successful_only),
+            Some(name) => {
+                if let Some(group) = self.named.get_mut(name) {
+                    group.add(success, duration, successful_only);
+                } else {
+                    let mut group = Group::default();
+                    group.add(success, duration, successful_only);
+                    self.named.insert(name.to_owned(), group);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Groups {
+        let mut groups: Groups = self
+            .named
+            .into_iter()
+            .map(|(name, group)| ((Some(name), None), group))
+            .collect();
+        if self.unnamed.count != 0 {
+            groups.insert((None, None), self.unnamed);
+        }
+        groups
+    }
+}
+
 pub(super) fn transactions(state: &State, start: i64, end: i64, successful_only: bool) -> Groups {
     let _span = crate::engine::profile::span("window_transactions");
     let engine = state.engine.as_ref().unwrap();
     let mut groups = Groups::new();
     if state.sealed {
-        // The sealed scan borrows dictionary names. Reuse the current group
-        // across adjacent rows without allocating a name or projecting a Row.
-        let mut current: Option<(Option<String>, Group)> = None;
+        let mut index = TransactionGroups::default();
         engine.scan_transaction_timings(start, end, |_, name, success, duration| {
-            if current
-                .as_ref()
-                .is_none_or(|(last, _)| last.as_deref() != name)
-            {
-                if let Some((key, g)) = current.take() {
-                    groups.insert((key, None), g);
-                }
-                let key = name.map(str::to_owned);
-                let g = groups.remove(&(key.clone(), None)).unwrap_or_default();
-                current = Some((key, g));
-            }
-            current
-                .as_mut()
-                .unwrap()
-                .1
-                .add(success, duration.map(i64::from), successful_only);
+            index.add(name, success, duration.map(i64::from), successful_only);
         });
-        if let Some((key, g)) = current {
-            groups.insert((key, None), g);
-        }
+        groups = index.finish();
     } else {
         engine.scan_projected("transactions", start, end, &[0, 3, 4, 7], |r| {
             groups.entry((text(&r[3]), None)).or_default().add(
@@ -268,4 +292,22 @@ fn merging_worker_histograms_preserves_dense_and_sparse_overlap() {
         total.bins(),
         BTreeMap::from([(-1, 200), (3, 200), (512, 200)])
     );
+}
+
+#[test]
+fn interleaved_transaction_labels_keep_null_and_empty_distinct() {
+    let mut groups = TransactionGroups::default();
+    for _ in 0..100 {
+        for label in [None, Some(""), Some("a"), Some("b")] {
+            groups.add(label, Some(false), Some(1), true);
+            groups.add(label, Some(true), Some(3), true);
+        }
+    }
+    let result = groups.finish();
+    assert_eq!(result.len(), 4);
+    for ((_, sampler), g) in result {
+        assert!(sampler.is_none());
+        assert_eq!((g.count, g.failed), (200, 100));
+        assert_eq!(g.bins(), BTreeMap::from([(3, 100)]));
+    }
 }
