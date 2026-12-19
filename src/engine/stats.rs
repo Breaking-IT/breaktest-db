@@ -187,19 +187,26 @@ pub fn hist_encode(h: &impl Pairs) -> Vec<u8> {
     }
     b
 }
-pub fn hist_decode(mut b: &[u8]) -> BTreeMap<i32, u64> {
+pub fn hist_decode(b: &[u8]) -> BTreeMap<i32, u64> {
     let mut h = BTreeMap::new();
+    visit_hist(b, |x, count| { h.insert(x, count); });
+    h
+}
+/// Visit a sorted delta-coded histogram without allocating a temporary tree.
+pub(super) fn visit_hist(mut b: &[u8], mut consume: impl FnMut(i32, u64)) {
     let n = get(&mut b);
     assert!(n <= 1_000_000);
     let mut prev = i32::MIN as i64;
-    for _ in 0..n {
-        prev += get(&mut b) as i64;
+    for i in 0..n {
+        let delta = i64::try_from(get(&mut b)).unwrap();
+        assert!(i == 0 || delta > 0);
+        prev = prev.checked_add(delta).unwrap();
         let x = i32::try_from(prev).unwrap();
         let count = get(&mut b);
-        assert!(count > 0 && h.insert(x, count).is_none());
+        assert!(count > 0);
+        consume(x, count);
     }
     assert!(b.is_empty());
-    h
 }
 pub fn percentiles(h: &impl Pairs) -> Value {
     let n: u64 = h.pairs().map(|(_, n)| n).sum();

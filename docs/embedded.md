@@ -2,6 +2,8 @@
 
 Use `Embedded` to store datasets and performance runs in a Rust process. The application owns the data directory and can call the same JSON routes as an HTTP controller. No listener is required.
 
+Use `Embedded::ingest_typed` to submit a borrowed `bt_ingest::Batch` directly for a performance run. See the [batch format and limits](../ingest/README.md).
+
 ## Add the library
 
 With stable Rust and a C compiler installed, create a new project.

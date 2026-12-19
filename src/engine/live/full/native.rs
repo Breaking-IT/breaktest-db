@@ -1,0 +1,338 @@
+//! Translate a native writer batch to the exact same dictionaries, packed
+//! records and live statistics as COPY. Nothing here changes the run format.
+use super::*;
+use bt_ingest::{Batch, Series};
+
+fn auxiliary(run: &str, name: &str, rows: &[Row]) -> Result<()> {
+    // requests_raw has a dedicated typed representation. JVM expansion is a
+    // COPY writer feature, not part of the v1 Rust writer protocol.
+    if !matches!(
+        name,
+        "transactions"
+            | "requests_error"
+            | "virtual_users"
+            | "runtime_metrics"
+            | "browser_screenshots"
+    ) {
+        return Err("400 unsupported native table".into());
+    }
+    let rules = &crate::schema::builtins()
+        .get(name)
+        .ok_or("400 unknown table")?
+        .rules;
+    for row in rows {
+        if row.len() != rules.len() {
+            return Err("400 wrong native column count".into());
+        }
+        for (cell, rule) in row.iter().zip(rules) {
+            let Some(bytes) = cell.as_deref() else {
+                if rule.required || rule.run_id {
+                    return Err("400 missing native field".into());
+                }
+                continue;
+            };
+            if rule.width.is_some_and(|width| bytes.len() != width)
+                || (rule.run_id && bytes != run.as_bytes())
+                || (rule.boolean && bytes != [0] && bytes != [1])
+                || (rule.text && std::str::from_utf8(bytes).is_err())
+            {
+                return Err("400 invalid native field".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::engine::live) fn decode_native(
+    run: &str,
+    wire: &[u8],
+    local: Option<&Batch>,
+) -> Result<(String, Decoded)> {
+    let _profile = crate::engine::profile::span("full_decode");
+    if wire.len() > FULL_WIRE {
+        return Err("413 batch budget".into());
+    }
+    std::panic::catch_unwind(|| {
+        crate::engine::memory::allocation(64 * 1024 * 1024);
+        // Both paths validate sizes and dictionary references. Use the same
+        // logical payload so a retry can be recompressed. The leading 0xff
+        // cannot start a COPY receipt's UTF-8 multipart boundary.
+        let mut remote;
+        let (batch, hash, tables) = match local {
+            Some(batch) => (batch, bt_ingest::digest(batch)?, batch.tables.clone()),
+            None => {
+                let hash;
+                (remote, hash) = bt_ingest::decode_with_digest(wire)?;
+                let tables = std::mem::take(&mut remote.tables);
+                (&remote, hash, tables)
+            }
+        };
+        let digest = hex::encode(
+            Sha256::new()
+                .chain_update(b"\xffnative-v1")
+                .chain_update(hash)
+                .finalize(),
+        );
+        if batch.series.iter().any(|s| s.run_id != run) {
+            return Err("400 native run identity".into());
+        }
+        let mut d = Decoded {
+            tables: BTreeMap::new(),
+            labels: vec![],
+            admission: Admission::default(),
+            series: vec![],
+            series_hash: vec![],
+            packed: Vec::with_capacity(batch.requests.len()),
+            groups: BTreeMap::new(),
+            charts: Default::default(),
+            jvm: vec![],
+            errors: vec![],
+        };
+        for (name, rows) in tables {
+            auxiliary(run, &name, &rows)?;
+            d.tables.entry(name).or_default().extend(rows);
+        }
+
+        // Separate worker dictionaries may contain the same series. Resolve
+        // each distinct index once, in request order just like COPY.
+        let mut by_key = HashMap::<&Series, i32>::new();
+        let mut labels = HashMap::new();
+        let mut series_labels = Vec::new();
+        let mut ids = vec![None; batch.series.len()];
+        for r in &batch.requests {
+            crate::engine::memory::row();
+            let index = r.series as usize;
+            let s = &batch.series[index];
+            let id = *ids[index].get_or_insert_with(|| {
+                *by_key.entry(s).or_insert_with(|| {
+                    let sampler = Some(s.sampler.as_bytes().to_vec());
+                    let transaction = s.transaction.as_ref().map(|t| t.as_bytes().to_vec());
+                    let label = *labels
+                        .entry((&s.sampler, &s.transaction))
+                        .or_insert_with(|| {
+                            let label = d.labels.len() as u32;
+                            d.labels.push(vec![sampler.clone(), transaction.clone()]);
+                            label
+                        });
+                    let key = vec![
+                        sampler,
+                        transaction,
+                        Some(vec![u8::from(s.success)]),
+                        Some(s.code.as_bytes().to_vec()),
+                        Some(s.location.as_bytes().to_vec()),
+                        Some(run.as_bytes().to_vec()),
+                    ];
+                    let id = d.series.len() as i32;
+                    d.series_hash
+                        .push(storage::live::key_hash(key.iter().map(Option::as_deref)));
+                    d.series.push(key);
+                    series_labels.push(label);
+                    id
+                })
+            });
+            let packed = storage::live::PackedRaw::new(
+                r.time,
+                id,
+                [
+                    Some(r.sent),
+                    Some(r.received),
+                    r.connect,
+                    Some(r.latency),
+                    Some(r.elapsed),
+                ],
+            );
+            d.groups
+                .entry(r.time.div_euclid(1_000_000))
+                .or_default()
+                .entry(series_labels[id as usize])
+                .or_default()
+                .add_values(packed.stats_values(), Some(s.success));
+            d.packed.push(packed);
+        }
+        d.charts = chart_aggregates::prepare(
+            &d.packed,
+            &d.series,
+            d.tables.get("transactions").map_or(&[], Vec::as_slice),
+        );
+        d.jvm = metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[], Vec::as_slice));
+        d.errors =
+            error_groups::stream_rows(d.tables.get("requests_error").map_or(&[], Vec::as_slice));
+        d.prepare_admission(run);
+        Ok((digest, d))
+    })
+    .map_err(|_| "400 invalid native batch")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bt_ingest::Request;
+
+    #[test]
+    fn native_and_copy_share_one_run_and_retry_history() {
+        let root = std::env::temp_dir().join(format!("bt-native-ingest-{}", now_inc()));
+        let admin = "a".repeat(48);
+        let token = "b".repeat(48);
+        let db = crate::Embedded::open(&root, admin.clone(), false).unwrap();
+        let cfg = db
+            .admin(
+                "/runs/create",
+                &json!({"run_id":"mixed","source_tokens":[token],"origin_us":0}),
+            )
+            .unwrap();
+        let mut h = HashMap::from([
+            ("authorization".to_owned(), format!("Bearer {token}")),
+            (
+                "x-incarnation".into(),
+                cfg["incarnation"].as_str().unwrap().into(),
+            ),
+            ("x-sequence".into(), "1".into()),
+            (
+                "content-type".into(),
+                "multipart/mixed; boundary=test-boundary".into(),
+            ),
+        ]);
+        assert_eq!(
+            db.dispatch("/runs/mixed/hello", &h, b"{}").unwrap()["native_v1"],
+            true
+        );
+        let path = "/runs/mixed/ingest/batch";
+        let copy = crate::engine::live::tests::full_batch("mixed", 17);
+        db.dispatch(path, &h, &copy).unwrap();
+        let mut b = Batch {
+            series: vec![Series {
+                run_id: "mixed".into(),
+                location: "location".into(),
+                transaction: Some("transaction_name".into()),
+                sampler: "sampler_name".into(),
+                success: true,
+                code: "response_code".into(),
+            }],
+            requests: vec![Request {
+                time: 17,
+                series: 0,
+                sent: 17,
+                received: 17,
+                connect: Some(17),
+                latency: 17,
+                elapsed: 17,
+            }],
+            tables: vec![],
+        };
+        // Feed identical auxiliary rows, including nullable columns and UUIDs.
+        crate::wire::visit(
+            &copy,
+            "test-boundary",
+            "mixed",
+            FULL_DECODED,
+            FULL_WINDOW_LOG,
+            |name, cells| {
+                if name != "requests_raw" {
+                    b.tables.push((
+                        name.into(),
+                        vec![cells.iter().map(|c| c.map(<[u8]>::to_vec)).collect()],
+                    ));
+                }
+            },
+        );
+        h.remove("content-type");
+        assert!(
+            db.ingest_typed(path, &h, &b)
+                .unwrap_err()
+                .starts_with("409 conflicting")
+        );
+        h.insert("x-sequence".into(), "2".into());
+        let mut bad = b.clone();
+        bad.series[0].run_id = "wrong".into();
+        assert!(
+            db.ingest_typed(path, &h, &bad)
+                .unwrap_err()
+                .starts_with("400")
+        );
+        bad = b.clone();
+        bad.tables[0].1[0][0] = Some(vec![0]);
+        assert!(
+            db.ingest_typed(path, &h, &bad)
+                .unwrap_err()
+                .starts_with("400")
+        );
+        bad = b.clone();
+        bad.requests[0].series = 1;
+        assert!(
+            db.ingest_typed(path, &h, &bad)
+                .unwrap_err()
+                .starts_with("400")
+        );
+        let mut wrong = h.clone();
+        wrong.insert("authorization".into(), "Bearer wrong".into());
+        assert!(
+            db.ingest_typed(path, &wrong, &b)
+                .unwrap_err()
+                .starts_with("403")
+        );
+        h.insert("x-watermark-us".into(), "bad".into());
+        assert!(
+            db.ingest_typed(path, &h, &b)
+                .unwrap_err()
+                .starts_with("400")
+        );
+        h.remove("x-watermark-us");
+        assert_eq!(db.ingest_typed(path, &h, &b).unwrap()["duplicate"], false);
+        h.insert("content-type".into(), bt_ingest::CONTENT_TYPE.into());
+        let body = bt_ingest::encode(&b).unwrap();
+        let mut encoder = bt_ingest::Encoder::default();
+        let plain = encoder.encode_plain(&b).unwrap();
+        assert_eq!(db.dispatch(path, &h, plain).unwrap()["duplicate"], true);
+        assert_eq!(db.dispatch(path, &h, &body).unwrap()["duplicate"], true);
+        bad = b.clone();
+        bad.requests[0].elapsed += 1;
+        assert!(
+            db.ingest_typed(path, &h, &bad)
+                .unwrap_err()
+                .starts_with("409 conflicting")
+        );
+        h.insert("x-sequence".into(), "3".into());
+        h.insert("x-watermark-us".into(), "1000000".into());
+        assert!(
+            db.dispatch(path, &h, &body[..body.len() - 1])
+                .unwrap_err()
+                .starts_with("400")
+        );
+        assert_eq!(
+            db.dispatch(path, &h, &body).unwrap()["watermark_us"],
+            1000000
+        );
+        db.dispatch("/runs/mixed/finish", &h, b"").unwrap();
+        db.admin("/runs/mixed/prepare-finalize", &json!({}))
+            .unwrap();
+        db.admin("/runs/mixed/finalize", &json!({})).unwrap();
+        drop(db);
+        let db = crate::Embedded::open(&root, admin, false).unwrap();
+        for table in [
+            "requests_raw",
+            "transactions",
+            "virtual_users",
+            "runtime_metrics",
+            "requests_error",
+        ] {
+            let r = db
+                .admin(
+                    "/runs/mixed/query",
+                    &json!({"table":table,"start_us":0,"end_us":1000000,"limit":10}),
+                )
+                .unwrap();
+            let rows = r["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 3, "{table}");
+            assert!(rows.iter().all(|row| row == &rows[0]), "{table}: {rows:?}");
+        }
+        let r = db
+            .admin(
+                "/runs/mixed/query",
+                &json!({"table":"requests_aggregated_1s","start_us":0,"end_us":1000000}),
+            )
+            .unwrap();
+        assert_eq!(r["rows"][0][3], 3);
+        drop(db);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -538,7 +538,9 @@ impl Dataset {
             return Err("409 sealed or sealing".into());
         }
         if state.error.is_some()
-            || state.active.bytes >= (self.effective.flush_bytes * 2)
+            || state.active.bytes >= 2 * super::ingest_buffer::dataset(
+                self.effective.flush_bytes, state.active.since, state.active.bytes,
+            )
             || state.active.count >= self.effective.flush_rows * 2
         {
             return Err("429 dataset flush backlog".into());
@@ -637,7 +639,7 @@ impl Dataset {
         let s = &self.effective;
         state.frozen.is_some()
             || a.count >= s.flush_rows
-            || a.bytes >= s.flush_bytes
+            || a.bytes >= super::ingest_buffer::dataset(s.flush_bytes, a.since, a.bytes)
             || a.since
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(s.flush_ms))
     }

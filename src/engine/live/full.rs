@@ -1,6 +1,8 @@
 //! Full BreakTest binary COPY multipart ingress into the watermark state machine.
 //! No SQL connection and no alternate persistence engine.
 use super::*;
+mod native;
+pub(super) use native::decode_native;
 // Untrusted transport bounds, not run-size limits: producers split work into
 // many batches. The HTTP layer enforces the body cap before allocating it.
 pub(super) const FULL_WIRE: usize = 8 * 1024 * 1024;
@@ -9,13 +11,25 @@ const FULL_WINDOW_LOG: u32 = 18;
 pub(super) struct Decoded {
     tables:BTreeMap<String,Vec<Row>>,
     labels:Vec<Row>,
-    records:Vec<Record>,
+    admission: Admission,
     series:Vec<Row>, series_hash:Vec<u64>, packed:Vec<storage::live::PackedRaw>,
     groups:BTreeMap<i64,BTreeMap<u32,Stats>>,
     charts:(chart_aggregates::Groups,chart_aggregates::Groups),
     jvm:Vec<Row>,
     errors:Vec<Row>,
 }
+// Compute immutable admission facts while decoding, before taking the run
+// lock. Re-check the actual origin, identity and source barrier at commit.
+#[derive(Default)]
+struct Admission {
+    run: String,
+    invalid_identity: bool,
+    times: Option<(i64, i64)>,
+    first_request: Option<i64>,
+    ranges: BTreeMap<String, (i64, i64)>,
+    aux_charge: usize,
+}
+
 impl Decoded {
     fn decode(body:&[u8],boundary:&str,run_id:&str)->Self {
 
@@ -27,7 +41,7 @@ impl Decoded {
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
             let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());if let Some(hashes)=hashes{hashes.push(hash);}bucket.push(id);id
         }
-        let mut d=Self{tables:BTreeMap::new(),labels:vec![],records:vec![],series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![]};
+        let mut d=Self{tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![]};
         // The label is the first two cells of the series key. Resolve it
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
@@ -59,12 +73,38 @@ impl Decoded {
         });
         d.charts=chart_aggregates::prepare(&d.packed,&d.series,d.tables.get("transactions").map_or(&[],Vec::as_slice));
         d.jvm=metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
-        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));d.prepare_records(&series_labels);d
+        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));d.prepare_admission(run_id);d
     }
-    fn prepare_records(&mut self,series_labels:&[u32]) {
-        self.records=self.packed.iter().enumerate().map(|(offset,r)|Record{
-            source:0,seq:0,offset:offset as u32,kind:0,time:r.time,sampler:series_labels[r.series as usize],value:r.response(),success:self.series[r.series as usize][2].as_ref().map(|v|v[0]!=0),full:None
-        }).collect();
+    fn prepare_admission(&mut self, run: &str) {
+        let facts = &mut self.admission;
+        facts.run = run.to_owned();
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for r in &self.packed {
+            lo = lo.min(r.time);
+            hi = hi.max(r.time);
+        }
+        if !self.packed.is_empty() { facts.first_request = Some(lo); }
+        for (name, rows) in &self.tables {
+            let (mut first, mut last) = (i64::MAX, i64::MIN);
+            for row in rows {
+                if row.len() < 2 || row[0].as_ref().is_none_or(|r| r.len() != 8)
+                    || row[1].as_deref() != Some(run.as_bytes()) {
+                    facts.invalid_identity = true;
+                    return;
+                }
+                let t = int64(&row[0]);
+                first = first.min(t);
+                last = last.max(t);
+                facts.aux_charge += 24 + row.len() * 24 + row.iter().flatten().map(Vec::len).sum::<usize>();
+            }
+            if first <= last {
+                facts.ranges.insert(name.clone(), (first, last));
+                lo = lo.min(first);
+                hi = hi.max(last);
+            }
+        }
+        if lo <= hi { facts.times = Some((lo, hi)); }
     }
     pub(super) fn request_count(&self)->usize {self.packed.len()}
     pub(super) fn prepare(mut tables:BTreeMap<String,Vec<Row>>,run_id:&str)->Self {
@@ -94,7 +134,7 @@ impl Decoded {
         let series_hash=series.iter().map(|k:&Row|storage::live::key_hash(k.iter().map(Option::as_deref))).collect();
         let jvm=metric_charts::jvm_rows(tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         let errors=error_groups::stream_rows(tables.get("requests_error").map_or(&[],Vec::as_slice));
-        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,records:vec![]};d.prepare_records(&series_labels);d
+        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,admission:Admission::default()};d.prepare_admission(run_id);d
     }
 }
 
@@ -114,7 +154,18 @@ pub(super) fn decode_full(run_id: &str, boundary: &str, body: &[u8]) -> Result<D
     })
     .map_err(|_| "400 invalid full binary batch".into())
 }
+pub(super) fn copy_digest(boundary: &str, body: &[u8]) -> Result<String> {
+    if body.len() > FULL_WIRE {
+        return Err("413 batch budget".into());
+    }
+    if boundary.len() > 128 || boundary.is_empty() {
+        return Err("400 invalid multipart boundary".into());
+    }
+    Ok(hex::encode(Sha256::new().chain_update(boundary.as_bytes()).chain_update(body).finalize()))
+}
+
 impl State {
+    #[cfg(test)]
     pub(super) fn accept_full(
         &mut self,
         source: usize,
@@ -137,20 +188,25 @@ impl State {
         body: &[u8],
         decoded: Option<Result<Decoded>>,
     ) -> Result<Value> {
+        let digest = copy_digest(boundary, body)?;
+        self.accept_identified(source, epoch, seq, digest, decoded)
+    }
+
+    pub(super) fn accept_identified(
+        &mut self,
+        source: usize,
+        epoch: u64,
+        seq: u64,
+        digest: String,
+        decoded: Option<Result<Decoded>>,
+    ) -> Result<Value> {
         let _profile=crate::engine::profile::span("full_ingest");
         if self.engine.is_none() || self.config["run_id"].as_str().is_none() {
             return Err("409 full-schema run required".into());
         }
-        if body.len() > FULL_WIRE {
-            return Err("413 batch budget".into());
-        }
-        if boundary.len() > 128 || boundary.is_empty() {
-            return Err("400 invalid multipart boundary".into());
-        }
         if source >= self.sources.len() || self.sources[source].epoch != epoch {
             return Err("409 source epoch".into());
         }
-        let digest = hex::encode(Sha256::new().chain_update(boundary.as_bytes()).chain_update(body).finalize());
         // An acknowledged retry must not fail because later batches filled admission.
         if let Some(old) = self.receipts.get(&(source, seq)) {
             return if old["hash"] == digest {
@@ -167,31 +223,16 @@ impl State {
         let prepared = decoded.ok_or("409 full-schema run required")??;
         let jvm=prepared.jvm;let errors=prepared.errors;
         let decoded=prepared.tables;
-        let run = self.config["run_id"].as_str().unwrap().as_bytes();
-        let origin = self.config["origin_us"].as_i64().unwrap_or(0);
-        for rows in decoded.values() {
-            for row in rows {
-                if row.len() < 2
-                    || row[0].as_ref().is_none_or(|r| r.len() != 8)
-                    || row[1].as_deref() != Some(run)
-                {
-                    return Err("400 run identity or timestamp".into());
-                }
-                let t = int64(&row[0]);
-                if t < origin
-                    || t >= MAX_SECONDS * 1_000_000
-                {
-                    return Err("400 event time outside run".into());
-                }
-            }
+        let facts = prepared.admission;
+        if facts.invalid_identity || Some(facts.run.as_str()) != self.config["run_id"].as_str() {
+            return Err("400 run identity or timestamp".into());
         }
-        if prepared.packed.iter().any(|r|r.time<origin || r.time>=MAX_SECONDS*1_000_000) {return Err("400 event time outside run".into());}
-        let last_time = decoded.values().flatten().map(|r| int64(&r[0])).chain(prepared.packed.iter().map(|r|r.time)).max();
-        let aux_charge = decoded
-            .values()
-            .flatten()
-            .map(|r| 24 + r.len() * 24 + r.iter().flatten().map(Vec::len).sum::<usize>())
-            .sum::<usize>();
+        let origin = self.config["origin_us"].as_i64().unwrap_or(0);
+        if facts.times.is_some_and(|(lo, hi)| lo < origin || hi >= MAX_SECONDS * 1_000_000) {
+            return Err("400 event time outside run".into());
+        }
+        let last_time = facts.times.map(|(_, hi)| hi);
+        let aux_charge = facts.aux_charge;
         // A busy run can starve the timer's try_write. Make byte/age-triggered
         // checkpoints progress from the ingestion owner before rejecting a
         // batch for exposure that a checkpoint would release.
@@ -201,27 +242,25 @@ impl State {
         }
         self.poll_checkpoint();
         let label_span=crate::engine::profile::span("full_label");
-        let mut records = prepared.records;
         // One global dictionary lookup per distinct label, not per sample.
         let ids:Vec<_>=prepared.labels.into_iter().map(|key|self.engine.as_mut().unwrap().label(key)).collect::<Result<_>>()?;
         let groups=prepared.groups.into_iter().map(|(sec,g)|(sec,g.into_iter().map(|(id,s)|(ids[id as usize],s)).collect())).collect();
-        for r in &mut records {r.source=source;r.seq=seq;r.sampler=ids[r.sampler as usize];}
         // Boundary is part of the retry identity, not just the compressed bytes.
         drop(label_span);
         let apply_span=crate::engine::profile::span("full_apply");
-        let result = self.accept_prepared_records(source, epoch, seq, digest, records, Some((prepared.series,prepared.series_hash,prepared.packed,groups)))?;
+        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((prepared.series,prepared.series_hash,prepared.packed,groups,facts.first_request)))?;
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
-                let range=rows.iter().map(|r|int64(&r[0])).fold(None,|range:Option<(i64,i64)>,t|Some(range.map_or((t,t+1),|(a,b)|(a.min(t),b.max(t+1)))));
+                let range = facts.ranges.get(&name);
                 if name=="transactions" {transaction_summary::index_rows(self,&rows);}
                 self.engine
                     .as_mut()
                     .unwrap()
                     .auxiliary(&name, rows, crate::schema::builtins().get(&name).unwrap().layout());
-                if let Some((a,b))=range {self.chart_changes.note(a,b);}
+                if let Some(&(a,b))=range {self.chart_changes.note(a,b+1);}
             }
             if self.config[metric_charts::JVM_FLAG]==true && !jvm.is_empty() {
                 self.engine.as_mut().unwrap().auxiliary(metric_charts::JVM_STREAM,jvm,metric_charts::jvm_columns());
@@ -528,6 +567,29 @@ mod prepared_tests {
         (0..rows).map(|i|vec![i64cell(second*1_000_000+i as i64),Some(run.as_bytes().to_vec()),Some(format!("loc{}",i%2).into_bytes()),Some(format!("tx{}",i%3).into_bytes()),Some(format!("sample{}",i%40).into_bytes()),if i%11==0{None}else{Some(vec![(i%4!=0) as u8])},i32cell((i%900) as i32),i32cell(9),i32cell(3),if i%2==0{i32cell(-1)}else{i32cell(2)},i32cell(7),i32cell((i%500) as i32)]).collect()
     }
     #[test]
+    fn packed_admission_checks_unsorted_times_and_keeps_exact_counts() {
+        let root = std::env::temp_dir().join(format!("bt-packed-facts-{}",now_inc()));
+        fs::create_dir(&root).unwrap();
+        let cfg = json!({"epochs":[1],"run_id":"facts","origin_us":0,"block_seconds":10});
+        let mut state = State::empty(&root, cfg).unwrap();
+        state.sources[0].watermark = 100;
+        let batch = |t| {
+            let mut rows = pending_rows(4,"facts",2);
+            rows[1][0] = i64cell(t);
+            rows[3][0] = i64cell(1_000_001);
+            Decoded::prepare(BTreeMap::from([("requests_raw".into(),rows)]),"facts")
+        };
+        let err = state.accept_decoded(0,1,1,"b",b"bad",Some(Ok(batch(99)))).unwrap_err();
+        assert!(err.contains("offset=1"),"{err}");
+        assert_eq!(state.sources[0].seq,0);
+        state.accept_decoded(0,1,1,"b",b"ok",Some(Ok(batch(100)))).unwrap();
+        assert_eq!(state.sources[0].last_time,2_000_002);
+        assert_eq!(state.pending,BTreeMap::from([(0,1),(1,1),(2,2)]));
+        assert_eq!(state.receipts[&(0,1)]["count"],4);
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn interleaved_series_share_first_seen_labels() {
         let row=pending_rows(1,"id",0).pop().unwrap();
         let mut rows=vec![row;6];
@@ -537,7 +599,7 @@ mod prepared_tests {
         rows[5]=rows[2].clone();
         let d=Decoded::prepare(BTreeMap::from([("requests_raw".into(),rows)]),"id");
         assert_eq!((d.labels.len(),d.series.len()),(2,4));
-        assert_eq!(d.records.iter().map(|r|r.sampler).collect::<Vec<_>>(),[0,0,1,0,0,1]);
+        assert_eq!((d.groups[&0][&0].count, d.groups[&0][&1].count), (4,2));
         assert_eq!(d.packed.iter().map(|r|r.series).collect::<Vec<_>>(),[0,1,2,0,3,2]);
     }
     fn open_fingerprint(s:&State)->(Vec<Row>,BTreeMap<i64,usize>) {

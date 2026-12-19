@@ -71,6 +71,7 @@ version = "0.3.0"
 dependencies = [
  "base64",
  "bigdecimal",
+ "bt-ingest",
  "chrono",
  "flate2",
  "hex",
@@ -86,6 +87,14 @@ dependencies = [
  "tar",
  "toml",
  "windows-sys",
+ "zstd 0.13.3",
+]
+
+[[package]]
+name = "bt-ingest"
+version = "0.1.0"
+dependencies = [
+ "sha2",
  "zstd 0.13.3",
 ]
 

@@ -1,5 +1,6 @@
 //! v3: timestamp deltas, numeric frame-of-reference, dictionary byte columns; zstd 1/3.
 use super::*;
+pub(super) mod cache;
 pub(super) mod jvm;
 pub(super) mod adaptive;
 pub(super) const MAX_ROWS: usize = 1_000_000;
@@ -154,9 +155,10 @@ fn decode(mut b: &[u8], rows: &mut [Row]) {
 }
 // Keep columns encoded in memory and materialize only the current callback row.
 // Large physical blocks must not allocate millions of per-cell byte vectors.
-struct ColumnCursor { data:Vec<u8>, pos:usize, tag:u8, base:i64, previous:i64, dictionary:Vec<Option<Vec<u8>>> }
+struct ColumnCursor { data:std::sync::Arc<Vec<u8>>, pos:usize, tag:u8, base:i64, previous:i64, dictionary:Vec<Option<Vec<u8>>> }
 impl ColumnCursor {
-    fn new(data:Vec<u8>, rows:usize)->Self {
+    fn new(data:impl Into<std::sync::Arc<Vec<u8>>>, rows:usize)->Self {
+        let data=data.into();
         let mut b=data.as_slice();let tag=take(&mut b,1)[0];
         let mut base=0;let mut dictionary=vec![];
         if matches!(tag,4|8|9) {if tag!=8 {base=i64v(take(&mut b,8));}}
@@ -452,6 +454,45 @@ pub(super) fn read_transaction_timings(
     });
 }
 
+pub(super) fn checked_transaction_count(path:&Path, offset:u64, end:u64)->u64 {
+    let mut total=0;
+    projected_blocks(path,offset,end,&[0,2,3,4,7],|block| {
+        let Projected::Columns(_, count)=block else {panic!("expected transaction columns");};
+        total+=count as u64;
+    });
+    total
+}
+
+/// Decode the sealed transaction projection directly from the checked BTC3
+/// column cursors. Both dictionary fields borrow their block for this call.
+pub(super) fn read_transaction_summary(
+    path: &Path,
+    offset: u64,
+    end: u64,
+    mut consume: impl FnMut(i64, Option<&str>, Option<&str>, Option<bool>, Option<i32>),
+) {
+    projected_blocks(path, offset, end, &[0, 2, 3, 4, 7], |block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected transaction columns");
+        };
+        let [times, locations, names, outcomes, durations] = columns.as_mut_slice() else { unreachable!() };
+        for _ in 0..count {
+            crate::engine::memory::row();
+            let t = times.next_number().expect("missing transaction timestamp");
+            let location = locations.next_bytes();
+            let name = names.next_bytes();
+            let ok = outcomes.next_bytes();
+            let duration = durations.next_number();
+            if (0..i64::MAX).contains(&t) {
+                consume(t, location.map(|b| std::str::from_utf8(b).unwrap()),
+                        name.map(|b| std::str::from_utf8(b).unwrap()),
+                        ok.map(|b| b[0] != 0), duration.map(|n| i32::try_from(n).unwrap()));
+            }
+        }
+        for column in columns { column.finished(); }
+    });
+}
+
 enum Projected {
     Columns(Vec<ColumnCursor>, usize),
     Jvm(Vec<u8>),
@@ -480,9 +521,20 @@ fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:
             let mut hash=[0;32];f.read_exact(&mut hash).unwrap();
             assert!(f.stream_position().unwrap()+len as u64<=end,"truncated column");
             if selected.binary_search(&i).is_err() {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
-            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();let mut b=Vec::new();
+            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();
+            let admission = match cache::probe(&hash,raw,&z,true) {
+                Ok(data) => {
+                    columns.push(ColumnCursor::new(data,n));
+                    continue;
+                }
+                Err(admit) => admit,
+            };
+            let mut b=Vec::new();
             zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
-            assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);columns.push(ColumnCursor::new(b,n));
+            assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);
+            let data=std::sync::Arc::new(b);
+            if let Some(admit)=admission {admit.save_live(data.clone());}
+            columns.push(ColumnCursor::new(data,n));
         }
         consume(Projected::Columns(columns,n));
     }
