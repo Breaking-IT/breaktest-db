@@ -1769,12 +1769,12 @@ fn may_match_series(range: Option<(u32, u32)>, ids: &[u32]) -> bool {
 }
 
 impl ScanPlan {
-    /// Sealing has already flushed all tails. Never silently omit buffered data.
-    pub(crate) fn sealed_ranges(&self) -> impl ExactSizeIterator<Item=(PathBuf, u64, u64)> + '_ {
-        assert!(self.memory.is_empty() && self.packed.is_empty());
-        self.disk.iter().map(|ReadBlock { file, offset, length, .. }| {
+    /// A completed checkpoint drains all tails. Until then use the full scan.
+    pub(crate) fn sealed_ranges(&self) -> Option<impl ExactSizeIterator<Item=(PathBuf, u64, u64)> + '_> {
+        if !self.memory.is_empty() || !self.packed.is_empty() { return None; }
+        Some(self.disk.iter().map(|ReadBlock { file, offset, length, .. }| {
             (self.out.join(&**file), *offset, offset + length)
-        })
+        }))
     }
 
 

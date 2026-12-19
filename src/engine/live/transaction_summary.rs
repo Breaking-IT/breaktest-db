@@ -91,7 +91,20 @@ impl Sealed {
 
 pub(super) fn sealed(plan: &storage::live::ScanPlan, index:Option<&LiveIndex>) -> Sealed {
     if let Some(summary)=index.and_then(|i|i.cache.finish(&i.groups,plan)) {return summary;}
-    let ranges: Vec<_> = plan.sealed_ranges().collect();
+    let Some(ranges) = plan.sealed_ranges() else {
+        let mut acc = Sealed::default();
+        plan.scan(0, i64::MAX, |row| {
+            let time = int64(&row[0]);
+            acc.include(time, time);
+            match text(&row[2]) {
+                Some(place) => { acc.places.insert(place); }
+                None => acc.missing_place = true,
+            }
+            acc.groups.add(&row);
+        });
+        return acc;
+    };
+    let ranges: Vec<_> = ranges.collect();
     // Bound per-run scratch and partial aggregates. Small runs stay serial.
     let grant = crate::engine::memory::query::workers((ranges.len() / 8).min(4), 64);
     let workers = grant.width;
@@ -195,6 +208,20 @@ mod tests {
         ] {
             index_rows(&mut s,&rows);
             s.engine.as_mut().unwrap().auxiliary("transactions",rows,columns.clone());
+            // Exercise the sealed reader before checkpointing, first with a
+            // buffered tail alone and then with both disk and buffered rows.
+            let expected = calculate(&s).unwrap();
+            let timings = pooled::timings(&s).unwrap();
+            s.sealed = true;
+            let plan = s.engine.as_ref().unwrap()
+                .plan_projected("transactions", 0, i64::MAX, &[0, 2, 3, 4, 7]);
+            assert!(plan.sealed_ranges().is_none());
+            let tx = sealed(&plan, s.transaction_index.as_ref());
+            assert_eq!(tx.bounds, Some((10, 90_000_000)));
+            assert_eq!(tx.locations().collect::<Vec<_>>(), vec![None]);
+            assert_eq!(tx.groups.finish(&s), expected);
+            assert_eq!(pooled::timings(&s).unwrap(), timings);
+            s.sealed = false;
             s.checkpoint().unwrap();
         }
         let mut queries = Vec::new();

@@ -19,10 +19,10 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
         // Read the same success histograms as the per-sampler final statistics.
         // They remain available when the raw requests are cleared.
         for stream in ["histograms_1s", storage::live::SUCCESS_HISTOGRAMS] {
-            if state.sealed {
-                requests.merge(&sealed_histogram(
-                    engine.plan_projected(stream, 0, i64::MAX, &[0, 3]), false,
-                ));
+            if state.sealed && let Some(hist) = sealed_histogram(
+                engine.plan_projected(stream, 0, i64::MAX, &[0, 3]), false,
+            ) {
+                requests.merge(&hist);
                 continue;
             }
             engine.scan_projected(stream, 0, i64::MAX, &[0, 3], |row| {
@@ -36,10 +36,9 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
                 requests.merge(&group.success);
             }
         }
-        if state.sealed {
-            let transactions = sealed_histogram(
-                engine.plan_projected("transactions", 0, i64::MAX, &[0, 2, 3, 4, 7]), true,
-            );
+        if state.sealed && let Some(transactions) = sealed_histogram(
+            engine.plan_projected("transactions", 0, i64::MAX, &[0, 2, 3, 4, 7]), true,
+        ) {
             return (summary(&requests), summary(&transactions));
         }
         let mut transactions = Hist::default();
@@ -56,15 +55,15 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
     .map_err(|_| "503 invalid latency distribution".into())
 }
 
-// Sealed plans have no mutable tail. Use the same timestamp and NULL
+// Return None for a buffered tail so callers use the serial path. Use the same timestamp and NULL
 // filters as the serial reader and merge counts before computing ranks.
-fn sealed_histogram(plan: storage::live::ScanPlan, transactions: bool) -> Hist {
-    let ranges: Vec<_> = plan.sealed_ranges().collect();
+fn sealed_histogram(plan: storage::live::ScanPlan, transactions: bool) -> Option<Hist> {
+    let ranges: Vec<_> = plan.sealed_ranges()?.collect();
     if ranges.is_empty() {
-        return Hist::default();
+        return Some(Hist::default());
     }
     let grant = crate::engine::memory::query::workers(ranges.len() / 8, 64);
-    reduce(&ranges, grant.width, |h, (path, start, end)| {
+    Some(reduce(&ranges, grant.width, |h, (path, start, end)| {
         if transactions {
             codec::read_transaction_summary(path, *start, *end, |_, _, name, success, ms| {
                 if name.is_some()
@@ -81,7 +80,7 @@ fn sealed_histogram(plan: storage::live::ScanPlan, transactions: bool) -> Hist {
                 }
             });
         }
-    })
+    }))
 }
 
 fn reduce<T: Sync>(ranges: &[T], width: usize, consume: impl Fn(&mut Hist, &T) + Sync) -> Hist {

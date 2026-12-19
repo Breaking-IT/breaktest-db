@@ -93,7 +93,7 @@ impl Cache {
         }
         // Preserve the projection's decompression and checksum checks, and
         // reject incomplete caches (e.g. imported rows bypassing the writer).
-        let ranges: Vec<_> = plan.sealed_ranges().collect();
+        let ranges: Vec<_> = plan.sealed_ranges()?.collect();
         if ranges.is_empty() {
             return None;
         }
