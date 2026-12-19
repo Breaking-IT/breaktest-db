@@ -26,9 +26,7 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
                 continue;
             }
             engine.scan_projected(stream, 0, i64::MAX, &[0, 3], |row| {
-                for (ms, count) in stats::hist_decode(row[3].as_ref().unwrap()) {
-                    requests.add(ms, count);
-                }
+                stats::visit_hist(row[3].as_ref().unwrap(), |ms, count| requests.add(ms, count));
             });
         }
         for groups in state.open_groups.values() {

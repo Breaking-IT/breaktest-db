@@ -61,8 +61,8 @@ fn positional_contract() {
         hash.update(serde_json::to_vec(dataset).unwrap());
     }
     let digests = (
-        format!("{:x}", run.finalize()),
-        format!("{:x}", monitoring.finalize()),
+        hex::encode(run.finalize()),
+        hex::encode(monitoring.finalize()),
     );
     assert_eq!(
         digests.0, "a5560ac470c27daf4443acd189f7132f704aed500ba8cd2464d72158013de4c6",

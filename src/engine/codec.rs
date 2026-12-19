@@ -278,6 +278,113 @@ pub(super) fn compress_metadata(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// Decompress one column frame whose decoded size is recorded in its header.
+/// One call into a reused per-thread context, straight into an exact-size
+/// buffer. A frame that decodes to more or fewer bytes than `raw` panics, as
+/// the streaming reader's length check did.
+pub(super) fn decompress_exact(z: &[u8], raw: usize) -> Vec<u8> {
+    // Columns are small. Do not reserve an implausible header size up
+    // front: stream such a frame and let the length check reject it.
+    if raw > 64 << 20 {
+        let mut b = Vec::new();
+        zstd::stream::read::Decoder::with_buffer(z).unwrap()
+            .take(raw as u64 + 1).read_to_end(&mut b).unwrap();
+        assert_eq!(raw, b.len());
+        return b;
+    }
+    thread_local! {
+        static CONTEXT: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut b = Vec::with_capacity(raw);
+    CONTEXT.with(|context| {
+        let mut context = context.borrow_mut();
+        let d = context.get_or_insert_with(|| zstd::bulk::Decompressor::new().unwrap());
+        d.decompress_to_buffer(z, &mut b).expect("column frame does not match its size");
+    });
+    assert_eq!(raw, b.len());
+    b
+}
+
+/// Positioned reads over one published byte range of a segment file. Small
+/// headers come from one buffered read; skipped columns cost no syscall.
+struct BlockReader<'a> {
+    file: &'a File,
+    pos: u64,
+    end: u64,
+    buf: Vec<u8>,
+    // File offset of buf[0]; buf holds valid bytes only.
+    buf_at: u64,
+}
+impl<'a> BlockReader<'a> {
+    const FILL: usize = 64 * 1024;
+    fn new(file: &'a File, offset: u64, end: u64) -> Self {
+        Self { file, pos: offset, end, buf: Vec::new(), buf_at: offset }
+    }
+    fn read_at(&self, out: &mut [u8], at: u64) {
+        assert!(at + out.len() as u64 <= self.end, "truncated block");
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(self.file, out, at).unwrap();
+        #[cfg(windows)]
+        {
+            let (mut done, mut at) = (0, at);
+            while done < out.len() {
+                let n = std::os::windows::fs::FileExt::seek_read(self.file, &mut out[done..], at).unwrap();
+                assert!(n > 0, "unexpected end of segment");
+                done += n;
+                at += n as u64;
+            }
+        }
+    }
+    fn buffered(&self) -> Option<std::ops::Range<usize>> {
+        let start = self.pos.checked_sub(self.buf_at)? as usize;
+        (start <= self.buf.len()).then(|| start..self.buf.len())
+    }
+    /// Copy exactly `out.len()` bytes at the current position.
+    fn fill(&mut self, out: &mut [u8]) {
+        let mut done = 0;
+        if let Some(range) = self.buffered() {
+            done = range.len().min(out.len());
+            out[..done].copy_from_slice(&self.buf[range.start..range.start + done]);
+        }
+        let rest = out.len() - done;
+        if rest > 0 {
+            let at = self.pos + done as u64;
+            if rest >= Self::FILL / 2 {
+                self.read_at(&mut out[done..], at);
+            } else {
+                let size = (Self::FILL as u64).min(self.end - at) as usize;
+                self.buf.resize(size, 0);
+                let mut buf = std::mem::take(&mut self.buf);
+                self.read_at(&mut buf, at);
+                self.buf = buf;
+                self.buf_at = at;
+                out[done..].copy_from_slice(&self.buf[..rest]);
+            }
+        }
+        self.pos += out.len() as u64;
+    }
+    fn array<const N: usize>(&mut self) -> [u8; N] {
+        let mut h = [0; N];
+        self.fill(&mut h);
+        h
+    }
+    fn u32(&mut self) -> usize {
+        u32::from_be_bytes(self.array()) as usize
+    }
+    fn skip(&mut self, n: usize) {
+        assert!(self.pos + n as u64 <= self.end, "truncated column");
+        self.pos += n as u64;
+    }
+}
+impl Read for BlockReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = out.len().min((self.end - self.pos) as usize);
+        self.fill(&mut out[..n]);
+        Ok(n)
+    }
+}
+
 fn read_column(f: &mut impl Read) -> Vec<u8> {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
@@ -289,13 +396,7 @@ fn read_column(f: &mut impl Read) -> Vec<u8> {
     crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len));
     let mut z = vec![0; len];
     f.read_exact(&mut z).unwrap();
-    let mut b = Vec::new();
-    zstd::stream::read::Decoder::with_buffer(z.as_slice())
-        .unwrap()
-        .take(raw as u64 + 1)
-        .read_to_end(&mut b)
-        .unwrap();
-    assert_eq!(raw, b.len());
+    let b = decompress_exact(&z, raw);
     assert_eq!(Sha256::digest(&b).as_slice(), hash);
     b
 }
@@ -346,10 +447,25 @@ pub fn read_projected_range(path: &Path, offset: u64, end: u64, selected: &[usiz
 // The caller retains its final time filter for JVM and legacy blocks.
 pub(super) fn read_projected_window(path: &Path, offset: u64, end: u64, selected: &[usize],
     window: Option<std::ops::Range<i64>>, mut consume: impl FnMut(Row)) {
-    projected_blocks(path, offset, end, selected, |block| match block {
-        Projected::Jvm(data) => jvm::expand(&data, selected, &mut consume),
+    projected_blocks(path, offset, end, selected, |block| project_window(block, selected, window.as_ref(), &mut consume));
+}
+
+/// `read_projected_window` over consecutive block ranges, rows in the same order.
+/// Spare cores read, decompress and verify later ranges meanwhile.
+pub(super) fn read_projected_ranges(ranges: &[(&Path, u64, u64)], selected: &[usize],
+    window: Option<std::ops::Range<i64>>, mut consume: impl FnMut(Row) -> bool) {
+    let mut more = true;
+    parallel_blocks(ranges, selected, |block| {
+        project_window(block, selected, window.as_ref(), &mut |row| if more {more = consume(row);});
+        more
+    });
+}
+
+fn project_window(block: Projected, selected: &[usize], window: Option<&std::ops::Range<i64>>, consume: &mut impl FnMut(Row)) {
+    match block {
+        Projected::Jvm(data) => jvm::expand(&data, selected, consume),
         Projected::Columns(mut columns, count) => {
-            if let Some(range) = window.as_ref().filter(|_| selected.first() == Some(&0)
+            if let Some(range) = window.filter(|_| selected.first() == Some(&0)
                 && columns.first().is_some_and(|c| c.tag == 8)) {
                 let (time, rest) = columns.split_first_mut().unwrap();
                 for _ in 0..count {
@@ -376,7 +492,7 @@ pub(super) fn read_projected_window(path: &Path, offset: u64, end: u64, selected
                 column.finished();
             }
         }
-    });
+    }
 }
 
 pub(super) fn read_jvm_range(
@@ -409,24 +525,161 @@ pub(super) enum JvmRow<'a> {
     Named(&'a [Option<Vec<u8>>]),
 }
 
+#[cfg(test)]
 pub fn read_numeric_range(path: &Path, offset: u64, end: u64, selected: &[usize], mut consume: impl FnMut(&[Option<i64>])) {
-    projected_blocks(path, offset, end, selected, |block| {
+    projected_blocks(path, offset, end, selected, |block| numeric_rows(block, &mut consume));
+}
+
+/// Row predicate a loader may apply before handing rows over.
+pub(in crate::engine) type Keep<'a> = &'a (dyn Fn(&[Option<i64>]) -> bool + Sync);
+
+/// `read_numeric_range` over consecutive block ranges, rows in the same order.
+/// Stops after the block in which `consume` first returns false. With `keep`,
+/// rows it rejects may be left out: callers must not rely on seeing them.
+pub(super) fn read_numeric_ranges(ranges: &[(&Path, u64, u64)], selected: &[usize], keep: Option<Keep>,
+    mut consume: impl FnMut(&[Option<i64>]) -> bool) {
+    // Loaders also decode small blocks (pre-aggregated streams), so the
+    // consumer only merges. Large raw blocks stay lazily decoded, keeping
+    // blocks in flight at their compressed-column footprint, unless a
+    // selective `keep` shrinks them while decoding.
+    enum Rows { Decoded(Vec<Option<i64>>, usize), Lazy(Projected) }
+    const DECODE_VALUES: usize = 1 << 16;
+    let mut more = true;
+    parallel_map(ranges, selected, |block| match &block {
+        Projected::Columns(columns, count) if !columns.is_empty()
+            && (keep.is_some() || count * columns.len() <= DECODE_VALUES) => {
+            let width = columns.len();
+            let mut values = Vec::with_capacity(if keep.is_some() { 0 } else { count * width });
+            numeric_rows(block, &mut |row| if keep.is_none_or(|keep| keep(row)) { values.extend_from_slice(row); });
+            Rows::Decoded(values, width)
+        }
+        _ => Rows::Lazy(block),
+    }, Rows::Lazy, |rows| {
+        match rows {
+            Rows::Decoded(values, width) => for row in values.chunks_exact(width) {
+                if !more { break; }
+                more = consume(row);
+            },
+            Rows::Lazy(block) => numeric_rows(block, &mut |values| if more {more = consume(values);}),
+        }
+        more
+    });
+}
+
+fn numeric_rows(block: Projected, consume: &mut impl FnMut(&[Option<i64>])) {
+    let Projected::Columns(mut columns, count) = block else {
+        panic!("numeric projection requires numeric columns");
+    };
+    if requests::scan(&columns, count, consume) {
+        return;
+    }
+    let mut values = vec![None; columns.len()];
+    for _ in 0..count {
+        crate::engine::memory::row();
+        for (value, column) in values.iter_mut().zip(&mut columns) {
+            *value = column.next_number();
+        }
+        consume(&values);
+    }
+    for column in columns {
+        column.finished();
+    }
+}
+
+/// Transaction rows projected to time, name, success and duration (columns
+/// 0, 3, 4, 7) within `window`, in block order, borrowing the dictionaries.
+pub(super) fn read_transaction_ranges(ranges: &[(&Path, u64, u64)], window: std::ops::Range<i64>,
+    consume: &mut impl FnMut(i64, Option<&[u8]>, Option<bool>, Option<i32>)) {
+    parallel_blocks(ranges, &[0, 3, 4, 7], |block| {
         let Projected::Columns(mut columns, count) = block else {
-            panic!("numeric projection requires numeric columns");
+            panic!("expected transaction columns");
         };
-        if requests::scan(&columns, count, &mut consume) {
-            return;
-        }
-        let mut values = vec![None; columns.len()];
+        let [times, names, outcomes, durations] = columns.as_mut_slice() else { unreachable!() };
         for _ in 0..count {
-            crate::engine::memory::row();
-            for (value, column) in values.iter_mut().zip(&mut columns) {
-                *value = column.next_number();
+            let time = times.next_number().expect("missing transaction timestamp");
+            if window.contains(&time) {
+                let name = names.next_bytes();
+                let ok = outcomes.next_bytes().map(|b| b[0] != 0);
+                let duration = durations.next_number().map(|n| i32::try_from(n).unwrap());
+                consume(time, name, ok, duration);
+            } else {
+                names.skip_cell();
+                outcomes.skip_cell();
+                durations.skip_cell();
             }
-            consume(&values);
         }
-        for column in columns {
-            column.finished();
+        for column in columns { column.finished(); }
+        true
+    });
+}
+
+/// Process-wide budget of extra threads that load blocks for one query.
+static SPARE_LOADERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+struct Loaders(usize);
+impl Loaders {
+    fn acquire(want: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        let _ = SPARE_LOADERS.compare_exchange(usize::MAX,
+            std::thread::available_parallelism().map_or(1, usize::from).saturating_sub(2).min(8),
+            Ordering::Relaxed, Ordering::Relaxed);
+        let mut got = 0;
+        let _ = SPARE_LOADERS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |spare| {
+            got = spare.min(want);
+            Some(spare - got)
+        });
+        Self(got)
+    }
+}
+impl Drop for Loaders {
+    fn drop(&mut self) {
+        SPARE_LOADERS.fetch_add(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Visit the projected blocks of several ranges in order on this thread. When
+/// spare loaders are available, they read, decompress and verify the columns
+/// of later ranges ahead of `consume` (at most two ranges each). `consume`
+/// returns false to stop: ranges not yet loaded are then never read.
+fn parallel_blocks(ranges: &[(&Path, u64, u64)], selected: &[usize], consume: impl FnMut(Projected) -> bool) {
+    parallel_map(ranges, selected, |block| block, |block| block, consume);
+}
+
+/// `parallel_blocks` that also lets each loader `prepare` its blocks before
+/// handing them over; blocks loaded on this thread go through `here`.
+fn parallel_map<T: Send>(ranges: &[(&Path, u64, u64)], selected: &[usize],
+    prepare: impl Fn(Projected) -> T + Sync, here: impl Fn(Projected) -> T,
+    mut consume: impl FnMut(T) -> bool) {
+    let loaders = if ranges.len() >= 3 { Loaders::acquire(ranges.len() - 1) } else { Loaders(0) };
+    if loaders.0 == 0 {
+        let mut files = OpenSegments::default();
+        for &(path, offset, end) in ranges {
+            let mut more = true;
+            files.blocks(path, offset, end, selected, |block| if more {more = consume(here(block));});
+            if !more { return; }
+        }
+        return;
+    }
+    let lanes = loaders.0;
+    let prepare = &prepare;
+    std::thread::scope(|scope| {
+        let mut receivers = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<T>>(1);
+            receivers.push(rx);
+            scope.spawn(move || {
+                let mut files = OpenSegments::default();
+                for &(path, offset, end) in ranges.iter().skip(lane).step_by(lanes) {
+                    let mut blocks = Vec::new();
+                    files.blocks(path, offset, end, selected, |block| blocks.push(prepare(block)));
+                    if tx.send(blocks).is_err() { break; }
+                }
+            });
+        }
+        for i in 0..ranges.len() {
+            // A loader that panicked drops its sender; fail this read the same way.
+            for block in receivers[i % lanes].recv().expect("failed block load") {
+                if !consume(block) { return; }
+            }
         }
     });
 }
@@ -501,30 +754,58 @@ enum Projected {
     Jvm(Vec<u8>),
 }
 
-fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:impl FnMut(Projected)) {
-    use std::io::{Seek, SeekFrom};
+fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],consume:impl FnMut(Projected)) {
+    let file=File::open(path).unwrap();let size=file.metadata().unwrap().len();
+    projected_file_blocks(&file,size,offset,end,selected,consume);
+}
+
+/// Segment files opened once per scan. Blocks of one run share a few
+/// append-only segments; the length is taken when a file is first opened.
+#[derive(Default)]
+pub(in crate::engine) struct OpenSegments(Vec<(std::path::PathBuf, File, u64)>);
+impl OpenSegments {
+    /// `read_numeric_range` through this scan's open files.
+    pub(in crate::engine) fn numeric(&mut self, path: &Path, offset: u64, end: u64, selected: &[usize], mut consume: impl FnMut(&[Option<i64>])) {
+        self.blocks(path, offset, end, selected, |block| numeric_rows(block, &mut consume));
+    }
+    fn blocks(&mut self, path: &Path, offset: u64, end: u64, selected: &[usize], consume: impl FnMut(Projected)) {
+        let i = match self.0.iter().position(|(p, ..)| p == path) {
+            Some(i) => i,
+            None => {
+                if self.0.len() >= 16 { self.0.remove(0); }
+                let file = File::open(path).unwrap();
+                let size = file.metadata().unwrap().len();
+                self.0.push((path.to_path_buf(), file, size));
+                self.0.len() - 1
+            }
+        };
+        let (_, file, size) = &self.0[i];
+        projected_file_blocks(file, *size, offset, end, selected, consume);
+    }
+}
+
+fn projected_file_blocks(file:&File,size:u64,offset:u64,end:u64,selected:&[usize],mut consume:impl FnMut(Projected)) {
     assert!(selected.windows(2).all(|w| w[0] < w[1]));
-    let mut f=File::open(path).unwrap();assert!(offset<=end && end<=f.metadata().unwrap().len());f.seek(SeekFrom::Start(offset)).unwrap();
-    while f.stream_position().unwrap()<end {
-        let mut h=[0;4];f.read_exact(&mut h).unwrap();
+    assert!(offset<=end && end<=size);
+    let mut f=BlockReader::new(file,offset,end);
+    while f.pos<end {
+        let h:[u8;4]=f.array();
         if &h == jvm::MAGIC {
-            let remaining = end.checked_sub(f.stream_position().unwrap()).unwrap();
-            consume(Projected::Jvm(jvm::read(&mut (&mut f).take(remaining))));
+            consume(Projected::Jvm(jvm::read(&mut f)));
             continue;
         }
         assert_eq!(&h,b"BTC3");
-        f.read_exact(&mut h).unwrap();let n=u32::from_be_bytes(h) as usize;assert!(n<=MAX_ROWS);
-        f.read_exact(&mut h).unwrap();let width=u32::from_be_bytes(h) as usize;assert!(width<128);
+        let n=f.u32();assert!(n<=MAX_ROWS);
+        let width=f.u32();assert!(width<128);
         assert!(selected.iter().all(|&i|i<width));
         let mut columns=Vec::with_capacity(selected.len());
         for i in 0..width {
-            f.read_exact(&mut h).unwrap();let raw=u32::from_be_bytes(h) as usize;
-            f.read_exact(&mut h).unwrap();let len=u32::from_be_bytes(h) as usize;
-
-            let mut hash=[0;32];f.read_exact(&mut hash).unwrap();
-            assert!(f.stream_position().unwrap()+len as u64<=end,"truncated column");
-            if selected.binary_search(&i).is_err() {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
-            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();
+            let raw=f.u32();
+            let len=f.u32();
+            let hash:[u8;32]=f.array();
+            assert!(f.pos+len as u64<=end,"truncated column");
+            if selected.binary_search(&i).is_err() {f.skip(len);continue;}
+            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.fill(&mut z);
             let admission = match cache::probe(&hash,raw,&z,true) {
                 Ok(data) => {
                     columns.push(ColumnCursor::new(data,n));
@@ -532,9 +813,8 @@ fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:
                 }
                 Err(admit) => admit,
             };
-            let mut b=Vec::new();
-            zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
-            assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);
+            let b=decompress_exact(&z,raw);
+            assert_eq!(Sha256::digest(&b).as_slice(),hash);
             let data=std::sync::Arc::new(b);
             if let Some(admit)=admission {admit.save_live(data.clone());}
             columns.push(ColumnCursor::new(data,n));
@@ -629,8 +909,7 @@ pub fn numeric_block(f: &mut File, selected: &[usize]) -> (Vec<Vec<Option<i64>>>
         let mut hash=[0;32];f.read_exact(&mut hash).unwrap();bytes+=40;
         if !selected.contains(&i) {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
         crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();bytes+=len as u64;
-        let mut decoded=vec![];zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut decoded).unwrap();
-        assert_eq!(raw,decoded.len());assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
+        let decoded=decompress_exact(&z,raw);assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
         let mut b=decoded.as_slice();let tag=take(&mut b,1)[0];assert!([4,8,9].contains(&tag));
         let base=if tag==8 {0}else{i64v(take(&mut b,8))};let mut previous=0i64;
         column.reserve(n);

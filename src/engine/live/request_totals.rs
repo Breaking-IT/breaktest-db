@@ -45,7 +45,8 @@ pub(super) fn query(s:&State,q:&Value)->Result<Option<Value>> {
         let mut add=|sec,id,stats:&Stats| {
             if let Some(i)=&mut index {i.add(sec,id,stats);if !i.bounded(){index=None;}}
         };
-        engine.scan_range("aggregate_state",0,i64::MAX,|r|add(int64(&r[0]).div_euclid(1_000_000),i32v(r[1].as_ref().unwrap()) as u32,&Stats::from_row(&r,false)));
+        const COLUMNS:[usize;17]=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+        engine.scan_numeric("aggregate_state",0,i64::MAX,&COLUMNS,|r|add(r[0].unwrap().div_euclid(1_000_000),r[1].unwrap() as u32,&Stats::from_numeric(r)));
         for (&sec,g) in &s.open_groups {for (&id,stats) in g {add(sec,id,stats);}}
         cache.index=index;cache.built=true;
     }

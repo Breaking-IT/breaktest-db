@@ -72,6 +72,19 @@ impl Stats {
         }
         r
     }
+    /// Scalar state from the 17 numeric `aggregate_state` columns.
+    pub fn from_numeric(r: &[Option<i64>]) -> Self {
+        Self {
+            count: r[2].unwrap(),
+            errors: r[3].unwrap(),
+            successful: r[4].unwrap(),
+            sum: std::array::from_fn(|i| r[5 + 2 * i].unwrap()),
+            n: std::array::from_fn(|i| r[6 + 2 * i].unwrap()),
+            min: r[15].map(|x| i32::try_from(x).unwrap()),
+            max: r[16].map(|x| i32::try_from(x).unwrap()),
+            ..Default::default()
+        }
+    }
     pub fn from_row(r: &Row, hist: bool) -> Self {
         let mut s = Self {
             count: int64(&r[2]),
@@ -86,8 +99,8 @@ impl Stats {
             s.n[i] = int64(&r[6 + 2 * i]);
         }
         if hist {
-            s.all = hist_decode(r[17].as_ref().unwrap()).into();
-            s.success = hist_decode(r[18].as_ref().unwrap()).into()
+            visit_hist(r[17].as_ref().unwrap(), |k, n| s.all.add(k, n));
+            visit_hist(r[18].as_ref().unwrap(), |k, n| s.success.add(k, n));
         }
         s
     }
@@ -187,6 +200,7 @@ pub fn hist_encode(h: &impl Pairs) -> Vec<u8> {
     }
     b
 }
+#[cfg(any(test, feature = "experiments"))]
 pub fn hist_decode(b: &[u8]) -> BTreeMap<i32, u64> {
     let mut h = BTreeMap::new();
     visit_hist(b, |x, count| { h.insert(x, count); });

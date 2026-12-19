@@ -1093,7 +1093,7 @@ fn live_transaction_reduction_survives_checkpoint_and_filters_half_open_range() 
     s.accept_full(0,1,4,"test-boundary",&full_batch("tx",900)).unwrap();
     assert_eq!(old().unwrap(),before);
     assert_deferred_matches(&s,&q);
-    s.transaction_index=None; // Budget fallback retains exactly the raw answer.
+    s.transaction_index.clear(); // Budget fallback retains exactly the raw answer.
     assert_deferred_matches(&s,&q);
     let before=s.read(&q).unwrap();
     s.checkpoint().unwrap();let mut recovered=State::restore(&p,cfg).unwrap();
@@ -1572,7 +1572,7 @@ fn endurance_rollups_survive_rotation_restart_and_seal() {
                        "start_us":1,"end_us":180_000_000,"correct_connect":true});
         let mut tx = json!({"table":"transaction_live","start_us":2,"end_us":179_999_999,
                             "bucket_us":60_000_000});
-        s.transaction_index = None;
+        s.transaction_index.clear();
         let result = s.read(&q).unwrap();
         let minutes = s.read(&tx).unwrap();
         assert_eq!(minutes["rows"].as_array().unwrap().len(), 3);
