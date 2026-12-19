@@ -2,6 +2,8 @@
 
 Use the native run API for data written by BreakTest. A run has a source for each producer, a live period and a sealed result. The controller reads the result with admin credentials.
 
+Producers can negotiate [binary ingestion](../ingest/README.md) during the run handshake. Existing producers can continue using multipart COPY.
+
 ## Try a known result
 
 From the repository root, use the [Cargo build](install.md#build-with-cargo), Python 3.12+ and the `zstd` command. This example starts a separate temporary service using the [round-trip fixture](../tools/roundtrip.py). It removes the sample store on exit.

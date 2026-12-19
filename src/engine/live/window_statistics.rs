@@ -2,6 +2,8 @@
 //! reduced from raw rows inside storage. The backend applies the same
 //! percentile_cont as before, without transferring every raw request.
 use super::*;
+pub(super) mod hierarchy;
+pub(super) mod rollup;
 
 // Keep exact millisecond bins. Promote only busy series, and leave long
 // durations and negative sentinels in the ordered sparse tail.
@@ -48,8 +50,24 @@ impl Group {
     fn merge(&mut self, b: Group) {
         self.count += b.count;
         self.failed += b.failed;
-        for (x, n) in b.bins() {
-            *self.sparse.entry(x).or_default() += n;
+        // Merge partial workers without converting dense bins to trees.
+        if self.dense.is_empty() {
+            self.dense = b.dense;
+        } else {
+            for (dst, n) in self.dense.iter_mut().zip(b.dense) {
+                *dst += n;
+            }
+        }
+        for (x, n) in b.sparse {
+            if let Some(bin) = self
+                .dense
+                .get_mut(x as usize)
+                .filter(|_| (0..512).contains(&x))
+            {
+                *bin += n;
+            } else {
+                *self.sparse.entry(x).or_default() += n;
+            }
         }
     }
 }
@@ -57,6 +75,26 @@ impl Group {
 type Groups = BTreeMap<(Option<String>, Option<String>), Group>;
 
 pub(super) fn requests(state: &State, start: i64, end: i64, successful_only: bool) -> Groups {
+    request_tiles(state, start, end, successful_only, 0, 1)
+        .pop()
+        .unwrap()
+}
+
+fn request_tiles(
+    state: &State,
+    start: i64,
+    end: i64,
+    successful_only: bool,
+    width: i64,
+    count: usize,
+) -> Vec<Groups> {
+    let tile = |r: &[Option<i64>]| {
+        if count == 1 {
+            0
+        } else {
+            ((r[0].unwrap() - start) / width) as usize
+        }
+    };
     let _span = crate::engine::profile::span("window_requests");
     let engine = state.engine.as_ref().unwrap();
     let rows = &engine.series.rows;
@@ -66,15 +104,15 @@ pub(super) fn requests(state: &State, start: i64, end: i64, successful_only: boo
         .map(|row| row[2].as_ref().map(|b| b[0] != 0))
         .collect();
     let init = || {
-        (0..status.len())
+        (0..status.len() * count)
             .map(|_| Group::default())
             .collect::<Vec<_>>()
     };
     let mut hot = init();
-    let mut cold = HashMap::<usize, Group>::new();
+    let mut cold: Vec<_> = (0..count).map(|_| HashMap::<usize, Group>::new()).collect();
     let add = |hot: &mut Vec<Group>, r: &[Option<i64>]| {
         let id = r[1].unwrap() as usize;
-        hot[id].add(status[id], r[2], successful_only);
+        hot[tile(r) * status.len() + id].add(status[id], r[2], successful_only);
     };
     if !(state.sealed
         && rows.len() <= 256
@@ -88,28 +126,77 @@ pub(super) fn requests(state: &State, start: i64, end: i64, successful_only: boo
     {
         engine.scan_numeric("requests_raw", start, end, &[0, 1, 6], |r| {
             let id = r[1].unwrap() as usize;
-            if id < hot.len() {
+            if id < status.len() {
                 add(&mut hot, r);
             } else {
                 let success = rows[id][2].as_ref().map(|b| b[0] != 0);
-                cold.entry(id)
+                cold[tile(r)]
+                    .entry(id)
                     .or_default()
                     .add(success, r[2], successful_only);
             }
         });
     }
-    let mut groups = Groups::new();
-    for (id, g) in hot.into_iter().enumerate().chain(cold) {
-        if g.count == 0 {
-            continue;
+    let mut hot = hot.into_iter();
+    cold.into_iter()
+        .map(|extra| {
+            let mut groups = Groups::new();
+            for (id, g) in hot.by_ref().take(status.len()).enumerate().chain(extra) {
+                if g.count == 0 {
+                    continue;
+                }
+                let row = &rows[id];
+                groups
+                    .entry((text(&row[1]), text(&row[0])))
+                    .or_default()
+                    .merge(g);
+            }
+            groups
+        })
+        .collect()
+}
+
+// A transaction dictionary can change on each block. Borrow names for
+// lookup, owning just one copy per distinct label over the whole scan.
+#[derive(Default)]
+struct TransactionGroups {
+    named: BTreeMap<String, Group>,
+    unnamed: Group,
+}
+
+impl TransactionGroups {
+    fn add(
+        &mut self,
+        name: Option<&str>,
+        success: Option<bool>,
+        duration: Option<i64>,
+        successful_only: bool,
+    ) {
+        match name {
+            None => self.unnamed.add(success, duration, successful_only),
+            Some(name) => {
+                if let Some(group) = self.named.get_mut(name) {
+                    group.add(success, duration, successful_only);
+                } else {
+                    let mut group = Group::default();
+                    group.add(success, duration, successful_only);
+                    self.named.insert(name.to_owned(), group);
+                }
+            }
         }
-        let row = &rows[id];
-        groups
-            .entry((text(&row[1]), text(&row[0])))
-            .or_default()
-            .merge(g);
     }
-    groups
+
+    fn finish(self) -> Groups {
+        let mut groups: Groups = self
+            .named
+            .into_iter()
+            .map(|(name, group)| ((Some(name), None), group))
+            .collect();
+        if self.unnamed.count != 0 {
+            groups.insert((None, None), self.unnamed);
+        }
+        groups
+    }
 }
 
 pub(super) fn transactions(state: &State, start: i64, end: i64, successful_only: bool) -> Groups {
@@ -117,30 +204,11 @@ pub(super) fn transactions(state: &State, start: i64, end: i64, successful_only:
     let engine = state.engine.as_ref().unwrap();
     let mut groups = Groups::new();
     if state.sealed {
-        // The sealed scan borrows dictionary names. Reuse the current group
-        // across adjacent rows without allocating a name or projecting a Row.
-        let mut current: Option<(Option<String>, Group)> = None;
+        let mut index = TransactionGroups::default();
         engine.scan_transaction_timings(start, end, |_, name, success, duration| {
-            if current
-                .as_ref()
-                .is_none_or(|(last, _)| last.as_deref() != name)
-            {
-                if let Some((key, g)) = current.take() {
-                    groups.insert((key, None), g);
-                }
-                let key = name.map(str::to_owned);
-                let g = groups.remove(&(key.clone(), None)).unwrap_or_default();
-                current = Some((key, g));
-            }
-            current
-                .as_mut()
-                .unwrap()
-                .1
-                .add(success, duration.map(i64::from), successful_only);
+            index.add(name, success, duration.map(i64::from), successful_only);
         });
-        if let Some((key, g)) = current {
-            groups.insert((key, None), g);
-        }
+        groups = index.finish();
     } else {
         engine.scan_projected("transactions", start, end, &[0, 3, 4, 7], |r| {
             groups.entry((text(&r[3]), None)).or_default().add(
@@ -158,7 +226,9 @@ pub(super) fn query(s: &State, q: &Value) -> Result<Value> {
     let start = q["start_us"].as_i64().ok_or("400 start_us")?;
     let end = q["end_us"].as_i64().ok_or("400 end_us")?;
     let groups = match q["source"].as_str() {
-        Some("requests") => requests(s, start, end, false),
+        Some("requests") => hierarchy::query(s, start, end, |a, b, width, count| {
+            request_tiles(s, a, b, false, width, count)
+        }),
         Some("transactions") => transactions(s, start, end, false),
         _ => return Err("400 source".into()),
     };
@@ -200,5 +270,44 @@ fn exact_bins_preserve_sparse_tail_and_success_policy() {
                 (512, 1)
             ])
         );
+    }
+}
+
+#[test]
+fn merging_worker_histograms_preserves_dense_and_sparse_overlap() {
+    let mut total = Group::default();
+    for success in [true, false] {
+        let mut partial = Group::default();
+        for x in [Some(-1), Some(3), Some(512), None]
+            .into_iter()
+            .cycle()
+            .take(400)
+        {
+            partial.add(Some(success), x, false);
+        }
+        total.merge(partial);
+    }
+    assert_eq!((total.count, total.failed), (800, 400));
+    assert_eq!(
+        total.bins(),
+        BTreeMap::from([(-1, 200), (3, 200), (512, 200)])
+    );
+}
+
+#[test]
+fn interleaved_transaction_labels_keep_null_and_empty_distinct() {
+    let mut groups = TransactionGroups::default();
+    for _ in 0..100 {
+        for label in [None, Some(""), Some("a"), Some("b")] {
+            groups.add(label, Some(false), Some(1), true);
+            groups.add(label, Some(true), Some(3), true);
+        }
+    }
+    let result = groups.finish();
+    assert_eq!(result.len(), 4);
+    for ((_, sampler), g) in result {
+        assert!(sampler.is_none());
+        assert_eq!((g.count, g.failed), (200, 100));
+        assert_eq!(g.bins(), BTreeMap::from([(3, 100)]));
     }
 }

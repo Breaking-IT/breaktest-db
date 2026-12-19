@@ -835,6 +835,12 @@ fn sealed_summary_is_portable_checked_and_old_bundles_fall_back() {
     assert_eq!(s.read(&peaks_q).unwrap(),peaks_before);
     let saved:Value=serde_json::from_slice(&zstd::decode_all(fs::read(p.join(sealed_summary::NAME)).unwrap().as_slice()).unwrap()).unwrap();
     assert_eq!(saved["run_peaks"],peaks_before);
+    assert_eq!(saved["request_window_rows"],window_before["rows"]);
+    assert_eq!(sealed_summary::answer(&s,&window).unwrap(),Some(window_before.clone()));
+    let mut partial=window.clone();
+    partial["end_us"]=json!(origin+123);
+    assert_eq!(sealed_summary::answer(&s,&partial).unwrap(),None);
+    assert_eq!(s.read(&partial).unwrap()["rows"],json!([]));
     assert_eq!(s.read(&window).unwrap(),window_before);
     // Simulate failure after summary rename but before marker publication.
     let hash_before=hash(&p.join(sealed_summary::NAME)).unwrap();

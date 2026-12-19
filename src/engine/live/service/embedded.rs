@@ -520,6 +520,24 @@ impl Embedded {
         Ok(Some(pairs))
     }
 
+    /// Deliver a typed Rust writer batch without multipart, COPY or compression.
+    /// The same producer credentials, sequencing and watermark checks apply.
+    pub fn ingest_typed(
+        &self,
+        path: &str,
+        headers: &HashMap<String, String>,
+        batch: &bt_ingest::Batch,
+    ) -> Result<Value> {
+        if !path.strip_prefix("/runs/").and_then(|s| s.strip_suffix("/ingest/batch")).is_some_and(valid_id) {
+            return Err("400 invalid typed route".into());
+        }
+        crate::engine::memory::admit(path)?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.0.dispatch_input(path, headers, &[], None, Some(batch))
+        }))
+        .unwrap_or_else(|_| Err("500 storage engine panicked".into()))
+    }
+
     pub fn dispatch(
         &self,
         path: &str,

@@ -62,6 +62,13 @@ impl Decoder {
                     continue;
                 }
                 assert!((1..=128 << 20).contains(&raw));
+                let admission = match crate::engine::codec::cache::probe(digest, raw, frame, false) {
+                    Ok(bytes) => {
+                        visit(col, n, &bytes, digest, frame)?;
+                        continue;
+                    }
+                    Err(admission) => admission,
+                };
                 self.scratch.resize(raw, 0);
                 let bytes = self
                     .zstd
@@ -70,6 +77,9 @@ impl Decoder {
                 if bytes != raw || (verify_columns && &Sha256::digest(&self.scratch)[..] != digest)
                 {
                     return Err("503 dataset column checksum mismatch".into());
+                }
+                if let Some(admission) = admission {
+                    admission.save_dataset(&self.scratch);
                 }
                 visit(col, n, &self.scratch, digest, frame)?;
             }
