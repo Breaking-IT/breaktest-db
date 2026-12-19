@@ -1,6 +1,7 @@
 //! Multi-run BreakTest DB service. Each producer token is scoped to one
 //! immutable run/source binding; application operations require the admin token.
 use super::*;
+mod dashboard;
 #[cfg(feature="server")]
 mod influx_http;
 use std::sync::RwLock;
@@ -15,6 +16,7 @@ struct Run {
     directory_identity: (u64,u64),
     state: RwLock<State>,
     writer_gate: Mutex<()>,
+    dashboard: dashboard::Dashboard,
     sealing_metrics: Mutex<Option<Arc<metric_charts::Snapshot>>>,
     source_by_hash: HashMap<String, usize>,
     /// Queries waiting for `state`. The lock lets a waiting writer block new
@@ -216,6 +218,7 @@ impl Service {
                 state: RwLock::new(attempt),
                 writer_gate: Mutex::new(()),
                 sealing_metrics: Mutex::new(None),
+                dashboard: Default::default(),
                 readers_waiting: AtomicUsize::new(0),
                 summary_cache: Mutex::new(std::collections::VecDeque::new()),
                 _lock: None,
@@ -253,6 +256,7 @@ impl Service {
                 .map_err(|_| "503 invalid run")??),
             writer_gate: Mutex::new(()),
                 sealing_metrics: Mutex::new(None),
+                dashboard: Default::default(),
             readers_waiting: AtomicUsize::new(0),
                 summary_cache: Mutex::new(std::collections::VecDeque::new()),
             _lock: Some(lock),
@@ -304,6 +308,10 @@ impl Service {
     // Embedded callers consume Values. HTTP queries can emit their response
     // directly into the private buffer after the same authorization checks.
     fn dispatch_into(&self, path: &str, h: &HashMap<String, String>, body: &[u8], wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        self.dispatch_input(path,h,body,wire,None)
+    }
+
+    fn dispatch_input(&self, path: &str, h: &HashMap<String, String>, body: &[u8], mut wire: Option<&mut Vec<u8>>, typed: Option<&bt_ingest::Batch>) -> Result<Value> {
         let token = h
             .get("authorization")
             .and_then(|s| s.strip_prefix("Bearer "))
@@ -536,6 +544,9 @@ impl Service {
         // Independent application reads share the state; mutations still require
         // exclusive access. The existing 32-connection admission bound still applies.
         if admin && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
+            if let Some(view) = query.as_ref().and_then(|q| run.dashboard.read(q,wire.as_deref_mut())) {
+                return Ok(view);
+            }
             let verify=parts[3..] == ["verify"];
             let wait=crate::engine::profile::span("query_lock_wait");
             run.readers_waiting.fetch_add(1, Ordering::SeqCst);
@@ -681,17 +692,63 @@ impl Service {
         }
         // Decode producer batches before the exclusive lock: queries and other
         // sources proceed meanwhile. The token was checked against this run above.
-        let decoded = (!admin && !self.readonly && parts[3..] == ["ingest", "batch"]).then(|| {
-            let boundary = h.get("content-type").and_then(|c| c.split(';').find_map(|v| v.trim().strip_prefix("boundary=")));
-            boundary.map_or_else(|| Err("400 boundary".into()), |b| super::full::decode_full(id, b, body))
+        let native = typed.is_some() || h.get("content-type").is_some_and(|t|
+            t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(bt_ingest::CONTENT_TYPE));
+        let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];
+        let permit = (producer_batch && native)
+            .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
+        let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed));
+        // Only decode needs the shared scratch budget. A blocked run must
+        // not reserve a slot while waiting for its own writer queue.
+        let decode_wait = permit.map(super::pressure::Permit::release);
+        let decoded = (producer_batch && !native).then(|| {
+            let boundary = h.get("content-type").ok_or("400 content-type")?
+                .split(';').find_map(|v| v.trim().strip_prefix("boundary=")).ok_or("400 boundary")?;
+            let digest = super::full::copy_digest(boundary, body)?;
+            Ok::<_, String>((digest, super::full::decode_full(id, boundary, body)))
         });
+        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+        // Only a matching receipt with no barrier to advance can bypass the
+        // writer queue. A concurrent writer, stale source or malformed header
+        // takes the normal ordered path, including its precise errors.
+        if producer_batch && let Some(i) = source
+            && let Ok(state) = run.state.try_read()
+            && !state.sealed && !state.halted && state.engine.is_some()
+            && h.get("x-incarnation") == Some(&state.inc)
+            && let Some(seq) = h.get("x-sequence").and_then(|v| v.parse::<u64>().ok())
+            && seq <= state.sources[i].seq && state.sources[i].epoch == 1
+            && !state.sources[i].expired && !state.sources[i].retired && !state.sources[i].finished
+            && let Some(old) = state.receipts.get(&(i, seq))
+            && h.get("x-watermark-us").is_none_or(|v|v.parse::<i64>().is_ok_and(|t|
+                (0..=MAX_SECONDS*1_000_000).contains(&t) && t <= state.sources[i].watermark))
+        {
+            let identity = match (&prepared, &decoded) {
+                (Some(Ok((digest, batch))), _) | (_, Some(Ok((digest, Ok(batch))))) =>
+                    Some((digest, batch.request_count())),
+                _ => None,
+            };
+            if let Some((digest, samples)) = identity && old["hash"].as_str() == Some(digest.as_str()) {
+                let durable = seq <= state.checkpoint_seq[i];
+                let watermark = state.sources[i].watermark;
+                drop(state);
+                let mut reply = json!({"accepted":seq,"duplicate":true,"durable":durable});
+                if h.contains_key("x-watermark-us") {reply["watermark_us"] = json!(watermark);}
+                if let Some(wait) = decode_wait {reply["ingest_pressure"] = super::pressure::feedback(wait);}
+                operations::accepted(body.len(), samples, true);
+                return Ok(reply);
+            }
+        }
+        let waiting = decode_wait.map(|_| Instant::now());
         let wait=crate::engine::profile::span("write_lock_wait");
         let mut s = run.write();
         drop(wait);
-        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+        let pressure_wait = waiting.zip(decode_wait).map(|(start, queued)| queued + start.elapsed());
         if !admin && source.is_none() {
             return Err("403 token outside run scope".into());
         }
+        let published = if producer_batch || (!admin && parts[3..] == ["watermark"]) {
+            run.dashboard.publish(&s)
+        } else {None};
         let op = format!("/{}", parts[3..].join("/"));
         if self.readonly && !["/query", "/verify", "/bundle", "/snapshot"].contains(&op.as_str()) {
             return Err("403 main storage is read-only".into());
@@ -742,7 +799,7 @@ impl Service {
                     }
                     if !s.sealed { s.touch(i); }
                     return Ok(
-                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed}),
+                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v1":true,"native_v1_plain":true}),
                     );
                 }
                 if op == "/ingest/batch" || op == "/finish" || (op == "/watermark" && !admin) {
@@ -759,8 +816,8 @@ impl Service {
                         .ok_or("400 X-Sequence")?;
                     if op == "/watermark" {
                         let v = json()?;
-                        let request = json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"through":seq,"before_us":v["before_us"],"compact":true});
-                        s.control("/watermark", request)?;
+                        let epoch = s.sources[i].epoch;
+                        s.commit_watermark(i, epoch, seq, num(&v, "before_us")?)?;
                         return Ok(
                             json!({"accepted_sequence":seq,"watermark_us":s.sources[i].watermark}),
                         );
@@ -777,11 +834,6 @@ impl Service {
                         s.checkpoint_soon()?;
                         return Ok(json!({"accepted_sequence":seq,"finished":true}));
                     }
-                    let content = h.get("content-type").ok_or("400 content-type")?;
-                    let boundary = content
-                        .split(';')
-                        .find_map(|v| v.trim().strip_prefix("boundary="))
-                        .ok_or("400 boundary")?;
                     // A batch may carry its safe event-time barrier. Validate before
                     // accepting any bytes; commit after acceptance under the same lock.
                     let watermark=h.get("x-watermark-us").map(|v|v.parse::<i64>().map_err(|_|"400 X-Watermark-Us")).transpose()?;
@@ -791,17 +843,21 @@ impl Service {
                             return Err("409 invalid batch watermark".into());
                         }
                     }
-                    let samples=decoded.as_ref().and_then(|d|d.as_ref().ok()).map_or(0,|d|d.request_count());
-                    let mut result=match decoded {
-                        Some(decoded) => s.accept_decoded(i, 1, seq, boundary, body, Some(decoded)),
-                        None => s.accept_full(i, 1, seq, boundary, body),
+                    let (mut result,samples) = if let Some(native) = prepared {
+                        let (digest,batch)=native?;
+                        let samples=batch.request_count();
+                        (s.accept_identified(i,1,seq,digest,Some(Ok(batch))),samples)
+                    } else {
+                        let (digest, batch) = decoded.ok_or("400 batch")??;
+                        let samples = batch.as_ref().map_or(0, |d| d.request_count());
+                        (s.accept_identified(i, 1, seq, digest, Some(batch)), samples)
                     };
                     if let (Ok(v),Some(t))=(&mut result,watermark) {
                         // An old acknowledged retry cannot roll the barrier back or
                         // claim coverage of later sequences.
                         if seq==s.sources[i].seq && t>s.sources[i].watermark {
-                            let request=json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"through":seq,"before_us":t,"compact":true});
-                            s.control("/watermark",request)?;
+                            let epoch = s.sources[i].epoch;
+                            s.commit_watermark(i, epoch, seq, t as u64)?;
                         }
                         v["watermark_us"]=json!(s.sources[i].watermark);
                     }
@@ -894,8 +950,15 @@ impl Service {
                 s.control(&op, v)
             },
         ));
+        drop(published);
         match attempted {
-            Ok(Ok(v)) => Ok(v),
+            Ok(Ok(mut v)) => {
+                drop(s);
+                if let Some(wait) = pressure_wait {
+                    v["ingest_pressure"] = super::pressure::feedback(wait);
+                }
+                Ok(v)
+            },
             Ok(Err(e)) => {
                 if e.starts_with("503") {
                     s.halted = true;
@@ -1568,6 +1631,54 @@ mod tests {
     }
 
     #[test]
+    fn native_decode_slot_is_free_while_another_run_waits_for_its_lock() {
+        let root = std::env::temp_dir().join(format!("bt-slot-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let admin = "a".repeat(48);
+        let service = Service { datasets: Default::default(), readers: None, root: root.clone(),
+            admin: admin.clone(), readonly: false, runs: Default::default(),
+            open_gates: Default::default(), sealed_answers: Default::default() };
+        let auth = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+        let create = |id: &str| {
+            let token = id.repeat(48);
+            let config = json!({"run_id":id,"source_tokens":[token],"origin_us":0});
+            let cfg = service.dispatch("/runs/create", &auth, &serde_json::to_vec(&config).unwrap()).unwrap();
+            HashMap::from([
+                ("authorization".into(), format!("Bearer {token}")),
+                ("x-incarnation".into(), cfg["incarnation"].as_str().unwrap().into()),
+                ("x-sequence".into(), "1".into()),
+                ("content-type".into(), bt_ingest::CONTENT_TYPE.into()),
+            ])
+        };
+        let a = create("b");
+        let b = create("c");
+        let run = service.load("b").unwrap();
+        let body = bt_ingest::encode(&bt_ingest::Batch::default()).unwrap();
+        let send = |id: &str, headers: &HashMap<String, String>| {
+            super::super::pressure::TEST_SLOTS.set(Some(1));
+            service.dispatch(&format!("/runs/{id}/ingest/batch"), headers, &body)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = run.state.write().unwrap();
+            let first = scope.spawn(|| send("b", &a));
+            // Taking the writer gate proves the first batch has finished decoding.
+            let start = Instant::now();
+            while run.writer_gate.try_lock().is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            scope.spawn(|| { let _ = tx.send(send("c", &b)); });
+            let second = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert!(second.unwrap().unwrap()["ingest_pressure"]["wait_us"].is_u64());
+            assert!(first.join().unwrap().unwrap()["ingest_pressure"]["wait_us"].is_u64());
+        });
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn combined_batch_barrier_is_ordered_validated_and_retry_safe() {
         let root=std::env::temp_dir().join(format!("bt-combined-{}",now_inc()));fs::create_dir(&root).unwrap();
         let admin="a".repeat(48);let token="b".repeat(48);
@@ -1706,7 +1817,7 @@ mod tests {
         let root=std::env::temp_dir().join(format!("bt-fair-writers-{}",now_inc()));
         fs::create_dir(&root).unwrap();
         let run=Run {directory:root.clone(),directory_identity:(0,0),source_by_hash:HashMap::new(),
-            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),sealing_metrics:Mutex::new(None),
+            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),sealing_metrics:Mutex::new(None),dashboard:Default::default(),
             readers_waiting:AtomicUsize::new(0),summary_cache:Default::default(),_lock:None};
         let held=run.write();let order=Mutex::new(Vec::new());
         std::thread::scope(|scope| {

@@ -1,5 +1,6 @@
 //! Production storage engine: compressed blocks, watermark aggregates and portable sealed runs.
 pub(crate) mod memory;
+mod ingest_buffer;
 use super::*;
 mod codec;
 #[cfg(feature = "server")]
