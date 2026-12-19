@@ -270,8 +270,7 @@ impl<'a> Cursor<'a> {
     fn required(&mut self) -> Result<String, String> {
         self.text()?.ok_or_else(|| BAD.into())
     }
-    fn requests(&mut self, out: &mut [Request], dict_size: usize) -> Result<(), String> {
-        let n = out.len();
+    fn requests(&mut self, out: &mut Vec<Request>, n: usize, dict_size: usize) -> Result<(), String> {
         let stamps = self.take(n * 8)?;
         let ids = self.take(n * 4)?;
         let sent = self.take(n * 4)?;
@@ -280,7 +279,7 @@ impl<'a> Cursor<'a> {
         let latency = self.take(n * 4)?;
         let elapsed = self.take(n * 4)?;
         let mut time = 0i64;
-        for (i, r) in out.iter_mut().enumerate() {
+        for i in 0..n {
             let col = |b: &[u8]| i32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
             time = time.wrapping_add(i64::from_le_bytes(
                 stamps[i * 8..i * 8 + 8].try_into().unwrap(),
@@ -291,7 +290,7 @@ impl<'a> Cursor<'a> {
             if series as usize >= dict_size || (!present && col(connect) != 0) {
                 return Err(BAD.into());
             }
-            *r = Request {
+            out.push(Request {
                 time,
                 series,
                 sent: col(sent),
@@ -299,7 +298,7 @@ impl<'a> Cursor<'a> {
                 connect: present.then(|| col(connect)),
                 latency: col(latency),
                 elapsed: col(elapsed),
-            };
+            });
         }
         Ok(())
     }
@@ -334,9 +333,12 @@ fn parse(bytes: &[u8]) -> Result<Batch, String> {
             code: c.required()?,
         });
     }
-    let mut requests = vec![Request::default(); nr];
-    for block in requests.chunks_mut(BLOCK) {
-        c.requests(block, ns)?;
+    let mut requests = Vec::with_capacity(nr);
+    let mut rem = nr;
+    while rem > 0 {
+        let chunk = rem.min(BLOCK);
+        c.requests(&mut requests, chunk, ns)?;
+        rem -= chunk;
     }
     let mut tables = Vec::with_capacity(nt);
     let mut rows_left = MAX_ROWS;
@@ -409,8 +411,20 @@ fn decompress(body: &[u8]) -> Result<Vec<u8>, String> {
     if size > MAX_PLAIN as u64 {
         return Err(SIZE.into());
     }
-    let mut z = zstd::bulk::Decompressor::new().map_err(|_| BAD)?;
-    let buf = z.decompress(body, size as usize).map_err(|_| BAD)?;
+    thread_local! {
+        static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut buf = Vec::with_capacity(size as usize);
+    DECOMPRESSOR.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let z = match guard.as_mut() {
+            Some(z) => z,
+            None => guard.insert(zstd::bulk::Decompressor::new().map_err(|_| BAD)?),
+        };
+        z.decompress_to_buffer(body, &mut buf).map_err(|_| BAD)?;
+        Ok::<(), String>(())
+    })?;
     if buf.len() as u64 != size {
         return Err(BAD.into());
     }

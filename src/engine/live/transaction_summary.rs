@@ -476,6 +476,23 @@ impl LiveIndex {
 
     pub(super) fn snapshot(&self,start:i64,end:i64)->LiveGroups {self.groups.range((start,None)..(end,None)).map(|(k,v)|(k.clone(),v.clone())).collect()}
 }
+pub(super) use incremental::{Prepared, prepare};
+pub(super) fn apply_prepared(s: &mut State, prepared: &Prepared) {
+    if s.config[MINUTES] == true
+        && s.transaction_minutes
+            .as_mut()
+            .is_some_and(|m| !incremental::apply_prepared_minutes(m, prepared))
+    {
+        s.transaction_minutes = None;
+    }
+    if s.transaction_index
+        .get_mut()
+        .is_some_and(|index| incremental::apply_prepared_index(index, prepared).is_none())
+    {
+        s.transaction_index.clear();
+    }
+}
+#[cfg(test)]
 pub(super) fn index_rows(s:&mut State,rows:&[Row]) {
     if s.config[MINUTES] == true && s.transaction_minutes.as_mut().is_some_and(|m| !m.update(rows)) {
         s.transaction_minutes = None;
@@ -539,6 +556,7 @@ impl Minutes {
         }
     }
 
+    #[cfg(test)]
     fn update(&mut self, rows: &[Row]) -> bool {
         for row in rows {
             let key = (int64(&row[0]).div_euclid(MINUTE) * MINUTE, text(&row[3]));
@@ -615,10 +633,29 @@ pub(super) fn minute_plan(s: &State, q: &Value) -> Result<Option<read::Deferred>
     let Some(minutes) = &s.transaction_minutes else {
         return Ok(None);
     };
-    let minutes = minutes.index.snapshot(left, right);
-    let edges: Vec<_> = [(start, left), (right, end)]
+    let mut snapshots = vec![minutes.index.snapshot(left, right)];
+    let mut raw_edges = Vec::new();
+    for (a, b) in [(start, left), (right, end)] {
+        if a >= b {
+            continue;
+        }
+        let (sl, sr) = whole_seconds(a, b);
+        if sl < sr
+            && let Some(sec_index) = s.transaction_index.get().filter(|i| !i.groups.is_empty())
+        {
+            snapshots.push(sec_index.snapshot(sl, sr));
+            if a < sl {
+                raw_edges.push((a, sl));
+            }
+            if sr < b {
+                raw_edges.push((sr, b));
+            }
+        } else {
+            raw_edges.push((a, b));
+        }
+    }
+    let edges: Vec<_> = raw_edges
         .into_iter()
-        .filter(|(a, b)| a < b)
         .map(|(a, b)| {
             (
                 a,
@@ -631,11 +668,13 @@ pub(super) fn minute_plan(s: &State, q: &Value) -> Result<Option<read::Deferred>
     let q = q.clone();
     Ok(Some(Box::new(move || {
         reduce(&q, coverage, None, |_, _, groups, bucket| {
-            for ((time, name), stats) in &minutes {
-                groups
-                    .entry((bucket(*time), name.clone()))
-                    .or_default()
-                    .merge(stats);
+            for snap in &snapshots {
+                for ((time, name), stats) in snap {
+                    groups
+                        .entry((bucket(*time), name.clone()))
+                        .or_default()
+                        .merge(stats);
+                }
             }
             // Intern names so each edge row costs no allocation.
             let mut names: Vec<Option<Vec<u8>>> = vec![None];

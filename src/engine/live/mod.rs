@@ -190,6 +190,32 @@ impl ChartStats {
             ..Default::default()
         }
     }
+    fn from_numeric(r: &[Option<i64>]) -> Self {
+        Self {
+            count: r[2].unwrap(),
+            errors: r[3].unwrap(),
+            successful: r[4].unwrap(),
+            sum: std::array::from_fn(|i| r[5 + 2 * i].unwrap()),
+            n: std::array::from_fn(|i| r[6 + 2 * i].unwrap()),
+            min: r[15].map(|x| i32::try_from(x).unwrap()),
+            max: r[16].map(|x| i32::try_from(x).unwrap()),
+        }
+    }
+    fn merge(&mut self, b: &Self) {
+        self.count += b.count;
+        self.errors += b.errors;
+        self.successful += b.successful;
+        for i in 0..5 {
+            self.sum[i] += b.sum[i];
+            self.n[i] += b.n[i];
+        }
+        if let Some(x) = b.min {
+            self.min = Some(self.min.map_or(x, |a| a.min(x)));
+        }
+        if let Some(x) = b.max {
+            self.max = Some(self.max.map_or(x, |a| a.max(x)));
+        }
+    }
 }
 
 struct State {
@@ -895,7 +921,30 @@ impl State {
                 *self.pending.entry(sec).or_default() += count;
             }
         }
-        if let Some(groups)=prepared_groups {for (sec,groups) in groups {if sec>=self.frontier {let target=self.open_groups.entry(sec).or_default();for (id,stats) in groups {target.entry(id).or_default().merge(&stats);}}}}
+        if let Some(groups) = prepared_groups {
+            for (sec, groups) in groups {
+                if sec >= self.frontier {
+                    match self.open_groups.entry(sec) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(groups);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            let target = e.get_mut();
+                            for (id, stats) in groups {
+                                match target.entry(id) {
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        slot.insert(stats);
+                                    }
+                                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                        slot.get_mut().merge(&stats);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.engine.is_none() {
             self.raw.push(json!({
 "file":file,

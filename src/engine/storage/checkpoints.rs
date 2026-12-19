@@ -73,7 +73,9 @@ fn pack(source: &Path, dest: &Path, n: u64, mut observe: impl FnMut(&Value)) {
         let frame = if sealed { read(source,i) } else { fs::read(live::delta_path(source,i)).unwrap() };
         let raw = zstd::stream::decode_all(frame.as_slice()).unwrap();
         crate::engine::memory::allocation(raw.len().saturating_mul(8));
-        let mut d = live::decode_delta(&raw, i, i+1 == n);
+        // Never materialize `state`: `decode_delta` still verifies the full
+        // payload SHA-256, and `i + 1 == n` copies the verified `frame` verbatim.
+        let mut d = live::decode_delta(&raw, i, false);
         observe(&d);
         let bytes = if i+1 == n || d["rolled_v1"] == true {
             frame

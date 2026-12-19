@@ -5,16 +5,31 @@ pub(super) mod jvm;
 pub(super) mod adaptive;
 mod requests;
 pub(super) const MAX_ROWS: usize = 1_000_000;
+#[inline]
 fn put(mut x: u64, b: &mut Vec<u8>) {
+    if x < 128 {
+        b.push(x as u8);
+        return;
+    }
     while x >= 128 {
         b.push((x as u8) | 128);
         x >>= 7;
     }
     b.push(x as u8);
 }
+#[inline]
 fn get(b: &mut &[u8]) -> u64 {
-    let mut x = 0;
-    for shift in (0..=63).step_by(7) {
+    let first = take(b, 1)[0];
+    if first < 128 {
+        return first as u64;
+    }
+    get_rest(b, first)
+}
+#[cold]
+#[inline(never)]
+fn get_rest(b: &mut &[u8], first: u8) -> u64 {
+    let mut x = (first & 127) as u64;
+    for shift in (7..=63).step_by(7) {
         let v = take(b, 1)[0];
         assert!(shift < 63 || v <= 1);
         x |= ((v & 127) as u64) << shift;
@@ -23,6 +38,15 @@ fn get(b: &mut &[u8]) -> u64 {
         }
     }
     panic!("varint overflow")
+}
+/// Skip one varint without assembling its value (still validates bounds/overflow).
+#[inline]
+fn skip_varint(b: &mut &[u8]) {
+    let first = take(b, 1)[0];
+    if first < 128 {
+        return;
+    }
+    let _ = get_rest(b, first);
 }
 fn zig(x: i64) -> u64 {
     ((x << 1) ^ (x >> 63)) as u64
@@ -156,33 +180,96 @@ fn decode(mut b: &[u8], rows: &mut [Row]) {
 }
 // Keep columns encoded in memory and materialize only the current callback row.
 // Large physical blocks must not allocate millions of per-cell byte vectors.
-struct ColumnCursor { data:std::sync::Arc<Vec<u8>>, pos:usize, tag:u8, base:i64, previous:i64, dictionary:Vec<Option<Vec<u8>>> }
+// Dictionary entries store byte ranges into `data` instead of cloning each entry.
+pub(super) struct ColumnCursor {
+    pub(super) data: std::sync::Arc<Vec<u8>>,
+    pub(super) pos: usize,
+    pub(super) tag: u8,
+    pub(super) base: i64,
+    pub(super) previous: i64,
+    dictionary: Vec<Option<(usize, usize)>>,
+}
 impl ColumnCursor {
-    fn new(data:impl Into<std::sync::Arc<Vec<u8>>>, rows:usize)->Self {
-        let data=data.into();
-        let mut b=data.as_slice();let tag=take(&mut b,1)[0];
-        let mut base=0;let mut dictionary=vec![];
-        if matches!(tag,4|8|9) {if tag!=8 {base=i64v(take(&mut b,8));}}
-        else {assert_eq!(tag,0);let n=get(&mut b) as usize;assert!(n<=rows);dictionary.push(None);
-            for _ in 0..n {let len=get(&mut b) as usize;dictionary.push(Some(take(&mut b,len).to_vec()));}}
-        let pos=data.len()-b.len();Self{data,pos,tag,base,previous:0,dictionary}
+    fn new(data: impl Into<std::sync::Arc<Vec<u8>>>, rows: usize) -> Self {
+        let data = data.into();
+        let full = data.len();
+        let mut b = data.as_slice();
+        let tag = take(&mut b, 1)[0];
+        let mut base = 0;
+        let mut dictionary = Vec::new();
+        if matches!(tag, 4 | 8 | 9) {
+            if tag != 8 {
+                base = i64v(take(&mut b, 8));
+            }
+        } else {
+            assert_eq!(tag, 0);
+            let n = get(&mut b) as usize;
+            assert!(n <= rows);
+            dictionary.reserve(n + 1);
+            dictionary.push(None);
+            for _ in 0..n {
+                let len = get(&mut b) as usize;
+                let start = full - b.len();
+                let _ = take(&mut b, len);
+                dictionary.push(Some((start, start + len)));
+            }
+        }
+        let pos = full - b.len();
+        Self { data, pos, tag, base, previous: 0, dictionary }
     }
-    fn next(&mut self)->Option<Vec<u8>> {
-        let mut b=&self.data[self.pos..];
-        let value=if self.tag==0 {self.dictionary[get(&mut b) as usize].clone()} else {
-            let present=take(&mut b,1)[0];assert!(present<=1);
-            if present==0 {None} else {let v=get(&mut b);let x=if self.tag==8 {self.previous.wrapping_add(unzig(v))} else {i64::try_from(self.base as i128+v as i128).unwrap()};self.previous=x;
-                Some(if self.tag==4 {i32::try_from(x).unwrap().to_be_bytes().to_vec()} else {x.to_be_bytes().to_vec()})}
-        };self.pos=self.data.len()-b.len();value
+    #[inline]
+    pub(super) fn dict_len(&self) -> usize {
+        self.dictionary.len()
     }
-    fn next_bytes(&mut self) -> Option<&[u8]> {
+    #[inline]
+    pub(super) fn dict_bytes(&self, index: usize) -> Option<&[u8]> {
+        self.dictionary[index].map(|(a, b)| &self.data[a..b])
+    }
+    #[inline]
+    pub(super) fn next_dict_index(&mut self) -> usize {
+        debug_assert_eq!(self.tag, 0);
+        let mut input = &self.data[self.pos..];
+        let index = get(&mut input) as usize;
+        self.pos = self.data.len() - input.len();
+        index
+    }
+    fn next(&mut self) -> Option<Vec<u8>> {
+        let mut b = &self.data[self.pos..];
+        let value = if self.tag == 0 {
+            self.dictionary[get(&mut b) as usize].map(|(a, e)| self.data[a..e].to_vec())
+        } else {
+            let present = take(&mut b, 1)[0];
+            assert!(present <= 1);
+            if present == 0 {
+                None
+            } else {
+                let v = get(&mut b);
+                let x = if self.tag == 8 {
+                    self.previous.wrapping_add(unzig(v))
+                } else {
+                    i64::try_from(self.base as i128 + v as i128).unwrap()
+                };
+                self.previous = x;
+                Some(if self.tag == 4 {
+                    i32::try_from(x).unwrap().to_be_bytes().to_vec()
+                } else {
+                    x.to_be_bytes().to_vec()
+                })
+            }
+        };
+        self.pos = self.data.len() - b.len();
+        value
+    }
+    #[inline]
+    pub(super) fn next_bytes(&mut self) -> Option<&[u8]> {
         assert_eq!(self.tag, 0);
         let mut input = &self.data[self.pos..];
         let index = get(&mut input) as usize;
         self.pos = self.data.len() - input.len();
-        self.dictionary[index].as_deref()
+        self.dictionary[index].map(|(a, b)| &self.data[a..b])
     }
-    fn skip_cell(&mut self) {
+    #[inline]
+    pub(super) fn skip_cell(&mut self) {
         if self.tag == 0 {
             let mut input = &self.data[self.pos..];
             let index = get(&mut input) as usize;
@@ -192,13 +279,16 @@ impl ColumnCursor {
             self.next_number();
         }
     }
-    fn next_number(&mut self)->Option<i64> {
+    #[inline]
+    pub(super) fn next_number(&mut self) -> Option<i64> {
         let mut input = &self.data[self.pos..];
         let value = requests::number(&mut input, self.tag, self.base, &mut self.previous);
         self.pos = self.data.len() - input.len();
         value
     }
-    fn finished(&self) {assert_eq!(self.pos,self.data.len());}
+    pub(super) fn finished(&self) {
+        assert_eq!(self.pos, self.data.len());
+    }
 }
 
 // Same BTC3 numeric encoding, directly from the packed canonical fields.
@@ -213,7 +303,8 @@ pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:
     let encode=|col:usize| {
         let kind=&columns[col].1;
         assert!(matches!(kind.as_str(),"integer"|"bigint"|"timestamp with time zone"));
-        let delta=kind=="timestamp with time zone";let mut b=vec![if kind=="integer" {4} else if delta {8} else {9}];
+        let delta=kind=="timestamp with time zone";
+        let mut b=vec![if kind=="integer" {4} else if delta {8} else {9}];
         let base=if delta {0} else {(0..n).filter_map(|r|value(r,col)).min().unwrap_or(0)};
         if !delta {b.extend(base.to_be_bytes());}let mut previous=0i64;
         for r in 0..n {match value(r,col) {None=>b.push(0),Some(x)=>{b.push(1);put(if delta {zig(x.wrapping_sub(previous))} else {(x as i128-base as i128) as u64},&mut b);previous=x;}}}
@@ -530,60 +621,545 @@ pub fn read_numeric_range(path: &Path, offset: u64, end: u64, selected: &[usize]
     projected_blocks(path, offset, end, selected, |block| numeric_rows(block, &mut consume));
 }
 
-/// Row predicate a loader may apply before handing rows over.
-pub(in crate::engine) type Keep<'a> = &'a (dyn Fn(&[Option<i64>]) -> bool + Sync);
-
 /// `read_numeric_range` over consecutive block ranges, rows in the same order.
-/// Stops after the block in which `consume` first returns false. With `keep`,
-/// rows it rejects may be left out: callers must not rely on seeing them.
-pub(super) fn read_numeric_ranges(ranges: &[(&Path, u64, u64)], selected: &[usize], keep: Option<Keep>,
-    mut consume: impl FnMut(&[Option<i64>]) -> bool) {
+/// Stops after the block in which `consume` first returns false. With `allowed`,
+/// rows of other series (and rows outside `window`) may be left out.
+pub(super) fn read_numeric_ranges(
+    ranges: &[(&Path, u64, u64)],
+    selected: &[usize],
+    window: std::ops::Range<i64>,
+    allowed: Option<&[bool]>,
+    bounded_limit: bool,
+    mut consume: impl FnMut(&[Option<i64>]) -> bool,
+) {
     // Loaders also decode small blocks (pre-aggregated streams), so the
     // consumer only merges. Large raw blocks stay lazily decoded, keeping
     // blocks in flight at their compressed-column footprint, unless a
-    // selective `keep` shrinks them while decoding.
+    // selective `allowed` filter shrinks them while decoding.
     enum Rows { Decoded(Vec<Option<i64>>, usize), Lazy(Projected) }
     const DECODE_VALUES: usize = 1 << 16;
     let mut more = true;
-    parallel_map(ranges, selected, |block| match &block {
-        Projected::Columns(columns, count) if !columns.is_empty()
-            && (keep.is_some() || count * columns.len() <= DECODE_VALUES) => {
-            let width = columns.len();
-            let mut values = Vec::with_capacity(if keep.is_some() { 0 } else { count * width });
-            numeric_rows(block, &mut |row| if keep.is_none_or(|keep| keep(row)) { values.extend_from_slice(row); });
-            Rows::Decoded(values, width)
+    let max_lanes = usize::MAX;
+    let _ = bounded_limit;
+    let decode = |block: Projected| -> Rows {
+        match &block {
+            Projected::Columns(columns, count) if !columns.is_empty()
+                && (allowed.is_some() || count * columns.len() <= DECODE_VALUES) => {
+                let width = columns.len();
+                let mut values = Vec::with_capacity(if allowed.is_some() { 0 } else { count * width });
+                if let Some(allowed) = allowed {
+                    if requests::scan_filtered_3(columns, *count, window.clone(), allowed, &mut values) {
+                        return Rows::Decoded(values, width);
+                    }
+                    let (start, end) = (window.start, window.end);
+                    numeric_rows(block, &mut |row| {
+                        let t = row[0].unwrap();
+                        let ok = t >= start && t < end
+                            && row[1]
+                                .and_then(|id| usize::try_from(id).ok())
+                                .and_then(|id| allowed.get(id).copied())
+                                .unwrap_or(true);
+                        if ok {
+                            values.extend_from_slice(row);
+                        }
+                    });
+                } else {
+                    numeric_rows(block, &mut |row| values.extend_from_slice(row));
+                }
+                Rows::Decoded(values, width)
+            }
+            _ => Rows::Lazy(block),
         }
-        _ => Rows::Lazy(block),
-    }, Rows::Lazy, |rows| {
+    };
+    parallel_map_bounded(ranges, selected, max_lanes, decode, |block| {
+        if let (Some(allowed), Projected::Columns(columns, count)) = (allowed, &block)
+            && columns.len() == 3
+        {
+            let mut values = Vec::new();
+            if requests::scan_filtered_3(columns, *count, window.clone(), allowed, &mut values) {
+                return Rows::Decoded(values, 3);
+            }
+        }
+        Rows::Lazy(block)
+    }, |rows| {
         match rows {
             Rows::Decoded(values, width) => for row in values.chunks_exact(width) {
                 if !more { break; }
                 more = consume(row);
             },
-            Rows::Lazy(block) => numeric_rows(block, &mut |values| if more {more = consume(values);}),
+            Rows::Lazy(block) => numeric_rows(block, &mut |values| if more { more = consume(values); }),
         }
         more
     });
 }
 
+/// Work-stealing parallel numeric reduction across block ranges.
+pub(super) fn reduce_numeric_ranges<R: Send>(
+    ranges: &[(&Path, u64, u64)],
+    selected: &[usize],
+    init: impl Fn() -> R + Sync,
+    add: impl Fn(&mut R, &[Option<i64>]) + Sync,
+    merge: impl FnMut(R),
+) {
+    parallel_reduce(ranges, selected, init, |acc, _, block| {
+        numeric_rows(block, &mut |row| add(acc, row));
+    }, merge);
+}
+
+/// Work-stealing parallel zero-allocation histogram reduction across block ranges.
+/// `selected` must be `&[0, 1, 2, 3]` (time, id, all, success), `&[0, 1, 3]`
+/// (time, id, success), or `&[0, 3]` (time, success for pooled timings).
+pub(super) fn reduce_histograms_ranges<R: Send>(
+    ranges: &[(&Path, u64, u64)],
+    selected: &[usize],
+    window: std::ops::Range<i64>,
+    init: impl Fn() -> R + Sync,
+    add: impl Fn(&mut R, i64, u32, Option<&[u8]>, Option<&[u8]>) + Sync,
+    merge: impl FnMut(R),
+) {
+    let has_id = selected.get(1) == Some(&1);
+    let has_all = selected.contains(&2);
+    parallel_reduce(ranges, selected, init, |acc, _, block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected histogram columns");
+        };
+        match (has_id, has_all) {
+            (true, true) => {
+                let [times, ids, all, success] = columns.as_mut_slice() else { unreachable!() };
+                for _ in 0..count {
+                    let t = times.next_number().unwrap();
+                    if window.contains(&t) {
+                        let id = ids.next_number().unwrap() as u32;
+                        add(acc, t, id, all.next_bytes(), success.next_bytes());
+                    } else {
+                        ids.skip_cell();
+                        all.skip_cell();
+                        success.skip_cell();
+                    }
+                }
+            }
+            (true, false) => {
+                let [times, ids, success] = columns.as_mut_slice() else { unreachable!() };
+                for _ in 0..count {
+                    let t = times.next_number().unwrap();
+                    if window.contains(&t) {
+                        let id = ids.next_number().unwrap() as u32;
+                        add(acc, t, id, None, success.next_bytes());
+                    } else {
+                        ids.skip_cell();
+                        success.skip_cell();
+                    }
+                }
+            }
+            (false, false) => {
+                let [times, success] = columns.as_mut_slice() else { unreachable!() };
+                for _ in 0..count {
+                    let t = times.next_number().unwrap();
+                    if window.contains(&t) {
+                        add(acc, t, 0, None, success.next_bytes());
+                    } else {
+                        success.skip_cell();
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        for column in columns { column.finished(); }
+    }, merge);
+}
+
+/// Work-stealing parallel pooled transaction histogram reduction (`[0, 3, 4, 7]`).
+/// Skips `location` (column 2) and avoids UTF-8 validation on every row.
+pub(super) fn reduce_pooled_transactions(ranges: &[(&Path, u64, u64)]) -> super::hist::Hist {
+    let mut total = super::hist::Hist::default();
+    parallel_reduce(ranges, &[0, 3, 4, 7], super::hist::Hist::default, |hist, _, block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected transaction columns");
+        };
+        let [times, names, outcomes, durations] = columns.as_mut_slice() else { unreachable!() };
+        // Pre-compute which outcome dictionary indices mean `true` (1 byte == 1).
+        let ok_dict: Vec<bool> = (0..outcomes.dict_len())
+            .map(|i| outcomes.dict_bytes(i) == Some(&[1]))
+            .collect();
+        for _ in 0..count {
+            let t = times.next_number().expect("missing transaction timestamp");
+            let name_idx = names.next_dict_index();
+            let ok_idx = outcomes.next_dict_index();
+            if t >= 0 && t < i64::MAX && name_idx != 0 && ok_dict[ok_idx] {
+                if let Some(ms) = durations.next_number() {
+                    hist.add(i32::try_from(ms).unwrap(), 1);
+                }
+            } else {
+                durations.skip_cell();
+            }
+        }
+        for column in columns { column.finished(); }
+    }, |part| total.merge(&part));
+    total
+}
+
+/// Per-worker accumulator for `error_groups` (both `error_counts_1s` and raw `requests_error`).
+#[derive(Default)]
+pub(super) struct ErrorGroupAcc {
+    pub(super) ids: HashMap<Vec<Option<Vec<u8>>>, u32, super::FxBuild>,
+    pub(super) labels: Vec<Vec<Option<Vec<u8>>>>,
+    pub(super) groups: HashMap<(i64, u32), i64, super::FxBuild>,
+}
+impl ErrorGroupAcc {
+    pub(super) fn intern(&mut self, key: &[Option<&[u8]>]) -> u32 {
+        // Fast check without allocating if already interned (common case: ~4-8 labels).
+        for (idx, existing) in self.labels.iter().enumerate() {
+            if existing.len() == key.len()
+                && existing.iter().zip(key).all(|(a, b)| a.as_deref() == *b)
+            {
+                return idx as u32;
+            }
+        }
+        let owned: Vec<Option<Vec<u8>>> = key.iter().map(|v| v.map(<[u8]>::to_vec)).collect();
+        if let Some(&id) = self.ids.get(&owned) {
+            return id;
+        }
+        let id = self.labels.len() as u32;
+        self.labels.push(owned.clone());
+        self.ids.insert(owned, id);
+        id
+    }
+    pub(super) fn merge_from(&mut self, other: Self) {
+        let remap: Vec<u32> = other.labels.into_iter().map(|label| {
+            if let Some(&id) = self.ids.get(&label) {
+                id
+            } else {
+                let id = self.labels.len() as u32;
+                self.labels.push(label.clone());
+                self.ids.insert(label, id);
+                id
+            }
+        }).collect();
+        for ((t, id), n) in other.groups {
+            *self.groups.entry((t, remap[id as usize])).or_default() += n;
+        }
+    }
+}
+
+/// Work-stealing parallel zero-alloc reduction for `error_counts_1s` (`has_count=true`)
+/// or raw `requests_error` (`has_count=false`).
+pub(super) fn reduce_error_groups_ranges(
+    ranges: &[(&Path, u64, u64)],
+    selected: &[usize],
+    window: std::ops::Range<i64>,
+    width: i64,
+    has_count: bool,
+    target: &mut ErrorGroupAcc,
+) {
+    let label_cols = selected.len() - 1 - usize::from(has_count);
+    parallel_reduce(ranges, selected, ErrorGroupAcc::default, |acc, _, block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected error group columns");
+        };
+        if label_cols == 2 {
+            // Fast dictionary-index interning: resolve each (d0, d1) pair at most once per block.
+            let mut local_ids = HashMap::<(usize, usize), u32, super::FxBuild>::default();
+            for _ in 0..count {
+                let t = columns[0].next_number().unwrap();
+                if window.contains(&t) {
+                    let d0 = columns[1].next_dict_index();
+                    let d1 = columns[2].next_dict_index();
+                    let n = if has_count {
+                        columns[3].next_number().unwrap_or(0)
+                    } else {
+                        1
+                    };
+                    let id = *local_ids.entry((d0, d1)).or_insert_with(|| {
+                        let k0 = columns[1].dict_bytes(d0);
+                        let k1 = columns[2].dict_bytes(d1);
+                        acc.intern(&[k0, k1])
+                    });
+                    *acc.groups.entry((t.div_euclid(width) * width, id)).or_default() += n;
+                } else {
+                    columns[1].skip_cell();
+                    columns[2].skip_cell();
+                    if has_count {
+                        columns[3].skip_cell();
+                    }
+                }
+            }
+        } else {
+            for _ in 0..count {
+                let t = columns[0].next_number().unwrap();
+                if window.contains(&t) {
+                    let mut idxs = [0usize; 8];
+                    for j in 0..label_cols {
+                        idxs[j] = columns[1 + j].next_dict_index();
+                    }
+                    let n = if has_count {
+                        columns[1 + label_cols].next_number().unwrap_or(0)
+                    } else {
+                        1
+                    };
+                    let mut key = [None; 8];
+                    for j in 0..label_cols {
+                        key[j] = columns[1 + j].dict_bytes(idxs[j]);
+                    }
+                    let id = acc.intern(&key[..label_cols]);
+                    *acc.groups.entry((t.div_euclid(width) * width, id)).or_default() += n;
+                } else {
+                    for c in &mut columns[1..] {
+                        c.skip_cell();
+                    }
+                }
+            }
+        }
+        for column in columns { column.finished(); }
+    }, |part| target.merge_from(part));
+}
+
+/// One formatted chunk of wire JSON rows produced by `format_wire_ranges`.
+pub(super) struct WireChunk {
+    pub(super) range_idx: usize,
+    pub(super) body: Vec<u8>,
+    pub(super) rows: Vec<(i64, usize, usize)>,
+    pub(super) sorted: bool,
+    pub(super) min_t: i64,
+    pub(super) max_t: i64,
+}
+
+fn write_raw_cell(out: &mut Vec<u8>, bytes: Option<&[u8]>, kind: &str, ibuf: &mut itoa::Buffer) {
+    let Some(v) = bytes else {
+        out.extend_from_slice(b"null");
+        return;
+    };
+    match kind {
+        "integer" => out.extend_from_slice(ibuf.format(i32v(v)).as_bytes()),
+        "bigint" | "timestamp with time zone" => out.extend_from_slice(ibuf.format(i64v(v)).as_bytes()),
+        "boolean" => out.extend_from_slice(if v[0] != 0 { b"true" } else { b"false" }),
+        "double precision" => {
+            serde_json::to_writer(&mut *out, &f64::from_be_bytes(v.try_into().unwrap())).unwrap();
+        }
+        "uuid" => {
+            let h = hex::encode(v);
+            out.push(b'"');
+            out.extend_from_slice(&h.as_bytes()[..8]);
+            out.push(b'-');
+            out.extend_from_slice(&h.as_bytes()[8..12]);
+            out.push(b'-');
+            out.extend_from_slice(&h.as_bytes()[12..16]);
+            out.push(b'-');
+            out.extend_from_slice(&h.as_bytes()[16..20]);
+            out.push(b'-');
+            out.extend_from_slice(&h.as_bytes()[20..]);
+            out.push(b'"');
+        }
+        "bytea" => {
+            out.push(b'"');
+            out.extend_from_slice(hex::encode(v).as_bytes());
+            out.push(b'"');
+        }
+        _ => serde_json::to_writer(&mut *out, std::str::from_utf8(v).unwrap()).unwrap(),
+    }
+}
+
+fn format_block_into(
+    block: Projected,
+    physical: &[usize],
+    selected_pos: &[usize],
+    kinds: &[&str],
+    time_pos: Option<usize>,
+    window: std::ops::Range<i64>,
+    limit: usize,
+    chunk: &mut WireChunk,
+    total_rows: &mut usize,
+) {
+    let mut ibuf = itoa::Buffer::new();
+    match block {
+        Projected::Jvm(data) => {
+            jvm::expand(&data, physical, &mut |r: Row| {
+                if *total_rows >= limit { return; }
+                let t = int64(&r[0]);
+                if !window.contains(&t) { return; }
+                if !chunk.rows.is_empty() { chunk.body.push(b','); }
+                let at = chunk.body.len();
+                chunk.body.push(b'[');
+                for (n, &pos) in selected_pos.iter().enumerate() {
+                    if n > 0 { chunk.body.push(b','); }
+                    write_raw_cell(&mut chunk.body, r[pos].as_deref(), kinds[n], &mut ibuf);
+                }
+                chunk.body.push(b']');
+                let key = time_pos.map_or(0, |tp| i64v(r[tp].as_ref().unwrap()));
+                if !chunk.rows.is_empty() && key < chunk.max_t { chunk.sorted = false; }
+                if chunk.rows.is_empty() || key < chunk.min_t { chunk.min_t = key; }
+                if chunk.rows.is_empty() || key > chunk.max_t { chunk.max_t = key; }
+                chunk.rows.push((key, at, chunk.body.len()));
+                *total_rows += 1;
+            });
+        }
+        Projected::Columns(mut columns, count) => {
+            // Pre-format every dictionary entry of every tag==0 column ONCE per block!
+            // Store offsets into a flat buffer per column to avoid per-entry Vec allocations.
+            struct DictJson {
+                buf: Vec<u8>,
+                ranges: Vec<(usize, usize)>,
+            }
+            let mut dicts: Vec<Option<DictJson>> = Vec::with_capacity(columns.len());
+            for (phys_idx, col) in columns.iter().enumerate() {
+                if col.tag == 0 {
+                    // Find kind of this physical column if selected; if unused (e.g. only for time), skip.
+                    let kind = selected_pos.iter().position(|&p| p == phys_idx).map(|n| kinds[n]);
+                    if let Some(kind) = kind {
+                        let mut buf = Vec::with_capacity(col.dict_len() * 16);
+                        let mut ranges = Vec::with_capacity(col.dict_len());
+                        for idx in 0..col.dict_len() {
+                            let start = buf.len();
+                            write_raw_cell(&mut buf, col.dict_bytes(idx), kind, &mut ibuf);
+                            ranges.push((start, buf.len()));
+                        }
+                        dicts.push(Some(DictJson { buf, ranges }));
+                    } else {
+                        dicts.push(None);
+                    }
+                } else {
+                    dicts.push(None);
+                }
+            }
+            let time_is_col0 = physical.first() == Some(&0) && columns[0].tag == 8;
+            let mut nums = vec![None::<i64>; columns.len()];
+            let mut dict_idxs = vec![0usize; columns.len()];
+            chunk.body.reserve(count.min(limit.saturating_sub(*total_rows)).saturating_mul(selected_pos.len() * 12));
+            for _ in 0..count {
+                if time_is_col0 {
+                    let t = columns[0].next_number().unwrap();
+                    if !window.contains(&t) || *total_rows >= limit {
+                        for col in &mut columns[1..] { col.skip_cell(); }
+                        continue;
+                    }
+                    nums[0] = Some(t);
+                    for (j, col) in columns.iter_mut().enumerate().skip(1) {
+                        if col.tag == 0 {
+                            dict_idxs[j] = col.next_dict_index();
+                        } else {
+                            nums[j] = col.next_number();
+                        }
+                    }
+                } else {
+                    for (j, col) in columns.iter_mut().enumerate() {
+                        if col.tag == 0 {
+                            dict_idxs[j] = col.next_dict_index();
+                        } else {
+                            nums[j] = col.next_number();
+                        }
+                    }
+                    let t = if columns[0].tag == 0 {
+                        i64v(columns[0].dict_bytes(dict_idxs[0]).unwrap())
+                    } else {
+                        nums[0].unwrap()
+                    };
+                    if !window.contains(&t) || *total_rows >= limit {
+                        continue;
+                    }
+                }
+                if !chunk.rows.is_empty() { chunk.body.push(b','); }
+                let at = chunk.body.len();
+                chunk.body.push(b'[');
+                for (n, &pos) in selected_pos.iter().enumerate() {
+                    if n > 0 { chunk.body.push(b','); }
+                    if let Some(dj) = &dicts[pos] {
+                        let (a, b) = dj.ranges[dict_idxs[pos]];
+                        chunk.body.extend_from_slice(&dj.buf[a..b]);
+                    } else {
+                        match nums[pos] {
+                            None => chunk.body.extend_from_slice(b"null"),
+                            Some(x) => chunk.body.extend_from_slice(ibuf.format(x).as_bytes()),
+                        }
+                    }
+                }
+                chunk.body.push(b']');
+                let key = match time_pos {
+                    None => 0,
+                    Some(tp) => if columns[tp].tag == 0 {
+                        i64v(columns[tp].dict_bytes(dict_idxs[tp]).unwrap())
+                    } else {
+                        nums[tp].unwrap()
+                    },
+                };
+                if !chunk.rows.is_empty() && key < chunk.max_t { chunk.sorted = false; }
+                if chunk.rows.is_empty() || key < chunk.min_t { chunk.min_t = key; }
+                if chunk.rows.is_empty() || key > chunk.max_t { chunk.max_t = key; }
+                chunk.rows.push((key, at, chunk.body.len()));
+                *total_rows += 1;
+            }
+            for col in columns { col.finished(); }
+        }
+    }
+}
+
+/// Format plain-table disk blocks directly to wire JSON chunks, pre-escaping
+/// every dictionary entry once per block. Parallelizes across cores when `limit == usize::MAX`.
+pub(super) fn format_wire_ranges(
+    ranges: &[(&Path, u64, u64)],
+    physical: &[usize],
+    selected_pos: &[usize],
+    kinds: &[&str],
+    time_pos: Option<usize>,
+    window: std::ops::Range<i64>,
+    limit: usize,
+) -> Vec<WireChunk> {
+    if limit == usize::MAX {
+        let mut all_chunks = Vec::new();
+        parallel_reduce(ranges, physical, Vec::<WireChunk>::new, |chunks, range_idx, block| {
+            let mut chunk = WireChunk {
+                range_idx,
+                body: Vec::new(),
+                rows: Vec::new(),
+                sorted: true,
+                min_t: i64::MAX,
+                max_t: i64::MIN,
+            };
+            let mut count = 0usize;
+            format_block_into(block, physical, selected_pos, kinds, time_pos, window.clone(), usize::MAX, &mut chunk, &mut count);
+            if !chunk.rows.is_empty() {
+                chunks.push(chunk);
+            }
+        }, |mut part| all_chunks.append(&mut part));
+        all_chunks.sort_by_key(|c| c.range_idx);
+        all_chunks
+    } else {
+        let mut chunk = WireChunk {
+            range_idx: 0,
+            body: Vec::new(),
+            rows: Vec::new(),
+            sorted: true,
+            min_t: i64::MAX,
+            max_t: i64::MIN,
+        };
+        let mut total = 0usize;
+        parallel_blocks(ranges, physical, |block| {
+            format_block_into(block, physical, selected_pos, kinds, time_pos, window.clone(), limit, &mut chunk, &mut total);
+            total < limit
+        });
+        if chunk.rows.is_empty() { Vec::new() } else { vec![chunk] }
+    }
+}
+
 fn numeric_rows(block: Projected, consume: &mut impl FnMut(&[Option<i64>])) {
-    let Projected::Columns(mut columns, count) = block else {
+    let Projected::Columns(columns, count) = block else {
         panic!("numeric projection requires numeric columns");
     };
     if requests::scan(&columns, count, consume) {
         return;
     }
-    let mut values = vec![None; columns.len()];
+    let width = columns.len();
+    let mut inputs: Vec<&[u8]> = columns.iter().map(|c| &c.data[c.pos..]).collect();
+    let tags: Vec<u8> = columns.iter().map(|c| c.tag).collect();
+    let bases: Vec<i64> = columns.iter().map(|c| c.base).collect();
+    let mut prevs: Vec<i64> = columns.iter().map(|c| c.previous).collect();
+    let mut values = vec![None; width];
     for _ in 0..count {
         crate::engine::memory::row();
-        for (value, column) in values.iter_mut().zip(&mut columns) {
-            *value = column.next_number();
+        for j in 0..width {
+            values[j] = requests::number(&mut inputs[j], tags[j], bases[j], &mut prevs[j]);
         }
         consume(&values);
     }
-    for column in columns {
-        column.finished();
-    }
+    assert!(inputs.iter().all(|input| input.is_empty()));
 }
 
 /// Transaction rows projected to time, name, success and duration (columns
@@ -615,13 +1191,14 @@ pub(super) fn read_transaction_ranges(ranges: &[(&Path, u64, u64)], window: std:
 
 /// Process-wide budget of extra threads that load blocks for one query.
 static SPARE_LOADERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+fn max_loaders() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from).saturating_sub(2).min(8)
+}
 struct Loaders(usize);
 impl Loaders {
     fn acquire(want: usize) -> Self {
         use std::sync::atomic::Ordering;
-        let _ = SPARE_LOADERS.compare_exchange(usize::MAX,
-            std::thread::available_parallelism().map_or(1, usize::from).saturating_sub(2).min(8),
-            Ordering::Relaxed, Ordering::Relaxed);
+        let _ = SPARE_LOADERS.compare_exchange(usize::MAX, max_loaders(), Ordering::Relaxed, Ordering::Relaxed);
         let mut got = 0;
         let _ = SPARE_LOADERS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |spare| {
             got = spare.min(want);
@@ -632,8 +1209,119 @@ impl Loaders {
 }
 impl Drop for Loaders {
     fn drop(&mut self) {
-        SPARE_LOADERS.fetch_add(self.0, std::sync::atomic::Ordering::Relaxed);
+        if self.0 > 0 {
+            SPARE_LOADERS.fetch_add(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+/// Persistent worker pool for multi-block query scans. Lazily initialized only
+/// when a scan is large enough to benefit from parallelism, keeping small
+/// embedded runs free of extra thread stacks, allocator arenas and zstd contexts.
+struct QueryPool {
+    queue: std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
+    ready: std::sync::Condvar,
+}
+fn query_pool() -> &'static QueryPool {
+    static POOL: std::sync::OnceLock<&'static QueryPool> = std::sync::OnceLock::new();
+    *POOL.get_or_init(|| {
+        let pool: &'static QueryPool = Box::leak(Box::new(QueryPool {
+            queue: Default::default(),
+            ready: std::sync::Condvar::new(),
+        }));
+        let threads = max_loaders().max(1);
+        for _ in 0..threads {
+            std::thread::spawn(move || loop {
+                let task = {
+                    let mut q = pool.queue.lock().unwrap();
+                    loop {
+                        if let Some(t) = q.pop_front() { break t; }
+                        q = pool.ready.wait(q).unwrap();
+                    }
+                };
+                task();
+            });
+        }
+        pool
+    })
+}
+
+/// Run `bg` indexed background tasks (`0..bg`) on `query_pool()` concurrently
+/// with `local` on the calling thread. Always waits for every background task
+/// before returning, even if `local` or a background task panics.
+pub(super) fn run_scoped<'a>(bg: usize, worker: &(dyn Fn(usize) + Sync + 'a), local: impl FnOnce()) {
+    if bg == 0 {
+        local();
+        return;
+    }
+    struct Latch {
+        state: std::sync::Mutex<(usize, Option<Box<dyn std::any::Any + Send>>)>,
+        done: std::sync::Condvar,
+    }
+    struct WaitGuard<'l>(&'l Latch);
+    impl Drop for WaitGuard<'_> {
+        fn drop(&mut self) {
+            let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            while g.0 > 0 {
+                g = self.0.done.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+    let latch = Latch {
+        state: std::sync::Mutex::new((bg, None)),
+        done: std::sync::Condvar::new(),
+    };
+    let guard = WaitGuard(&latch);
+    let pool = query_pool();
+    {
+        let mut q = pool.queue.lock().unwrap();
+        for lane in 0..bg {
+            // SAFETY: `WaitGuard` blocks until all `bg` tasks complete before
+            // `run_scoped` returns (even on unwind), so `worker` and `latch`
+            // strictly outlive every execution.
+            let worker_ptr: *const (dyn Fn(usize) + Sync + 'a) = worker;
+            let worker_static: &'static (dyn Fn(usize) + Sync + 'static) =
+                unsafe { std::mem::transmute(worker_ptr) };
+            let latch_ptr: *const Latch = &latch;
+            let latch_static: &'static Latch = unsafe { &*latch_ptr };
+            q.push_back(Box::new(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_static(lane)));
+                let mut g = latch_static.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = res && g.1.is_none() {
+                    g.1 = Some(e);
+                }
+                g.0 -= 1;
+                if g.0 == 0 {
+                    latch_static.done.notify_all();
+                }
+            }));
+        }
+    }
+    pool.ready.notify_all();
+    let local_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(local));
+    drop(guard);
+    if let Err(e) = local_res {
+        std::panic::resume_unwind(e);
+    }
+    if let Some(e) = latch.state.into_inner().unwrap_or_else(|e| e.into_inner()).1 {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// Minimum total compressed bytes before engaging background query workers.
+/// Small embedded bundles (<= 5 blocks or < 128 KiB) stay single-threaded to
+/// avoid thread/context overhead.
+const PARALLEL_BYTES: u64 = 128 * 1024;
+
+fn parallel_lanes(ranges: &[(&Path, u64, u64)], max_want: usize) -> Loaders {
+    if ranges.len() < 6 || max_want == 0 {
+        return Loaders(0);
+    }
+    let total: u64 = ranges.iter().map(|&(_, a, b)| b.saturating_sub(a)).sum();
+    if total < PARALLEL_BYTES {
+        return Loaders(0);
+    }
+    Loaders::acquire((ranges.len() - 1).min(max_want))
 }
 
 /// Visit the projected blocks of several ranges in order on this thread. When
@@ -648,8 +1336,49 @@ fn parallel_blocks(ranges: &[(&Path, u64, u64)], selected: &[usize], consume: im
 /// handing them over; blocks loaded on this thread go through `here`.
 fn parallel_map<T: Send>(ranges: &[(&Path, u64, u64)], selected: &[usize],
     prepare: impl Fn(Projected) -> T + Sync, here: impl Fn(Projected) -> T,
+    consume: impl FnMut(T) -> bool) {
+    parallel_map_bounded(ranges, selected, usize::MAX, prepare, here, consume);
+}
+
+/// Run a parallel chunked loop over `0..total` using `query_pool()` when worthwhile.
+pub(super) fn parallel_chunks<R: Send>(
+    total: usize,
+    min_chunk: usize,
+    work: impl Fn(usize, usize) -> R + Sync,
+) -> Vec<R> {
+    if total < min_chunk * 2 {
+        return vec![work(0, total)];
+    }
+    let want = (total / min_chunk).saturating_sub(1);
+    let loaders = Loaders::acquire(want);
+    if loaders.0 == 0 {
+        return vec![work(0, total)];
+    }
+    let parts = loaders.0 + 1;
+    let chunk = total.div_ceil(parts);
+    let slots: Vec<std::sync::Mutex<Option<R>>> = (0..loaders.0).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut first = None;
+    let work = &work;
+    run_scoped(loaders.0, &|lane| {
+        let p = lane + 1;
+        let a = (p * chunk).min(total);
+        let b = ((p + 1) * chunk).min(total);
+        *slots[lane].lock().unwrap() = Some(work(a, b));
+    }, || {
+        first = Some(work(0, chunk.min(total)));
+    });
+    let mut out = Vec::with_capacity(parts);
+    out.push(first.unwrap());
+    for slot in slots {
+        out.push(slot.into_inner().unwrap().unwrap());
+    }
+    out
+}
+
+fn parallel_map_bounded<T: Send>(ranges: &[(&Path, u64, u64)], selected: &[usize], max_lanes: usize,
+    prepare: impl Fn(Projected) -> T + Sync, here: impl Fn(Projected) -> T,
     mut consume: impl FnMut(T) -> bool) {
-    let loaders = if ranges.len() >= 3 { Loaders::acquire(ranges.len() - 1) } else { Loaders(0) };
+    let loaders = parallel_lanes(ranges, max_lanes);
     if loaders.0 == 0 {
         let mut files = OpenSegments::default();
         for &(path, offset, end) in ranges {
@@ -660,28 +1389,83 @@ fn parallel_map<T: Send>(ranges: &[(&Path, u64, u64)], selected: &[usize],
         return;
     }
     let lanes = loaders.0;
+    let mut senders = Vec::with_capacity(lanes);
+    let mut receivers = Vec::with_capacity(lanes);
+    for _ in 0..lanes {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<T>>(1);
+        senders.push(std::sync::Mutex::new(Some(tx)));
+        receivers.push(rx);
+    }
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let senders = &senders;
     let prepare = &prepare;
-    std::thread::scope(|scope| {
-        let mut receivers = Vec::with_capacity(lanes);
-        for lane in 0..lanes {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<T>>(1);
-            receivers.push(rx);
-            scope.spawn(move || {
-                let mut files = OpenSegments::default();
-                for &(path, offset, end) in ranges.iter().skip(lane).step_by(lanes) {
-                    let mut blocks = Vec::new();
-                    files.blocks(path, offset, end, selected, |block| blocks.push(prepare(block)));
-                    if tx.send(blocks).is_err() { break; }
-                }
-            });
+    let stopped_ref = &stopped;
+    run_scoped(lanes, &|lane| {
+        let tx = senders[lane].lock().unwrap().take().unwrap();
+        let mut files = OpenSegments::default();
+        for &(path, offset, end) in ranges.iter().skip(lane).step_by(lanes) {
+            if stopped_ref.load(std::sync::atomic::Ordering::Relaxed) { break; }
+            let mut blocks = Vec::new();
+            files.blocks(path, offset, end, selected, |block| blocks.push(prepare(block)));
+            if tx.send(blocks).is_err() { break; }
         }
+    }, move || {
         for i in 0..ranges.len() {
-            // A loader that panicked drops its sender; fail this read the same way.
             for block in receivers[i % lanes].recv().expect("failed block load") {
-                if !consume(block) { return; }
+                if !consume(block) {
+                    stopped_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
             }
         }
     });
+}
+
+/// Work-stealing parallel block reduction across `ranges` on `query_pool()`.
+/// Partitions contiguous slices of ranges per worker (good cache/time locality).
+pub(super) fn parallel_reduce<R: Send>(
+    ranges: &[(&Path, u64, u64)],
+    selected: &[usize],
+    init: impl Fn() -> R + Sync,
+    fold: impl Fn(&mut R, usize, Projected) + Sync,
+    mut merge: impl FnMut(R),
+) {
+    let loaders = parallel_lanes(ranges, usize::MAX);
+    if loaders.0 == 0 {
+        let mut acc = init();
+        let mut files = OpenSegments::default();
+        for (idx, &(path, offset, end)) in ranges.iter().enumerate() {
+            files.blocks(path, offset, end, selected, |block| fold(&mut acc, idx, block));
+        }
+        merge(acc);
+        return;
+    }
+    let bg = loaders.0;
+    let workers = bg + 1;
+    let chunk = ranges.len().div_ceil(workers);
+    let results: Vec<std::sync::Mutex<Option<R>>> = (0..bg).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut local_acc = init();
+    let work = |acc: &mut R, start_idx: usize, end_idx: usize| {
+        let mut files = OpenSegments::default();
+        for idx in start_idx..end_idx {
+            let (path, offset, end) = ranges[idx];
+            files.blocks(path, offset, end, selected, |block| fold(acc, idx, block));
+        }
+    };
+    run_scoped(bg, &|lane| {
+        let p = lane + 1;
+        let a = (p * chunk).min(ranges.len());
+        let b = ((p + 1) * chunk).min(ranges.len());
+        let mut acc = init();
+        work(&mut acc, a, b);
+        *results[lane].lock().unwrap() = Some(acc);
+    }, || work(&mut local_acc, 0, chunk.min(ranges.len())));
+    merge(local_acc);
+    for slot in results {
+        if let Some(acc) = slot.into_inner().unwrap() {
+            merge(acc);
+        }
+    }
 }
 
 /// Borrow dictionary cells only for the duration of a transaction sample.
@@ -749,7 +1533,7 @@ pub(super) fn read_transaction_summary(
     });
 }
 
-enum Projected {
+pub(super) enum Projected {
     Columns(Vec<ColumnCursor>, usize),
     Jvm(Vec<u8>),
 }

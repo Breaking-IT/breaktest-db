@@ -1,6 +1,6 @@
 //! Numeric projection for raw request timings and trends. Keep the three or
 //! four input slices in the scan loop and dispatch on encoding once per block.
-use super::{ColumnCursor, get, take, unzig};
+use super::{ColumnCursor, get, skip_varint, take, unzig};
 
 #[inline]
 pub(super) fn number(input: &mut &[u8], tag: u8, base: i64, previous: &mut i64) -> Option<i64> {
@@ -13,14 +13,91 @@ pub(super) fn number(input: &mut &[u8], tag: u8, base: i64, previous: &mut i64) 
     let v = get(input);
     let x = if tag == 8 {
         previous.wrapping_add(unzig(v))
+    } else if tag == 4 {
+        let x = base.checked_add(i64::try_from(v).unwrap()).unwrap();
+        i32::try_from(x).unwrap();
+        x
     } else {
         i64::try_from(base as i128 + v as i128).unwrap()
     };
-    if tag == 4 {
-        i32::try_from(x).unwrap();
-    }
     *previous = x;
     Some(x)
+}
+
+#[inline]
+fn skip_number(input: &mut &[u8]) {
+    let present = take(input, 1)[0];
+    assert!(present <= 1);
+    if present != 0 {
+        skip_varint(input);
+    }
+}
+
+/// Fast selective scan for 3-column `[time, series, value]` request blocks:
+/// skips decoding/validating `value` for rows outside `window` or rejected by `allowed`.
+pub(super) fn scan_filtered_3(
+    columns: &[ColumnCursor],
+    count: usize,
+    window: std::ops::Range<i64>,
+    allowed: &[bool],
+    out: &mut Vec<Option<i64>>,
+) -> bool {
+    if columns.len() != 3
+        || columns[0].tag != 8
+        || columns[1].tag != 4
+        || columns[2].tag != 4
+    {
+        return false;
+    }
+    let mut t_in = &columns[0].data[columns[0].pos..];
+    let mut s_in = &columns[1].data[columns[1].pos..];
+    let mut v_in = &columns[2].data[columns[2].pos..];
+    let s_base = columns[1].base;
+    let v_base = columns[2].base;
+    let mut previous = columns[0].previous;
+    let (start, end) = (window.start, window.end);
+    // Pre-compute raw offset range for `s_in` when `s_base >= 0`.
+    let allowed_len = allowed.len();
+    for _ in 0..count {
+        // Fast inline decode for `t` (tag 8, almost always present) and `s` (tag 4, almost always present).
+        let tp = take(&mut t_in, 1)[0];
+        let t = if tp == 1 {
+            let v = get(&mut t_in);
+            let x = previous.wrapping_add(unzig(v));
+            previous = x;
+            Some(x)
+        } else {
+            assert_eq!(tp, 0);
+            None
+        };
+        let sp = take(&mut s_in, 1)[0];
+        let (s, series_ok) = if sp == 1 {
+            let sv = get(&mut s_in);
+            let sx = s_base.checked_add(i64::try_from(sv).unwrap()).unwrap();
+            let ok = if sx >= 0 && (sx as usize) < allowed_len {
+                allowed[sx as usize]
+            } else {
+                true
+            };
+            (Some(sx), ok)
+        } else {
+            assert_eq!(sp, 0);
+            (None, true)
+        };
+        if series_ok && t.is_some_and(|x| x >= start && x < end) {
+            if let Some(sx) = s {
+                i32::try_from(sx).unwrap();
+            }
+            let v = number(&mut v_in, 4, v_base, &mut 0);
+            out.push(t);
+            out.push(s);
+            out.push(v);
+        } else {
+            skip_number(&mut v_in);
+        }
+    }
+    assert!(t_in.is_empty() && s_in.is_empty() && v_in.is_empty());
+    true
 }
 
 pub(super) fn scan(

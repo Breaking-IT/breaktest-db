@@ -79,8 +79,21 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         if marker["format"]!="breaktest-run-bundle-v1" {storage::checkpoints::cleanup(&s.root,s.generation);}
         return Ok(marker);
     }
-    sealed_summary::publish(s)?;
-    let inventory = storage::checkpoints::publish(&s.root, s.generation);
+    let root = s.root.clone();
+    let generation = s.generation;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    storage::live::publish_later(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            storage::checkpoints::publish(&root, generation)
+        }));
+        let _ = tx.send(res);
+    });
+    let summary_res = sealed_summary::publish(s);
+    let inventory = match rx.recv().unwrap() {
+        Ok(inv) => inv,
+        Err(e) => std::panic::resume_unwind(e),
+    };
+    summary_res?;
     let mut files = BTreeMap::<String, Value>::new();
     for file in inventory.values() {
         let name = file["file"].as_str().ok_or("503 inventory file")?;

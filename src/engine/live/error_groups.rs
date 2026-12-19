@@ -1,21 +1,79 @@
 //! Small error-chart reductions; response bodies and identifiers are never decoded.
 use super::*;
-pub(super) fn query(s:&State,q:&Value)->Result<Value> {
+#[cfg(test)]
+pub(super) fn query(s:&State,q:&Value)->Result<Value> { query_into(s, q, None) }
+pub(super) fn query_into(s:&State,q:&Value,wire:Option<&mut Vec<u8>>)->Result<Value> {
     let coverage=json!({"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown});
     let engine = s.engine.as_ref().unwrap();
     let start = q["start_us"].as_i64().unwrap();
     let end = q["end_us"].as_i64().unwrap();
+    let width = q["bucket_us"].as_i64().filter(|x|*x>0).ok_or("400 error bucket")?;
+    let mut acc = codec::ErrorGroupAcc::default();
     if let Some((left, right)) = span(&s.config, q, start, end) {
         let _span = crate::engine::profile::span("error_chart_seconds");
-        return from_scan_with(q, &mut |_, _, consume| {
-            for (a, b) in [(start, left), (right, end)] {
-                if a < b {
-                    engine.scan_projected("requests_error", a, b, columns(q), &mut *consume);
+        for (a, b) in [(start, left), (right, end)] {
+            if a < b {
+                engine.reduce_error_groups("requests_error", a, b, columns(q), width, false, &mut acc);
+            }
+        }
+        engine.reduce_error_groups(STREAM, left, right, aggregated_columns(q), width, true, &mut acc);
+        return finish_acc(q, acc, coverage, wire);
+    }
+    engine.reduce_error_groups("requests_error", start, end, columns(q), width, false, &mut acc);
+    finish_acc(q, acc, coverage, wire)
+}
+
+pub(super) fn finish_acc(q: &Value, acc: codec::ErrorGroupAcc, coverage: Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+    let names = match q["group_by"].as_str() {
+        Some("node") => json!(["time","location","node_name","count"]),
+        Some("type") => json!(["time","response_code","response_message","count"]),
+        _ => json!(["time","location","node_name","sampler_name","response_code","response_message","count"]),
+    };
+    let labels = acc.labels;
+    let mut groups: Vec<_> = acc.groups.into_iter().collect();
+    // Byte order of UTF-8 labels is their string order.
+    groups.sort_unstable_by(|((a, x), _), ((b, y), _)| (a, &labels[*x as usize]).cmp(&(b, &labels[*y as usize])));
+    if let Some(out) = wire {
+        let escaped: Vec<Vec<u8>> = labels.iter().map(|cols| {
+            let mut b = Vec::new();
+            for c in cols {
+                b.push(b',');
+                match c {
+                    Some(v) => serde_json::to_writer(&mut b, std::str::from_utf8(v).unwrap()).unwrap(),
+                    None => b.extend_from_slice(b"null"),
                 }
             }
-        }, Some(&mut |consume| engine.scan_projected(STREAM, left, right, aggregated_columns(q), consume)), coverage);
+            b
+        }).collect();
+        out.extend_from_slice(br#"{"columns":"#);
+        serde_json::to_writer(&mut *out, &names).unwrap();
+        out.extend_from_slice(br#","coverage":"#);
+        serde_json::to_writer(&mut *out, &coverage).unwrap();
+        out.extend_from_slice(br#","rows":["#);
+        out.reserve(groups.len().saturating_mul(64));
+        let mut ibuf = itoa::Buffer::new();
+        for (i, ((t, id), n)) in groups.into_iter().enumerate() {
+            if i > 0 { out.push(b','); }
+            out.push(b'[');
+            out.extend_from_slice(ibuf.format(t).as_bytes());
+            out.extend_from_slice(&escaped[id as usize]);
+            out.push(b',');
+            out.extend_from_slice(ibuf.format(n).as_bytes());
+            out.push(b']');
+        }
+        out.extend_from_slice(b"]}");
+        return Ok(Value::Null);
     }
-    from_scan(q,&mut |a,b,c|engine.scan_projected("requests_error",a,b,columns(q),c),coverage)
+    Ok(json!({
+        "columns": names,
+        "rows": groups.into_iter().map(|((t, id), n)| {
+            let mut row = vec![json!(t)];
+            row.extend(labels[id as usize].iter().map(|x| json!(text(x))));
+            row.push(json!(n));
+            row
+        }).collect::<Vec<_>>(),
+        "coverage": coverage
+    }))
 }
 pub(super) fn columns(q:&Value)->&'static [usize] {
     match q["group_by"].as_str() {Some("node")=>&[0,2,3],Some("type")=>&[0,6,11],_=>&COLUMNS}
@@ -36,11 +94,20 @@ pub(super) fn stream_columns()->Vec<(String,String)> {
         .into_iter().map(|(a,b)|(a.into(),b.into())).collect()
 }
 pub(super) fn stream_rows(rows:&[Row])->Vec<Row> {
-    let mut groups=BTreeMap::<(i64,[Option<Vec<u8>>;4]),i64>::new();
+    if rows.is_empty() { return Vec::new(); }
+    let mut groups=HashMap::<(i64,[Option<&[u8]>;4]),i64,crate::engine::FxBuild>::default();
     for r in rows {
-        *groups.entry((int64(&r[0]).div_euclid(1_000_000)*1_000_000,[2,3,6,11].map(|i|r[i].clone()))).or_default()+=1;
+        *groups.entry((int64(&r[0]).div_euclid(1_000_000)*1_000_000,[2,3,6,11].map(|i|r[i].as_deref()))).or_default()+=1;
     }
-    groups.into_iter().map(|((t,labels),n)|{let mut row=vec![i64cell(t)];row.extend(labels);row.push(i64cell(n));row}).collect()
+    let mut entries: Vec<_> = groups.into_iter().collect();
+    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    entries.into_iter().map(|((t,labels),n)|{
+        let mut row=Vec::with_capacity(6);
+        row.push(i64cell(t));
+        for l in labels { row.push(l.map(<[u8]>::to_vec)); }
+        row.push(i64cell(n));
+        row
+    }).collect()
 }
 /// Whole seconds a node/type chart can read from STREAM; edges stay raw.
 pub(super) fn span(config:&Value,q:&Value,start:i64,end:i64)->Option<(i64,i64)> {
@@ -49,9 +116,11 @@ pub(super) fn span(config:&Value,q:&Value,start:i64,end:i64)->Option<(i64,i64)> 
     let left=(start+999_999).div_euclid(1_000_000)*1_000_000;let right=end.div_euclid(1_000_000)*1_000_000;
     (left<right).then_some((left,right))
 }
+#[cfg(test)]
 pub(super) fn from_scan(q:&Value,scan:&mut dyn FnMut(i64,i64,&mut dyn FnMut(Row)),coverage:Value)->Result<Value> {
     from_scan_with(q,scan,None,coverage)
 }
+#[cfg(test)]
 pub(super) fn from_scan_with(q:&Value,scan:&mut dyn FnMut(i64,i64,&mut dyn FnMut(Row)),aggregated:Option<&mut dyn FnMut(&mut dyn FnMut(Row))>,coverage:Value)->Result<Value> {
     let start=q["start_us"].as_i64().unwrap();let end=q["end_us"].as_i64().unwrap();
     let width=q["bucket_us"].as_i64().filter(|x|*x>0).ok_or("400 error bucket")?;

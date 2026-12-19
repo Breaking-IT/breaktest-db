@@ -93,20 +93,32 @@ impl Body {
                 _reader,
             } => {
                 // io::copy moves 8 KiB per syscall pair on macOS. Large
-                // chart answers are megabytes, so relay in bigger chunks.
-                let mut source = socket.take(length);
-                let mut chunk = vec![0; RELAY_CHUNK.min(length as usize)];
-                let mut sent = 0;
-                loop {
-                    let n = match source.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => n,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e),
-                    };
-                    destination.write_all(&chunk[..n])?;
-                    sent += n as u64;
+                // chart answers are megabytes, so relay in bigger chunks
+                // reusing a per-thread buffer to avoid zero-filling 1 MiB per response.
+                thread_local! {
+                    static RELAY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
+                let mut source = socket.take(length);
+                let want = (256 * 1024).min(RELAY_CHUNK).min(length as usize);
+                let sent = RELAY_BUF.with(|cell| -> io::Result<u64> {
+                    let mut buf = cell.borrow_mut();
+                    if buf.len() < want {
+                        buf.resize(want, 0);
+                    }
+                    let chunk = &mut buf[..want];
+                    let mut sent = 0u64;
+                    loop {
+                        let n = match source.read(chunk) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        };
+                        destination.write_all(&chunk[..n])?;
+                        sent += n as u64;
+                    }
+                    Ok(sent)
+                })?;
                 if sent != length {
                     return Err(io::Error::other("incomplete reader response"));
                 }

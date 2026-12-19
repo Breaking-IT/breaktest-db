@@ -10,6 +10,11 @@ impl Drop for Embedded {
             drop(stop);
             let _ = worker.join();
         }
+        if Arc::strong_count(&self.0) == 1 {
+            self.0.runs.lock().unwrap().clear();
+            crate::engine::codec::cache::clear();
+            super::release_allocator_pages();
+        }
     }
 }
 
