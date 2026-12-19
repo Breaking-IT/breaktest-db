@@ -144,8 +144,10 @@ impl Windows {
         self.next.load(Ordering::Acquire)
     }
     pub fn maintain(&self, db: &Dataset) {
-        let Ok(mut pending) = db.preview.try_lock() else {
-            return;
+        let mut pending = match db.preview.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => db.recover_preview(e),
+            Err(std::sync::TryLockError::WouldBlock) => return,
         };
         let now = now_us();
         let start = self.through();
@@ -331,6 +333,64 @@ fn scalar(v: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_recovers_after_preview_lock_poisoning() {
+        let root = std::env::temp_dir().join(format!(
+            "bt-windows-poison-{}-{}",
+            std::process::id(),
+            now_us()
+        ));
+        fs::create_dir(&root).unwrap();
+        write_json(
+            &root.join("profile.json"),
+            &json!({
+                "version":1,"lifecycle":"continuous",
+                "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536},
+                "tables":{
+                    "raw":[["time","timestamp_us",false],["host","text",false],["x","int64",false]],
+                    "out":[["time","timestamp_us",false],["host","text",false],["y","int64",false]]
+                }
+            }),
+        )
+        .unwrap();
+        write_json(&root.join("windows.json"), &json!({
+            "start_us":0,"width_us":1000000,"delay_us":0,
+            "rules":[{"source":"raw","target":"out","dimensions":["host"],"metrics":[["max","x"]]}]
+        })).unwrap();
+        let db = Dataset::open(root.clone(), false, Policy::default()).unwrap();
+        let windows = db.windows.as_ref().unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut pending = db.preview.lock().unwrap();
+            *pending = Some(maintenance::Preview::default());
+            panic!("simulated maintenance panic");
+        }));
+        assert!(panic.is_err());
+        assert!(db.preview.is_poisoned());
+
+        let rows = json!([[1, "a", 2], [2, "a", 7], [1000000, "a", 99]]);
+        db.append("raw", serde_json::from_value(rows).unwrap(), 64)
+            .unwrap();
+        windows.maintain(&db);
+        assert_eq!(windows.through(), 1000000);
+        assert_eq!(
+            json!(db.range("out", 0, 1000000).unwrap()),
+            json!([[0, "a", 7]])
+        );
+        let guard = db.preview.lock().unwrap();
+        assert!(guard.is_none());
+        windows.maintain(&db);
+        assert_eq!(windows.through(), 1000000);
+        drop(guard);
+        windows.maintain(&db);
+        assert_eq!(windows.through(), 2000000);
+        assert_eq!(
+            json!(db.range("out", 1000000, 2000000).unwrap()),
+            json!([[1000000, "a", 99]])
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn window_types_are_checked_before_materialization() {

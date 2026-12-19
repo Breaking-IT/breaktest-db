@@ -4,6 +4,7 @@ use super::*;
 use crate::engine::{codec::adaptive::project, memory};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::{MutexGuard, PoisonError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,7 +93,21 @@ pub(super) struct Preview {
     pub(super) through: Option<i64>,
 }
 
+type PreviewGuard<'a> = MutexGuard<'a, Option<Preview>>;
+
 impl Dataset {
+    pub(super) fn recover_preview<'a>(
+        &'a self,
+        error: PoisonError<PreviewGuard<'a>>,
+    ) -> PreviewGuard<'a> {
+        // Either a request or the window worker can be first after a panic.
+        // Expire the uncertain preview once, before accepting new confirmations.
+        let mut pending = error.into_inner();
+        *pending = None;
+        self.preview.clear_poison();
+        pending
+    }
+
     fn scan_selected(
         &self,
         index: &Index,
@@ -460,7 +475,10 @@ impl Dataset {
         if bytes.len() > 8 << 20 {
             return Err("413 maintenance request".into());
         }
-        let mut pending = self.preview.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .preview
+            .lock()
+            .unwrap_or_else(|e| self.recover_preview(e));
         let current = || {
             let state = self.state.lock().unwrap();
             if !state.generations.is_empty() {
