@@ -106,7 +106,7 @@ impl Store {
         let mut decoder = project::Decoder::new().map_err(storage)?;
         let mut output = Vec::new();
         let mut columns: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
-        index.blocks(&dataset.root, table, 0, start, end, |block| {
+        index.blocks(&dataset.root, table, 0, start, end, |block, deleted, _| {
             let mut times = Vec::new();
             decoder.scan(
                 project::Block::VerifiedContainer(block),
@@ -122,7 +122,7 @@ impl Store {
                 },
             )?;
             for (i, t) in times.into_iter().enumerate() {
-                if t >= start && t < end {
+                if !deleted.has(i) && t >= start && t < end {
                     if output.len() >= 65536
                         || (output.len() + 1) * std::mem::size_of::<(i64, [f64; N])>() > 8 << 20
                     {

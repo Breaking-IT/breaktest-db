@@ -8,8 +8,11 @@ mod container;
 mod dense;
 #[cfg(feature = "server")]
 mod derived;
+mod filters;
 #[cfg(feature = "server")]
 mod influx;
+mod maintenance;
+mod repair;
 mod rollup;
 mod time;
 mod wal;
@@ -430,6 +433,7 @@ struct Dataset {
     #[cfg(feature = "server")]
     points: Mutex<influx::Recent>,
     flush: Mutex<()>,
+    preview: Mutex<Option<maintenance::Preview>>,
     _owner: Option<File>,
 }
 
@@ -515,6 +519,7 @@ impl Dataset {
             plans,
             state: Mutex::new(state),
             flush: Mutex::new(()),
+            preview: Default::default(),
             _owner: owner,
         };
         if !readonly && (dataset.effective.durable_writes || has_wal) {
@@ -921,11 +926,14 @@ impl Dataset {
                 if lo >= hi {
                     return Ok(());
                 }
+                if width == 0 && interval.is_some() && index.retained(table, lo, hi) {
+                    return Err("409 raw data expired for partial bucket".into());
+                }
                 index.scan(&self.root, table, width, plan, lo, hi, |r| {
                     accept(r, width != 0)
                 })
             };
-            if let Some(width) = interval {
+            if let Some(width) = interval.filter(|_| index.clean(table, start, end)) {
                 let lo = start.saturating_add((width - start % width) % width);
                 let hi = end - end % width;
                 if lo < hi {
@@ -1205,6 +1213,12 @@ impl Store {
             let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
             self.wake();
             return Ok(answer);
+        }
+        if matches!(op, "distinct" | "delete" | "compact") {
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err("400 expected object".into());
+            }
+            return dataset.maintenance(op, bytes);
         }
         let body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
         if !body.is_object() {

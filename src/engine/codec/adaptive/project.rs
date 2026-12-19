@@ -30,6 +30,16 @@ impl Decoder {
         mask: u64,
         mut visit: impl FnMut(usize, usize, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.scan_frames(block, width, mask, |col, n, data, _, _| visit(col, n, data))
+    }
+
+    fn scan_frames(
+        &mut self,
+        block: Block<'_>,
+        width: usize,
+        mask: u64,
+        mut visit: impl FnMut(usize, usize, &[u8], &[u8], &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         fn size(data: &mut &[u8]) -> usize {
             u32::from_be_bytes(take(data, 4).try_into().unwrap()) as usize
         }
@@ -52,9 +62,9 @@ impl Decoder {
                     continue;
                 }
                 assert!((1..=128 << 20).contains(&raw));
-                let admission = match crate::engine::codec::cache::probe(digest,raw,frame,false) {
+                let admission = match crate::engine::codec::cache::probe(digest, raw, frame, false) {
                     Ok(bytes) => {
-                        visit(col,n,&bytes)?;
+                        visit(col, n, &bytes, digest, frame)?;
                         continue;
                     }
                     Err(admission) => admission,
@@ -71,7 +81,7 @@ impl Decoder {
                 if let Some(admission) = admission {
                     admission.save_dataset(&self.scratch);
                 }
-                visit(col, n, &self.scratch)?;
+                visit(col, n, &self.scratch, digest, frame)?;
             }
             assert!(data.is_empty());
             Ok(())
@@ -104,16 +114,54 @@ pub(in crate::engine) fn visit_bytes(
     if !matches!(tag, 0 | PLAIN | RUNS | DICT_RUNS) {
         return cells(data, n, |i, value| visit(i, value.as_deref()));
     }
+    visit_encoded(data, n, |v| v, visit)
+}
+
+/// Evaluate expensive matchers once per dictionary entry or run.
+pub(in crate::engine) fn filter_bytes(
+    data: &[u8],
+    keep: &mut [bool],
+    mut matches: impl FnMut(Option<&[u8]>) -> bool,
+) -> Result<(), String> {
+    if !matches!(data[0], 0 | PLAIN | RUNS | DICT_RUNS) {
+        return cells(data, keep.len(), |i, value| {
+            if keep[i] {
+                keep[i] = matches(value.as_deref());
+            }
+            Ok(())
+        });
+    }
+    if data[0] == PLAIN {
+        return visit_bytes(data, keep.len(), |i, value| {
+            if keep[i] {
+                keep[i] = matches(value);
+            }
+            Ok(())
+        });
+    }
+    visit_encoded(data, keep.len(), matches, |i, hit| {
+        keep[i] &= hit;
+        Ok(())
+    })
+}
+
+fn visit_encoded<'a, T: Copy>(
+    data: &'a [u8],
+    n: usize,
+    mut map: impl FnMut(Option<&'a [u8]>) -> T,
+    mut visit: impl FnMut(usize, T) -> Result<(), String>,
+) -> Result<(), String> {
+    let tag = data[0];
     let mut src = &data[1..];
     let mut dict = Vec::new();
     if matches!(tag, 0 | DICT_RUNS) {
         let size = get(&mut src) as usize;
         assert!(size <= n);
         dict.reserve(size + 1);
-        dict.push(None);
+        dict.push(map(None));
         for _ in 0..size {
             let len = get(&mut src) as usize;
-            dict.push(Some(take(&mut src, len)));
+            dict.push(map(Some(take(&mut src, len))));
         }
     }
     let mut i = 0;
@@ -126,7 +174,7 @@ pub(in crate::engine) fn visit_bytes(
         assert!((1..=n - i).contains(&run));
         let code = get(&mut src) as usize;
         let value = if dict.is_empty() {
-            (code != 0).then(|| take(&mut src, code - 1))
+            map((code != 0).then(|| take(&mut src, code - 1)))
         } else {
             dict[code]
         };
@@ -323,5 +371,101 @@ mod tests {
                 .unwrap_err()
                 .starts_with("503")
         );
+    }
+}
+
+/// Maintenance-only recompression. Keep each column's encoding and checksum,
+/// so readers do exactly the same projection and decoding work as before.
+pub(in crate::engine) struct Repacker {
+    decoder: Decoder,
+    encoder: zstd::bulk::Compressor<'static>,
+    output: Vec<u8>,
+}
+impl Repacker {
+    pub(in crate::engine) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new()?,
+            encoder: zstd::bulk::Compressor::new(6)?,
+            output: vec![],
+        })
+    }
+
+    pub(in crate::engine) fn repack(&mut self, data: &[u8]) -> Result<&[u8], String> {
+        let header = data.get(..12).ok_or("503 short block")?;
+        let width = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+        if !(1..=64).contains(&width) {
+            return Err("503 invalid block width".into());
+        }
+        let out = &mut self.output;
+        out.clear();
+        out.extend_from_slice(header);
+        self.decoder.scan_frames(
+            Block::VerifiedContainer(data),
+            width,
+            u64::MAX,
+            |_, _, raw, digest, frame| {
+                let candidate = self
+                    .encoder
+                    .compress(raw)
+                    .map_err(|e| format!("503 recompression: {e}"))?;
+                let best = if candidate.len() < frame.len() {
+                    &candidate[..]
+                } else {
+                    frame
+                };
+                out.extend_from_slice(&u32b(raw.len()));
+                out.extend_from_slice(&u32b(best.len()));
+                out.extend_from_slice(digest);
+                out.extend_from_slice(best);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod repack_tests {
+    use super::*;
+
+    #[test]
+    fn repacking_preserves_encoded_cells_and_column_checksums() {
+        let schema = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("label".into(), "text".into()),
+            ("value".into(), "double precision".into()),
+        ];
+        let rows: Vec<Row> = (0..8192i64)
+            .map(|i| {
+                vec![
+                    Some((i * 200000).to_be_bytes().to_vec()),
+                    (i % 7 != 0).then(|| format!("tag-{}", i % 1000).into_bytes()),
+                    Some(((i * 37 % 10001) as f64 / 100.0).to_be_bytes().to_vec()),
+                ]
+            })
+            .collect();
+        let mut block = vec![];
+        write_block(&mut block, &rows, &schema, 3, true);
+        let mut pack = Repacker::new().unwrap();
+        let packed = pack.repack(&block).unwrap();
+        assert!(packed.len() <= block.len());
+        let columns = |bytes: &[u8]| {
+            let mut columns = vec![];
+            Decoder::new()
+                .unwrap()
+                .scan(
+                    Block::Segment(bytes),
+                    schema.len(),
+                    u64::MAX,
+                    |_, n, data| {
+                        columns.push((n, data.to_vec()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            columns
+        };
+        assert_eq!(columns(packed), columns(&block));
+        assert!(pack.repack(&block[..block.len() - 1]).is_err());
     }
 }

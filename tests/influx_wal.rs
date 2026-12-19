@@ -533,3 +533,116 @@ fn invalid_config_fails_before_creating_data_directory() {
         assert!(!data.exists());
     }
 }
+
+#[test]
+fn delete_recomputes_partial_materialized_window_and_survives_kill() {
+    let mut s = dataset(true);
+    let dir = s.root.join(".datasets/dataset-demo");
+    let cfg = json!({"start_us":0,"width_us":300000000,"delay_us":0,"rules":[{"source":"cpu","target":"means","metrics":[["avg","idle"]]}]});
+    fs::write(dir.join("windows.json"), cfg.to_string()).unwrap();
+    fs::write(dir.join("windows-through.json"), "300000000").unwrap();
+    fs::write(dir.join("windows.paused"), "").unwrap();
+    s.reboot();
+    let send = |s: &Server, op: &str, q: Value| {
+        s.post(
+            &format!("/datasets/demo/{op}"),
+            "a",
+            false,
+            q.to_string().as_bytes(),
+            200,
+        )
+    };
+    send(
+        &s,
+        "append",
+        json!({"table":"cpu","rows":[[1,"a",1,null],[2,"a",5,null],[3,"b",9,null]]}),
+    );
+    send(&s, "append", json!({"table":"means","rows":[[0,"5"]]}));
+    let preview = json!({"dry_run":true,"include_rollups":true,"tables":["cpu"],"filters":[["host","eq","a"]],"end":2});
+    s.post(
+        "/datasets/demo/delete",
+        "r",
+        false,
+        preview.to_string().as_bytes(),
+        403,
+    );
+    let p = send(&s, "delete", preview);
+    assert_eq!(p["matched_rows"], json!({"cpu":1,"means":1}));
+    let execute = json!({"dry_run":false,"confirmation":p["confirmation"]});
+    send(&s, "delete", execute.clone());
+    s.reboot();
+    assert_eq!(send(&s, "delete", execute)["total"], 2);
+    assert_eq!(
+        send(
+            &s,
+            "query",
+            json!({"table":"means","start":0,"end":300000000})
+        )["rows"],
+        json!([[0, "7"]])
+    );
+    assert_eq!(
+        send(
+            &s,
+            "query",
+            json!({"table":"cpu","start":0,"end":300000000})
+        )["rows"],
+        json!([[2, "a", 5.0, null], [3, "b", 9.0, null]])
+    );
+
+    let p = send(
+        &s,
+        "delete",
+        json!({"tables":["cpu"],"end":300000000,"dry_run":true,"include_rollups":true}),
+    );
+    assert_eq!(p["matched_rows"], json!({"cpu":2,"means":1}));
+    assert_eq!(p["replacement_rows"], 0);
+    send(
+        &s,
+        "delete",
+        json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    );
+    s.reboot();
+    assert_eq!(
+        send(
+            &s,
+            "query",
+            json!({"table":"means","start":0,"end":300000000})
+        )["rows"],
+        json!([])
+    );
+}
+
+#[test]
+fn failed_window_checkpoint_invalidates_pending_source_delete() {
+    let mut s = dataset(true);
+    let dir = s.root.join(".datasets/dataset-demo");
+    let cfg = json!({"start_us":0,"width_us":300000000,"delay_us":0,"rules":[{"source":"cpu","target":"means","metrics":[["avg","idle"]]}]});
+    fs::write(dir.join("windows.json"), cfg.to_string()).unwrap();
+    fs::write(dir.join("windows.paused"), "").unwrap();
+    fs::create_dir(dir.join(".windows-through.tmp")).unwrap();
+    s.reboot();
+    let append = json!({"table":"cpu","rows":[[1,"a",1,null],[2,"a",5,null]]});
+    s.post(
+        "/datasets/demo/append",
+        "a",
+        false,
+        append.to_string().as_bytes(),
+        200,
+    );
+    let preview = json!({"dry_run":true,"include_rollups":true,"tables":["cpu"],"end":2});
+    let path = "/datasets/demo/delete";
+    let p = s.post(path, "a", false, preview.to_string().as_bytes(), 200);
+    fs::remove_file(dir.join("windows.paused")).unwrap();
+    for _ in 0..150 {
+        let status = s.post("/datasets/demo/status", "r", false, b"{}", 200);
+        if status["windows"]["error"].is_string() {
+            assert_eq!(status["windows"]["through_us"], 0);
+            let execute = json!({"dry_run":false,"confirmation":p["confirmation"]});
+            s.post(path, "a", false, execute.to_string().as_bytes(), 409);
+            s.post(path, "a", false, preview.to_string().as_bytes(), 409);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("expected window checkpoint failure");
+}

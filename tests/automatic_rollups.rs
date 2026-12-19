@@ -1035,3 +1035,199 @@ fn aligned_flush_repeated_cuts_late_rows() {
     assert_eq!(rows[1][3], 2);
     assert_eq!(rows[2][3], 4);
 }
+
+fn confirmed(db: &Embedded, body: Value) -> Value {
+    let p = call(db, "delete", &body).unwrap();
+    call(
+        db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn maintenance_repairs_exact_keys_and_retains_independent_levels() {
+    let dir = Temp::new("repair-keys");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("uint64");
+    spec["tables"]["points"][0][1] = json!("timestamp_ns");
+    spec["grouped_rollups"]["points"]["dimensions"] = json!(["zone", "meter", "id", "ok"]);
+    spec["aggregate_rollups"]["points"]["intervals"] = json!([10, 20]);
+    spec["settings"]["max_block_rows"] = json!(16);
+    call(&db, "create", &spec).unwrap();
+    let big = 9007199254740993u64;
+    append(
+        &db,
+        json!([
+            [3, 2, 1, "tmp-a", null, true, 1],
+            [4, big, 2, "tmp-a", null, true, 1],
+            [5, 7, 3, "keep", "x", false, 2],
+            [13, 8, 4, "tmp-b", null, true, 1],
+            [23, 9, 5, "keep", "x", false, 2]
+        ]),
+    );
+    flush(&db);
+    append(
+        &db,
+        json!([
+            [8, 11, 6, "tmp-a", null, true, 1],
+            [13, 10, 7, "tmp-c", "y", false, 2]
+        ]),
+    );
+    let mut q = json!({"table":"points","start":3,"end":43,"interval":10,"origin":3,"aggregates":[["count","*"],["sum","watts"],["min","watts"],["max","watts"]]});
+    let filters = json!([
+        ["meter", "regex", "^tmp-[ab]$"],
+        ["watts", "gt", 9007199254740992u64],
+        ["watts", "lte", big]
+    ]);
+    let mut filtered = q.clone();
+    filtered["filters"] = filters.clone();
+    assert_eq!(
+        call(&db, "aggregate", &filtered).unwrap()["rows"],
+        json!([[3, 1, big, big, big]])
+    );
+    let p = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"start":4,"end":5,"filters":filters}),
+    );
+    assert_eq!(p["total"], 1);
+    assert_eq!(p["summary_rows_written"], 4);
+    assert_eq!(compare(&db, &q, Some(10))[0], json!([3, 3, 20, 2, 11]));
+    q["group_by"] = json!(["meter", "zone"]);
+    compare(&db, &q, Some(10));
+    q["interval"] = json!(20);
+    compare(&db, &q, Some(20));
+    let p = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"filters":[["meter","regex","^tmp-b$"]]}),
+    );
+    assert_eq!(p["summary_rows_written"], 2);
+    let p = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"start":13,"end":23}),
+    );
+    assert_eq!(p["total"], 1);
+    let expected = compare(&db, &q, Some(20));
+    call(&db, "compact", &json!({"confirm":true})).unwrap();
+    assert_eq!(compare(&db, &q, Some(20)), expected);
+    let kept = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"mode":"raw_only","end":23}),
+    );
+    assert_eq!(kept["total"], 3);
+    assert_eq!(kept["summary_rows_removed"], 0);
+    call(&db, "compact", &json!({"confirm":true})).unwrap();
+    drop(db);
+    let db = dir.db(false);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    assert_eq!(
+        call(&db, "query", &json!({"table":"points","start":0,"end":23})).unwrap()["rows"],
+        json!([])
+    );
+    q["start"] = json!(4);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("409"));
+    q["use_rollups"] = json!(false);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    append(&db, json!([[6, 7, 1, "late", null, true, 1]]));
+    assert!(
+        call(
+            &db,
+            "delete",
+            &json!({"tables":["points"],"dry_run":true,"end":13})
+        )
+        .unwrap_err()
+        .starts_with("409")
+    );
+}
+
+#[test]
+fn maintenance_expired_partition_skips_payload_and_reuses_month_safely() {
+    let dir = Temp::new("drop-month");
+    let db = dir.db(false);
+    let mut spec = profile("int32");
+    spec["settings"]["partition"] = json!("month");
+    spec.as_object_mut().unwrap().remove("aggregate_rollups");
+    spec["rollups"] = json!({"points":{"dimension":"meter","field":"watts","intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([
+            [1, 2, 0, "a"],
+            [3, 7, 0, "a"],
+            [4, 11, 0, "b"],
+            [3000000, 4, 0, "b"]
+        ]),
+    );
+    let q = json!({"table":"points","start":0,"end":10,"interval":10});
+    confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"start":3,"end":4}),
+    );
+    assert_eq!(
+        call(&db, "query", &q).unwrap()["rows"][0],
+        json!([0, "a", 1, 2.0, 2.0, 2.0, 2.0])
+    );
+    call(&db, "compact", &json!({"confirm":true})).unwrap();
+    let p = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"end":2678400}),
+    );
+    assert_eq!(p["summary_rows_written"], 0);
+    let c = call(&db, "compact", &json!({"confirm":true,"adaptive":true})).unwrap();
+    assert_eq!(c["partitions_dropped"], json!([197001]));
+    assert_eq!(c["bytes_written"], 0);
+    append(&db, json!([[1, 33, 0, "late"]]));
+    flush(&db);
+    call(
+        &db,
+        "compact",
+        &json!({"purge_retired":true,"readers_stopped":true}),
+    )
+    .unwrap();
+    drop(db);
+    let db = dir.db(false);
+    assert_eq!(
+        call(&db, "query", &q).unwrap()["rows"],
+        json!([[0, "late", 1, 33.0, 33.0, 33.0, 33.0]])
+    );
+}
+
+#[test]
+fn maintenance_retained_float_fragments_and_validation() {
+    let dir = Temp::new("float-retention");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("float64");
+    spec["aggregate_rollups"]["points"]["intervals"] = json!([10]);
+    call(&db, "create", &spec).unwrap();
+    let q = json!({"table":"points","start":3,"end":13,"origin":3,"interval":10,"group_by":["meter"],"aggregates":[["avg","watts"],["count","*"]]});
+    for x in [1.25, 3.75] {
+        append(&db, json!([[3, x, 0, "name", null, true, 1]]));
+        flush(&db);
+    }
+    for body in [
+        json!({"tables":["points"],"dry_run":true,"start":0}),
+        json!({"tables":["points"],"dry_run":true,"filters":[["meter","regex","("]]}),
+        json!({"tables":["points"],"dry_run":true,"filters":[["meter","gt","x"]]}),
+        json!({"tables":["points"],"dry_run":true,"end":13,"include_rollups":true,"mode":"raw_only"}),
+    ] {
+        assert!(call(&db, "delete", &body).is_err());
+    }
+    let expected = call(&db, "aggregate", &q).unwrap()["rows"].clone();
+    let p = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"mode":"raw_only","filters":[["watts","gte",1.25],["watts","lt",3.75]]}),
+    );
+    assert_eq!(p["total"], 1);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    assert_eq!(
+        call(&db, "distinct", &json!({"table":"points","column":"watts"})).unwrap()["rows"][0]["value"],
+        3.75
+    );
+}
