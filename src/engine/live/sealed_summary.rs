@@ -72,6 +72,22 @@ pub(super) fn answer(s:&State,q:&Value)->Result<Option<Value>> {
         return Ok(Some(json!({"statistics":if s.sealed {hardware(s)?} else {Value::Null}})));
     }
     if !s.sealed || q["filters"].as_object().is_some_and(|v|!v.is_empty()) {return Ok(None);}
+    if q["table"]=="window_statistics" && q["source"]=="requests" && s.root.join(NAME).exists() {
+        let mut v=load(s)?;
+        let b=&v["queries"]["requests_raw"];
+        // Use exact raw microsecond bounds, never the rounded aggregate bounds.
+        if v["request_window_rows"].is_array() && b["empty"]==false
+            && q["start_us"].as_i64().zip(b["min"].as_i64()).is_some_and(|(t,min)|t<=min)
+            && q["end_us"].as_i64().zip(b["max"].as_i64()).is_some_and(|(t,max)|t>max)
+        {
+            let mut answer=json!({
+                "columns":["transaction_name","sampler_name","count","failed_count","histogram"],
+                "coverage":{"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown}
+            });
+            answer["rows"]=v["request_window_rows"].take();
+            return Ok(Some(answer));
+        }
+    }
     if q["table"]=="transactions_run_aggregated" && s.root.join(NAME).exists() {
         let v=load(s)?;
         if let Some(response)=v.get("transactions_run_aggregated") {return Ok(Some(response.clone()));}
@@ -143,7 +159,7 @@ pub(super) fn publish(s:&State)->Result<()> {
     }
     let mut groups = transaction_summary::Groups::default();
     for table in ["requests_raw","transactions"] {
-        let mut bounds=None::<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
+        let mut bounds: Option<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
         if table=="requests_raw" {
             // The immutable block index has exact timestamp bounds and only the
             // series actually in each block, but only once every buffer is flushed.
@@ -165,13 +181,11 @@ pub(super) fn publish(s:&State)->Result<()> {
                 }
             }
         } else {
-            // Collect the index and statistics together. Unnamed transactions
-            // still contribute to the bounds and location list.
-            engine.scan_projected(table,0,i64::MAX,&[0,2,3,4,7],|mut r| {
-                let t=int64(&r[0]);bounds=Some(bounds.map_or((t,t),|(a,b)|(a.min(t),b.max(t))));
-                locations.insert(r[2].take().map(|v| String::from_utf8(v).unwrap()));
-                groups.add(&r);
-            });
+            let plan = engine.plan_projected(table, 0, i64::MAX, &[0, 2, 3, 4, 7]);
+            let tx = transaction_summary::sealed(&plan,s.transaction_index.as_ref());
+            bounds = tx.bounds;
+            locations.extend(tx.locations());
+            groups = tx.groups;
         }
         let (min,max)=bounds.unwrap_or((0,0));
         let coverage=queries["statistics"]["response"]["coverage"].clone();
@@ -196,6 +210,9 @@ pub(super) fn publish(s:&State)->Result<()> {
     // An empty array would incorrectly claim the entire run was empty.
     if s.config["connect_null_aggregates"] == true {
         v.as_object_mut().unwrap().remove("metrics_1s");
+    }
+    if let Some(rows)=window_statistics::rollup::snapshot(s,&v["queries"]["statistics"]["response"]["rows"]) {
+        v["request_window_rows"]=rows;
     }
     let mut raw=SummaryBuffer(vec![]);serde_json::to_writer(&mut raw,&v).map_err(|_|"503 summary encoding")?;
     let compressed=crate::engine::codec::compress_metadata(&raw.0).map_err(|_|"503 summary compress")?;

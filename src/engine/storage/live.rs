@@ -153,7 +153,7 @@ pub(crate) struct PackedRaw {
     present: u8,
 }
 impl PackedRaw {
-    fn new(time: i64, series: i32, cells: [Option<i32>; 5]) -> Self {
+    pub(crate) fn new(time: i64, series: i32, cells: [Option<i32>; 5]) -> Self {
         let mut present = 0;
         let values = std::array::from_fn(|i| {
             present |= (cells[i].is_some() as u8) << i;
@@ -462,6 +462,7 @@ pub(crate) struct LiveFiles {
     pub buffered_bytes: usize,
     pub peak_buffered_bytes: usize,
     pub buffer_cap: usize,
+    target: crate::engine::ingest_buffer::Target,
     inflight: Vec<std::sync::Arc<PackedJob>>,
     inflight_bytes: usize,
     pub asynchronous:bool,
@@ -666,6 +667,7 @@ impl LiveFiles {
             buffered_bytes: 0,
             peak_buffered_bytes: 0,
             buffer_cap: cap,
+            target: Default::default(),
             inflight: vec![],
             inflight_bytes: 0,
             asynchronous:false, pending_checkpoint:None,
@@ -732,7 +734,8 @@ impl LiveFiles {
     }
     fn pressure(&mut self) {
         self.publish_encoded(false);
-        while self.buffered_bytes>=self.buffer_cap {
+        let target = self.target.update(self.buffer_cap, self.buffered_bytes, self.inflight_bytes);
+        while self.buffered_bytes >= target {
             // Never wait for compression while owning the run lock. Retained
             // inputs remain charged; process memory admission supplies backpressure.
             if self.asynchronous && self.inflight.len()>=MAX_INFLIGHT {break;}
@@ -796,6 +799,7 @@ impl LiveFiles {
                     let job=self.inflight.remove(i);
                     for block in blocks {self.files.append_columns(&job.stream,block,job.columns.clone());}
                     self.inflight_bytes-=job.charge;
+                    self.target.reconcile(self.buffered_bytes, self.inflight_bytes);
                     Self::release_published(job);
                 }
                 None=>i+=1,
@@ -911,6 +915,7 @@ impl LiveFiles {
                 .values()
                 .map(|s| 256 + 48 * (s.all.len() + s.success.len()))
                 .sum::<usize>();
+        self.target.reconcile(self.buffered_bytes, self.inflight_bytes);
     }
     fn queue_aux(&mut self, stream: String, mut rows: Vec<Row>, columns: Vec<(String,String)>,
                  timed_bytes: Option<usize>) {
@@ -1009,6 +1014,7 @@ impl LiveFiles {
         self.read_index.extend(&result.blocks);
         let retired:Vec<_>=self.inflight.drain(..jobs).collect();
         self.inflight_bytes-=retired.iter().map(|j|j.charge).sum::<usize>();
+        self.target.reconcile(self.buffered_bytes, self.inflight_bytes);
         // Releasing millions of cells is also work: do it outside the run lock.
         encode_later(move || drop(retired));
         self.pending_checkpoint=None;true
@@ -1763,6 +1769,15 @@ fn may_match_series(range: Option<(u32, u32)>, ids: &[u32]) -> bool {
 }
 
 impl ScanPlan {
+    /// A completed checkpoint drains all tails. Until then use the full scan.
+    pub(crate) fn sealed_ranges(&self) -> Option<impl ExactSizeIterator<Item=(PathBuf, u64, u64)> + '_> {
+        if !self.memory.is_empty() || !self.packed.is_empty() { return None; }
+        Some(self.disk.iter().map(|ReadBlock { file, offset, length, .. }| {
+            (self.out.join(&**file), *offset, offset + length)
+        }))
+    }
+
+
     /// Called after releasing the run lock. IDs are sorted by dictionary
     /// position. The row predicate still checks every candidate precisely.
     pub(crate) fn restrict_sampler(&mut self, series: &SeriesRows, name: &str) {

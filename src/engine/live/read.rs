@@ -192,9 +192,23 @@ impl State {
         rows: impl Iterator<Item = (i64, u32, ChartStats)>,
         wire: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
-        let labels = &self.engine.as_ref().unwrap().labels;
+        Self::render_chart(&self.engine.as_ref().unwrap().labels,self.stream_coverage(),rows,wire)
+    }
+
+    pub(super) fn window_bounds(&self)->(i64,i64) {
+            let origin=self.config["origin_us"].as_i64().unwrap_or(0);
+            let latest=self.sources.iter().map(|s|s.last_time).max().unwrap_or(origin).max(origin);
+            let stable=self.sources.iter().filter(|s|!s.finished && !s.retired).map(|s|s.watermark).min().unwrap_or(latest).max(origin);
+            (latest,stable)
+    }
+
+    pub(super) fn render_chart(
+        labels: &BTreeMap<u32, Row>,
+        coverage: Value,
+        rows: impl Iterator<Item = (i64, u32, ChartStats)>,
+        wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
         let columns: Vec<_> = crate::schema::REQUEST_VIEW.iter().map(|c| c.0).collect();
-        let coverage = self.stream_coverage();
         let rows = rows.map(|(t, id, s)| {
             use std::borrow::Cow;
             let (name, parent) = match labels.get(&id) {
@@ -236,9 +250,7 @@ impl State {
         }
         if let Some(answer)=retained::answer(self,v)? {return Ok(answer);}
         if v["table"]=="live_window" {
-            let origin=self.config["origin_us"].as_i64().unwrap_or(0);
-            let latest=self.sources.iter().map(|s|s.last_time).max().unwrap_or(origin).max(origin);
-            let stable=self.sources.iter().filter(|s|!s.finished && !s.retired).map(|s|s.watermark).min().unwrap_or(latest).max(origin);
+            let (latest,stable)=self.window_bounds();
             return Ok(json!({"latest_us":latest,"stable_before_us":stable,"sealed":self.sealed,"incarnation":self.inc,"changes":self.chart_changes.snapshot()}));
         }
         if v["table"]=="generator_hardware" || v["table"]=="summary_bounds" {return Ok(sealed_summary::answer(self,v)?.unwrap());}

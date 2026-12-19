@@ -63,6 +63,7 @@ jobs:
         with:
           prefix-key: database-v1
           cache-bin: false
+      - run: cargo +stable test --manifest-path ingest/Cargo.toml
       - run: cargo +stable test --locked --release -- --test-threads=1
       # This exercises the server's process-wide admission counters in isolation.
       - run: cargo +stable test --locked --release --lib query_admission_with_32_blocked_writers -- --ignored --test-threads=1

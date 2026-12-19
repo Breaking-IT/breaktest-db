@@ -63,6 +63,9 @@ pub(super) fn prepare(raw:&[storage::live::PackedRaw],series:&[Row],transactions
     let _profile=crate::engine::profile::span("chart_prepare");
     let mut numeric=BTreeMap::<(i64,i32),(i64,i64)>::new();
     for r in raw {let g=numeric.entry((r.time.div_euclid(1_000_000)*1_000_000,r.series)).or_default();if let Some(v)=r.response(){g.0+=v as i64;g.1+=1;}}
+    finish_prepared(numeric,series,transactions)
+}
+pub(super) fn finish_prepared(numeric:BTreeMap<(i64,i32),(i64,i64)>,series:&[Row],transactions:&[Row])->(Groups,Groups) {
     let mut loc=Groups::new();
     for ((t,id),(sum,n)) in numeric {let d=&series[id as usize];let g=loc.entry((t,vec![d[0].clone(),d[1].clone(),d[4].clone()])).or_default();g.0+=sum;g.1+=n;}
     let mut tx=Groups::new();

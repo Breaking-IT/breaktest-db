@@ -1,5 +1,6 @@
 //! Multi-source ingestion, watermark tracking and live queries.
 mod chart_changes;
+mod pressure;
 mod overview;
 mod missing;
 mod leases;
@@ -209,6 +210,7 @@ struct State {
     transaction_index: Option<transaction_summary::LiveIndex>,
     saved_transactions: std::sync::OnceLock<Option<transaction_summary::SavedRange>>,
     retained_index: Mutex<Option<Arc<Vec<retained::Frame>>>>,
+    windows: window_statistics::hierarchy::Cache,
     request_totals: Mutex<request_totals::Cache>,
     pending: BTreeMap<i64, usize>,
     opened: BTreeMap<i64, Instant>,
@@ -331,6 +333,7 @@ impl State {
             transaction_minutes: Some(Default::default()),
             saved_transactions: Default::default(),
             retained_index: Mutex::new(None),
+            windows: Default::default(),
             request_totals: Mutex::new(Default::default()),
             pending: BTreeMap::new(),
             opened: BTreeMap::new(),
@@ -693,7 +696,7 @@ impl State {
     }
     fn accept_prepared_records(
         &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
-        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>)>,
+        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
             return Err("409 source epoch".into());
@@ -731,19 +734,36 @@ impl State {
         if seq != self.sources[source].seq + 1 || seq > i64::MAX as u64 {
             return Err("409 sequence gap or retired sequence".into());
         }
-        if let Some(row) = rows.iter().find(|r| r.time < self.sources[source].watermark) {
-            return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={} timestamp_us={} watermark_us={}",row.offset,row.time,self.sources[source].watermark));
-        }
-        // A batch spans a few seconds: do map work per second, not per row.
-        let mut seconds: Vec<(i64, usize)> = vec![];
-        for r in &rows {
-            let sec = r.second();
-            match seconds.iter_mut().rev().find(|(s, _)| *s == sec) {
-                Some((_, n)) => *n += 1,
-                None => seconds.push((sec, 1)),
+        // A full batch already has exact per-second counts. Keep the
+        // legacy row adapter for scalar ingestion only. A packed row scan
+        // under the lock is needed only to diagnose a rejected watermark.
+        let watermark = self.sources[source].watermark;
+        let (n, seconds) = if let Some((_, _, packed, groups, first)) = &prepared {
+            if first.is_some_and(|t| t < watermark) {
+                let (offset, row) = packed.iter().enumerate().find(|(_, r)| r.time < watermark).unwrap();
+                return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={offset} timestamp_us={} watermark_us={watermark}",row.time));
             }
-        }
-        seconds.sort_unstable();
+            let counts = groups.iter().map(|(&sec, g)| {
+                (sec, g.values().map(|st| st.count as usize).sum::<usize>())
+            }).collect::<Vec<_>>();
+            debug_assert_eq!(counts.iter().map(|v| v.1).sum::<usize>(), packed.len());
+            (packed.len(), counts)
+        } else {
+            if let Some(row) = rows.iter().find(|r| r.time < self.sources[source].watermark) {
+                return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={} timestamp_us={} watermark_us={}",row.offset,row.time,self.sources[source].watermark));
+            }
+            // A batch spans a few seconds: do map work per second, not per row.
+            let mut seconds: Vec<(i64, usize)> = vec![];
+            for r in &rows {
+                let sec = r.second();
+                match seconds.iter_mut().rev().find(|(s, _)| *s == sec) {
+                    Some((_, n)) => *n += 1,
+                    None => seconds.push((sec, 1)),
+                }
+            }
+            seconds.sort_unstable();
+            (rows.len(), seconds)
+        };
         if seconds.iter().any(|&(sec, _)| {
             sec < self.frontier
                 && !self.missing.accepts(sec, source)
@@ -763,13 +783,13 @@ impl State {
             .collect();
         // The shared engine stores additive corrections and budgets their buffers.
         // No historical histogram needs to be reconstructed for a delta write.
-        let charge = rows.len() * self.record_charge();
+        let charge = n * self.record_charge();
         // Retry-history pressure requests a checkpoint; it never rejects valid data.
         let receipt_budget=MAX_RECEIPTS.saturating_add(self.sources.len().saturating_mul(32));
         if self.receipts.len()>=receipt_budget && !self.checkpoint_paused {self.request_checkpoint()?;}
         drop(admission_span);
         if prepared.is_none() {if let Some(t)=rows.iter().map(|r|r.time).max() {self.prepared_charts.reset_through(t);}}
-        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
+        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups,_))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
         let raw_span=crate::engine::profile::span("apply_raw");
         let file = if let Some(engine) = &mut self.engine {
             if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed);} else {for r in &rows {
@@ -857,7 +877,6 @@ impl State {
         if let Some(t) = rows.iter().map(|r| r.time).max() {
             self.sources[source].last_time = self.sources[source].last_time.max(t);
         }
-        let n = rows.len();
         let provisional_seconds: Vec<_> = seconds
             .iter()
             .map(|&(sec, _)| sec)
@@ -1528,6 +1547,34 @@ b)|json!({
         }
         Ok(())
     }
+    // The producer has already authenticated its incarnation and source.
+    // Avoid allocating a JSON control and checkpoint response just to discard it.
+    fn commit_watermark(&mut self, i: usize, epoch: u64, seq: u64, t: u64) -> Result<()> {
+        if i >= self.sources.len()
+            || epoch != self.sources[i].epoch
+            || !self.sources[i].reconciled
+            || self.sources[i].retired
+            || seq != self.sources[i].seq
+            || t > MAX_SECONDS as u64 * 1_000_000
+            || t < self.sources[i].watermark as u64
+        {
+            return Err("409 invalid or unaccepted barrier".into());
+        }
+        self.checkpoint_dirty |= self.sources[i].watermark != t as i64;
+        self.sources[i].watermark = t as i64;
+        self.touch(i);
+        self.advance()?;
+        // A watermark makes 1s results visible immediately. Checkpoint at
+        // a complete physical boundary, without flushing a normal partial
+        // block merely because the exposure counter crossed a small limit.
+        if self.config["aligned_checkpoints"]==true && !self.checkpoint_paused
+            && self.pending.is_empty() && self.sources.iter().all(|s|s.reconciled)
+            && self.engine.as_ref().is_some_and(|e|self.frontier.div_euclid(e.block_seconds)>self.checkpoint_frontier.div_euclid(e.block_seconds)) {
+            self.request_checkpoint()?;
+        }
+        Ok(())
+    }
+
     fn control(&mut self, path: &str, v: Value) -> Result<Value> {
         if path == "/snapshot" {
             return Ok(self.requested_snapshot(&v));
@@ -1595,28 +1642,7 @@ b)|json!({
                 let seq = num(&v, "through")?;
                 let t = num(&v, "before_us")?;
                 let epoch = num(&v, "epoch")?;
-                if i >= self.sources.len()
-                    || epoch != self.sources[i].epoch
-                    || !self.sources[i].reconciled
-                    || self.sources[i].retired
-                    || seq != self.sources[i].seq
-                    || t > MAX_SECONDS as u64 * 1_000_000
-                    || t < self.sources[i].watermark as u64
-                {
-                    return Err("409 invalid or unaccepted barrier".into());
-                }
-                self.checkpoint_dirty |= self.sources[i].watermark != t as i64;
-                self.sources[i].watermark = t as i64;
-                self.touch(i);
-                self.advance()?;
-                // A watermark makes 1s results visible immediately. Checkpoint at
-                // a complete physical boundary, without flushing a normal partial
-                // block merely because the exposure counter crossed a small limit.
-                if self.config["aligned_checkpoints"]==true && !self.checkpoint_paused
-                    && self.pending.is_empty() && self.sources.iter().all(|s|s.reconciled)
-                    && self.engine.as_ref().is_some_and(|e|self.frontier.div_euclid(e.block_seconds)>self.checkpoint_frontier.div_euclid(e.block_seconds)) {
-                    self.request_checkpoint()?;
-                }
+                self.commit_watermark(i, epoch, seq, t)?;
             }
             "/reconcile" => {
                 let i = num(&v, "source")? as usize;
