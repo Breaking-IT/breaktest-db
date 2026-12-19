@@ -279,7 +279,7 @@ pub(super) fn compress_metadata(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 /// Decompress one column frame whose decoded size is recorded in its header.
-/// One call into a reused per-thread context, straight into an exact-size
+/// One call into a fresh context, straight into an exact-size
 /// buffer. A frame that decodes to more or fewer bytes than `raw` panics, as
 /// the streaming reader's length check did.
 pub(super) fn decompress_exact(z: &[u8], raw: usize) -> Vec<u8> {
@@ -292,16 +292,11 @@ pub(super) fn decompress_exact(z: &[u8], raw: usize) -> Vec<u8> {
         assert_eq!(raw, b.len());
         return b;
     }
-    thread_local! {
-        static CONTEXT: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-            const { std::cell::RefCell::new(None) };
-    }
+    // A context per call: kept per thread it stays resident in every
+    // thread that ever read a column, which shows in small processes.
     let mut b = Vec::with_capacity(raw);
-    CONTEXT.with(|context| {
-        let mut context = context.borrow_mut();
-        let d = context.get_or_insert_with(|| zstd::bulk::Decompressor::new().unwrap());
-        d.decompress_to_buffer(z, &mut b).expect("column frame does not match its size");
-    });
+    zstd::bulk::Decompressor::new().unwrap()
+        .decompress_to_buffer(z, &mut b).expect("column frame does not match its size");
     assert_eq!(raw, b.len());
     b
 }
