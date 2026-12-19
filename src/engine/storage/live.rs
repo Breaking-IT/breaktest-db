@@ -513,9 +513,7 @@ fn writer(root: &Path) -> Files {
         segment: None,
         out: root.into(),
         mode: "breaktest-db".into(),
-        // Columns are already varint/delta coded: level 1 compresses ~2.5x
-        // faster than 3 for <0.5% more bytes. `optimize` can recompress.
-        level: 1,
+        level: 3,
         open: BTreeMap::new(),
         entries: vec![],
         schemas: BTreeMap::new(),
