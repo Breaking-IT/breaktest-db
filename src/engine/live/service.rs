@@ -698,6 +698,9 @@ impl Service {
         let permit = (producer_batch && native)
             .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
         let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed));
+        // Only decode needs the shared scratch budget. A blocked run must
+        // not reserve a slot while waiting for its own writer queue.
+        let decode_wait = permit.map(super::pressure::Permit::release);
         let decoded = (producer_batch && !native).then(|| {
             let boundary = h.get("content-type").ok_or("400 content-type")?
                 .split(';').find_map(|v| v.trim().strip_prefix("boundary=")).ok_or("400 boundary")?;
@@ -730,16 +733,16 @@ impl Service {
                 drop(state);
                 let mut reply = json!({"accepted":seq,"duplicate":true,"durable":durable});
                 if h.contains_key("x-watermark-us") {reply["watermark_us"] = json!(watermark);}
-                if let Some(permit) = &permit {reply["ingest_pressure"] = permit.feedback(Duration::ZERO);}
+                if let Some(wait) = decode_wait {reply["ingest_pressure"] = super::pressure::feedback(wait);}
                 operations::accepted(body.len(), samples, true);
                 return Ok(reply);
             }
         }
-        let waiting = permit.as_ref().map(|_| Instant::now());
+        let waiting = decode_wait.map(|_| Instant::now());
         let wait=crate::engine::profile::span("write_lock_wait");
         let mut s = run.write();
         drop(wait);
-        let lock_wait = waiting.map(|start| start.elapsed());
+        let pressure_wait = waiting.zip(decode_wait).map(|(start, queued)| queued + start.elapsed());
         if !admin && source.is_none() {
             return Err("403 token outside run scope".into());
         }
@@ -951,8 +954,8 @@ impl Service {
         match attempted {
             Ok(Ok(mut v)) => {
                 drop(s);
-                if let (Some(permit), Some(wait)) = (&permit, lock_wait) {
-                    v["ingest_pressure"] = permit.feedback(wait);
+                if let Some(wait) = pressure_wait {
+                    v["ingest_pressure"] = super::pressure::feedback(wait);
                 }
                 Ok(v)
             },
@@ -1625,6 +1628,54 @@ mod tests {
         assert_eq!(result["run_complete"],false);
         assert_eq!(result["unknown_coverage"],true);
         drop(run);drop(service);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_decode_slot_is_free_while_another_run_waits_for_its_lock() {
+        let root = std::env::temp_dir().join(format!("bt-slot-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let admin = "a".repeat(48);
+        let service = Service { datasets: Default::default(), readers: None, root: root.clone(),
+            admin: admin.clone(), readonly: false, runs: Default::default(),
+            open_gates: Default::default(), sealed_answers: Default::default() };
+        let auth = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+        let create = |id: &str| {
+            let token = id.repeat(48);
+            let config = json!({"run_id":id,"source_tokens":[token],"origin_us":0});
+            let cfg = service.dispatch("/runs/create", &auth, &serde_json::to_vec(&config).unwrap()).unwrap();
+            HashMap::from([
+                ("authorization".into(), format!("Bearer {token}")),
+                ("x-incarnation".into(), cfg["incarnation"].as_str().unwrap().into()),
+                ("x-sequence".into(), "1".into()),
+                ("content-type".into(), bt_ingest::CONTENT_TYPE.into()),
+            ])
+        };
+        let a = create("b");
+        let b = create("c");
+        let run = service.load("b").unwrap();
+        let body = bt_ingest::encode(&bt_ingest::Batch::default()).unwrap();
+        let send = |id: &str, headers: &HashMap<String, String>| {
+            super::super::pressure::TEST_SLOTS.set(Some(1));
+            service.dispatch(&format!("/runs/{id}/ingest/batch"), headers, &body)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = run.state.write().unwrap();
+            let first = scope.spawn(|| send("b", &a));
+            // Taking the writer gate proves the first batch has finished decoding.
+            let start = Instant::now();
+            while run.writer_gate.try_lock().is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            scope.spawn(|| { let _ = tx.send(send("c", &b)); });
+            let second = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert!(second.unwrap().unwrap()["ingest_pressure"]["wait_us"].is_u64());
+            assert!(first.join().unwrap().unwrap()["ingest_pressure"]["wait_us"].is_u64());
+        });
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
