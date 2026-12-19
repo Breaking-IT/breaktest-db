@@ -12,6 +12,7 @@ const SHARDS: usize = 16;
 const MAX_COLUMN: usize = 2 << 20;
 const ENTRY_OVERHEAD: usize = 384;
 const HISTORY: usize = 16384;
+const SPARSE_LIMIT: usize = 16;
 type Key = ([u8; 32], bool);
 type Bytes = Arc<Vec<u8>>;
 
@@ -39,6 +40,7 @@ struct Shard {
     entries: HashMap<Key, Entry>,
     clock: VecDeque<Key>,
     bytes: usize,
+    sparse: Vec<(u16, u16)>,
     history: Vec<u16>,
     misses: u8,
 }
@@ -70,11 +72,23 @@ impl Shard {
 
     // Fingerprint collisions only admit extra entries, never produce a hit.
     fn repeat(&mut self, digest: &[u8; 32]) -> bool {
-        if self.history.is_empty() {
-            self.history.resize(HISTORY, 0);
-        }
         let i = u16::from_le_bytes([digest[1], digest[2]]) as usize % HISTORY;
         let tag = u16::from_le_bytes([digest[3], digest[4]]).max(1);
+        // Small embedded stores touch few columns per shard. Preserve the same
+        // slots and collision policy without allocating 32 KiB on first use.
+        if self.history.is_empty() {
+            if let Some((_, old)) = self.sparse.iter_mut().find(|(slot, _)| *slot as usize == i) {
+                return std::mem::replace(old, tag) == tag;
+            }
+            if self.sparse.len() < SPARSE_LIMIT {
+                self.sparse.push((i as u16, tag));
+                return false;
+            }
+            self.history.resize(HISTORY, 0);
+            for (slot, old) in std::mem::take(&mut self.sparse) {
+                self.history[slot as usize] = old;
+            }
+        }
         std::mem::replace(&mut self.history[i], tag) == tag
     }
 
@@ -210,6 +224,28 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn small_history_preserves_second_touches_across_promotion() {
+        let mut shard = Shard::default();
+        let mut digest = [0; 32];
+        for i in 0..SPARSE_LIMIT {
+            digest[1] = i as u8;
+            assert!(!shard.repeat(&digest));
+        }
+        assert_eq!(shard.history.capacity(), 0);
+        digest[3] = 2;
+        assert!(!shard.repeat(&digest)); // same slot, new tag
+        assert!(shard.repeat(&digest));
+        digest[1] = SPARSE_LIMIT as u8;
+        assert!(!shard.repeat(&digest));
+        assert!(shard.sparse.is_empty());
+        for i in 0..=SPARSE_LIMIT {
+            digest[1] = i as u8;
+            digest[3] = if i < SPARSE_LIMIT - 1 { 0 } else { 2 };
+            assert!(shard.repeat(&digest));
+        }
+    }
+
     #[test]
     fn exact_identity_and_second_touch() {
         let mut shard = Shard::default();
