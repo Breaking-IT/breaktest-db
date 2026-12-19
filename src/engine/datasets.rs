@@ -538,9 +538,7 @@ impl Dataset {
             return Err("409 sealed or sealing".into());
         }
         if state.error.is_some()
-            || state.active.bytes >= 2 * super::ingest_buffer::dataset(
-                self.effective.flush_bytes, state.active.since, state.active.bytes,
-            )
+            || state.active.bytes >= 2 * self.effective.flush_bytes
             || state.active.count >= self.effective.flush_rows * 2
         {
             return Err("429 dataset flush backlog".into());
@@ -1257,4 +1255,31 @@ impl Drop for Store {
             }
         }
     }
+}
+
+#[test]
+fn slow_append_uses_configured_backlog_while_flush_is_frozen() {
+    let root = std::env::temp_dir().join(format!("dataset-backlog-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    write_json(&root.join("profile.json"), &json!({
+        "version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":50000,"flush_bytes":64 << 20},
+        "tables":{"check":[["time","timestamp_s",false],["value","int32",false]]}
+    })).unwrap();
+    let dataset = Dataset::open(root.clone(), false, Policy::default()).unwrap();
+    let mut state = dataset.state.lock().unwrap();
+    state.active.since = Some(Instant::now() - Duration::from_secs(30));
+    state.active.bytes = 32 << 20;
+    drop(state);
+    assert!(dataset.due());
+    let mut state = dataset.state.lock().unwrap();
+    state.frozen = Some(Arc::new(Buffer::default()));
+    dataset.check_append(&state).unwrap();
+    state.active.bytes = (128 << 20) - 1;
+    dataset.check_append(&state).unwrap();
+    state.active.bytes += 1;
+    assert_eq!(dataset.check_append(&state).unwrap_err(), "429 dataset flush backlog");
+    drop(state);
+    drop(dataset);
+    fs::remove_dir_all(root).unwrap();
 }
