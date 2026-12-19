@@ -649,7 +649,12 @@ fn parallel_blocks(ranges: &[(&Path, u64, u64)], selected: &[usize], consume: im
 fn parallel_map<T: Send>(ranges: &[(&Path, u64, u64)], selected: &[usize],
     prepare: impl Fn(Projected) -> T + Sync, here: impl Fn(Projected) -> T,
     mut consume: impl FnMut(T) -> bool) {
-    let loaders = if ranges.len() >= 3 { Loaders::acquire(ranges.len() - 1) } else { Loaders(0) };
+    // A loader costs a thread, a zstd context and a block in flight. Only
+    // pay that when there is enough compressed data to keep it busy.
+    const BYTES_PER_LOADER: u64 = 512 << 10;
+    let bytes: u64 = ranges.iter().map(|&(_, offset, end)| end - offset).sum();
+    let want = (ranges.len().saturating_sub(1)).min((bytes / BYTES_PER_LOADER) as usize);
+    let loaders = if ranges.len() >= 3 && want > 0 { Loaders::acquire(want) } else { Loaders(0) };
     if loaders.0 == 0 {
         let mut files = OpenSegments::default();
         for &(path, offset, end) in ranges {
