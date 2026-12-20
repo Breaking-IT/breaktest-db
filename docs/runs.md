@@ -100,3 +100,20 @@ Read `total_requests` and `total_errors` from the summary. In the timings respon
 The fixture has 90 successful requests at 10 ms and 10 at 1000 ms. Its mean is 109 ms. The 95th percentile falls in the slow group at 1000 ms. The database pools successful timings across series before computing percentiles. Averaging the two samplers' P95s would give 505 ms and misrepresent the test.
 
 An open run returns HTTP 409 for `pooled_timings`. Supplying a time range returns HTTP 400 on a sealed run. For successful timing distributions over a selected window, see [Rust query methods](embedded.md#run-methods).
+
+## Compare two runs
+
+Use admin credentials to post to `/runs/{id}/compare`. Choose independent whole-second windows to omit warm-up and cooldown. Times use the native run clock in microseconds since 2000-01-01 UTC.
+
+```sh
+admin runs/candidate/compare '{
+  "baseline_run_id":"baseline",
+  "start_us":10000000,"end_us":70000000,
+  "baseline_start_us":20000000,"baseline_end_us":80000000,
+  "bucket_us":5000000
+}'
+```
+
+The first bucket begins at elapsed time zero for each window. Rows match elapsed time, sampler and transaction. The response includes counts, errors, sample-weighted mean response times, the mean difference in milliseconds and percent change from baseline. Missing sides and percentage changes from zero are null. Each window can cover up to 100,000 seconds and the result can contain up to 100,000 rows. Use a positive whole-second bucket width.
+
+The two reads are independent. Check coverage and baseline_coverage for gaps, especially for live runs. Use sealed runs for repeatable results. The endpoint requires native one-second request summaries.

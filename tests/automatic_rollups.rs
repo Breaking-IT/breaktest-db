@@ -1231,3 +1231,25 @@ fn maintenance_retained_float_fragments_and_validation() {
         3.75
     );
 }
+
+#[test]
+fn single_projected_dimension_and_filter_only_rollups_match_raw() {
+    let dir = Temp::new("single-dimension");
+    let db = dir.db(false);
+    let mut p = grouped_profile("float64");
+    p["settings"]["max_block_rows"] = json!(257);
+    p["grouped_rollups"]["points"]["dimensions"] = json!(["zone"]);
+    call(&db, "create", &p).unwrap();
+    let rows = (0..4096)
+        .map(|i| json!([3+i, i%23, null,"meter", if i%7==0 {None} else {Some("west")}, true, i%9]))
+        .collect();
+    append(&db, Value::Array(rows));
+    flush(&db);
+    let mut q = json!({"table":"points","start":3,"end":4103,"interval":20,"origin":3,
+        "group_by":["zone"],"aggregates":[["avg","watts"],["count","*"]]});
+    compare(&db, &q, Some(20));
+    q["filters"] = json!([["zone","is_null"]]);
+    compare(&db, &q, Some(20));
+    q.as_object_mut().unwrap().remove("group_by");
+    compare(&db, &q, Some(20));
+}

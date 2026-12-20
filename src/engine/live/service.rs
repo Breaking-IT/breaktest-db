@@ -2,6 +2,7 @@
 //! immutable run/source binding; application operations require the admin token.
 use super::*;
 mod dashboard;
+mod compare;
 #[cfg(feature="server")]
 mod influx_http;
 use std::sync::RwLock;
@@ -478,10 +479,14 @@ impl Service {
             return Err("404 route".into());
         }
         let id = parts[2];
-        // Reject foreign credentials before opening the writer or recording recovery gaps.
         if !valid_id(id) {
             return Err("400 run id".into());
         }
+        if parts[3..] == ["compare"] {
+            if !admin {return Err("403 admin required".into());}
+            return self.compare_runs(id,h,body);
+        }
+        // Reject foreign credentials before opening the writer or recording recovery gaps.
         if !admin {
             if self.readonly {
                 return Err("403 main storage accepts application readers only".into());

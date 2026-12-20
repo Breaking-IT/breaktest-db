@@ -43,6 +43,8 @@ docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
 
 ## Changes in 0.4.0
 
+- [Dataset queries](queries.md#filter-and-page-raw-rows) support filters, column selection, sorting and pagination. Aggregates add percentiles, standard deviation, reset-aware counters, calculated fields, gap filling and comparisons between time windows.
+- [Compare two runs](runs.md#compare-two-runs) by elapsed time to see changes in request counts, errors and mean response times. Each run is read independently. Use sealed runs for repeatable comparisons.
 - Rust clients can negotiate [native binary ingestion](../ingest/README.md). Existing COPY clients continue to work.
 - Continuous datasets support selective deletion, rollup repair and optional shard compaction.
 - Filtered runtime metrics and request charts use faster query paths. For `requests_aggregated_1s`, `bucket_us` above 1,000,000 now combines seconds into larger buckets. Omit it for one row per second per series. Use whole-second query bounds when correcting connection times on older runs.

@@ -1,6 +1,8 @@
 //! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
 //! by occupied buckets and the selected fields, independent of the time range.
-mod select;
+mod samples;
+pub(super) mod select;
+mod series;
 use super::*;
 use crate::engine::{codec::adaptive::project, memory};
 use std::io::Read;
@@ -65,10 +67,12 @@ enum Op {
     Max,
     First,
     Last,
+    Sample,
 }
 use Op::*;
 
 struct Metric {
+    samples: Option<Box<samples::Samples>>,
     op: Op,
     float: bool,
     states: Vec<State>,
@@ -151,7 +155,7 @@ impl State {
         if self.count == 0 {
             return Ok(Value::Null);
         }
-        if matches!(op, First | Last) {
+        if matches!(op, First | Last | Sample) {
             return Ok(self.selected.take());
         }
         if float || op == Avg {
@@ -247,11 +251,13 @@ impl<'a> Query<'a> {
         for spec in specs {
             let pair = spec
                 .as_array()
-                .filter(|v| v.len() == 2)
+                .filter(|v| v.len() == 2 || (v.len() == 3 && v[0] == "percentile"))
                 .ok_or("400 expected [operation, field]")?;
             let name = pair[0].as_str().ok_or("400 operation")?;
             let field = pair[1].as_str().ok_or("400 field")?;
+            let samples = samples::Samples::parse(name, pair.get(2), metrics.len())?;
             let op = match name {
+                _ if samples.is_some() => Sample,
                 "count" => Count,
                 "sum" => Sum,
                 "avg" => Avg,
@@ -269,12 +275,22 @@ impl<'a> Query<'a> {
                     .iter()
                     .position(|(key, _)| key == field)
                     .ok_or("400 unknown field")?;
-                (col, format!("{name}_{field}"))
+                (
+                    col,
+                    if name == "percentile" {
+                        format!("p{}_{field}", pair[2])
+                    } else {
+                        format!("{name}_{field}")
+                    },
+                )
             };
             if columns.contains(&label) {
                 return Err("400 duplicate aggregate label".into());
             }
             let kind = plan.columns[col].1.as_str();
+            if op == Sample && kind == "decimal" {
+                return Err("400 decimal sample measures unsupported".into());
+            }
             // Decimal-to-float conversion is lossy and only suitable for
             // deployments that explicitly opt into chart approximations.
             let float = matches!(kind, "real" | "double precision")
@@ -291,9 +307,13 @@ impl<'a> Query<'a> {
             }
             columns.push(label);
             mask |= 1 << col;
-            fields[col].push(metrics.len());
+            let samples = samples.and_then(|s| s.register(kind, &fields[col], &mut metrics));
+            if op != Sample || samples.is_some() {
+                fields[col].push(metrics.len());
+            }
             let spread = matches!(name, "delta" | "rate").then_some(name == "rate");
             metrics.push(Metric {
+                samples,
                 op,
                 float,
                 states: vec![],
@@ -302,6 +322,7 @@ impl<'a> Query<'a> {
             if spread.is_some() {
                 fields[col].push(metrics.len());
                 metrics.push(Metric {
+                    samples: None,
                     op: Max,
                     float,
                     states: vec![],
@@ -416,7 +437,11 @@ impl<'a> Query<'a> {
     fn value(&mut self, col: usize, slot: usize, t: i64, v: &Value) -> Result<()> {
         for &id in &self.fields[col] {
             let m = &mut self.metrics[id];
-            m.states[slot].add(m.op, m.float, t, v, &mut self.bytes)?;
+            if let Some(samples) = &mut m.samples {
+                samples.push(slot, t, v, &mut self.bytes, &mut m.states[slot])?;
+            } else {
+                m.states[slot].add(m.op, m.float, t, v, &mut self.bytes)?;
+            }
         }
         Ok(())
     }
@@ -477,6 +502,41 @@ impl<'a> Query<'a> {
                 return self.numbers(col, &times);
             }
             let mut run = 0;
+            // Keep the common integer reduction entirely in the storage type.
+            // First and last still need the original JSON representation.
+            let fields = &self.fields[col];
+            if matches!(
+                kind.as_str(),
+                "smallint" | "integer" | "bigint" | "uint32" | "uint64"
+            ) && fields
+                .iter()
+                .all(|&id| !matches!(self.metrics[id].op, First | Last | Sample))
+            {
+                let unsigned = kind.starts_with("uint");
+                return project::visit_bytes(data, n, |i, cell| {
+                    let Some(s) = self.spans.get(run).filter(|s| i >= s.lo) else {
+                        return Ok(());
+                    };
+                    if i + 1 == s.hi {
+                        run += 1;
+                    }
+                    if let Some(bytes) = cell {
+                        let x = if unsigned {
+                            filters::Numeric::unsigned(bytes).map(i128::from)
+                        } else {
+                            filters::Numeric::signed(bytes)
+                        }
+                        .ok_or("503 invalid integer")?;
+                        for &id in fields {
+                            let m = &mut self.metrics[id];
+                            let state = &mut m.states[s.slot];
+                            State::number(m.op, state.count, &mut state.integer, x);
+                            state.count += 1;
+                        }
+                    }
+                    Ok(())
+                });
+            }
             project::cells(data, n, |i, cell| {
                 if let Some(s) = self.spans.get(run)
                     && i >= s.lo
@@ -652,6 +712,21 @@ impl<'a> Query<'a> {
 
 impl Dataset {
     pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        if ["fill", "calculate", "compare"]
+            .iter()
+            .any(|k| q.get(*k).is_some())
+        {
+            return self.series(q, wire);
+        }
+        self.aggregate_core(q, wire, None)
+    }
+
+    fn aggregate_core(
+        &self,
+        q: &Value,
+        wire: Option<&mut Vec<u8>>,
+        shared: Option<&Snapshot>,
+    ) -> Result<Value> {
         let started = match q.get("profile") {
             Some(Value::Bool(true)) => Some(Instant::now()),
             None | Some(Value::Bool(false)) => None,
@@ -667,7 +742,13 @@ impl Dataset {
         };
         let use_rollups = flag("use_rollups", true)?;
         let explain = flag("explain", false)?;
-        let snapshot = self.snapshot(table);
+        let owned;
+        let snapshot = if let Some(s) = shared {
+            s
+        } else {
+            owned = self.snapshot(table);
+            &owned
+        };
         if use_rollups && let Some(index) = &snapshot.index {
             query.retained = index
                 .retained_ranges(table)
@@ -686,7 +767,8 @@ impl Dataset {
             ..Default::default()
         });
         let reading = started.map(|_| Instant::now());
-        if q.get("group_by").is_some() || q.get("filters").is_some() {
+        let sampled = query.metrics.iter().any(|m| m.op == Sample);
+        if sampled || q.get("group_by").is_some() || q.get("filters").is_some() {
             let names: Vec<String> = match q.get("group_by") {
                 None => vec![],
                 Some(keys) => serde_json::from_value::<Vec<String>>(keys.clone())
@@ -697,16 +779,16 @@ impl Dataset {
             return query.grouped(
                 self,
                 table,
-                &snapshot,
+                snapshot,
                 names,
                 q.get("filters"),
-                use_rollups,
+                use_rollups && !sampled,
                 explain,
                 profile,
                 wire,
             );
         }
-        let report = query.persisted(self, table, &snapshot, use_rollups)?;
+        let report = query.persisted(self, table, snapshot, use_rollups)?;
         let Snapshot {
             frozen,
             active,
@@ -718,7 +800,7 @@ impl Dataset {
             .iter()
             .filter_map(|b| b.chunks.get(table))
             .flatten()
-            .chain(&chunks)
+            .chain(chunks)
         {
             if chunk.min < end && chunk.max >= start {
                 query.pending(chunk.times(), |col, i| {
@@ -729,7 +811,7 @@ impl Dataset {
         for rows in frozen
             .iter()
             .filter_map(|b| b.rows.get(table))
-            .chain([&active])
+            .chain([active])
         {
             for part in rows.chunks(8192) {
                 let times: Vec<_> = part.iter().map(|r| r[0].as_i64().unwrap()).collect();
