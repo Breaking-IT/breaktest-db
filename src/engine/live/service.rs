@@ -484,7 +484,7 @@ impl Service {
         }
         if parts[3..] == ["compare"] {
             if !admin {return Err("403 admin required".into());}
-            return self.compare_runs(id,h,body);
+            return self.compare_runs(id,body);
         }
         // Reject foreign credentials before opening the writer or recording recovery gaps.
         if !admin {
