@@ -86,7 +86,7 @@ fn monitoring<W: Write>(archive: &mut tar::Builder<W>, tenant: &Path) -> io::Res
 /// Host metrics are telemetry whose segments are merged while the store runs.
 /// The results copy's private work files are temporary and change while it runs.
 fn excluded(name: &str) -> bool {
-    matches!(name, ".monitoring" | ".host-metrics" | ".datasets" | ".results-migration")
+    matches!(name, ".btdb" | ".monitoring" | ".host-metrics" | ".datasets" | ".results-migration")
         || name.starts_with(".incoming-")
         || name.starts_with(".deleted-")
 }
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn offline_archive_adds_only_host_history() {
         let root = std::env::temp_dir().join(format!("bt-offline-{}", std::process::id()));
-        for name in [".host-metrics", ".results-migration"] {
+        for name in [".host-metrics", ".results-migration", ".btdb"] {
             fs::create_dir_all(root.join(name)).unwrap();
             fs::write(root.join(name).join("sample"), b"sample").unwrap();
         }

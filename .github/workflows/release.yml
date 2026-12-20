@@ -83,6 +83,13 @@ jobs:
             binary=/usr/bin/breaktest-db
           fi
           test "$("$binary" --version)" = "BreakTest DB ${{ needs.version.outputs.version }}"
+          cli="$(dirname "$binary")/btdb"
+          export BTDB_DATA_DIR="$(mktemp -d)"
+          trap '"$cli" stop' EXIT
+          "$cli" start --port 0
+          "$cli" status | grep 'ready=true'
+          "$cli" restart
+          "$cli" stop
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.runner }}
