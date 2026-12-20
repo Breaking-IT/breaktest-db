@@ -306,12 +306,25 @@ pub(super) fn blocks(
     root: &Path,
     lower: Option<i64>,
     upper: Option<i64>,
+    visit: impl FnMut(&Schema, std::io::Take<File>) -> Result<(), String>,
+) -> Result<Value, String> {
+    ordered_blocks(root, lower, upper, false, |_, _| true, visit)
+}
+
+pub(super) fn ordered_blocks(
+    root: &Path,
+    lower: Option<i64>,
+    upper: Option<i64>,
+    reverse: bool,
+    select: impl Fn(i64, i64) -> bool,
     mut visit: impl FnMut(&Schema, std::io::Take<File>) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let (marker, schema, blocks) = index(root)?;
+    let (marker, schema, mut blocks) = index(root)?;
+    if reverse { blocks.reverse(); }
     for b in blocks {
         if lower.zip(b["max_time"].as_i64()).is_some_and(|(l, max)| max < l)
             || upper.zip(b["min_time"].as_i64()).is_some_and(|(u, min)| min > u)
+            || !select(b["min_time"].as_i64().unwrap_or(i64::MIN), b["max_time"].as_i64().unwrap_or(i64::MAX))
         {
             continue;
         }

@@ -62,7 +62,8 @@ impl Decoder {
                     continue;
                 }
                 assert!((1..=128 << 20).contains(&raw));
-                let admission = match crate::engine::codec::cache::probe(digest, raw, frame, false) {
+                let admission = match crate::engine::codec::cache::probe(digest, raw, frame, false)
+                {
                     Ok(bytes) => {
                         visit(col, n, &bytes, digest, frame)?;
                         continue;
@@ -111,6 +112,21 @@ pub(in crate::engine) fn visit_bytes(
     mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
 ) -> Result<(), String> {
     let tag = data[0];
+    if matches!(tag, numbers::DELTA | numbers::PACKED | numbers::XOR) {
+        // Borrow the decoded word for this callback instead of allocating
+        // a byte vector per numeric value and a second vector for the block.
+        let width = data[1] as usize;
+        let mut i = 0;
+        let mut result = Ok(());
+        numbers::visit_bits(data, n, |word| {
+            if result.is_ok() {
+                let bytes = word.map(u64::to_be_bytes);
+                result = visit(i, bytes.as_ref().map(|b| &b[8 - width..]));
+            }
+            i += 1;
+        });
+        return result;
+    }
     if !matches!(tag, 0 | PLAIN | RUNS | DICT_RUNS) {
         return cells(data, n, |i, value| visit(i, value.as_deref()));
     }
@@ -123,15 +139,7 @@ pub(in crate::engine) fn filter_bytes(
     keep: &mut [bool],
     mut matches: impl FnMut(Option<&[u8]>) -> bool,
 ) -> Result<(), String> {
-    if !matches!(data[0], 0 | PLAIN | RUNS | DICT_RUNS) {
-        return cells(data, keep.len(), |i, value| {
-            if keep[i] {
-                keep[i] = matches(value.as_deref());
-            }
-            Ok(())
-        });
-    }
-    if data[0] == PLAIN {
+    if !matches!(data[0], 0 | RUNS | DICT_RUNS) {
         return visit_bytes(data, keep.len(), |i, value| {
             if keep[i] {
                 keep[i] = matches(value);
@@ -227,6 +235,23 @@ pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
     let tag = data[0];
     if tag == numbers::XOR {
         assert_eq!(data[1], 8);
+        // Common dense gauges have no holes. Keep the XOR chain in
+        // reversed bit order and decode directly into the reusable buffer.
+        let mut src = &data[2..];
+        let presence = take(&mut src, n.div_ceil(8));
+        if presence[..n / 8].iter().all(|&b| b == u8::MAX)
+            && (n % 8 == 0 || presence[n / 8] == (1u8 << (n % 8)) - 1)
+        {
+            let mut word = 0u64;
+            out.resize(n, 0.);
+            for dst in out.iter_mut() {
+                word ^= get(&mut src);
+                *dst = f64::from_bits(word.reverse_bits());
+                assert!(dst.is_finite());
+            }
+            assert!(src.is_empty());
+            return;
+        }
         numbers::visit_bits(data, n, |x| {
             out.push(x.map_or(f64::NAN, |bits| {
                 let v = f64::from_bits(bits);
@@ -330,6 +355,20 @@ mod tests {
             check(data, &rows);
         }
         numbers::candidates(&cells, "double precision", |data| check(&data, &rows));
+    }
+
+    #[test]
+    fn dense_xor_preserves_signed_zero_and_partial_presence_bytes() {
+        for n in [7, 8, 9, 8192] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let x = [-0., 0., -1., f64::MAX, f64::MIN_POSITIVE, 1.25][i % 6];
+                    vec![None, Some(x.to_be_bytes().to_vec())]
+                })
+                .collect();
+            let cells: Vec<_> = rows.iter().map(|r| r[1].as_deref()).collect();
+            numbers::candidates(&cells, "double precision", |data| check(&data, &rows));
+        }
     }
 
     #[test]

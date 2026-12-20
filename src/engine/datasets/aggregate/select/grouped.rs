@@ -179,7 +179,9 @@ impl Grouped<'_> {
                         slots.reserve(n);
                         ticks = project::times(data, n);
                         deleted.hide(&mut ticks);
-                        keys = vec![vec![None; self.project.len()]; n];
+                        if self.project.len() > 1 {
+                            keys = vec![vec![None; self.project.len()]; n];
+                        }
                         return Ok(());
                     }
                     if col == 1 {
@@ -193,6 +195,28 @@ impl Grouped<'_> {
                         });
                     }
                     if col < offset {
+                        // One dimension needs no intermediate key matrix.
+                        // Test borrowed bytes before owning the output key.
+                        if self.project.len() == 1 {
+                            return project::visit_bytes(data, n, |i, v| {
+                                let t = ticks[i];
+                                if (choice.lo..choice.hi).contains(&t)
+                                    && self.filters.iter().all(|(_, test)| test.matches(v))
+                                {
+                                    let key = if self.dims.is_empty() {
+                                        vec![]
+                                    } else {
+                                        vec![v.map(<[u8]>::to_vec)]
+                                    };
+                                    let pair = self.slot(t, key)?;
+                                    self.query.row_count(pair.1, counts[i]);
+                                    slots.push(Some(pair));
+                                } else {
+                                    slots.push(None);
+                                }
+                                Ok(())
+                            });
+                        }
                         let pos = mapping[col].unwrap();
                         project::cells(data, n, |i, v| {
                             keys[i][pos] = v;
@@ -392,6 +416,7 @@ impl Grouped<'_> {
             .filter(|&c| !self.query.fields[c].is_empty())
             .collect();
         let mut floats = vec![Vec::new(); width];
+        let mut integers = vec![Vec::new(); width];
         decoder.scan(block, width, mask, |col, n, data| {
             if col == 0 {
                 times = project::times(data, n);
@@ -410,6 +435,18 @@ impl Grouped<'_> {
                     if (lo..hi).contains(&times[i]) {
                         columns[col][i] = v.map(<[u8]>::to_vec);
                     }
+                    Ok(())
+                });
+            }
+            let kind = &self.query.plan.columns[col].1;
+            if matches!(
+                kind.as_str(),
+                "smallint" | "integer" | "bigint" | "uint32" | "uint64"
+            ) && !self.project.contains(&col)
+            {
+                integers[col].reserve(n);
+                return project::visit_bytes(data, n, |_, v| {
+                    integers[col].push(raw::projected_value(v, kind)?);
                     Ok(())
                 });
             }
@@ -449,7 +486,9 @@ impl Grouped<'_> {
             let (_, slot) = self.slot(t, key)?;
             self.query.value(0, slot, t, &Value::from(t))?;
             for &col in &measures {
-                let v = if floats[col].is_empty() {
+                let v = if !integers[col].is_empty() {
+                    integers[col][i].take()
+                } else if floats[col].is_empty() {
                     segments::value(columns[col][i].take(), &self.query.plan.columns[col].1)
                 } else {
                     Value::from(floats[col][i])
@@ -461,6 +500,17 @@ impl Grouped<'_> {
     }
 
     fn finish(mut self, result: &mut Value, mut wire: Option<&mut Vec<u8>>) -> Result<()> {
+        for id in 0..self.query.metrics.len() {
+            if let Some(samples) = self.query.metrics[id].samples.take() {
+                let slots = self.ordered.iter().map(|(k, s)| (k, s)).chain(&self.slots);
+                samples.finish(
+                    id,
+                    slots,
+                    &mut self.query.metrics,
+                    self.query.interval as f64 / self.query.plan.time.0 as f64,
+                )?;
+            }
+        }
         if self.query.columnar {
             return self.query.columnar_result(
                 result,

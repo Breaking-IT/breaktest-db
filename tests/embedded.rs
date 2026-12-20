@@ -98,6 +98,12 @@ fn populated_run_survives_embedded_reopen() {
         .unwrap();
     assert_eq!(query["requests"], requests);
     assert_eq!(query["transactions"], transactions);
+    let compare = json!({"baseline_run_id":"example","start_us":0,"end_us":1000000,"baseline_start_us":0,"baseline_end_us":1000000,"bucket_us":1000000});
+    let paired = reader.admin("/runs/example/compare", &compare).unwrap();
+    assert_eq!(paired["rows"][0][3], 2);
+    assert_eq!(paired["rows"][0][4], 2);
+    assert_eq!(paired["rows"][0][9], 0.0);
+    assert_eq!(paired["rows"][0][10], 0.0);
     drop(reader);
     std::fs::remove_dir_all(dir).unwrap();
 }

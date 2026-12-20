@@ -12,6 +12,7 @@ mod filters;
 #[cfg(feature = "server")]
 mod influx;
 mod maintenance;
+mod raw;
 mod repair;
 mod rollup;
 mod time;
@@ -852,6 +853,15 @@ impl Dataset {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let (start, end, interval) = plan.time.bounds(q)?;
         let transpose = columnar(q)?;
+        if ["columns", "filters", "order_by", "limit", "offset"]
+            .iter()
+            .any(|k| q.get(*k).is_some())
+        {
+            if interval.is_some() {
+                return Err("400 row options require a raw query".into());
+            }
+            return self.select_rows(table, plan, q, start, end, transpose);
+        }
         let rollup = if let Some(width) = interval {
             let (dim, val, levels) = plan.rollup.as_ref().ok_or("400 no rollups")?;
             if !levels.contains(&width) {
