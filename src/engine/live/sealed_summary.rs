@@ -182,7 +182,7 @@ pub(super) fn publish(s:&State)->Result<()> {
             }
         } else {
             let plan = engine.plan_projected(table, 0, i64::MAX, &[0, 2, 3, 4, 7]);
-            let tx = transaction_summary::sealed(&plan,s.transaction_index.as_ref());
+            let tx = transaction_summary::sealed(&plan,s.transaction_index.get());
             bounds = tx.bounds;
             locations.extend(tx.locations());
             groups = tx.groups;

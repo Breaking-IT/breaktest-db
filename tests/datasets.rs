@@ -421,10 +421,7 @@ fn rotation_and_interrupted_append_keep_only_published_prefixes() {
         .map(|i| {
             json!([
                 i,
-                format!(
-                    "{:x}",
-                    <sha2::Sha256 as sha2::Digest>::digest(i.to_string())
-                ),
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(i.to_string())),
                 i
             ])
         })

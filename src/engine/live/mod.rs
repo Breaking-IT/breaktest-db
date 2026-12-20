@@ -190,6 +190,32 @@ impl ChartStats {
             ..Default::default()
         }
     }
+    fn from_numeric(r: &[Option<i64>]) -> Self {
+        Self {
+            count: r[2].unwrap(),
+            errors: r[3].unwrap(),
+            successful: r[4].unwrap(),
+            sum: std::array::from_fn(|i| r[5 + 2 * i].unwrap()),
+            n: std::array::from_fn(|i| r[6 + 2 * i].unwrap()),
+            min: r[15].map(|x| i32::try_from(x).unwrap()),
+            max: r[16].map(|x| i32::try_from(x).unwrap()),
+        }
+    }
+    fn merge(&mut self, b: &Self) {
+        self.count += b.count;
+        self.errors += b.errors;
+        self.successful += b.successful;
+        for i in 0..5 {
+            self.sum[i] += b.sum[i];
+            self.n[i] += b.n[i];
+        }
+        if let Some(x) = b.min {
+            self.min = Some(self.min.map_or(x, |a| a.min(x)));
+        }
+        if let Some(x) = b.max {
+            self.max = Some(self.max.map_or(x, |a| a.max(x)));
+        }
+    }
 }
 
 struct State {
@@ -207,7 +233,7 @@ struct State {
     chart_cache_floor: i64,
     overview: overview::Overview,
     transaction_minutes: Option<transaction_summary::Minutes>,
-    transaction_index: Option<transaction_summary::LiveIndex>,
+    transaction_index: transaction_summary::LazyIndex,
     saved_transactions: std::sync::OnceLock<Option<transaction_summary::SavedRange>>,
     retained_index: Mutex<Option<Arc<Vec<retained::Frame>>>>,
     windows: window_statistics::hierarchy::Cache,
@@ -329,7 +355,7 @@ impl State {
             chart_cache: BTreeMap::new(),
             chart_cache_floor: 0,
             overview: Default::default(),
-            transaction_index: Some(Default::default()),
+            transaction_index: transaction_summary::LazyIndex::ready(Some(Default::default())),
             transaction_minutes: Some(Default::default()),
             saved_transactions: Default::default(),
             retained_index: Mutex::new(None),
@@ -895,7 +921,30 @@ impl State {
                 *self.pending.entry(sec).or_default() += count;
             }
         }
-        if let Some(groups)=prepared_groups {for (sec,groups) in groups {if sec>=self.frontier {let target=self.open_groups.entry(sec).or_default();for (id,stats) in groups {target.entry(id).or_default().merge(&stats);}}}}
+        if let Some(groups) = prepared_groups {
+            for (sec, groups) in groups {
+                if sec >= self.frontier {
+                    match self.open_groups.entry(sec) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(groups);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            let target = e.get_mut();
+                            for (id, stats) in groups {
+                                match target.entry(id) {
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        slot.insert(stats);
+                                    }
+                                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                        slot.get_mut().merge(&stats);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.engine.is_none() {
             self.raw.push(json!({
 "file":file,
@@ -1564,13 +1613,20 @@ b)|json!({
         self.sources[i].watermark = t as i64;
         self.touch(i);
         self.advance()?;
-        // A watermark makes 1s results visible immediately. Checkpoint at
-        // a complete physical boundary, without flushing a normal partial
-        // block merely because the exposure counter crossed a small limit.
-        if self.config["aligned_checkpoints"]==true && !self.checkpoint_paused
-            && self.pending.is_empty() && self.sources.iter().all(|s|s.reconciled)
-            && self.engine.as_ref().is_some_and(|e|self.frontier.div_euclid(e.block_seconds)>self.checkpoint_frontier.div_euclid(e.block_seconds)) {
-            self.request_checkpoint()?;
+        // A busy publisher can miss a boundary. Retrying one second later
+        // would flush the start of the next block into a separate frame.
+        // Only this opportunistic cut waits for the next exact boundary.
+        if self.config["aligned_checkpoints"] == true && !self.checkpoint_paused
+            && self.pending.is_empty() && self.sources.iter().all(|s| s.reconciled)
+        {
+            if self.checkpoint_cut.is_some() {
+                self.poll_checkpoint();
+            }
+            if self.checkpoint_cut.is_none() && self.frontier > self.checkpoint_frontier
+                && self.engine.as_ref().is_some_and(|e| self.frontier.rem_euclid(e.block_seconds) == 0)
+            {
+                self.request_checkpoint()?;
+            }
         }
         Ok(())
     }

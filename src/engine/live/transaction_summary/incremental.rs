@@ -39,6 +39,7 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     fn observe(&mut self, name: Option<&str>, batch: &Batch) {
         if self.disabled {
             return;
@@ -200,6 +201,124 @@ impl Batch {
     }
 }
 
+/// Pre-reduced transaction batch prepared outside the run write lock.
+#[derive(Default)]
+pub(in crate::engine::live) struct Prepared {
+    places: Vec<Option<String>>,
+    seconds: Vec<((i64, Option<String>), Live, Option<(i64, i64)>, Vec<i32>)>,
+}
+
+pub(in crate::engine::live) fn prepare(rows: &[Row]) -> Prepared {
+    if rows.is_empty() {
+        return Prepared::default();
+    }
+    let mut places: Vec<Option<String>> = Vec::new();
+    let mut last_place: Option<Option<&[u8]>> = None;
+    let mut partial = HashMap::<(i64, Option<&[u8]>), Batch, crate::engine::FxBuild>::default();
+    for r in rows {
+        let t = int64(&r[0]);
+        let name = r[3].as_deref();
+        let place = r[2].as_deref();
+        if last_place != Some(place) {
+            let p = place.map(|s| std::str::from_utf8(s).unwrap().to_owned());
+            if !places.contains(&p) {
+                places.push(p);
+            }
+            last_place = Some(place);
+        }
+        let ok = r[4].as_ref().map(|s| s[0] != 0);
+        let ms = r[7].as_ref().map(|s| i32v(s));
+        partial
+            .entry((t.div_euclid(1_000_000) * 1_000_000, name))
+            .or_default()
+            .push(t, ok, ms);
+    }
+    let mut seconds: Vec<_> = partial
+        .into_iter()
+        .map(|((t, name), batch)| {
+            let bounds = batch.bounds;
+            let success = batch.success.clone();
+            let live = batch.reduce();
+            let name = name.map(|s| std::str::from_utf8(s).unwrap().to_owned());
+            ((t, name), live, bounds, success)
+        })
+        .collect();
+    seconds.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+    Prepared { places, seconds }
+}
+
+pub(super) fn apply_prepared_index(index: &mut LiveIndex, prepared: &Prepared) -> Option<()> {
+    for place in &prepared.places {
+        index.cache.place(place.as_deref());
+    }
+    for ((t, name), live, bounds, success) in &prepared.seconds {
+        if !index.cache.disabled {
+            let (first, last) = bounds.unwrap();
+            if first < 0 || last == i64::MAX {
+                index.cache.disable();
+            } else {
+                index.cache.rows += live.count as u64;
+                index.cache.bounds = Some(
+                    index
+                        .cache
+                        .bounds
+                        .map_or((first, last), |(lo, hi)| (lo.min(first), hi.max(last))),
+                );
+                if let Some(name) = name.as_deref()
+                    && !success.is_empty()
+                {
+                    if !index.cache.hist.contains_key(name) {
+                        index.cache.bytes += 192 + name.len();
+                        if index.cache.bytes > BUDGET {
+                            index.cache.disable();
+                        } else {
+                            index.cache.hist.insert(name.to_owned(), Vec::new());
+                        }
+                    }
+                    if !index.cache.disabled {
+                        let bins = index.cache.hist.get_mut(name).unwrap();
+                        for &ms in success {
+                            let i = ms as usize;
+                            if i >= bins.len() {
+                                if i >= 65536 {
+                                    index.cache.disable();
+                                    break;
+                                }
+                                let size = (i + 1).next_power_of_two();
+                                index.cache.bytes += (size - bins.len()) * 8;
+                                if index.cache.bytes > BUDGET {
+                                    index.cache.disable();
+                                    break;
+                                }
+                                bins.resize(size, 0);
+                            }
+                            bins[i] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        index.entry((*t, name.clone()))?.merge(live);
+    }
+    Some(())
+}
+
+pub(super) fn apply_prepared_minutes(minutes: &mut Minutes, prepared: &Prepared) -> bool {
+    for ((t, name), live, _, _) in &prepared.seconds {
+        let key = (t.div_euclid(MINUTE) * MINUTE, name.clone());
+        let Some(group) = minutes.index.entry(key.clone()) else {
+            return false;
+        };
+        group.merge(live);
+        minutes.dirty.insert(key);
+        if minutes.index.charge > INDEX_LIMIT / 4 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
 pub(super) fn update(index: &mut LiveIndex, rows: &[Row]) -> Option<()> {
     for chunk in rows.chunks(2048) {
         let mut partial = BTreeMap::new();

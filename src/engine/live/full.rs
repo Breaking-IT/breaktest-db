@@ -17,6 +17,7 @@ pub(super) struct Decoded {
     charts:(chart_aggregates::Groups,chart_aggregates::Groups),
     jvm:Vec<Row>,
     errors:Vec<Row>,
+    transactions:transaction_summary::Prepared,
 }
 // Compute immutable admission facts while decoding, before taking the run
 // lock. Re-check the actual origin, identity and source barrier at commit.
@@ -27,6 +28,7 @@ struct Admission {
     times: Option<(i64, i64)>,
     first_request: Option<i64>,
     ranges: BTreeMap<String, (i64, i64)>,
+    table_bytes: BTreeMap<String, usize>,
     aux_charge: usize,
 }
 
@@ -41,7 +43,7 @@ impl Decoded {
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
             let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());if let Some(hashes)=hashes{hashes.push(hash);}bucket.push(id);id
         }
-        let mut d=Self{tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![]};
+        let mut d=Self{tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![],transactions:Default::default()};
         // The label is the first two cells of the series key. Resolve it
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
@@ -73,7 +75,9 @@ impl Decoded {
         });
         d.charts=chart_aggregates::prepare(&d.packed,&d.series,d.tables.get("transactions").map_or(&[],Vec::as_slice));
         d.jvm=metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
-        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));d.prepare_admission(run_id);d
+        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));
+        d.transactions=transaction_summary::prepare(d.tables.get("transactions").map_or(&[],Vec::as_slice));
+        d.prepare_admission(run_id);d
     }
     fn prepare_admission(&mut self, run: &str) {
         let facts = &mut self.admission;
@@ -87,6 +91,7 @@ impl Decoded {
         if !self.packed.is_empty() { facts.first_request = Some(lo); }
         for (name, rows) in &self.tables {
             let (mut first, mut last) = (i64::MAX, i64::MIN);
+            let mut tbytes = 0usize;
             for row in rows {
                 if row.len() < 2 || row[0].as_ref().is_none_or(|r| r.len() != 8)
                     || row[1].as_deref() != Some(run.as_bytes()) {
@@ -96,8 +101,10 @@ impl Decoded {
                 let t = int64(&row[0]);
                 first = first.min(t);
                 last = last.max(t);
-                facts.aux_charge += 24 + row.len() * 24 + row.iter().flatten().map(Vec::len).sum::<usize>();
+                tbytes += 24 + row.len() * 24 + row.iter().flatten().map(Vec::len).sum::<usize>();
             }
+            facts.aux_charge += tbytes;
+            facts.table_bytes.insert(name.clone(), tbytes);
             if first <= last {
                 facts.ranges.insert(name.clone(), (first, last));
                 lo = lo.min(first);
@@ -134,7 +141,8 @@ impl Decoded {
         let series_hash=series.iter().map(|k:&Row|storage::live::key_hash(k.iter().map(Option::as_deref))).collect();
         let jvm=metric_charts::jvm_rows(tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         let errors=error_groups::stream_rows(tables.get("requests_error").map_or(&[],Vec::as_slice));
-        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,admission:Admission::default()};d.prepare_admission(run_id);d
+        let transactions=transaction_summary::prepare(tables.get("transactions").map_or(&[],Vec::as_slice));
+        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,transactions,admission:Admission::default()};d.prepare_admission(run_id);d
     }
 }
 
@@ -221,7 +229,7 @@ impl State {
         self.poll_checkpoint();
         self.backlog_admits()?;
         let prepared = decoded.ok_or("409 full-schema run required")??;
-        let jvm=prepared.jvm;let errors=prepared.errors;
+        let jvm=prepared.jvm;let errors=prepared.errors;let tx_prepared=prepared.transactions;
         let decoded=prepared.tables;
         let facts = prepared.admission;
         if facts.invalid_identity || Some(facts.run.as_str()) != self.config["run_id"].as_str() {
@@ -254,13 +262,14 @@ impl State {
         if result["duplicate"] != true {
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
-                let range = facts.ranges.get(&name);
-                if name=="transactions" {transaction_summary::index_rows(self,&rows);}
+                let range = facts.ranges.get(&name).copied();
+                let tbytes = facts.table_bytes.get(&name).copied().unwrap_or(0);
+                if name=="transactions" {transaction_summary::apply_prepared(self,&tx_prepared);}
                 self.engine
                     .as_mut()
                     .unwrap()
-                    .auxiliary(&name, rows, crate::schema::builtins().get(&name).unwrap().layout());
-                if let Some(&(a,b))=range {self.chart_changes.note(a,b+1);}
+                    .auxiliary_prepared(&name, rows, crate::schema::builtins().get(&name).unwrap().layout(), range, tbytes);
+                if let Some((a,b))=range {self.chart_changes.note(a,b+1);}
             }
             if self.config[metric_charts::JVM_FLAG]==true && !jvm.is_empty() {
                 self.engine.as_mut().unwrap().auxiliary(metric_charts::JVM_STREAM,jvm,metric_charts::jvm_columns());

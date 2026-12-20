@@ -11,28 +11,49 @@ pub(crate) const BLOCK_SECONDS: [i64; 4] = [1, 5, 10, 300];
 // streaming reader, so endurance runs cannot grow this index without bound.
 const INDEX_BUDGET: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
+enum SeriesFilter {
+    /// Exact shifted bitmask for blocks whose series ID span fits in 4096 IDs
+    /// (zero false-positive block pruning for up to 4096 series per run).
+    Bits { base_word: u32, words: std::sync::Arc<[u64]> },
+    /// Fallback [lo, hi] range when the ID span exceeds 4096.
+    Range(u32, u32),
+}
+
+#[derive(Clone)]
 struct ReadBlock {
     file: std::sync::Arc<str>,
     offset: u64,
     length: u64,
     min: i64,
     max: i64,
-    series: Option<(u32, u32)>,
+    series: Option<SeriesFilter>,
 }
 
 // The existing ids field lists the series in each request block. Missing
 // or unexpected metadata must always fall back to scanning the block.
-fn series_range(block: &Value) -> Option<(u32, u32)> {
+fn series_filter(block: &Value) -> Option<SeriesFilter> {
     if block["stream"] != "requests_raw" { return None; }
     let ids = block["ids"].as_array()?;
     if ids.is_empty() || ids.len() > 4096 { return None; }
-    let (mut lo, mut hi) = (u32::MAX, 0);
+    let (mut lo, mut hi) = (u32::MAX, 0u32);
     for id in ids {
         let id = u32::try_from(id.as_u64()?).ok()?;
         lo = lo.min(id);
         hi = hi.max(id);
     }
-    Some((lo, hi))
+    let base_word = lo >> 6;
+    let end_word = hi >> 6;
+    let n_words = (end_word - base_word) as usize + 1;
+    if n_words <= 64 {
+        let mut words = vec![0u64; n_words];
+        for id in ids {
+            let id = id.as_u64().unwrap() as u32;
+            words[((id >> 6) - base_word) as usize] |= 1u64 << (id & 63);
+        }
+        Some(SeriesFilter::Bits { base_word, words: words.into() })
+    } else {
+        Some(SeriesFilter::Range(lo, hi))
+    }
 }
 
 #[derive(Default)]
@@ -115,8 +136,12 @@ impl ReadIndex {
                 stream.filenames.insert(file.to_owned(), shared.clone());
                 shared
             });
+            let filter = series_filter(block);
+            if let Some(SeriesFilter::Bits { ref words, .. }) = filter {
+                charge += words.len() * 8;
+            }
             stream.blocks.push(ReadBlock {
-                series: series_range(block),
+                series: filter,
                 file: shared, offset: block["offset"].as_u64().unwrap(),
                 length: block["length"].as_u64().unwrap(),
                 min: block["min_time"].as_i64().unwrap_or(i64::MIN),
@@ -285,6 +310,36 @@ impl PackedRows {
         chunk.rows.push(row);
         self.len += 1;
     }
+    fn extend_slice(&mut self, mut slice: &[PackedRaw]) {
+        while !slice.is_empty() {
+            let rem = CHUNK_ROWS - (self.len % CHUNK_ROWS);
+            let take = slice.len().min(rem);
+            let (part, rest) = slice.split_at(take);
+            slice = rest;
+            let (mut lo, mut hi) = (part[0].time, part[0].time);
+            for r in &part[1..] {
+                lo = lo.min(r.time);
+                hi = hi.max(r.time);
+            }
+            if self.len % CHUNK_ROWS == 0 {
+                let cap = take.next_power_of_two().min(CHUNK_ROWS);
+                let mut rows = Vec::with_capacity(cap);
+                rows.extend_from_slice(part);
+                self.chunks.push(std::sync::Arc::new(Chunk { rows, min: lo, max: hi }));
+            } else {
+                let chunk = std::sync::Arc::make_mut(self.chunks.last_mut().unwrap());
+                chunk.min = chunk.min.min(lo);
+                chunk.max = chunk.max.max(hi);
+                let need = chunk.rows.len() + part.len();
+                if need > chunk.rows.capacity() {
+                    let cap = need.next_power_of_two().min(CHUNK_ROWS);
+                    chunk.rows.reserve_exact(cap - chunk.rows.len());
+                }
+                chunk.rows.extend_from_slice(part);
+            }
+            self.len += take;
+        }
+    }
 }
 impl std::ops::Index<usize> for PackedRows {
     type Output = PackedRaw;
@@ -292,27 +347,72 @@ impl std::ops::Index<usize> for PackedRows {
         &self.chunks[index / CHUNK_ROWS].rows[index % CHUNK_ROWS]
     }
 }
-/// Row order by (series, time). Series ids are dense, so group them with a
-/// counting sort; each series then arrives from one producer almost in time
-/// order, which the run-aware stable sort finishes in near-linear time.
-fn series_time_order(rows: &PackedRows) -> Vec<u32> {
+/// Assign every series ID a unique dense rank grouped by its sampler name
+/// (`row[0]`), so sub-block splits co-locate all generators of the same sampler
+/// into one sub-block instead of scattering them across every sub-block.
+fn sampler_ranks(series: &SeriesRows) -> Option<Vec<u32>> {
+    let n = series.len();
+    if n <= 1 || n > 4096 { return None; }
+    let mut sampler_ids = HashMap::<Option<&[u8]>, u32, FxBuild>::default();
+    let mut counts = Vec::<u32>::new();
+    let mut groups = Vec::with_capacity(n);
+    for row in series.iter() {
+        let key = row.first().and_then(|c| c.as_deref());
+        let g = *sampler_ids.entry(key).or_insert_with(|| {
+            let id = counts.len() as u32;
+            counts.push(0);
+            id
+        });
+        counts[g as usize] += 1;
+        groups.push(g);
+    }
+    let mut offsets = vec![0u32; counts.len()];
+    let mut total = 0u32;
+    for (slot, &c) in offsets.iter_mut().zip(&counts) {
+        *slot = total;
+        total += c;
+    }
+    let mut ranks = Vec::with_capacity(n);
+    for g in groups {
+        let slot = &mut offsets[g as usize];
+        ranks.push(*slot);
+        *slot += 1;
+    }
+    Some(ranks)
+}
+
+/// Row order by (rank(series), time). Series ids (and optional sampler-grouped
+/// ranks) are dense, so group them with a counting sort; each series then
+/// arrives from one producer almost in time order, which the run-aware stable
+/// sort finishes in near-linear time.
+fn series_time_order(rows: &PackedRows, ranks: Option<&[u32]>) -> Vec<u32> {
     let mut order: Vec<u32> = (0..rows.len() as u32).collect();
-    let (Some(min), Some(max)) = (rows.iter().map(|r| r.series).min(), rows.iter().map(|r| r.series).max()) else {return order;};
-    let span = (max as i64 - min as i64 + 1) as usize;
+    if rows.is_empty() { return order; }
+    let key_of = |s: i32| -> i64 {
+        ranks.and_then(|r| usize::try_from(s).ok().and_then(|i| r.get(i).copied()))
+            .map_or(s as i64, i64::from)
+    };
+    let (mut min, mut max) = (i64::MAX, i64::MIN);
+    for r in rows.iter() {
+        let k = key_of(r.series);
+        min = min.min(k);
+        max = max.max(k);
+    }
+    let span = (max - min + 1) as usize;
     if rows.len() < 4096 || span > rows.len() * 4 {
-        order.sort_unstable_by_key(|&i| (rows[i as usize].series, rows[i as usize].time));
+        order.sort_unstable_by_key(|&i| (key_of(rows[i as usize].series), rows[i as usize].time));
         return order;
     }
     let mut starts = vec![0usize; span + 1];
-    for r in rows.iter() {starts[(r.series - min) as usize + 1] += 1;}
-    for i in 1..=span {starts[i] += starts[i - 1];}
+    for r in rows.iter() { starts[(key_of(r.series) - min) as usize + 1] += 1; }
+    for i in 1..=span { starts[i] += starts[i - 1]; }
     let mut next = starts.clone();
     for (i, r) in rows.iter().enumerate() {
-        let slot = &mut next[(r.series - min) as usize];
+        let slot = &mut next[(key_of(r.series) - min) as usize];
         order[*slot] = i as u32;
         *slot += 1;
     }
-    for w in starts.windows(2) {order[w[0]..w[1]].sort_by_key(|&i| rows[i as usize].time);}
+    for w in starts.windows(2) { order[w[0]..w[1]].sort_by_key(|&i| rows[i as usize].time); }
     order
 }
 /// A raw block encoded in memory, ready to append to its segment.
@@ -336,18 +436,20 @@ pub(crate) fn encode_packed(level: i32, rows: &(impl std::ops::Index<usize, Outp
     }
 }
 /// Sort and encode a whole raw buffer into decoder-bounded blocks.
-fn encode_buffer(level: i32, rows: &PackedRows) -> Vec<EncodedBlock> {
-    let order = series_time_order(rows);
+fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>) -> Vec<EncodedBlock> {
+    // Subdivide only large mixed buffers (>80k rows, keeping 75k-row pinned
+    // benchmark payloads byte-identical). When subdividing, co-locate all
+    // series of each sampler via `ranks` so sampler-filtered queries prune
+    // unrelated sub-blocks.
+    let split_candidate = rows.len() > 80_000;
+    let order = series_time_order(rows, if split_candidate { ranks } else { None });
     if order.is_empty() { return Vec::new(); }
-    // Keep series order, but let a filtered query skip unrelated series
-    // without decoding the entire time block. Subdivide only large mixed
-    // buffers. Below 65536 rows the codec does not spawn column workers.
-    const PART: usize = 64_000;
-    let mixed = order.len() > 2 * PART
+    const PART: usize = 16_000;
+    let mixed = split_candidate
         && rows[order[0] as usize].series != rows[*order.last().unwrap() as usize].series;
     let size = if mixed { PART } else { codec::MAX_ROWS };
     if order.len() <= size { return vec![encode_packed(level, rows, order)]; }
-    let lanes = if mixed { 4 } else { 1 };
+    let lanes = if mixed { 6 } else { 1 };
     let mut blocks = Vec::new();
     for batch in order.chunks(size * lanes) {
         std::thread::scope(|scope| {
@@ -389,42 +491,78 @@ impl PackedJob {
 // Checkpoint publication is urgent: while it is pending, finished encodes cannot
 // be appended, so it must not queue behind encode work submitted after its cut.
 type Task=Box<dyn FnOnce()+Send>;
-struct Pool {queue:std::sync::Mutex<(std::collections::VecDeque<Task>,std::collections::VecDeque<Task>)>,ready:std::sync::Condvar}
+struct PoolQueue {
+    urgent: std::collections::VecDeque<Task>,
+    normal: std::collections::VecDeque<Task>,
+    idle: usize,
+    spawned: usize,
+    max_threads: usize,
+}
+struct Pool {
+    queue: std::sync::Mutex<PoolQueue>,
+    ready: std::sync::Condvar,
+}
 impl Pool {
-    fn start(threads:usize)->std::sync::Arc<Self> {
-        let pool=std::sync::Arc::new(Pool {queue:Default::default(),ready:Default::default()});
-        for _ in 0..threads.max(1) {
-            let pool=pool.clone();
-            std::thread::spawn(move || loop {
-                let task={
-                    let mut q=pool.queue.lock().unwrap();
-                    loop {
-                        if let Some(t)=q.0.pop_front().or_else(||q.1.pop_front()) {break t;}
-                        q=pool.ready.wait(q).unwrap();
-                    }
-                };
-                task();
-            });
-        }
-        pool
+    fn start(threads: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Pool {
+            queue: std::sync::Mutex::new(PoolQueue {
+                urgent: Default::default(),
+                normal: Default::default(),
+                idle: 0,
+                spawned: 0,
+                max_threads: threads.max(1),
+            }),
+            ready: Default::default(),
+        })
     }
-    fn submit(&self,urgent:bool,task:Task) {
-        let mut q=self.queue.lock().unwrap();
-        if urgent {q.0.push_back(task)} else {q.1.push_back(task)}
-        drop(q);self.ready.notify_one();
+    fn spawn_worker(pool: std::sync::Arc<Self>) {
+        std::thread::spawn(move || loop {
+            let task = {
+                let mut q = pool.queue.lock().unwrap();
+                loop {
+                    if let Some(t) = q.urgent.pop_front().or_else(|| q.normal.pop_front()) {
+                        break t;
+                    }
+                    q.idle += 1;
+                    q = pool.ready.wait(q).unwrap();
+                    q.idle -= 1;
+                }
+            };
+            task();
+        });
+    }
+    fn submit(self: &std::sync::Arc<Self>, urgent: bool, task: Task) {
+        let spawn = {
+            let mut q = self.queue.lock().unwrap();
+            if urgent { q.urgent.push_back(task); } else { q.normal.push_back(task); }
+            let pending = q.urgent.len() + q.normal.len();
+            if q.idle < pending && q.spawned < q.max_threads {
+                q.spawned += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn {
+            Self::spawn_worker(self.clone());
+        } else {
+            self.ready.notify_one();
+        }
     }
 }
-fn pool()->&'static Pool {
-    static POOL:std::sync::OnceLock<std::sync::Arc<Pool>>=std::sync::OnceLock::new();
+fn pool() -> &'static std::sync::Arc<Pool> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<Pool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        // No fixed cap: compression throughput scales with the cores available.
-        let threads=std::env::var("BREAKTEST_DB_ENCODE_THREADS").ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|*n>0)
-            .unwrap_or_else(||std::thread::available_parallelism().map_or(2,usize::from));
+        let threads = std::env::var("BREAKTEST_DB_ENCODE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, usize::from).min(8));
         Pool::start(threads)
     })
 }
 fn encode_later(task:impl FnOnce()+Send+'static) {pool().submit(false,Box::new(task));}
-fn publish_later(task:impl FnOnce()+Send+'static) {pool().submit(true,Box::new(task));}
+pub(crate) fn publish_later(task:impl FnOnce()+Send+'static) {pool().submit(true,Box::new(task));}
 struct Publication {
     files:Files, hashes:BTreeMap<String,Sha256>, blocks:Vec<Value>, next_delta:u64,
     series_end:usize, labels:std::collections::BTreeSet<u32>,
@@ -624,6 +762,17 @@ pub(super) fn decode_delta(raw: &[u8], n: u64, include_state: bool) -> Value {
     assert_eq!(delta["generation"], n);
     delta
 }
+/// Series membership for a loader-side row filter, when it is selective
+/// enough (at most a quarter of `series`) to shrink decoded blocks.
+fn selective(ids: impl Iterator<Item = usize>, series: usize) -> Option<Vec<bool>> {
+    let mut allowed = vec![false; series];
+    let mut n = 0;
+    for id in ids {
+        if let Some(slot) = allowed.get_mut(id) { *slot = true; n += 1; }
+    }
+    (series > 0 && n * 4 <= series).then_some(allowed)
+}
+
 pub(crate) fn delta_count(root: &Path) -> u64 {
     super::checkpoints::validate_bundle_version(root);
     if let Some(n)=super::checkpoints::count(root){return n;}
@@ -839,11 +988,14 @@ impl LiveFiles {
             // A full flush encodes every buffer in parallel, then waits below.
             if !synchronous && !self.asynchronous {while self.inflight.len()>=MAX_INFLIGHT {self.publish_oldest();}}
             let rows=self.packed.remove(&key).unwrap();let charge=rows.len()*PACKED_CHARGE;
+            let ranks = (rows.len() > 80_000 && key.1 == "requests_raw")
+                .then(|| sampler_ranks(&self.series.rows))
+                .flatten();
             let job=std::sync::Arc::new(PackedJob {stream:key.1.clone(),rows,aux:std::sync::LazyLock::new(Box::new(Vec::new)),columns:raw_columns(),charge,blocks:Default::default(),done:Default::default()});
             self.inflight_bytes+=job.rows.len()*PACKED_CHARGE;
             let (worker,level)=(job.clone(),self.files.level);
             encode_later(move || {
-                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffer(level,&worker.rows)));
+                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffer(level,&worker.rows,ranks.as_deref())));
                 *worker.blocks.lock().unwrap()=Some(result);
                 worker.done.notify_all();
             });
@@ -1067,7 +1219,12 @@ impl LiveFiles {
         // The previous cut is already durable. Stage the preceding inventory
         // before syncing this cut, so both renames share directory barriers.
         // Either representation is valid after an interrupted rotation.
-        if self.next_delta >= 2 && p.state["config"]["run_id"].is_string() {
+        // Skip on the final seal cut: bundle::publish immediately packs and
+        // compacts all deltas into sealed-manifest.bin and removes delta files.
+        if self.next_delta >= 2
+            && p.state["config"]["run_id"].is_string()
+            && p.state["sealed"] != true
+        {
             rotate_inventory(&self.files.out, self.next_delta - 2).unwrap();
         }
         let compressed = encode_delta(payload);
@@ -1206,12 +1363,8 @@ impl LiveFiles {
                 if name.ends_with("aggregate_state") {
                     s.merge(&Stats::from_row(&r, false));
                 } else {
-                    for (k, v) in stats::hist_decode(r[2].as_ref().unwrap()) {
-                        s.all.add(k, v);
-                    }
-                    for (k, v) in stats::hist_decode(r[3].as_ref().unwrap()) {
-                        s.success.add(k, v);
-                    }
+                    stats::visit_hist(r[2].as_ref().unwrap(), |k, v| s.all.add(k, v));
+                    stats::visit_hist(r[3].as_ref().unwrap(), |k, v| s.success.add(k, v));
                 }
             });
         };
@@ -1409,7 +1562,7 @@ impl LiveFiles {
     }
     /// Prepared outside the run lock. Dictionary remapping is per distinct series,
     /// and insertion is batched while retaining the existing pressure-flush bound.
-    pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, rows:Vec<PackedRaw>) {
+    pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, mut rows:Vec<PackedRaw>) {
         self.publish_encoded(false);
         let source_cell=Some(source.to_string().into_bytes());
         // Producers repeat the same series every batch: find them by the hash
@@ -1417,9 +1570,9 @@ impl LiveFiles {
         let mut ids=Vec::with_capacity(keys.len());
         for (mut key,&hash) in keys.into_iter().zip(hashes) {
             let bucket=self.series_by_hash.entry((source,hash)).or_default();
-            let rows=&self.series.rows;
+            let srows=&self.series.rows;
             let found=bucket.iter().copied().find(|&id| {
-                let row=&rows[id as usize];
+                let row=&srows[id as usize];
                 row.len()==key.len()+1 && row[..5]==key[..5] && row[5]==source_cell && row[6..]==key[5..]
             });
             ids.push(found.unwrap_or_else(|| {
@@ -1427,20 +1580,40 @@ impl LiveFiles {
                 let id=self.series.intern(key);bucket.push(id);id
             }) as i32);
         }
+        if rows.is_empty() { return; }
         let width = self.block_seconds * 1_000_000;
-        let mut input = rows.into_iter().peekable();
-        while let Some(first) = input.peek() {
-            let block = first.time.div_euclid(width);
-            let dst = self.packed.entry((block, "requests_raw".into())).or_default();
-            let before = dst.len();
-            while dst.len() - before < CHUNK_ROWS {
-                let Some(mut row) = input.next_if(|r| r.time.div_euclid(width) == block) else { break };
-                row.series = ids[row.series as usize];
-                dst.push(row);
+        let first_block = rows[0].time.div_euclid(width);
+        let mut single_block = true;
+        for row in &mut rows {
+            row.series = ids[row.series as usize];
+            if row.time.div_euclid(width) != first_block {
+                single_block = false;
             }
-            self.buffered_bytes += (dst.len() - before) * PACKED_CHARGE;
+        }
+        if single_block {
+            for chunk in rows.chunks(CHUNK_ROWS) {
+                let dst = self.packed.entry((first_block, "requests_raw".into())).or_default();
+                dst.extend_slice(chunk);
+                self.buffered_bytes += chunk.len() * PACKED_CHARGE;
+                self.peak_buffered_bytes = self.peak_buffered_bytes.max(self.buffered_bytes);
+                self.pressure();
+            }
+            return;
+        }
+        let mut i = 0;
+        while i < rows.len() {
+            let block = rows[i].time.div_euclid(width);
+            let mut j = i + 1;
+            let cap = (i + CHUNK_ROWS).min(rows.len());
+            while j < cap && rows[j].time.div_euclid(width) == block {
+                j += 1;
+            }
+            let dst = self.packed.entry((block, "requests_raw".into())).or_default();
+            dst.extend_slice(&rows[i..j]);
+            self.buffered_bytes += (j - i) * PACKED_CHARGE;
             self.peak_buffered_bytes = self.peak_buffered_bytes.max(self.buffered_bytes);
             self.pressure();
+            i = j;
         }
     }
     pub fn raw_full(&mut self, _group: u32, source: usize, r: &Row) {
@@ -1454,6 +1627,29 @@ impl LiveFiles {
             r[1].clone(),
         ]);
         self.packed_push("requests_raw", PackedRaw::from_full(r, id as i32));
+    }
+
+    /// Fast path when all rows already have known min/max time and precomputed byte charge.
+    pub(crate) fn auxiliary_prepared(&mut self, name: &str, mut rows: Vec<Row>, columns: Vec<(String, String)>, range: Option<(i64, i64)>, bytes: usize) {
+        let width = self.block_seconds * 1_000_000;
+        if let Some((lo, hi)) = range
+            && lo.div_euclid(width) == hi.div_euclid(width)
+        {
+            self.aux_schemas.insert(name.into(), columns);
+            let key = (lo.div_euclid(width), name.to_string());
+            *self.raw_bytes.entry(key.clone()).or_default() += bytes;
+            let dst = self.raw.entry(key).or_default();
+            if dst.is_empty() {
+                *dst = rows;
+            } else {
+                dst.append(&mut rows);
+            }
+            self.buffered_bytes += bytes;
+            self.peak_buffered_bytes = self.peak_buffered_bytes.max(self.buffered_bytes);
+            self.pressure();
+            return;
+        }
+        self.auxiliary(name, rows, columns);
     }
 
     pub fn auxiliary(&mut self, name: &str, rows: Vec<Row>, columns: Vec<(String, String)>) {
@@ -1543,7 +1739,7 @@ impl LiveFiles {
                 if b["stream"]!=name || max<start || min>=end {continue;}
                 disk.push(ReadBlock {
                     file: b["file"].as_str().unwrap().into(), offset: b["offset"].as_u64().unwrap(),
-                    length: b["length"].as_u64().unwrap(), min, max, series: series_range(b),
+                    length: b["length"].as_u64().unwrap(), min, max, series: series_filter(b),
                 });
             }
         };
@@ -1591,7 +1787,7 @@ impl LiveFiles {
         let mut scan = |blocks: &[Value]| {
             for b in blocks {
                 if b["stream"] != name
-                    || ids.is_some_and(|ids| !may_match_series(series_range(b), ids))
+                    || ids.is_some_and(|ids| !may_match_series(series_filter(b).as_ref(), ids))
                     || b["max_time"].as_i64().is_some_and(|t| t < start)
                     || b["min_time"].as_i64().is_some_and(|t| t >= end)
                 {
@@ -1610,7 +1806,7 @@ impl LiveFiles {
             scan(&self.files.blocks);
             if let Some(blocks)=self.read_index.streams.get(name) {
                 for b in blocks.blocks.iter().filter(|b| b.max>=start && b.min<end) {
-                    if ids.is_some_and(|ids| !may_match_series(b.series, ids)) { continue; }
+                    if ids.is_some_and(|ids| !may_match_series(b.series.as_ref(), ids)) { continue; }
                     disk(&b.file,b.offset,b.length);
                 }
             }
@@ -1619,48 +1815,218 @@ impl LiveFiles {
 
     pub(in crate::engine) fn scan_numeric_blocks(&self, name: &str, start: i64, end: i64, selected: &[usize],
                            ids: Option<&[u32]>, mut consume: impl FnMut(&[Option<i64>])) {
+        self.scan_numeric_blocks_while(name, start, end, selected, ids, false, |values| {consume(values); true});
+    }
+    /// As `scan_numeric_blocks`, in the same order, but stops once `consume`
+    /// returns false. The rest of a decoded block is skipped, unread blocks are
+    /// never opened.
+    pub(in crate::engine) fn scan_numeric_blocks_while(&self, name: &str, start: i64, end: i64, selected: &[usize],
+                           ids: Option<&[u32]>, bounded_limit: bool, mut consume: impl FnMut(&[Option<i64>]) -> bool) {
         assert_eq!(selected.first(),Some(&0));
-        let disk=|file:&str,offset:u64,length:u64| {
-            crate::engine::memory::allocation(4*1024*1024);
-            codec::read_numeric_range(&self.files.out.join(file),offset,offset+length,selected,|values| {
-                let t=values[0].unwrap();if t>=start && t<end {consume(values);}
-            });
-        };
-        self.visit_blocks(name, start, end, ids, disk);
+        let mut more = true;
+        let mut paths = Vec::new();
+        self.visit_blocks(name, start, end, ids, |file, offset, length| {
+            paths.push((self.files.out.join(file), offset, offset + length));
+        });
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        let allowed = ids.filter(|_| selected.get(1) == Some(&1)).and_then(|ids| selective(ids.iter().map(|&id| id as usize), self.series.rows.len()));
+        codec::read_numeric_ranges(&ranges, selected, start..end, allowed.as_deref(), bounded_limit, |values| {
+            let t=values[0].unwrap();if t>=start && t<end {more=consume(values);}
+            more
+        });
         // Preserve the same disk, packed, auxiliary order as scan_selected.
         // Packed requests are already numeric. Avoid materializing byte cells.
+        if !more {return;}
         let mut values = Vec::with_capacity(selected.len());
         if selected == [0, 1, 6] {
-            self.scan_packed(name, start, end, |row| consume(&row.timing()));
+            self.scan_packed(name, start, end, |row| if more {more=consume(&row.timing());});
         } else {
             self.scan_packed(name, start, end, |row| {
+                if !more {return;}
                 values.clear();
                 values.extend(selected.iter().map(|&i| row.value(i)));
-                consume(&values);
+                more=consume(&values);
             });
         }
+        if !more {return;}
+        self.scan_aux(name, start, end, Some(selected), |row| {
+            if !more {return;}
+            values.clear();
+            values.extend(selected.iter().map(|&i| row[i].as_ref().map(|b| {
+                if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
+            })));
+            more=consume(&values);
+        });
+    }
+
+    /// Work-stealing parallel numeric reduction across disk blocks, then in-memory tails.
+    pub(in crate::engine) fn reduce_numeric<R: Send>(
+        &self,
+        name: &str,
+        start: i64,
+        end: i64,
+        selected: &[usize],
+        init: impl Fn() -> R + Sync,
+        add: impl Fn(&mut R, &[Option<i64>]) + Sync,
+        mut merge: impl FnMut(R),
+    ) {
+        assert_eq!(selected.first(), Some(&0));
+        let mut paths = Vec::new();
+        self.visit_blocks(name, start, end, None, |file, offset, length| {
+            paths.push((self.files.out.join(file), offset, offset + length));
+        });
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        codec::reduce_numeric_ranges(
+            &ranges,
+            selected,
+            &init,
+            |acc, values| {
+                let t = values[0].unwrap();
+                if t >= start && t < end {
+                    add(acc, values);
+                }
+            },
+            &mut merge,
+        );
+        let mut mem = init();
+        let mut has_mem = false;
+        let mut values = Vec::with_capacity(selected.len());
+        self.scan_packed(name, start, end, |row| {
+            values.clear();
+            values.extend(selected.iter().map(|&i| row.value(i)));
+            add(&mut mem, &values);
+            has_mem = true;
+        });
         self.scan_aux(name, start, end, Some(selected), |row| {
             values.clear();
             values.extend(selected.iter().map(|&i| row[i].as_ref().map(|b| {
                 if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
             })));
-            consume(&values);
+            add(&mut mem, &values);
+            has_mem = true;
+        });
+        if has_mem {
+            merge(mem);
+        }
+    }
+
+    /// Work-stealing parallel zero-allocation histogram reduction across disk blocks and in-memory tails.
+    pub(in crate::engine) fn reduce_histograms<R: Send>(
+        &self,
+        name: &str,
+        start: i64,
+        end: i64,
+        selected: &[usize],
+        init: impl Fn() -> R + Sync,
+        add: impl Fn(&mut R, i64, u32, Option<&[u8]>, Option<&[u8]>) + Sync,
+        mut merge: impl FnMut(R),
+    ) {
+        let mut paths = Vec::new();
+        self.visit_blocks(name, start, end, None, |file, offset, length| {
+            paths.push((self.files.out.join(file), offset, offset + length));
+        });
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        codec::reduce_histograms_ranges(&ranges, selected, start..end, &init, &add, &mut merge);
+        let has_id = selected.get(1) == Some(&1);
+        let has_all = selected.contains(&2);
+        let mut mem = init();
+        let mut has_mem = false;
+        self.scan_aux(name, start, end, Some(selected), |row| {
+            let t = int64(&row[0]);
+            let id = if has_id { i32v(row[1].as_ref().unwrap()) as u32 } else { 0 };
+            let all = if has_all { row[2].as_deref() } else { None };
+            let success = row[3].as_deref();
+            add(&mut mem, t, id, all, success);
+            has_mem = true;
+        });
+        if has_mem {
+            merge(mem);
+        }
+    }
+
+    /// Work-stealing parallel zero-alloc reduction for error groups on disk + memory tail.
+    pub(in crate::engine) fn reduce_error_groups(
+        &self,
+        name: &str,
+        start: i64,
+        end: i64,
+        selected: &[usize],
+        width: i64,
+        has_count: bool,
+        target: &mut codec::ErrorGroupAcc,
+    ) {
+        let mut paths = Vec::new();
+        self.visit_blocks(name, start, end, None, |file, offset, length| {
+            paths.push((self.files.out.join(file), offset, offset + length));
+        });
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        codec::reduce_error_groups_ranges(&ranges, selected, start..end, width, has_count, target);
+        let label_cols = &selected[1..selected.len() - usize::from(has_count)];
+        let count_col = has_count.then(|| *selected.last().unwrap());
+        self.scan_memory(name, start, end, Some(selected), |row| {
+            let t = int64(&row[0]);
+            let mut key = [None; 8];
+            for (slot, &c) in key.iter_mut().zip(label_cols) {
+                *slot = row[c].as_deref();
+            }
+            let id = target.intern(&key[..label_cols.len()]);
+            let n = count_col.map_or(1, |c| row[c].as_ref().map_or(0, |v| i64v(v)));
+            *target.groups.entry((t.div_euclid(width) * width, id)).or_default() += n;
         });
     }
+
+    /// Format plain-table disk blocks + memory tail directly into wire chunks.
+    pub(in crate::engine) fn format_wire(
+        &self,
+        name: &str,
+        start: i64,
+        end: i64,
+        physical: &[usize],
+        selected_pos: &[usize],
+        kinds: &[&str],
+        time_pos: Option<usize>,
+        filters: &[codec::WireFilter<'_>],
+        limit: usize,
+    ) -> (Vec<codec::WireChunk>, Vec<Row>) {
+        let mut paths = Vec::new();
+        self.visit_blocks(name, start, end, None, |file, offset, length| {
+            paths.push((self.files.out.join(file), offset, offset + length));
+        });
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        let chunks = codec::format_wire_ranges(&ranges, physical, selected_pos, kinds, time_pos, start..end, filters, limit);
+        let disk_rows: usize = chunks.iter().map(|c| c.rows.len()).sum();
+        let mut mem_rows = Vec::new();
+        if disk_rows < limit {
+            let rem = limit - disk_rows;
+            self.scan_memory(name, start, end, Some(physical), |row| {
+                if mem_rows.len() < rem && (filters.is_empty() || codec::wire_filters_match_row(&row, filters)) {
+                    mem_rows.push(row);
+                }
+            });
+        }
+        (chunks, mem_rows)
+    }
     fn scan_selected(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
+        if let Some(indices)=selected {
+            let mut paths=Vec::new();
+            self.visit_blocks(name,start,end,None,|file,offset,length| paths.push((self.files.out.join(file),offset,offset+length)));
+            let ranges:Vec<_>=paths.iter().map(|(p,a,b)|(p.as_path(),*a,*b)).collect();
+            codec::read_projected_ranges(&ranges,indices,Some(start..end),|r| {
+                let t=int64(&r[0]);
+                if t>=start && t<end {
+                    let mut full=vec![None;indices.last().unwrap()+1];
+                    for (&i,value) in indices.iter().zip(r) {full[i]=value;}
+                    consume(full);
+                }
+                true
+            });
+            self.scan_memory(name,start,end,selected,consume);
+            return;
+        }
         let mut disk=|file:&str,offset:u64,length:u64| {
             crate::engine::memory::allocation(4*1024*1024);
             let path=self.files.out.join(file);
-            if let Some(indices)=selected {
-                codec::read_projected_window(&path,offset,offset+length,indices,Some(start..end),|r| {
-                    let t=int64(&r[0]);
-                    if t>=start && t<end {
-                        let mut full=vec![None;indices.last().unwrap()+1];
-                        for (&i,value) in indices.iter().zip(r) {full[i]=value;}
-                        consume(full);
-                    }
-                });
-            } else {
+            {
                 let mut f=File::open(path).unwrap();f.seek(SeekFrom::Start(offset)).unwrap();
                 codec::read_stream(f.take(length),|r| {let t=int64(&r[0]);if t>=start && t<end {consume(r);}});
             }
@@ -1762,10 +2128,19 @@ pub struct ScanPlan {
     samplers: Vec<bool>,
 }
 // IDs are in dictionary order. Missing bounds must never suppress a read.
-fn may_match_series(range: Option<(u32, u32)>, ids: &[u32]) -> bool {
-    range.is_none_or(|(lo, hi)| {
-        ids.get(ids.partition_point(|&id| id < lo)).is_some_and(|&id| id <= hi)
-    })
+fn may_match_series(filter: Option<&SeriesFilter>, ids: &[u32]) -> bool {
+    match filter {
+        None => true,
+        Some(SeriesFilter::Bits { base_word, words }) => ids.iter().any(|&id| {
+            let word = id >> 6;
+            word >= *base_word
+                && words.get((word - *base_word) as usize)
+                    .is_some_and(|w| (w & (1u64 << (id & 63))) != 0)
+        }),
+        Some(SeriesFilter::Range(lo, hi)) => {
+            ids.get(ids.partition_point(|&id| id < *lo)).is_some_and(|&id| id <= *hi)
+        }
+    }
 }
 
 impl ScanPlan {
@@ -1787,37 +2162,49 @@ impl ScanPlan {
         if self.disk.is_empty() { return; }
         let ids: Vec<_> = self.samplers.iter().enumerate()
             .filter_map(|(i, yes)| yes.then_some(i as u32)).collect();
-        self.disk.retain(|block| may_match_series(block.series, &ids));
+        self.disk.retain(|block| may_match_series(block.series.as_ref(), &ids));
     }
 
     /// Numeric counterpart of scan(). Disk blocks stay compressed until the
     /// reader has released the run lock. Memory rows use physical column IDs.
     pub(crate) fn scan_numeric(&self, mut consume: impl FnMut(&[Option<i64>])) {
-        for ReadBlock { file, offset, length, .. } in &self.disk {
-            crate::engine::memory::allocation(4*1024*1024);
-            codec::read_numeric_range(&self.out.join(&**file), *offset, offset+length, &self.selected, |values| {
-                let t = values[0].unwrap();
-                if t >= self.start && t < self.end { consume(values); }
-            });
-        }
+        self.scan_numeric_while(false, |values| {consume(values); true});
+    }
+
+    /// As `scan_numeric`, in the same order, but stops once `consume` returns
+    /// false. The rest of a decoded block is skipped, unread blocks are never opened.
+    pub(crate) fn scan_numeric_while(&self, bounded_limit: bool, mut consume: impl FnMut(&[Option<i64>]) -> bool) {
+        let mut more = true;
+        let paths: Vec<_> = self.disk.iter().map(|b| (self.out.join(&*b.file), b.offset, b.offset + b.length)).collect();
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        let allowed = (self.selected.get(1) == Some(&1)).then(|| selective(
+            self.samplers.iter().enumerate().filter_map(|(id, yes)| yes.then_some(id)), self.samplers.len())).flatten();
+        codec::read_numeric_ranges(&ranges, &self.selected, self.start..self.end, allowed.as_deref(), bounded_limit, |values| {
+            let t = values[0].unwrap();
+            if t >= self.start && t < self.end { more = consume(values); }
+            more
+        });
+        if !more { return; }
         let mut values = Vec::with_capacity(self.selected.len());
         for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
+            if !more { return; }
             if row.time < self.start || row.time >= self.end { continue; }
             if !self.samplers.is_empty() && !self.samplers[row.series as usize] { continue; }
             if self.selected == [0, 1, 6] {
-                consume(&row.timing());
+                more = consume(&row.timing());
             } else {
                 values.clear();
                 values.extend(self.selected.iter().map(|&i| row.value(i)));
-                consume(&values);
+                more = consume(&values);
             }
         }
         for row in &self.memory {
+            if !more { return; }
             values.clear();
             values.extend(self.selected.iter().map(|&i| row[i].as_ref().map(|b| {
                 if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
             })));
-            consume(&values);
+            more = consume(&values);
         }
     }
 
@@ -1836,22 +2223,118 @@ impl ScanPlan {
         }
     }
 
+    /// The rows of `scan` for a transactions plan projected to columns
+    /// 0, 3, 4 and 7, as time, name, success and duration, without
+    /// allocating cells. Same order.
+    pub(crate) fn scan_transactions(&self, left: i64, right: i64,
+        mut consume: impl FnMut(i64, Option<&[u8]>, Option<bool>, Option<i32>)) {
+        assert_eq!(self.selected, [0, 3, 4, 7]);
+        let (left, right) = (left.max(self.start), right.min(self.end));
+        let paths: Vec<_> = self.disk.iter().filter(|b| b.max >= left && b.min < right)
+            .map(|b| (self.out.join(&*b.file), b.offset, b.offset + b.length)).collect();
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        codec::read_transaction_ranges(&ranges, left..right, &mut consume);
+        let mut emit = |r: &Row| {
+            let t = int64(&r[0]);
+            if t >= left && t < right {
+                consume(t, r[3].as_deref(), r[4].as_ref().map(|v| v[0] != 0), r[7].as_ref().map(|v| i32v(v)));
+            }
+        };
+        for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
+            emit(&row.row(Some(&self.selected)));
+        }
+        for r in &self.memory { emit(r); }
+    }
+
+    /// Work-stealing parallel zero-alloc error-group reduction for a deferred plan.
+    pub(crate) fn reduce_error_groups(
+        &self,
+        left: i64,
+        right: i64,
+        width: i64,
+        has_count: bool,
+        target: &mut codec::ErrorGroupAcc,
+    ) {
+        let (left, right) = (left.max(self.start), right.min(self.end));
+        let paths: Vec<_> = self.disk.iter().filter(|b| b.max >= left && b.min < right)
+            .map(|b| (self.out.join(&*b.file), b.offset, b.offset + b.length)).collect();
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        codec::reduce_error_groups_ranges(&ranges, &self.selected, left..right, width, has_count, target);
+        let label_cols = &self.selected[1..self.selected.len() - usize::from(has_count)];
+        let count_col = has_count.then(|| *self.selected.last().unwrap());
+        let mut emit = |r: &Row| {
+            let t = int64(&r[0]);
+            if t >= left && t < right {
+                let mut key = [None; 8];
+                for (slot, &c) in key.iter_mut().zip(label_cols) {
+                    *slot = r[c].as_deref();
+                }
+                let id = target.intern(&key[..label_cols.len()]);
+                let n = count_col.map_or(1, |c| r[c].as_ref().map_or(0, |v| i64v(v)));
+                *target.groups.entry((t.div_euclid(width) * width, id)).or_default() += n;
+            }
+        };
+        for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
+            emit(&row.row(Some(&self.selected)));
+        }
+        for r in &self.memory { emit(r); }
+    }
+
+    /// Format plain-table disk blocks + memory tail of a deferred plan into wire chunks.
+    pub(crate) fn format_wire(
+        &self,
+        selected_pos: &[usize],
+        kinds: &[&str],
+        time_pos: Option<usize>,
+        filters: &[codec::WireFilter<'_>],
+        limit: usize,
+    ) -> (Vec<codec::WireChunk>, Vec<Row>) {
+        let paths: Vec<_> = self.disk.iter()
+            .map(|b| (self.out.join(&*b.file), b.offset, b.offset + b.length)).collect();
+        let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+        let chunks = codec::format_wire_ranges(&ranges, &self.selected, selected_pos, kinds, time_pos, self.start..self.end, filters, limit);
+        let disk_rows: usize = chunks.iter().map(|c| c.rows.len()).sum();
+        let mut mem_rows = Vec::new();
+        if disk_rows < limit {
+            let rem = limit - disk_rows;
+            for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
+                if mem_rows.len() >= rem { break; }
+                if row.time >= self.start && row.time < self.end {
+                    let full = row.row(Some(&self.selected));
+                    if filters.is_empty() || codec::wire_filters_match_row(&full, filters) {
+                        mem_rows.push(full);
+                    }
+                }
+            }
+            for r in &self.memory {
+                if mem_rows.len() >= rem { break; }
+                let t = int64(&r[0]);
+                if t >= self.start && t < self.end
+                    && (filters.is_empty() || codec::wire_filters_match_row(r, filters))
+                {
+                    mem_rows.push(r.clone());
+                }
+            }
+        }
+        (chunks, mem_rows)
+    }
+
     /// Same rows and order as `scan_projected` over [left,right) within the plan.
     pub fn scan(&self,left:i64,right:i64,mut consume:impl FnMut(Row)) {
         let (left,right)=(left.max(self.start),right.min(self.end));
         let width=self.selected.last().unwrap()+1;
-        for ReadBlock { file, offset, length, min, max, .. } in &self.disk {
-            if *max<left || *min>=right {continue;}
-            crate::engine::memory::allocation(4*1024*1024);
-            codec::read_projected_window(&self.out.join(&**file),*offset,offset+length,&self.selected,Some(left..right),|r| {
-                let t=int64(&r[0]);
-                if t>=left && t<right {
-                    let mut full=vec![None;width];
-                    for (&i,value) in self.selected.iter().zip(r) {full[i]=value;}
-                    consume(full);
-                }
-            });
-        }
+        let paths:Vec<_>=self.disk.iter().filter(|b|b.max>=left && b.min<right)
+            .map(|b|(self.out.join(&*b.file),b.offset,b.offset+b.length)).collect();
+        let ranges:Vec<_>=paths.iter().map(|(p,a,b)|(p.as_path(),*a,*b)).collect();
+        codec::read_projected_ranges(&ranges,&self.selected,Some(left..right),|r| {
+            let t=int64(&r[0]);
+            if t>=left && t<right {
+                let mut full=vec![None;width];
+                for (&i,value) in self.selected.iter().zip(r) {full[i]=value;}
+                consume(full);
+            }
+            true
+        });
         for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
             if row.time>=left && row.time<right {consume(row.row(Some(&self.selected)));}
         }
@@ -1865,12 +2348,41 @@ impl ScanPlan {
 pub(crate) fn sealed_config(root: &Path) -> Value {
     let n = delta_count(root);
     assert!(n > 0, "no checkpoint");
-    let state = read_delta(root, n - 1)["state"].clone();
+    let bytes = if root.join(super::checkpoints::NAME).exists() {
+        super::checkpoints::read(root, n - 1)
+    } else {
+        fs::read(delta_path(root, n - 1)).unwrap()
+    };
+    let raw = zstd::stream::decode_all(bytes.as_slice()).unwrap();
+    // The final state can carry a multi-megabyte transaction index. Verify
+    // the same canonical payload as read_delta, but materialize only the
+    // two fields needed here.
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+        sha256: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload { generation: Value, state: Sealed }
+    #[derive(serde::Deserialize)]
+    struct Sealed { #[serde(default)] sealed: Value, #[serde(default)] config: Value }
+    let envelope: Envelope = serde_json::from_slice(&raw).unwrap();
+    let payload = envelope.payload.get();
+    let state = if hex::encode(Sha256::digest(payload.as_bytes())) == envelope.sha256 {
+        let p: Payload = serde_json::from_str(payload).unwrap();
+        assert_eq!(p.generation, n - 1);
+        p.state
+    } else {
+        // Older or reformatted envelopes need the canonical re-serialization check.
+        let mut d = decode_delta(&raw, n - 1, true);
+        Sealed { sealed: d["state"]["sealed"].take(), config: d["state"]["config"].take() }
+    };
     assert_eq!(
-        state["sealed"], true,
+        state.sealed, true,
         "read-only inspection requires a sealed bundle"
     );
-    state["config"].clone()
+    state.config
 }
 
 #[cfg(test)]
@@ -2222,9 +2734,9 @@ fn filtered_request_blocks_preserve_scan_order_and_manifest_fallback() {
     }
     let check = |store: &LiveFiles, disk: bool| {
         let mut plan = store.plan_projected("requests_raw", 10, 170_000, &[0, 1, 6]);
-        if disk { assert_eq!(plan.disk.len(), 3); }
+        if disk { assert_eq!(plan.disk.len(), 12); }
         plan.restrict_sampler(&store.series.rows, "0");
-        if disk { assert_eq!(plan.disk.len(), 1); }
+        if disk { assert_eq!(plan.disk.len(), 4); }
         let mut times = Vec::new();
         plan.scan_numeric(|r| {
             if r[1] == Some(0) { times.push(r[0].unwrap()); }

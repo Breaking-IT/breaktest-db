@@ -23,10 +23,6 @@ impl Hist {
     pub fn len(&self) -> usize {
         self.dense_len + self.sparse.len()
     }
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
     fn slot(&self, k: i32) -> Option<usize> {
         let i = k as i64 - self.lo;
         (i >= 0 && (i as usize) < self.dense.len()).then_some(i as usize)
@@ -41,6 +37,19 @@ impl Hist {
             *c += n;
             return;
         }
+        if let Some(last) = self.sparse.last_mut() {
+            if k == last.0 {
+                last.1 += n;
+                return;
+            }
+            if k > last.0 {
+                self.sparse.push((k, n));
+                if self.sparse.len() > self.sparse_limit.max(SPARSE_LIMIT) {
+                    self.rebalance();
+                }
+                return;
+            }
+        }
         match self.sparse.binary_search_by_key(&k, |&(x, _)| x) {
             Ok(i) => self.sparse[i].1 += n,
             Err(i) => {
@@ -52,10 +61,47 @@ impl Hist {
         }
     }
     pub fn merge(&mut self, other: &Hist) {
+        if other.dense_len > 0 && self.dense.is_empty() && self.sparse.is_empty() {
+            *self = other.clone();
+            return;
+        }
         for &(k, n) in &other.sparse {
             self.add(k, n);
         }
         if other.dense_len > 0 {
+            // Fast path when `other.dense` overlaps `self.dense`.
+            if !self.dense.is_empty() {
+                let s_lo = self.lo;
+                let s_hi = s_lo + self.dense.len() as i64;
+                let o_lo = other.lo;
+                let o_hi = o_lo + other.dense.len() as i64;
+                let lo = s_lo.max(o_lo);
+                let hi = s_hi.min(o_hi);
+                if lo < hi {
+                    let len = (hi - lo) as usize;
+                    let s_off = (lo - s_lo) as usize;
+                    let o_off = (lo - o_lo) as usize;
+                    // Add the overlapping range first while `self.lo`/`self.dense`
+                    // are unchanged; prefix/suffix `self.add()` calls may rebalance.
+                    let dst = &mut self.dense[s_off..s_off + len];
+                    let src = &other.dense[o_off..o_off + len];
+                    let mut added_new = 0usize;
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        if s != 0 {
+                            added_new += usize::from(*d == 0);
+                            *d += s;
+                        }
+                    }
+                    self.dense_len += added_new;
+                    for (i, &n) in other.dense[..o_off].iter().enumerate() {
+                        if n != 0 { self.add((o_lo + i as i64) as i32, n); }
+                    }
+                    for (i, &n) in other.dense[o_off + len..].iter().enumerate() {
+                        if n != 0 { self.add((hi + i as i64) as i32, n); }
+                    }
+                    return;
+                }
+            }
             for (i, &n) in other.dense.iter().enumerate() {
                 if n != 0 {
                     self.add((other.lo + i as i64) as i32, n);
@@ -176,5 +222,26 @@ mod tests {
             assert_eq!(Hist::from(map.clone()), h);
             assert!(h.dense.len() <= MAX_WINDOW);
         }
+    }
+
+    #[test]
+    fn merge_overlapping_dense_when_prefix_triggers_rebalance() {
+        let mut a = Hist::default();
+        let mut b = Hist::default();
+        let mut expected = BTreeMap::<i32, u64>::new();
+        for x in 500..700 {
+            a.add(x, 2);
+            *expected.entry(x).or_default() += 2;
+        }
+        for x in 200..650 {
+            b.add(x, 3);
+            *expected.entry(x).or_default() += 3;
+        }
+        assert!(!a.dense.is_empty() && !b.dense.is_empty() && b.lo < a.lo);
+        a.merge(&b);
+        let got: Vec<_> = a.iter().collect();
+        let want: Vec<_> = expected.into_iter().collect();
+        assert_eq!(got, want);
+        assert_eq!(a.len(), want.len());
     }
 }

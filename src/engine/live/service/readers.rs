@@ -41,6 +41,25 @@ impl Drop for SocketDirectory {
     }
 }
 
+const RELAY_CHUNK: usize = 1 << 20;
+
+/// Platform defaults for local stream sockets can be as small as 8 KiB
+/// (macOS), which turns a multi-megabyte answer into thousands of
+/// blocking handoffs between the reader and the supervisor.
+fn widen(socket: &UnixStream, option: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    let size: libc::c_int = RELAY_CHUNK as libc::c_int;
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 pub(super) struct Reader {
     identity: (u64, u64),
     directory: SocketDirectory,
@@ -73,7 +92,33 @@ impl Body {
                 length,
                 _reader,
             } => {
-                let sent = io::copy(&mut socket.take(length), destination)?;
+                // io::copy moves 8 KiB per syscall pair on macOS. Large
+                // chart answers are megabytes, so relay in bigger chunks
+                // reusing a per-thread buffer to avoid zero-filling 1 MiB per response.
+                thread_local! {
+                    static RELAY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let mut source = socket.take(length);
+                let want = (256 * 1024).min(RELAY_CHUNK).min(length as usize);
+                let sent = RELAY_BUF.with(|cell| -> io::Result<u64> {
+                    let mut buf = cell.borrow_mut();
+                    if buf.len() < want {
+                        buf.resize(want, 0);
+                    }
+                    let chunk = &mut buf[..want];
+                    let mut sent = 0u64;
+                    loop {
+                        let n = match source.read(chunk) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        };
+                        destination.write_all(&chunk[..n])?;
+                        sent += n as u64;
+                    }
+                    Ok(sent)
+                })?;
                 if sent != length {
                     return Err(io::Error::other("incomplete reader response"));
                 }
@@ -108,6 +153,7 @@ impl Reader {
 
     fn request(self: &Arc<Self>, op: &str, body: &[u8]) -> io::Result<Result<Body>> {
         let mut socket = UnixStream::connect(self.directory.socket())?;
+        widen(&socket, libc::SO_RCVBUF);
         let opcode = OPS
             .iter()
             .position(|name| *name == op)
@@ -263,6 +309,7 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
     });
     for socket in listener.incoming() {
         let mut socket = socket?;
+        widen(&socket, libc::SO_SNDBUF);
         let service = service.clone();
         let id = id.clone();
         std::thread::spawn(move || -> io::Result<()> {
