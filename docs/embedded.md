@@ -17,11 +17,11 @@ Replace the empty `[dependencies]` section in `Cargo.toml` with the following.
 
 ```toml
 [dependencies]
-breaktest-db = { version = "0.2", default-features = false }
+breaktest-db = { version = "0.4", default-features = false }
 serde_json = "1"
 ```
 
-Disabling default features leaves the dataset and run APIs available. The HTTP server, dedicated host and synthetic monitoring APIs and backup command require the `server` feature. Commit your application lockfile. To develop against a local checkout, replace `version = "0.2"` with `path = "../breaktest-db"`.
+Disabling default features leaves the dataset and run APIs available. The HTTP server, dedicated host and synthetic monitoring APIs and backup command require the `server` feature. Commit your application lockfile. To develop against a local checkout, replace `version = "0.4"` with `path = "../breaktest-db"`.
 
 ## Write and reopen a dataset
 
