@@ -15,10 +15,10 @@ struct Comparison {
 
 #[derive(Default)]
 struct Stats {
-    requests: u64,
-    errors: u64,
+    requests: i64,
+    errors: i64,
     sum: i128,
-    count: u64,
+    count: i64,
 }
 impl Stats {
     fn mean(&self) -> Option<f64> {
@@ -26,14 +26,21 @@ impl Stats {
     }
 }
 
+const SECOND: i64 = 1_000_000;
+const LIMIT: usize = 100_000;
+type Window = BTreeMap<(i64, u32), Stats>;
+
+fn accumulate(rows: &mut Window, elapsed: i64, width: i64, id: u32, part: Stats) -> bool {
+    let dst = rows.entry((elapsed / width * width, id)).or_default();
+    dst.requests += part.requests;
+    dst.errors += part.errors;
+    dst.sum += part.sum;
+    dst.count += part.count;
+    rows.len() <= LIMIT
+}
+
 impl Service {
-    pub(super) fn compare_runs(
-        &self,
-        id: &str,
-        headers: &HashMap<String, String>,
-        body: &[u8],
-    ) -> Result<Value> {
-        const SECOND: i64 = 1_000_000;
+    pub(super) fn compare_runs(&self, id: &str, body: &[u8]) -> Result<Value> {
         let q: Comparison = serde_json::from_slice(body).map_err(|_| "400 invalid comparison")?;
         if !valid_id(&q.baseline_run_id) || q.bucket_us < SECOND || q.bucket_us % SECOND != 0 {
             return Err("400 invalid baseline or bucket_us".into());
@@ -49,6 +56,7 @@ impl Service {
         for (_, start, end) in windows {
             if start < 0
                 || end <= start
+                || end > MAX_SECONDS * SECOND
                 || start % SECOND != 0
                 || end % SECOND != 0
                 || end - start > 100_000 * SECOND
@@ -61,38 +69,72 @@ impl Service {
         let mut coverage = vec![];
         for (side, (run, start, end)) in windows.into_iter().enumerate() {
             crate::engine::memory::admit("/query")?;
-            let query = json!({"table":"requests_aggregated_1s","start_us":start,"end_us":end,"sampler_bucket_us":SECOND});
-            let mut answer = self.dispatch(
-                &format!("/runs/{run}/query"),
-                headers,
-                &serde_json::to_vec(&query).unwrap(),
-            )?;
-            if answer["columns"][5] != "response_ratios" {
+            let run = self.load(run)?;
+            run.readers_waiting.fetch_add(1, Ordering::SeqCst);
+            let waiting = WaitingReader(&run.readers_waiting);
+            let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
+            drop(waiting);
+            if state.halted {
+                return Err("503 run halted; restart required".into());
+            }
+            if retained::header(&state)?.is_some() {
                 return Err("409 comparison requires native request summaries".into());
             }
-            coverage.push(answer["coverage"].take());
-            for row in answer["rows"]
-                .as_array()
-                .ok_or("503 missing request summaries")?
-            {
-                let t = row[0]
-                    .as_i64()
-                    .filter(|t| (start..end).contains(t))
-                    .ok_or("503 unexpected request time")?;
-                let key = (
-                    (t - start) / q.bucket_us * q.bucket_us,
-                    row[1].as_str().map(str::to_owned),
-                    row[2].as_str().map(str::to_owned),
-                );
-                let stats =
-                    buckets.entry(key).or_default()[side].get_or_insert_with(Stats::default);
-                stats.requests += row[3].as_u64().ok_or("503 invalid request count")?;
-                stats.errors += row[4].as_u64().ok_or("503 invalid error count")?;
-                for pair in row[5].as_array().ok_or("503 missing response ratios")? {
-                    stats.sum += pair[0].as_i64().ok_or("503 invalid response sum")? as i128;
-                    stats.count += pair[1].as_u64().ok_or("503 invalid response count")?;
+            let engine = state.engine.as_ref().ok_or("409 shared engine required")?;
+            coverage.push(state.stream_coverage());
+
+            // Snapshot pending rows and the append-only disk ranges under the same
+            // lock as the open seconds. Decode closed seconds outside the lock.
+            // aggregate_state: time, label, requests, errors, response sum and count.
+            let plan = metric_charts::guarded(|| {
+                Ok(engine.plan_projected("aggregate_state", start, end, &[0, 1, 2, 3, 5, 6]))
+            })?;
+            let labels = engine.labels.clone();
+            let mut rows = Window::new();
+            for (&sec, states) in state.open_groups.range(start / SECOND..end / SECOND) {
+                for (&id, s) in states {
+                    let part = Stats {
+                        requests: s.count,
+                        errors: s.errors,
+                        sum: s.sum[0] as i128,
+                        count: s.n[0],
+                    };
+                    if !accumulate(&mut rows, sec * SECOND - start, q.bucket_us, id, part) {
+                        return Err("400 narrow comparison".into());
+                    }
                 }
-                if buckets.len() > 100_000 {
+            }
+            drop(state);
+            metric_charts::guarded(|| {
+                plan.scan_numeric_while(true, |r| {
+                    let part = Stats {
+                        requests: r[2].unwrap(),
+                        errors: r[3].unwrap(),
+                        sum: r[4].unwrap() as i128,
+                        count: r[5].unwrap(),
+                    };
+                    accumulate(
+                        &mut rows,
+                        r[0].unwrap() - start,
+                        q.bucket_us,
+                        r[1].unwrap() as u32,
+                        part,
+                    )
+                });
+                Ok(())
+            })?;
+            if directory_identity(&run.directory) != Some(run.directory_identity) {
+                return Err("409 run changed during read; retry".into());
+            }
+            if rows.len() > LIMIT {
+                return Err("400 narrow comparison".into());
+            }
+            // Label IDs are local to a run. Match by name only after reduction.
+            for ((elapsed, id), stats) in rows {
+                let label = labels.get(&id).ok_or("503 missing request label")?;
+                let key = (elapsed, text(&label[0]), text(&label[1]));
+                buckets.entry(key).or_default()[side] = Some(stats);
+                if buckets.len() > LIMIT {
                     return Err("400 narrow comparison".into());
                 }
             }
