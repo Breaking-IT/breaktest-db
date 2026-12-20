@@ -86,6 +86,8 @@ run_query "{\"table\":\"requests_error\",$window,\"latest\":true,\"limit\":5,
 | `virtual_users_totals` | Total users and node counts |
 | `requests_error` | Individual failures. Selecting just the fields you need keeps response bodies and headers out of the result. |
 
+In 0.4.0, `requests_aggregated_1s` combines seconds when `bucket_us` exceeds 1,000,000. For example, `"bucket_us":5000000` groups requests into five-second buckets. Omit the option for one row per second per series. When charting requests per second, divide a bucket count by its covered duration in seconds.
+
 ## Read the final P95
 
 After the controller [finalizes the run](api.md#performance-runs), query the whole result without time bounds.
@@ -114,6 +116,15 @@ admin runs/candidate/compare '{
 }'
 ```
 
+Replace `candidate` and `baseline` with your run IDs. In this example the first five-second bucket compares seconds 10–15 on the candidate clock with seconds 20–25 on the baseline clock. For real tests, use each run's own absolute timestamps.
+
 The first bucket begins at elapsed time zero for each window. Rows match elapsed time, sampler and transaction. The response includes counts, errors, sample-weighted mean response times, the mean difference in milliseconds and percent change from baseline. Missing sides and percentage changes from zero are null. Each window can cover up to 100,000 seconds and the result can contain up to 100,000 rows. Use a positive whole-second bucket width.
 
-The two reads are independent. Check coverage and baseline_coverage for gaps, especially for live runs. Use sealed runs for repeatable results. The endpoint requires native one-second request summaries.
+| Response columns | Interpretation |
+| --- | --- |
+| `elapsed_us`, `sampler_name`, `transaction_name` | Position within the window and series identity |
+| `count`, `baseline_count`, `errors`, `baseline_errors` | Request and failure totals for each side |
+| `avg_ms`, `baseline_avg_ms` | Mean response time on each side |
+| `difference_ms`, `percent_change` | Candidate minus baseline and the change relative to baseline. A rise from 200 ms to 250 ms gives 50 ms and 25%. |
+
+For a comparison within one generic dataset, use [aggregate with compare](queries.md#calculate-fill-and-compare). The two native run reads are independent. Check `coverage` and `baseline_coverage` for gaps, especially for live runs. Use sealed runs for repeatable results. The endpoint requires native one-second request summaries.

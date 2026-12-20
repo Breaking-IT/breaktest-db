@@ -2,18 +2,28 @@
 
 Run a standalone time-series database on Linux AMD64 or ARM64. This example starts a single writer, creates a queue measurement, sends two points using InfluxDB line protocol and reads them back through the BreakTest DB HTTP API.
 
-Use Docker Compose v2.24 or newer, curl and OpenSSL. Run the commands in the same shell from a checkout containing the [Compose file](../examples/compose.yaml) and [TOML settings](../examples/breaktest-db.toml).
+## Run directly from Docker Hub
+
+Use the [standalone image](https://hub.docker.com/r/breakingit/breaktest-db-standalone) without cloning this repository. For a fresh container, save the generated token before closing the shell.
+
+```sh
+export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
+docker pull breakingit/breaktest-db-standalone:latest
+docker run -d --name bt-db-tutorial --user 1000:1000 \
+  -p 127.0.0.1:8099:8099 -e BREAKTEST_DB_ADMIN_TOKEN \
+  -v bt-db-tutorial:/data breakingit/breaktest-db-standalone:latest \
+  serve /data 0.0.0.0:8099
+```
+
+Check the running version with `docker exec bt-db-tutorial breaktest-db --version`. Follow [check readiness](install.md#check-readiness) and [your first dataset](first-dataset.md) for the HTTP tutorial. Stop with `docker stop -t 60 bt-db-tutorial` and resume with `docker start bt-db-tutorial`. The named volume survives container removal.
+
+The Compose tutorial below uses a different volume and a scoped writer. Stop the direct container first if you plan to reuse port 8099.
 
 ## Choose an image
 
-After the first standalone release, Compose pulls `breakingit/breaktest-db-standalone:latest` by default. For production, set `BT_DB_IMAGE` to a published version such as `breakingit/breaktest-db-standalone:0.4.0`.
+Use Docker Compose v2.24 or newer, curl and OpenSSL. Run commands in the same shell from a checkout containing the [Compose file](../examples/compose.yaml) and [TOML settings](../examples/breaktest-db.toml).
 
-Before the first release or when testing a checkout, build locally first.
-
-```sh
-export BT_DB_IMAGE=breaktest-db:quickstart
-docker build --build-arg BREAKTEST_ENVIRONMENT=development -t "$BT_DB_IMAGE" .
-```
+Compose defaults to `breakingit/breaktest-db-standalone:latest`. For reproducible deployments set `BT_DB_IMAGE` to a published tag. After 0.4.0 ships, use `breakingit/breaktest-db-standalone:0.4.0` or `ghcr.io/breaking-it/breaktest-db:0.4.0`. To test a [local development build](install.md#build-a-development-image), set `BT_DB_IMAGE=breaktest-db:dev` and export it.
 
 ## Start the server
 

@@ -15,38 +15,54 @@ BreakTest DB is an embedded and standalone time-series database for performance 
 
 ## Quick start
 
-With 0.4.0 installed, run `btdb` in the foreground or `btdb start` to start a local daemon on `127.0.0.1:8099`. Use `btdb status`, `btdb restart` and `btdb stop` to manage it. See [running btdb locally](docs/install.md#run-btdb-locally) for credentials and external connections. The BreakTest CLI continues to use embedded storage by default.
+The BreakTest CLI uses embedded storage by default. Start a standalone server if you want to share a database or query it over HTTP. Choose one of the following options.
 
-**[Run with Docker Compose](docs/docker.md)** on Linux AMD64 or ARM64. The [Compose example](examples/compose.yaml) mounts [one TOML file](examples/breaktest-db.toml), checks readiness and persists data in a named volume. The walkthrough writes two measurements and reads them back.
+### Docker Hub
 
-For prebuilt Linux and macOS binaries, installers and Docker images, see the [release guide](docs/releases.md).
-
-To install the standalone service from crates.io, run `cargo install --locked breaktest-db`.
-
-From the repository root on Linux or macOS, use stable Rust, a C compiler, OpenSSL and curl. For Docker, see [Installation](docs/install.md#run-with-docker).
+Run the [standalone image](https://hub.docker.com/r/breakingit/breaktest-db-standalone) on Linux AMD64 or ARM64 without a source checkout. Save the admin token and keep this shell open.
 
 ```sh
-cargo build --release --locked
 export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
-./target/release/breaktest-db serve ./data/tutorial 127.0.0.1:8099 &
-db_pid=$!
+docker pull breakingit/breaktest-db-standalone:latest
+docker run -d --name bt-db-tutorial --user 1000:1000 \
+  -p 127.0.0.1:8099:8099 -e BREAKTEST_DB_ADMIN_TOKEN \
+  -v bt-db-tutorial:/data breakingit/breaktest-db-standalone:latest \
+  serve /data 0.0.0.0:8099
+docker exec bt-db-tutorial breaktest-db --version
 ```
 
-In the same shell, [check readiness](docs/install.md#check-readiness) and [write four checkout requests](docs/first-dataset.md). Then [compare latency and failures by route](docs/queries.md#compare-routes-by-second). Stop the local process with `kill -TERM "$db_pid"`.
+Check the printed version before trying the new query examples. They require 0.4.0 or later.
 
-The admin token controls the entire store. Keep it for restarts. The service speaks plain HTTP. Use a private network and TLS termination for remote access.
+The named volume persists across restarts. Stop with `docker stop -t 60 bt-db-tutorial` and resume with `docker start bt-db-tutorial`. See [Docker](docs/docker.md) for version tags and a Compose example with a scoped writer token.
+
+### Linux or macOS
+
+[Install a package or archive](docs/releases.md) for 0.4.0. With a fresh store and no preset admin token, run the following.
+
+```sh
+btdb start
+btdb status
+export BREAKTEST_DB_ADMIN_TOKEN="$(cat "$HOME/.local/share/btdb/.btdb/admin.token")"
+```
+
+Use `btdb restart` or `btdb stop` to manage the daemon. The original `breaktest-db` command still works. See [installation](docs/install.md) for Cargo, source builds and custom data directories.
+
+### Send data to the server
+
+Both options listen on `127.0.0.1:8099`. The admin token controls the entire store. Keep it private and use TLS termination for remote access.
+
+- **BreakTest users** can run `bt run my-test --db-url http://127.0.0.1:8099` with the exported token. Leave `BT_DB_URL` unset for embedded runs.
+- **HTTP users** can [check readiness](docs/install.md#check-readiness), [write four checkout requests](docs/first-dataset.md), [find slow requests](docs/queries.md#filter-and-page-raw-rows) and [compare P95 and error rates](docs/queries.md#calculate-fill-and-compare).
 
 ## Try a complete run
 
-The [round-trip example](tools/roundtrip.py) starts its own temporary server, writes 100 requests, retries the batch, checks live rows, seals the run and verifies P95. It also writes host metrics and a synthetic sample, then restarts and restores a backup. It needs Python 3.12+ and the zstd command.
+After [building from source](docs/install.md#build-with-cargo), run the [round-trip example](tools/roundtrip.py). It starts its own temporary server, writes 100 requests, retries the batch, checks live rows, seals the run and verifies P95. It also writes host metrics and a synthetic sample, then restarts and restores a backup. It needs Python 3.12+ and the zstd command.
 
 ```sh
 python3 tools/roundtrip.py target/release/breaktest-db
 ```
 
-To use an existing BreakTest CLI, provision a run and supply BT_DB_URL, BT_DB_RUN_ID and BT_DB_TOKEN. The writer sends its final barrier when it finishes. The administrative client must still finalize the run. See the [API guide](docs/api.md) for payloads, clock units and statistics.
-
-See [run queries](docs/runs.md) for live charts, error details and final percentiles. See [runtime monitoring schemas](docs/api.md#runtime-monitoring-schemas) to register and query custom continuous gauges.
+For an already provisioned run, the administrator supplies `BT_DB_URL`, `BT_DB_RUN_ID` and `BT_DB_TOKEN` to the producer and [finalizes the run](docs/api.md#performance-runs) after the final barrier. See [run queries](docs/runs.md) for live charts and [comparing two runs](docs/runs.md#compare-two-runs) for baseline analysis.
 
 ## Embed the run store
 
@@ -54,7 +70,7 @@ Follow the [runnable Rust example](docs/embedded.md) to create and reopen a data
 
 ```toml
 [dependencies]
-breaktest-db = { version = "0.2", default-features = false }
+breaktest-db = { version = "0.4", default-features = false }
 serde_json = "1"
 ```
 

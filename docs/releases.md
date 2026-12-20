@@ -2,12 +2,12 @@
 
 Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest-db/releases). Use `amd64` for Intel and AMD x86-64 machines or `arm64` for Apple Silicon and ARM64 Linux. Run `uname -m` to check your machine.
 
-| Platform | Download | Installed command |
+| Platform | Download | Installed commands |
 | --- | --- | --- |
-| Debian or Ubuntu | `.deb` | `/usr/bin/breaktest-db` |
-| Fedora or compatible RPM distribution | `.rpm` | `/usr/bin/breaktest-db` |
-| macOS | `.pkg` | `/usr/local/bin/breaktest-db` |
-| Linux or macOS | `.tar.gz` | Extract and run `./breaktest-db` |
+| Debian or Ubuntu | `.deb` | `/usr/bin/btdb` and `/usr/bin/breaktest-db` |
+| Fedora or compatible RPM distribution | `.rpm` | `/usr/bin/btdb` and `/usr/bin/breaktest-db` |
+| macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/breaktest-db` |
+| Linux or macOS | `.tar.gz` | `./btdb` and `./breaktest-db` |
 
 Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.4.0, run the following.
 
@@ -15,31 +15,28 @@ Download the matching asset and `SHA256SUMS` to the same directory. Check the fi
 file=breaktest-db-0.4.0-linux-arm64.tar.gz
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$file"
-./breaktest-db --version
+./btdb --version
 ```
 
 Linux archives use glibc and libgcc from the host. The release builds use Ubuntu 22.04. Install a local package with `sudo apt install ./<filename>.deb`, `sudo dnf install ./<filename>.rpm`, or the macOS Installer. Packages are unsigned and the macOS installer is not notarized. If local policy blocks installation, use the archive or [build from source](install.md). Checksums detect corruption and do not authenticate the publisher.
 
-The installers and archives include a relative `btdb` link beside `breaktest-db`. Keep both files together when moving them. They leave service startup, credentials and data directories to the operator. To start a new local store after a package install, run the following and keep the token for restarts.
-
-```sh
-export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
-breaktest-db serve ./data/tutorial 127.0.0.1:8099 &
-db_pid=$!
-```
+The installers and archives include a relative `btdb` link beside `breaktest-db`. Keep both files together when moving them. They leave service startup, credentials and data directories to the operator. Follow [Run btdb locally](install.md#run-btdb-locally) to start the daemon and load the token. If you already run a service, keep using its existing data directory, credentials and configuration. Bare `btdb start` defaults to a new location under your home directory.
 
 ## Docker
 
-The image supports Linux AMD64 and ARM64. Set the token above, then use a published version tag for reproducible deployments. For example, after the 0.4.0 release, run the following.
+Use the [direct Docker Hub instructions](docker.md#run-directly-from-docker-hub) for Linux AMD64 or ARM64. For repeatable deployments, pin a published version. Both of these tags are intended for the 0.4.0 release.
 
 ```sh
-docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
-  -p 127.0.0.1:8099:8099 -e BREAKTEST_DB_ADMIN_TOKEN \
-  -v bt-db-tutorial:/data ghcr.io/breaking-it/breaktest-db:0.4.0 \
-  serve /data 0.0.0.0:8099
+docker pull breakingit/breaktest-db-standalone:0.4.0
+# Alternative registry
+docker pull ghcr.io/breaking-it/breaktest-db:0.4.0
 ```
 
-[Check readiness](install.md#check-readiness) from the shell containing your token.
+## Upgrade from 0.3
+
+1. [Back up the store](operations.md) and stop the existing writer before switching binaries or replacing the container. Keep the original credentials and volume.
+2. Start the new version and [check readiness](install.md#check-readiness). Check an existing dataset or run to confirm you opened the expected store.
+3. Review dashboards using `requests_aggregated_1s` with multi-second buckets. Before using [selective deletion](selective-delete.md), upgrade every reader and writer. The first confirmed delete changes the catalog format.
 
 ## Changes in 0.4.0
 
