@@ -1,82 +1,117 @@
 # BreakTest DB for Grafana
 
-A Go datasource backend and TypeScript configuration and query editors for Grafana 13.
-The backend requests sparse columnar JSON directly from BreakTest DB, constructs
-wide Grafana frames and preserves missing samples. There is no runtime dependency
-on Infinity, Python or an external adapter.
+Use this datasource with Grafana 13 and the matching BreakTest DB HTTP server.
+It reads generic datasets directly through a Go backend. Existing 0.1.0 dashboard
+targets keep their operation, fields, legends and replay options. The new query
+options require BreakTest DB 0.4.0 or later.
 
-## Requirements
+## Get the plugin
 
-Use a BreakTest DB server that supports `format: "columnar"` on dataset
-aggregates and queries, including sparse group IDs, offsets and filters.
-This plugin requires that server feature even when compression is off.
-Older servers without gzip can still respond with uncompressed columns.
-Run the commands below from `grafana/breaktest-datasource`.
+Download `breakingit-breaktest-datasource-<version>.zip` and `SHA256SUMS`
+from the matching [BreakTest DB release](https://github.com/Breaking-IT/breaktest-db/releases)
+when available. Check the digest before extracting. You can also run the
+**Grafana datasource** workflow for a branch and download the ZIP inside
+the `release-grafana` artifact.
 
-## Build and install
-
-Use the Go toolchain in go.mod, Node 22 and npm. The following builds for Linux amd64.
+To build from the repository root, install Cargo, the Go toolchain specified
+in `grafana/breaktest-datasource/go.mod`, Node 22, npm, zip and unzip. Run
 
 ```sh
-npm ci
-npm run build
-go test ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/gpx_breaktest_linux_amd64 .
+bash tools/release/grafana.sh
 ```
 
-Install the contents of dist in the Grafana plugin directory under
-`breakingit-breaktest-datasource/`. Keep the backend executable. For a trusted
-local development build, add only this ID to the existing
-[unsigned plugin allowlist](https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/#allow_loading_unsigned_plugins)
-and restart Grafana. Use signed releases for general distribution.
+The script compiles the editor, runs the Go tests and creates one ZIP under
+`dist/` for Linux and macOS on AMD64 and ARM64. The build reads the
+`breaktest-db` package version from Cargo metadata and stamps the plugin
+manifest. Change only the DB version when preparing a release. For editor
+development, run `npm ci && npm run build` inside the plugin directory.
+The frontend build alone does not compile a backend executable.
 
-Add a BreakTest DB datasource and configure the server URL, comma-separated
-dataset IDs and bearer token. Use an isolated read-only instance. The DB
-currently requires an admin token for dataset queries. Limit Grafana admin
-access and keep the token in secureJsonData. Use TLS outside a private
-network. The datasource refuses redirects and queries outside the configured
-dataset list. Save and test checks status on every listed dataset.
+## Install and connect
 
-Enable **Request gzip compression from BreakTest DB** for compressed HTTP
-responses. Inspect `schema.meta.custom.encoding` and `wireBytes` on each frame.
-The latter is the server Content-Length in bytes, or -1 if unavailable.
-This setting concerns the DB to Grafana hop. It leaves browser compression
-unchanged. The server may return small responses uncompressed.
+1. Extract the ZIP into Grafana's plugins directory. The archive contains
+   `breakingit-breaktest-datasource/plugin.json`, the editor and executables.
+   Preserve executable permissions. Replace the old plugin directory on upgrade.
+2. The ZIP is unsigned. For a trusted private installation, add
+   `breakingit-breaktest-datasource` to Grafana's existing
+   [unsigned plugin allowlist](https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/#allow_loading_unsigned_plugins)
+   and restart Grafana. Use signed builds where required.
+3. On the DB server, set `BREAKTEST_DB_INFLUX_BUCKET` to the existing dataset
+   ID and configure a separate random `BREAKTEST_DB_DATASET_READ_TOKEN` of
+   at least 32 characters. This token permits status, query and aggregate
+   for that dataset. Keep the admin and writer credentials separate.
+4. Add **BreakTest DB** under Grafana data sources. Enter the URL reachable
+   from the Grafana server, the dataset ID and the reader token. Use TLS
+   outside a private network. The plugin stores the token in secureJsonData,
+   refuses redirects and queries only configured datasets.
+5. Choose **Save & test** to check access and refresh the schema. A
+   comma-separated list works when the credential can read every entry.
+   The first dataset is the default. A scoped token covers one dataset.
 
-## Query model
+## Build a panel
 
-This version requires tables with timestamp_us and numeric results. Choose a
-dataset, table, aggregation, comma-separated fields and optional grouping
-dimensions. Use filters such as `[["cpu","eq","cpu-total"]]`. Legends can
-include `{{group}}`. Zero interval uses the Grafana interval with a one-second
-minimum. A nonzero interval in milliseconds takes precedence. The dashboard
-clone uses replayIntervals to match the Infinity steps of 10 seconds, one
-minute and five minutes across the one-hour and six-hour thresholds.
+Select a dataset and table. The editor discovers columns and rollups from the
+dataset profile. Time ranges use the declared Unix seconds, milliseconds,
+microseconds or nanoseconds. Grafana's end instant is included. Automatic
+intervals have a one-second minimum. A positive millisecond override takes
+precedence. Second-resolution tables round the interval up to whole seconds.
 
-A gauge shows the last occupied second of the preceding two minutes. The
-specialized replay counter modes expect a dedicated timestamp_us, rx, tx table
-with unsigned counter values. They reproduce the replay's positive-delta
-bandwidth, last-pair Mbps, preceding-day GB and 30-day Europe/Amsterdam totals.
-Use a table of precomputed deltas for dailySum. Gauge and counter modes are
-specific to the replay. The generic aggregate mode supports dynamic series.
-There is no schema discovery or dashboard variable editor yet.
+| Mode | Result |
+| --- | --- |
+| aggregate | Numeric time series with one or more measures, grouping, filters, gap filling, calculations and comparisons |
+| raw | Table of samples with optional columns, filters, sort order, limit and offset. Omit columns to read all fields. |
+| rollup | Count, sum, min, max and average by dimension at an interval declared in `rollups` and representable in whole milliseconds |
+| gauge | Last occupied second of the two minutes preceding the end of the range |
 
-## Example
+For a time series, use **Add measure** once per operation and field. Choose
+`count` and `*` to count rows. Add a group such as `route` and use
+`{{group}}` in legends. Text filters and legends support single-value
+dashboard variables such as `$host`. Enter numbers and booleans as JSON
+values and use JSON arrays for `in` and `not_in` filters.
 
-For a dataset named monitoring with a CPU table, use the following target in
-a Grafana time series panel. Replace the datasource UID with your installation's UID.
+For cumulative counters, group by every column identifying a series.
+`increase` and `counter_rate` account for resets. `delta` and `rate` use the
+range of values inside each bucket. Percentiles, standard deviation and
+reset-aware counters need raw samples. Use narrower time ranges for large
+queries. Raw reads have a 100,000-row limit and the plugin limits decoded
+responses to 64 MiB. Grafana numeric series use double precision.
+
+### Example target
+
+For the checkout table, compare traffic and P95 latency to one hour earlier.
+The calculation divides failed requests by all requests and returns a percentage.
+The DB returns current, baseline, difference and percentage change columns.
+Choose a dashboard range with data in both windows.
 
 ```json
 {
   "refId": "A",
   "datasource": {"type": "breakingit-breaktest-datasource", "uid": "my-breaktest"},
-  "dataset": "monitoring",
-  "table": "cpu",
-  "operation": "avg",
-  "fields": ["usage_idle"],
-  "groupBy": ["host"],
-  "filters": [["cpu", "eq", "cpu-total"]],
-  "complement": true,
-  "intervalMsOverride": 60000
+  "dataset": "shop",
+  "table": "checkout",
+  "aggregates": [["count", "*"], ["sum", "failed"], ["p95", "duration_ms"]],
+  "groupBy": ["route"],
+  "calculate": [["error_pct", "sum_failed", "%", "count_all"]],
+  "fill": "null",
+  "compare": {"shift": "-1h"},
+  "intervalMsOverride": 60000,
+  "explain": true
 }
 ```
+
+In **Query options**, use `explain` and `profile` to see the plan and server
+timings under `schema.meta.custom` in the query inspector. Comparisons also
+include `baseline_plan` and `baseline_profile` when requested. Automatic
+rollups are enabled by default. Disable them to compare a raw scan.
+The optional bucket origin uses table ticks.
+
+Enable gzip on the datasource to request compressed responses from the DB.
+Frame metadata includes the response encoding and wireBytes (Content-Length
+or -1 when unavailable). Small responses may be uncompressed.
+
+### Replay compatibility
+
+The historical `positiveRate`, `latestRate`, `dayIncrease` and `dailySum`
+modes expect a dedicated timestamp_us, rx, tx table of unsigned values.
+Daily history uses precomputed deltas and Europe/Amsterdam calendar days.
+`replayIntervals` retains the original 10-second, one-minute and five-minute steps.

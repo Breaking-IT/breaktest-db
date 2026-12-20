@@ -22,6 +22,14 @@ Linux archives use glibc and libgcc from the host. The release builds use Ubuntu
 
 The installers and archives include a relative `btdb` link beside `breaktest-db`. Keep both files together when moving them. They leave service startup, credentials and data directories to the operator. Follow [Run btdb locally](install.md#run-btdb-locally) to start the daemon and load the token. If you already run a service, keep using its existing data directory, credentials and configuration. Bare `btdb start` defaults to a new location under your home directory.
 
+## Grafana datasource
+
+The release workflow builds a separate `breakingit-breaktest-datasource-<version>.zip`
+using the DB package version in `Cargo.toml`. The archive contains Linux and macOS
+backends for both architectures. It is included in `SHA256SUMS`. For releases
+that predate plugin packaging, use the [plugin build and installation guide](../grafana/breaktest-datasource/README.md).
+The **Grafana datasource** workflow also builds a standalone artifact without publishing a release.
+
 ## Docker
 
 Use the [direct Docker Hub instructions](docker.md#run-directly-from-docker-hub) for Linux AMD64 or ARM64. For repeatable deployments, pin a published version. Both of these tags are intended for the 0.4.0 release.

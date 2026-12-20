@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
@@ -29,13 +30,19 @@ type config struct {
 	Compression bool
 }
 type source struct {
+	schemas     sync.Map
 	cfg         config
 	base, token string
 	http        *http.Client
 }
 type stats struct {
-	Bytes    int64  `json:"wireBytes"`
-	Encoding string `json:"encoding"`
+	BaselinePlan    json.RawMessage `json:"baseline_plan,omitempty"`
+	BaselineProfile json.RawMessage `json:"baseline_profile,omitempty"`
+	Bytes           int64           `json:"wireBytes"`
+	Encoding        string          `json:"encoding"`
+	TimeType        string          `json:"timeType,omitempty"`
+	Plan            json.RawMessage `json:"plan,omitempty"`
+	Profile         json.RawMessage `json:"profile,omitempty"`
 }
 
 func newSource(_ context.Context, s backend.DataSourceInstanceSettings) (instancemgmt.Instance, error) {
@@ -123,12 +130,14 @@ func (d *source) post(ctx context.Context, dataset, op string, body any, plain b
 	if len(raw) > limit {
 		return m, fmt.Errorf("response over 64 MiB, narrow the query")
 	}
-	return m, json.Unmarshal(raw, dest)
+	// Preserve integer group labels beyond the exact float64 range.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return m, decoder.Decode(dest)
 }
 func (d *source) CheckHealth(ctx context.Context, _ *backend.CheckHealthRequest) (*backend.CheckHealthResult, error) {
 	for _, name := range strings.Split(d.cfg.Datasets, ",") {
-		var result struct{ Profile json.RawMessage }
-		if _, err := d.post(ctx, strings.TrimSpace(name), "status", struct{}{}, true, &result); err != nil || len(result.Profile) == 0 {
+		if _, err := d.schema(ctx, strings.TrimSpace(name), true); err != nil {
 			return &backend.CheckHealthResult{Status: backend.HealthStatusError, Message: fmt.Sprintf("Cannot read dataset %s (%v)", name, err)}, nil
 		}
 	}

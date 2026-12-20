@@ -1,0 +1,41 @@
+name: Grafana datasource
+on:
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - 'grafana/**'
+      - 'tools/release/grafana.sh'
+      - 'Cargo.toml'
+      - '.github/workflows/grafana.yml'
+      - '.github/workflows/release.yml'
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: grafana/breaktest-datasource/go.mod
+          cache-dependency-path: grafana/breaktest-datasource/go.sum
+      - run: bash tools/release/grafana.sh "$VERSION"
+        env:
+          VERSION: ${{ inputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-grafana
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
