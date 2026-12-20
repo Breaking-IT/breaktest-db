@@ -1613,13 +1613,20 @@ b)|json!({
         self.sources[i].watermark = t as i64;
         self.touch(i);
         self.advance()?;
-        // A watermark makes 1s results visible immediately. Checkpoint at
-        // a complete physical boundary, without flushing a normal partial
-        // block merely because the exposure counter crossed a small limit.
-        if self.config["aligned_checkpoints"]==true && !self.checkpoint_paused
-            && self.pending.is_empty() && self.sources.iter().all(|s|s.reconciled)
-            && self.engine.as_ref().is_some_and(|e|self.frontier.div_euclid(e.block_seconds)>self.checkpoint_frontier.div_euclid(e.block_seconds)) {
-            self.request_checkpoint()?;
+        // A busy publisher can miss a boundary. Retrying one second later
+        // would flush the start of the next block into a separate frame.
+        // Only this opportunistic cut waits for the next exact boundary.
+        if self.config["aligned_checkpoints"] == true && !self.checkpoint_paused
+            && self.pending.is_empty() && self.sources.iter().all(|s| s.reconciled)
+        {
+            if self.checkpoint_cut.is_some() {
+                self.poll_checkpoint();
+            }
+            if self.checkpoint_cut.is_none() && self.frontier > self.checkpoint_frontier
+                && self.engine.as_ref().is_some_and(|e| self.frontier.rem_euclid(e.block_seconds) == 0)
+            {
+                self.request_checkpoint()?;
+            }
         }
         Ok(())
     }
