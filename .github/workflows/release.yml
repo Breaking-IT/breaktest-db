@@ -97,8 +97,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  grafana:
+    needs: version
+    uses: ./.github/workflows/grafana.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
   image:
-    needs: [version, package, verify-crate]
+    needs: [version, package, verify-crate, grafana]
     outputs:
       digest: ${{ steps.manifest.outputs.digest }}
     runs-on: ubuntu-latest
@@ -228,7 +234,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          sha256sum *.deb *.rpm *.pkg *.tar.gz > SHA256SUMS
+          sha256sum *.deb *.rpm *.pkg *.tar.gz *.zip > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "BreakTest DB $VERSION" --generate-notes \
             --notes "Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"

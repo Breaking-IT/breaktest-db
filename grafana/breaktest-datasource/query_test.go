@@ -17,6 +17,10 @@ func TestQueryFormats(t *testing.T) {
 	const raw = `{"columns":["time","host","avg_idle"],"times":[1000000,2000000],"groups":[["a"],["b"]],"offsets":[0,2,3],"group_ids":[0,1,1],"values":[[90,null,60]]}`
 	for _, compression := range []bool{false, true} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/datasets/monitoring/status" {
+				fmt.Fprint(w, `{"profile":{"tables":{"cpu":[["time","timestamp_us",false],["idle","float64",true],["host","text",false]]}}}`)
+				return
+			}
 			if r.URL.Path != "/datasets/monitoring/aggregate" || r.Header.Get("Authorization") != "Bearer test" {
 				t.Error("wrong route or auth")
 			}
@@ -53,7 +57,7 @@ func TestQueryFormats(t *testing.T) {
 func TestMalformed(t *testing.T) {
 	q := query{Fields: []string{"x"}}
 	c := columns{Times: []int64{0}, Groups: [][]any{{}}, Offsets: []int{0, 1}, GroupIDs: []int{9}, Values: [][]*float64{{nil}}}
-	if _, err := q.frame(c, stats{}); err == nil {
+	if _, err := q.frame(c, stats{TimeType: "timestamp_us"}); err == nil {
 		t.Fatal("invalid group")
 	}
 }

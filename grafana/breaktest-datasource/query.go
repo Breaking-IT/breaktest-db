@@ -12,21 +12,33 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 )
 
-// Dataset timestamps are in microseconds. Grafana end bounds are inclusive.
+// Operation and Fields are retained for 0.1.0 dashboard targets.
 type query struct {
 	Dataset, Table, Mode, Operation, Separator      string
 	Fields, GroupBy, Legends                        []string
-	Filters                                         [][]string
+	Filters, Calculate                              []json.RawMessage
+	Compare                                         json.RawMessage
+	Fill                                            string
+	Columns, OrderBy                                []string
+	Limit, Offset                                   *int
 	Aliases                                         map[string]string
 	Complement, DisableCompression, ReplayIntervals bool
 	IntervalMsOverride                              int64
+	Aggregates                                      [][]any
+	Explain, Profile                                bool
+	UseRollups                                      *bool
+	Origin                                          *int64
 }
 type columns struct {
-	Times    []int64
-	Groups   [][]any
-	Offsets  []int
-	GroupIDs []int `json:"group_ids"`
-	Values   [][]*float64
+	Plan, Profile   json.RawMessage
+	BaselinePlan    json.RawMessage `json:"baseline_plan"`
+	BaselineProfile json.RawMessage `json:"baseline_profile"`
+	Columns         []string
+	Times           []int64
+	Groups          [][]any
+	Offsets         []int
+	GroupIDs        []int `json:"group_ids"`
+	Values          [][]*float64
 }
 
 func (d *source) execute(ctx context.Context, b backend.DataQuery) (*data.Frame, error) {
@@ -61,42 +73,116 @@ func (d *source) execute(ctx context.Context, b backend.DataQuery) (*data.Frame,
 	if step < 1 || step > math.MaxInt64/1000 {
 		return nil, fmt.Errorf("invalid interval")
 	}
+	schema, err := d.schema(ctx, q.Dataset, false)
+	if err != nil {
+		return nil, err
+	}
+	fields, ok := schema.Tables[q.Table]
+	if !ok {
+		return nil, fmt.Errorf("unknown table %q", q.Table)
+	}
+	timeType := fields[0].Type
 	switch q.Mode {
 	case "dailySum", "latestRate", "dayIncrease", "positiveRate":
+		if timeType != "timestamp_us" {
+			return nil, fmt.Errorf("replay counters require timestamp_us")
+		}
 		return d.counters(ctx, q, start, end, step)
 	case "gauge":
 		start = max(0, end-120000)
 		step = 1000
 		q.Operation = "last"
-	case "", "aggregate":
+	case "", "aggregate", "raw", "rollup":
 	default:
 		return nil, fmt.Errorf("unsupported query mode")
 	}
-	if len(q.Fields) < 1 || len(q.Fields) > 64 {
-		return nil, fmt.Errorf("select 1–64 fields")
+	lo, hi, width, err := bounds(start, end, step, ticksPerSecond[timeType])
+	if err != nil || lo >= hi {
+		return nil, err
 	}
-	if q.Operation == "" {
-		q.Operation = "avg"
+	params := map[string]any{"table": q.Table, "start": lo, "end": hi, "format": "columnar"}
+	if len(q.Filters) > 0 && q.Mode != "rollup" {
+		params["filters"] = q.Filters
 	}
-	aggs := make([][2]string, len(q.Fields))
-	for i, f := range q.Fields {
-		aggs[i] = [2]string{q.Operation, f}
+	if q.Mode == "raw" || q.Mode == "rollup" {
+		return d.table(ctx, q, params, schema, width)
 	}
-	params := map[string]any{"table": q.Table, "start": start * 1000, "end": end*1000 + 1, "interval": step * 1000, "aggregates": aggs, "format": "columnar"}
+	return d.aggregate(ctx, q, params, timeType, width)
+}
+
+func (d *source) aggregate(ctx context.Context, q query, params map[string]any, timeType string, width int64) (*data.Frame, error) {
+	legacy := q.Aggregates == nil
+	if legacy {
+		if q.Operation == "" {
+			q.Operation = "avg"
+		}
+		for _, field := range q.Fields {
+			q.Aggregates = append(q.Aggregates, []any{q.Operation, field})
+		}
+	}
+	if len(q.Aggregates) < 1 || len(q.Aggregates) > 64 {
+		return nil, fmt.Errorf("select 1–64 measures")
+	}
+	if q.Mode == "gauge" {
+		for _, pair := range q.Aggregates {
+			if len(pair) != 2 || pair[0] != "last" {
+				return nil, fmt.Errorf("gauges require last")
+			}
+		}
+	} else {
+		if q.Fill != "" && q.Fill != "none" {
+			params["fill"] = q.Fill
+		}
+		if len(q.Calculate) > 0 {
+			params["calculate"] = q.Calculate
+		}
+		if len(q.Compare) > 0 {
+			params["compare"] = q.Compare
+		}
+	}
+	params["interval"] = width
+	params["aggregates"] = q.Aggregates
+	if q.UseRollups != nil {
+		params["use_rollups"] = *q.UseRollups
+	}
+	if q.Origin != nil {
+		params["origin"] = *q.Origin
+	}
+	if q.Explain {
+		params["explain"] = true
+	}
+	if q.Profile {
+		params["profile"] = true
+	}
 	if len(q.GroupBy) > 0 {
 		params["group_by"] = q.GroupBy
-	}
-	if len(q.Filters) > 0 {
-		params["filters"] = q.Filters
 	}
 	var c columns
 	m, err := d.post(ctx, q.Dataset, "aggregate", params, q.DisableCompression, &c)
 	if err != nil {
 		return nil, err
 	}
+	// Use server labels for mixed measures and generated comparison columns.
+	// Keep the original legends of saved operation + fields targets.
+	firstMeasure := 1 + len(q.GroupBy)
+	if len(c.Columns) != firstMeasure+len(c.Values) || len(c.Values) < len(q.Aggregates) {
+		return nil, fmt.Errorf("invalid aggregate column count")
+	}
+	if !legacy {
+		q.Fields = c.Columns[firstMeasure:]
+	} else {
+		q.Fields = append(q.Fields, c.Columns[firstMeasure+len(q.Fields):]...)
+	}
+	m.TimeType, m.Plan, m.Profile = timeType, c.Plan, c.Profile
+	m.BaselinePlan, m.BaselineProfile = c.BaselinePlan, c.BaselineProfile
 	return q.frame(c, m)
 }
+
 func (q query) frame(c columns, m stats) (*data.Frame, error) {
+	ticks := ticksPerSecond[m.TimeType]
+	if ticks == 0 || len(q.Fields) == 0 {
+		return nil, fmt.Errorf("missing time type or fields")
+	}
 	n := len(c.Times)
 	if len(c.Offsets) != n+1 || c.Offsets[0] != 0 || c.Offsets[n] != len(c.GroupIDs) || len(c.Values) != len(q.Fields) {
 		return nil, fmt.Errorf("invalid columnar shape")
@@ -146,7 +232,7 @@ func (q query) frame(c columns, m stats) (*data.Frame, error) {
 		}
 	}
 	for i, t := range c.Times {
-		times[i] = time.UnixMicro(t).UTC()
+		times[i] = instant(t, ticks)
 		lo, hi := c.Offsets[i], c.Offsets[i+1]
 		if lo < 0 || hi < lo || hi > len(c.GroupIDs) {
 			return nil, fmt.Errorf("invalid offsets")
