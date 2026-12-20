@@ -539,7 +539,9 @@ fn merge<T: Copy + PartialOrd + std::ops::AddAssign>(
     *count += s.count;
 }
 
-fn read_segment(mut source: std::io::Take<File>) -> Result<Vec<u8>> {
+pub(in crate::engine::datasets) fn read_segment(
+    mut source: std::io::Take<File>,
+) -> Result<Vec<u8>> {
     if source.limit() > 128 << 20 {
         return Err(storage("oversized dataset segment block"));
     }

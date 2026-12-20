@@ -2,11 +2,17 @@
 
 Use the [checkout dataset](first-dataset.md) for the examples below. In a new shell, restore the [admin helper](install.md#check-readiness), set `dataset_id` to your saved ID and define `dataset() { admin "datasets/$dataset_id/$1" "$2"; }`.
 
+The filtered pages, new measures and comparisons below require 0.4.0 or later. Check your [container version](docker.md#run-directly-from-docker-hub) if a request reports an unknown option.
+
 ## Pick a method
 
 | Question | POST path | Body |
 | --- | --- | --- |
 | What did the application write? | `/datasets/{id}/query` | Table and time range |
+| [Which successful requests were slowest?](#filter-and-page-raw-rows) | `/datasets/{id}/query` | `filters`, `columns`, `order_by`, `limit` and `offset` |
+| [What is P95?](#percentiles-and-reset-aware-counters) | `/datasets/{id}/aggregate` | One interval and a percentile measure |
+| [Did the error rate change?](#calculate-fill-and-compare) | `/datasets/{id}/aggregate` | `calculate`, `fill` and `compare` |
+| [How do two runs differ?](runs.md#compare-two-runs) | `/runs/{id}/compare` | Baseline run ID, two windows and a bucket width |
 | What is the average per route? | `/datasets/{id}/aggregate` | Add an interval, measures and optional `group_by` |
 | What are the stored statistics per meter? | `/datasets/{id}/query` | Add an interval declared in `rollups` |
 | What is the P95 of a BreakTest run? | `/runs/{id}/query` | [Use pooled_timings](runs.md#read-the-final-p95) after sealing |
@@ -27,6 +33,28 @@ dataset query '{"table":"checkout","start":1000,"end":2000}'
 ```
 
 Match each value to the column at the same position. Use adjacent windows such as [0, 1000) and [1000, 2000) to avoid counting the boundary twice.
+
+## Filter and page raw rows
+
+Find the slowest successful checkout samples and return just the route and duration.
+
+```sh
+dataset query '{
+  "table":"checkout","start":0,"end":2000,
+  "columns":["route","duration_ms"],
+  "filters":[["failed","eq",0],["duration_ms","gte",100]],
+  "order_by":["duration_ms","desc"],"limit":20,"offset":0
+}'
+```
+
+The response contains `"rows":[["/pay",300],["/pay",120]]`. Change `limit` to 1 to return only the 300 ms request. Keep that limit and set `offset` to 1 for the 120 ms request. The first filter excludes the failed request.
+
+The [same typed filters](selective-delete.md) apply to raw rows, aggregate inputs, distinct discovery and selective deletes. Conditions are ANDed. Omit filters to include every row. Use start and end for time bounds. The raw read includes pending rows and skips deleted rows.
+
+- Output follows the requested column order. Filters and sorting can reference hidden columns. Omit columns to return all fields. Both rows and columnar formats work.
+- Sort by one column, ascending (`asc`) or descending (`desc`). The default is ascending time. Nulls come last and ties preserve scan order. JSON and binary sort keys are unsupported.
+- Offset skips matching rows after sorting. Use a positive limit with offset plus limit at most 100,000. Without an explicit limit the existing 100,000 matching row guard applies. For a limited time sort the reader skips blocks whose time bounds cannot improve the page. Overlapping ranges and equal timestamps remain eligible. Sorting by another field can still require a full scan. Each page takes a new snapshot, so page through a stationary range for consistent results.
+- These options cannot be combined with a stored rollup interval on query. Use aggregate for filtered buckets.
 
 ## Compare routes by second
 
@@ -69,6 +97,60 @@ The row is `[0,40,300,"/cart",300]`. The last duration is 300 because the final 
 | `["count","field"]` | Rows with a value in that field |
 | `avg`, `sum`, `min`, `max` | Numeric values only, skipping nulls |
 | `first`, `last` | Earliest or latest non-null value by sample time, with insertion order breaking ties |
+
+## Percentiles and reset-aware counters
+
+For one latency distribution across the two seconds, request a single bucket. This example includes only successful requests.
+
+```sh
+dataset aggregate '{
+  "table":"checkout","start":0,"end":2000,"interval":2000,
+  "filters":[["failed","eq",0]],
+  "aggregates":[["count","*"],["p50","duration_ms"],
+                ["p95","duration_ms"],["stddev","duration_ms"]]
+}'
+```
+
+The three recorded durations are 40, 120 and 300 ms. The median is 120 ms and P95 is 300 ms. Use a single bucket for the full range when you need an overall percentile. Averaging the per-second percentiles gives a different result.
+
+On aggregate, use `["percentile","duration_ms",95]` or `["p95","duration_ms"]` for the nearest-rank P95 per occupied bucket and group. Integer percentiles 0–100 are supported, including p50, p90, p95 and p99 shortcuts. Median uses p50. Use `["stddev","duration_ms"]` for population standard deviation. Null samples are skipped.
+
+For cumulative counters use `["increase","bytes_recv"]` or `["counter_rate","bytes_recv"]`. Group by the complete series identity, such as host and interface. Each group starts at its first non-null sample in the requested window. The first sample contributes zero. Each subsequent change belongs to the later sample's bucket, including across gaps. A drop counts as a reset to zero followed by the new reading. Negative counters are rejected. Counter rate divides by the full bucket width in seconds, without extrapolation. Existing delta and rate keep their range-based behavior.
+
+These measures require raw integer or floating-point samples. The 32 MiB aggregation payload budget is shared across measures. All percentiles on one field share eight bytes per non-null sample. A single field without other payload can cover 4,194,304 samples, even when requesting P95 and P99 together. Increase and counter rate share 16 bytes per non-null sample per field. Standard deviation uses running statistics. Narrow the window if the payload exceeds the budget. An expired raw range returns 409 by default. Ordinary summary-compatible measures can still use rollups when requested separately.
+
+## Calculate, fill and compare
+
+Compare checkout traffic in [1000, 2000) ms with [0, 1000) ms. Keep failed requests in the denominator. The percentile ignores missing durations.
+
+```sh
+dataset aggregate '{
+  "table":"checkout","start":1000,"end":2000,"interval":1000,
+  "group_by":["route"],
+  "aggregates":[["count","*"],["sum","failed"],["p95","duration_ms"]],
+  "calculate":[["error_pct","sum_failed","%","count_all"]],
+  "fill":"null","compare":{"shift":"-1s"}
+}'
+```
+
+Read the `/pay` row by matching values to `columns`.
+
+| Measure | Baseline | Current | Difference |
+| --- | ---: | ---: | ---: |
+| `count_all` | 1 | 2 | +1 |
+| `p95_duration_ms` | 120 ms | 300 ms | +180 ms |
+| `error_pct` | 0% | 50% | +50 percentage points |
+
+The P95 rose by 150%. The relative change in error rate is null because the baseline was zero. The `/cart` row has baseline values and null current values because there was no second request.
+
+### How the comparison works
+
+1. The engine reads both windows from one snapshot. Shift accepts signed table ticks or a whole number with s, m, h, d or w suffix. Days are fixed 24-hour periods. Alternatively supply `"compare":{"start":0,"end":1000}` in table ticks with the same duration. The bucket origin shifts along with the window.
+2. Fill creates missing buckets per observed group. The default `none` keeps sparse rows. Choose `null`, `zero`, `previous` or `linear`. Previous has no value before the first bucket. Linear requires numeric values on both sides. Existing null cells remain untouched. The result is limited to 100,000 rows and 500,000 dimension and measure cells.
+3. Calculations run in order on each side. Each entry supplies a unique alias, left operand, operator and right operand. Use aggregate labels, earlier calculated labels or numeric constants. Operators are +, -, *, / and % (percentage of the right operand). Integer differences and counter totals are computed before conversion to floating point. Results of calculations, standard deviations, increases and rates use floating point and can round large values. Missing or nonnumeric operands and division by zero return null.
+4. Comparison matches time and all group dimensions, keeping groups present on either side. Each measure gains baseline_, difference_ and percent_change_ columns. Difference is current minus baseline. A zero baseline yields null percentage change. Use `explain` for both plan and baseline_plan. Row and columnar formats are supported.
+
+See [native run comparison](runs.md#compare-two-runs) for request windows from separate performance tests.
 
 ## Check the query plan
 

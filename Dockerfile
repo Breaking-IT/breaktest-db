@@ -52,14 +52,16 @@ COPY LICENSE /usr/share/doc/breaktest-db/LICENSE
 ENV MALLOC_ARENA_MAX=2
 # New named volumes inherit ownership for the unprivileged storage services.
 RUN mkdir /data && chown 1000:1000 /data
-ENTRYPOINT ["breaktest-db"]
+RUN ln -s breaktest-db /usr/local/bin/btdb
+ENTRYPOINT ["btdb"]
+CMD ["--data-dir", "/data", "--listen", "0.0.0.0:8099"]
 
 # Release jobs supply the tested archive contents as the build context.
 FROM runtime AS packaged
 ARG TARGETARCH
 ARG VERSION
 COPY ${TARGETARCH}/breaktest-db /usr/local/bin/breaktest-db
-RUN test "$(breaktest-db --version)" = "BreakTest DB $VERSION"
+RUN test "$(breaktest-db --version)" = "BreakTest DB $VERSION" && btdb --help | grep -q 'Usage: btdb'
 
 FROM runtime AS server
 COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db

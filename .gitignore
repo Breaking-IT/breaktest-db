@@ -6,3 +6,6 @@ __pycache__/
 *.tar
 .DS_Store
 /dist/
+
+# Private local server credentials and daemon state
+.btdb/

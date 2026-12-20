@@ -79,6 +79,8 @@ Each flush of a new continuous dataset appends immutable blocks and publishes th
 
 See [performance verification](schema-benchmark.md) for the comparison with the two application pins.
 
+For raw rows, [select columns, filter, sort and page](queries.md#filter-and-page-raw-rows). For filtered summaries, use `aggregate` with the same filter conditions.
+
 ### Ad hoc server-side aggregation
 
 Use `POST /datasets/{id}/aggregate` with the same admin credentials as `query`. Embedded applications can call the same path through `Embedded::admin`. Any bounded or continuous dataset supports this read, including read-only opens. No profile change, storage migration or precomputed rollup is required.
@@ -103,7 +105,8 @@ post_dataset aggregate '{
 ```
 
 - Supply a positive fixed `interval` and a half-open range `[start,end)`. The optional integer `origin` defaults to zero. Set it to the chart's anchor to align intervals such as 47 seconds. All four values are in table ticks. The corresponding `_us` options require exact conversion. Use the same unit for both range bounds and specify each option once.
-- A sample at time `t` belongs to `origin + floor((t - origin) / interval) * interval`. The output contains occupied buckets in time order. Only samples inside the range contribute to partial edge buckets. The first bucket can start before the requested range or before the epoch.
+- A sample at time `t` belongs to `origin + floor((t - origin) / interval) * interval`. By default the output contains occupied buckets in time order. Only samples inside the range contribute to partial edge buckets. The first bucket can start before the requested range or before the epoch.
+- [Percentiles, standard deviation and reset-aware counter measures](queries.md#percentiles-and-reset-aware-counters) read raw samples. Use [calculated fields, gap filling and comparison windows](queries.md#calculate-fill-and-compare) to turn aggregate results into a chart.
 - `avg`, `sum`, `min` and `max` accept integer and floating-point fields. Integer sums and extrema preserve exact integer values. Averages and floating sums use double precision. An integer result outside the JSON integer range from signed 64-bit minimum to unsigned 64-bit maximum or a nonfinite floating sum returns HTTP 400.
 - `count`, `first` and `last` work with every field, including decimal strings, JSON and timestamps. All operations ignore nulls. A bucket containing only nulls for that field returns zero for its count and null for the other measures. `["count","*"]` counts all rows. First and last use sample time, with insertion order breaking ties.
 - Measures appear in request order. Each label is the operation followed by an underscore and field name. The row count uses `count_all`. Duplicate labels and unknown options are errors.

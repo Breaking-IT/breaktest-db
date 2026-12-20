@@ -17,6 +17,11 @@ check_version() {
   actual=$("$1" --version)
   [[ $actual == "BreakTest DB $version" ]] || { echo "Unexpected version: $actual" >&2; exit 1; }
 }
+check_install() {
+  check_version "$1/breaktest-db"
+  check_version "$1/btdb"
+  "$1/btdb" --help | grep -q 'Usage: btdb'
+}
 check_version "$binary"
 
 case $os in
@@ -24,17 +29,19 @@ case $os in
     name=breaktest-db-$version-macos-$arch
     mkdir -p "$work/root/usr/local/bin"
     install -m 755 "$binary" "$work/root/usr/local/bin/"
+    ln -s breaktest-db "$work/root/usr/local/bin/btdb"
     mkdir -p "$work/root/usr/local/share/doc/breaktest-db"
     install -m 644 LICENSE "$work/root/usr/local/share/doc/breaktest-db/"
     pkgbuild --root "$work/root" --install-location / --ownership recommended \
       --identifier it.breaking.breaktest-db --version "$version" "dist/$name.pkg"
     pkgutil --expand-full "dist/$name.pkg" "$work/expanded"
-    check_version "$work/expanded/Payload/usr/local/bin/breaktest-db"
+    check_install "$work/expanded/Payload/usr/local/bin"
     ;;
   Linux)
     name=breaktest-db-$version-linux-$arch
     mkdir -p "$work/root/usr/bin" "$work/root/DEBIAN"
     install -m 755 "$binary" "$work/root/usr/bin/"
+    ln -s breaktest-db "$work/root/usr/bin/btdb"
     install -Dm644 LICENSE "$work/root/usr/share/doc/breaktest-db/copyright"
     mkdir "$work/debian"
     touch "$work/debian/control"
@@ -51,18 +58,20 @@ Description: BreakTest DB time-series database service
 CONTROL
     dpkg-deb --root-owner-group --build "$work/root" "dist/$name.deb"
     dpkg-deb -x "dist/$name.deb" "$work/deb"
-    check_version "$work/deb/usr/bin/breaktest-db"
+    check_install "$work/deb/usr/bin"
 
     mkdir -p "$work/rpm/SOURCES" "$work/unpacked"
     cp "$binary" LICENSE "$work/rpm/SOURCES/"
     rpmbuild -bb --define "_topdir $work/rpm" --define "db_version $version" tools/release/breaktest-db.spec
     cp "$work"/rpm/RPMS/*/breaktest-db-"$version"-*.rpm "dist/$name.rpm"
     rpm2cpio "dist/$name.rpm" | (cd "$work/unpacked" && cpio -id)
-    check_version "$work/unpacked/usr/bin/breaktest-db"
+    check_install "$work/unpacked/usr/bin"
     ;;
   *) exit 1 ;;
 esac
 
-tar -czf "dist/$name.tar.gz" LICENSE -C target/release breaktest-db
+mkdir "$work/archive"
+ln -s breaktest-db "$work/archive/btdb"
+tar -czf "dist/$name.tar.gz" LICENSE -C "$PWD/target/release" breaktest-db -C "$work/archive" btdb
 tar -xzf "dist/$name.tar.gz" -C "$work"
-check_version "$work/breaktest-db"
+check_install "$work"

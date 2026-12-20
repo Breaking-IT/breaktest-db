@@ -1835,6 +1835,8 @@ mod chart_aggregates;
 mod sampler_response;
 mod pooled;
 mod service;
+#[cfg(feature = "server")]
+pub(crate) use service::btdb;
 pub use service::{Embedded, RequestTiming};
 #[cfg(feature = "experiments")]
 #[path = "../../experiments/live_transport.rs"]

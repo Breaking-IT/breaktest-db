@@ -26,7 +26,7 @@ jobs:
       - id: check
         shell: bash
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "breaktest-db") | .version')
           if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
              [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
             echo "::error::Expected a stable tag matching Cargo.toml (v$version)"
@@ -42,7 +42,12 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: cargo +stable publish --locked --dry-run --registry crates-io
+      - name: Rehearse both crates in dependency order
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        run: cargo +stable publish --workspace --locked --dry-run --registry crates-io
+      - name: Verify the database against the published ingest crate before releasing
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: cargo +stable publish -p breaktest-db --locked --dry-run --registry crates-io
 
   package:
     needs: version
@@ -78,6 +83,13 @@ jobs:
             binary=/usr/bin/breaktest-db
           fi
           test "$("$binary" --version)" = "BreakTest DB ${{ needs.version.outputs.version }}"
+          cli="$(dirname "$binary")/btdb"
+          export BTDB_DATA_DIR="$(mktemp -d)"
+          trap '"$cli" stop' EXIT
+          "$cli" start --port 0
+          "$cli" status | grep 'ready=true'
+          "$cli" restart
+          "$cli" stop
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.runner }}
@@ -235,6 +247,6 @@ jobs:
       - run: rustup update stable --no-self-update
       - id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
-      - run: cargo +stable publish --locked --registry crates-io
+      - run: cargo +stable publish -p breaktest-db --locked --registry crates-io
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

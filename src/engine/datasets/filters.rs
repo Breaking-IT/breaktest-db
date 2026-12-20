@@ -164,7 +164,7 @@ impl Numeric {
             _ => return None,
         })
     }
-    fn signed(v: &[u8]) -> Option<i128> {
+    pub(super) fn signed(v: &[u8]) -> Option<i128> {
         Some(match v.len() {
             2 => i16::from_be_bytes(v.try_into().ok()?) as i128,
             4 => i32::from_be_bytes(v.try_into().ok()?) as i128,
@@ -172,7 +172,7 @@ impl Numeric {
             _ => return None,
         })
     }
-    fn unsigned(v: &[u8]) -> Option<u64> {
+    pub(super) fn unsigned(v: &[u8]) -> Option<u64> {
         Some(match v.len() {
             4 => u32::from_be_bytes(v.try_into().ok()?) as u64,
             8 => u64::from_be_bytes(v.try_into().ok()?),

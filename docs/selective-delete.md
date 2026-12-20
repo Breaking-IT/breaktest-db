@@ -40,7 +40,7 @@ Both requests accept optional start inclusive and end exclusive, in native table
 
 * eq, ne, in and not_in accept typed scalar values or lists of 1–65,536 values for list operators. Comparisons use normalized stored bytes. Only is_null and is_not_null select by nullness.
 * Text supports starts_with, not_starts_with, ends_with and regex. Regex uses regex-lite, searches within the string and defaults to case-sensitive matching. Anchor with ^ and $ for a full match. Patterns are limited to 4,096 bytes, 64 levels of nesting and a 256 KiB compiled size.
-* Use gt, gte, lt or lte on numeric columns. Supply JSON numbers for integers and floats, and decimal strings for decimal columns. Integer comparison preserves all 64 bits. Use a client that preserves large JSON integers for nanosecond bounds and uint64 predicates. These filters also work on aggregate. Query retains its original semantics.
+* Use gt, gte, lt or lte on numeric columns. Supply JSON numbers for integers and floats, and decimal strings for decimal columns. Integer comparison preserves all 64 bits. Use a client that preserves large JSON integers for nanosecond bounds and uint64 predicates. These filters also work on aggregate and [raw query](queries.md#filter-and-page-raw-rows).
 * Negative conditions may match almost all data. Prefer an explicit allowlist of names to remove and add a host predicate where names recur.
 
 ## Correction or retention

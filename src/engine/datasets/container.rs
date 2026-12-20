@@ -208,7 +208,7 @@ impl Index {
         plan: &Plan,
         start: i64,
         end: i64,
-        mut visit: impl FnMut(&Row) -> Result<()>,
+        mut visit: impl FnMut(Row) -> Result<()>,
     ) -> Result<()> {
         let summary = summary_columns();
         let columns = if width == 0 { &plan.columns } else { &summary };
@@ -234,7 +234,7 @@ impl Index {
                     .zip(columns)
                     .map(|(v, (_, k))| segments::value(v, k))
                     .collect();
-                result = visit(&r);
+                result = visit(r);
             });
             result
         })
@@ -255,6 +255,7 @@ impl Index {
             &format!("{table}/{width}"),
             start,
             end,
+            None,
             |_, _, _| true,
             |data, deleted, addr, _| visit(data, deleted, addr),
         )
@@ -274,8 +275,29 @@ impl Index {
             &format!("{table}/0"),
             start,
             end,
+            None,
             select,
             |data, deleted, addr, _| visit(data, deleted, addr),
+        )
+    }
+
+    pub(super) fn page_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        start: i64,
+        end: i64,
+        page: &super::raw::TimePage,
+        mut visit: impl FnMut(&[u8], Deleted) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            start,
+            end,
+            Some(page),
+            |_, _, _| true,
+            |data, deleted, _, _| visit(data, deleted),
         )
     }
 
@@ -285,21 +307,41 @@ impl Index {
         key: &str,
         start: i64,
         end: i64,
+        page: Option<&super::raw::TimePage>,
         select: impl Fn(Address, i64, i64) -> bool,
         mut visit: impl FnMut(&[u8], Deleted, Address, &Node) -> Result<()>,
     ) -> Result<()> {
-        for (&period, parts) in &self.partitions {
-            for (shard, part) in parts.iter().enumerate() {
+        let reverse = page.is_some_and(|p| p.reverse);
+        let mut periods = self.partitions.iter();
+        while let Some((&period, parts)) = if reverse {
+            periods.next_back()
+        } else {
+            periods.next()
+        } {
+            let mut shards = parts.iter().enumerate();
+            while let Some((shard, part)) = if reverse {
+                shards.next_back()
+            } else {
+                shards.next()
+            } {
                 let Some(trees) = part.trees.get(key) else {
                     continue;
                 };
-                if !trees.iter().any(|n| n.intersects(start, end)) {
+                if !trees
+                    .iter()
+                    .any(|n| n.intersects(start, end) && page.is_none_or(|p| p.accepts(n.lo, n.hi)))
+                {
                     continue;
                 }
                 let mut f = File::open(root.join(part.name(period, shard))).map_err(storage)?;
-                let mut stack: Vec<_> = trees.iter().rev().cloned().collect();
+                let mut stack = trees.clone();
+                if !reverse {
+                    stack.reverse();
+                }
                 while let Some(node) = stack.pop() {
-                    if !node.intersects(start, end) {
+                    if !node.intersects(start, end)
+                        || page.is_some_and(|p| !p.accepts(node.lo, node.hi))
+                    {
                         continue;
                     }
                     if node.at < HEADER
@@ -329,7 +371,11 @@ impl Index {
                         {
                             return Err(storage("invalid container index page"));
                         }
-                        stack.extend(children.into_iter().rev());
+                        if reverse {
+                            stack.extend(children);
+                        } else {
+                            stack.extend(children.into_iter().rev());
+                        }
                     } else {
                         visit(
                             &data,
@@ -892,6 +938,7 @@ impl Dataset {
                         key,
                         0,
                         i64::MAX,
+                        None,
                         |_, _, _| true,
                         |data, deleted, _, node| {
                             let encoded;

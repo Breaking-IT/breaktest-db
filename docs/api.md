@@ -10,11 +10,27 @@ See [InfluxDB-compatible writes](influx-write.md) for line protocol, gzip, scope
 
 JSON API requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
 
+## Query endpoints
+
+Use the same paths and JSON bodies with HTTP POST or `Embedded::admin`. Ranges include the start and exclude the end.
+
+| Path | Request and result |
+| --- | --- |
+| `/datasets/{id}/query` | [Select, filter, sort and page raw rows](queries.md#filter-and-page-raw-rows) or request a configured rollup interval. |
+| `/datasets/{id}/aggregate` | [Group measurements](queries.md#compare-routes-by-second), [compute percentiles and counter rates](queries.md#percentiles-and-reset-aware-counters) or [compare windows](queries.md#calculate-fill-and-compare) in one dataset. |
+| `/datasets/{id}/distinct` | [Discover values](selective-delete.md#inspect-and-preview) with counts and first and last timestamps. |
+| `/runs/{id}/query` | [Inspect native requests](runs.md#find-slow-requests) or read summaries for a single run. Native filters use an object, while dataset filters use an array of conditions. |
+| `/runs/{id}/compare` | [Compare two runs](runs.md#compare-two-runs) by elapsed time, sampler and transaction. |
+
+Check [time units and origins](queries.md#use-the-right-clock) before reusing a range across endpoints.
+
 ## Performance runs
+
+For a local BreakTest project, [connect with `--db-url`](install.md#connect-the-breaktest-cli). The steps below describe how a controller provisions a run for separate producers.
 
 1. An administrator creates the run with POST /runs/create. Use an ID of 1–64 ASCII letters, digits, underscores or hyphens. Generate distinct random tokens of at least 32 bytes per source. Set origin_us to the test start in microseconds since **2000-01-01 UTC**. Subtract 946684800000000 from Unix microseconds.
 2. Each producer calls /runs/{id}/hello. Keep the incarnation and check the accepted sequence before resuming. Use the same token throughout that source's lifetime.
-3. POST /runs/{id}/ingest/batch with X-Incarnation and X-Sequence starting at 1. The body is a zstd-compressed multipart/mixed envelope. Each part carries X-Table and X-Format binary with a PostgreSQL COPY stream matching the [wire schema](../src/engine/live/wire-schema.json). Keep the compressed body within 8 MiB, decoded body within 32 MiB and zstd window at most 2^18 bytes. Retry an uncertain delivery with the same sequence and identical body.
+3. POST /runs/{id}/ingest/batch with X-Incarnation and X-Sequence starting at 1. For producers using [native binary ingestion](../ingest/README.md), follow the negotiated format. For COPY, the body is a zstd-compressed multipart/mixed envelope. Each part carries X-Table and X-Format binary with a PostgreSQL COPY stream matching the [wire schema](../src/engine/live/wire-schema.json). Keep the compressed body within 8 MiB, decoded body within 32 MiB and zstd window at most 2^18 bytes. Retry an uncertain delivery with the same sequence and identical body.
 4. X-Watermark-Us marks an exclusive completeness boundary. An idle producer can post before_us to /runs/{id}/watermark at the accepted sequence. Do not advance beyond data that may still arrive late. Open data can be visible before it is complete.
 5. POST /runs/{id}/finish with the last acknowledged sequence and incarnation per source. The controller checks /runs/{id}/prepare-finalize and then calls /runs/{id}/finalize with admin credentials. Wait for producers and pending data on a conflict. Explicit incomplete finalization preserves unknown coverage. Omit generator_hardware when unavailable. An empty object is invalid.
 6. Read /runs/{id}/snapshot for source state and gaps. POST /runs/{id}/query for measurements. A run token does not authorize administrative queries.
