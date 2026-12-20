@@ -207,6 +207,49 @@ fn projections_preserve_integer_precision_and_float_types() {
 }
 
 #[test]
+fn decimal_order_preserves_precision_stable_ties_and_nulls_across_pages() {
+    let dir = Temp::new("decimal-order");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([["time", "timestamp_us", false], ["cost", "decimal", true]]);
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([
+            [0, null],
+            [1, "10.0"],
+            [2, "2.00"],
+            [3, "9007199254740992.02"],
+            [4, "-1.25"],
+            [5, "2.0"],
+            [6, "9007199254740992.01"],
+            [7, null]
+        ]),
+    );
+    for _ in 0..2 {
+        for (dir, expected) in [
+            ("asc", [4, 2, 5, 1, 6, 3, 0, 7]),
+            ("desc", [3, 6, 1, 2, 5, 4, 0, 7]),
+        ] {
+            for (page, ids) in expected.chunks(2).enumerate() {
+                let q = json!({"table":"points","start":0,"end":8,"columns":["time"],
+                    "order_by":["cost",dir],"limit":2,"offset":page*2});
+                assert_eq!(
+                    call(&db, "query", &q).unwrap()["rows"],
+                    json!([[ids[0]], [ids[1]]])
+                );
+            }
+        }
+        let q = json!({"table":"points","start":0,"end":8,"order_by":["cost","asc"]});
+        assert_eq!(
+            call(&db, "query", &q).unwrap()["rows"][1],
+            json!([2, "2.00"])
+        );
+        call(&db, "flush", &json!({})).unwrap();
+    }
+}
+
+#[test]
 fn first_and_last_preserve_non_numeric_values() {
     let dir = Temp::new("types");
     let db = dir.db(false);

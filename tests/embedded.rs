@@ -99,6 +99,19 @@ fn populated_run_survives_embedded_reopen() {
     assert_eq!(query["requests"], requests);
     assert_eq!(query["transactions"], transactions);
     let compare = json!({"baseline_run_id":"example","start_us":0,"end_us":1000000,"baseline_start_us":0,"baseline_end_us":1000000,"bucket_us":1000000});
+    // Reject invalid primary IDs before parsing the comparison or dispatching a query.
+    for id in ["", "..", "bad.id", &"x".repeat(65)] {
+        let path = format!("/runs/{id}/compare");
+        assert_eq!(reader.admin(&path, &json!({})).unwrap_err(), "400 run id");
+    }
+    let mut invalid = compare.clone();
+    invalid["baseline_run_id"] = json!("..");
+    assert!(
+        reader
+            .admin("/runs/example/compare", &invalid)
+            .unwrap_err()
+            .starts_with("400")
+    );
     let paired = reader.admin("/runs/example/compare", &compare).unwrap();
     assert_eq!(paired["rows"][0][3], 2);
     assert_eq!(paired["rows"][0][4], 2);

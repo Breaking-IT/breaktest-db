@@ -208,7 +208,7 @@ impl Index {
         plan: &Plan,
         start: i64,
         end: i64,
-        mut visit: impl FnMut(&Row) -> Result<()>,
+        mut visit: impl FnMut(Row) -> Result<()>,
     ) -> Result<()> {
         let summary = summary_columns();
         let columns = if width == 0 { &plan.columns } else { &summary };
@@ -234,7 +234,7 @@ impl Index {
                     .zip(columns)
                     .map(|(v, (_, k))| segments::value(v, k))
                     .collect();
-                result = visit(&r);
+                result = visit(r);
             });
             result
         })

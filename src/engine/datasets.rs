@@ -880,7 +880,10 @@ impl Dataset {
         } = self.snapshot(table);
         let mut rows = vec![];
         let mut groups = Groups::new();
-        let mut accept = |row: &Row, aggregate: bool| -> Result<()> {
+        // Disk decoders already own each row. Only clone borrowed live rows
+        // when they actually become part of the raw response.
+        use std::borrow::Cow;
+        let mut accept = |row: Cow<'_, Row>, aggregate: bool| -> Result<()> {
             let t = row[0].as_i64().ok_or("503 invalid timestamp")?;
             if t < start || t >= end {
                 return Ok(());
@@ -897,10 +900,10 @@ impl Dataset {
                         row[5].as_f64(),
                     );
                 } else {
-                    add(&mut groups, row, dim, val, width);
+                    add(&mut groups, &row, dim, val, width);
                 }
             } else {
-                rows.push(row.clone());
+                rows.push(row.into_owned());
             }
             let n = groups.len() + rows.len();
             if n > 100_000 {
@@ -923,10 +926,10 @@ impl Dataset {
                     &path.join(format!("agg-{table}-{width}")),
                     Some(start),
                     Some(end - 1),
-                    |r| accept(&r, true),
+                    |r| accept(Cow::Owned(r), true),
                 )?;
             } else {
-                segments::range_rows(&raw, Some(start), Some(end - 1), |r| accept(&r, false))?;
+                segments::range_rows(&raw, Some(start), Some(end - 1), |r| accept(Cow::Owned(r), false))?;
             }
         }
         if let Some(index) = index {
@@ -940,7 +943,7 @@ impl Dataset {
                     return Err("409 raw data expired for partial bucket".into());
                 }
                 index.scan(&self.root, table, width, plan, lo, hi, |r| {
-                    accept(r, width != 0)
+                    accept(Cow::Owned(r), width != 0)
                 })
             };
             if let Some(width) = interval.filter(|_| index.clean(table, start, end)) {
@@ -963,17 +966,17 @@ impl Dataset {
             .flatten()
             .chain(&chunks)
         {
-            chunk.visit(plan, start, end, |r| accept(r, false))?;
+            chunk.visit(plan, start, end, |r| accept(Cow::Borrowed(r), false))?;
         }
         if let Some(b) = frozen
             && let Some(data) = b.rows.get(table)
         {
             for row in data {
-                accept(row, false)?;
+                accept(Cow::Borrowed(row), false)?;
             }
         }
         for row in &active {
-            accept(row, false)?;
+            accept(Cow::Borrowed(row), false)?;
         }
         if let Some((dim, _, _)) = rollup {
             let rows: Vec<_> = groups

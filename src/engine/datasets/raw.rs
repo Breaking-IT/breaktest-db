@@ -35,6 +35,15 @@ pub(super) fn projected_value(v: Option<&[u8]>, kind: &str) -> Result<Value> {
     })
 }
 
+struct PageOrder {
+    pos: usize,
+    desc: bool,
+    by_time: bool,
+    bounded: bool,
+    offset: usize,
+    cap: usize,
+}
+
 impl Dataset {
     fn projected(
         &self,
@@ -281,19 +290,79 @@ impl Dataset {
             return Err("400 invalid page range".into());
         }
         let bounded = q.get("limit").is_some();
+        let order = PageOrder {
+            pos,
+            desc,
+            by_time: key == 0,
+            bounded,
+            offset,
+            cap,
+        };
+        // Decimal keys travel with the retained rows. Other sorts use a zero-sized
+        // key and compare the projected values directly.
+        let mut rows = if kind == "decimal" {
+            self.ordered_rows(
+                table,
+                plan,
+                start..end,
+                &cols,
+                q.get("filters"),
+                order,
+                |v| v.as_str()?.parse::<bigdecimal::BigDecimal>().ok(),
+                |_, _, a, b| a.cmp(b),
+            )?
+        } else {
+            self.ordered_rows(
+                table,
+                plan,
+                start..end,
+                &cols,
+                q.get("filters"),
+                order,
+                |_| (),
+                |x, y, _, _| compare(kind, x, y),
+            )?
+        };
+        if cols.len() > names.len() {
+            for row in &mut rows {
+                row.truncate(names.len());
+            }
+        }
+        Ok(query_result(json!(names), rows, transpose))
+    }
+
+    fn ordered_rows<K>(
+        &self,
+        table: &str,
+        plan: &Plan,
+        range: std::ops::Range<i64>,
+        cols: &[usize],
+        filters: Option<&Value>,
+        order: PageOrder,
+        cache: impl Fn(&Value) -> K,
+        compare: impl Fn(&Value, &Value, &K, &K) -> Ordering,
+    ) -> Result<Vec<Row>> {
+        let PageOrder {
+            pos,
+            desc,
+            by_time,
+            bounded,
+            offset,
+            cap,
+        } = order;
         let mut rows = Vec::new();
         let page = TimePage {
-            reverse: bounded && key == 0 && desc,
+            reverse: bounded && by_time && desc,
             ..Default::default()
         };
         // Keep only the best page plus one batch. The sequence breaks ties
         // deterministically even across unordered segments and pending writes.
-        let cmp = |a: &(i64, Row), b: &(i64, Row)| {
+        let cmp = |a: &(i64, Row, K), b: &(i64, Row, K)| {
             let (x, y) = (&a.1[pos], &b.1[pos]);
             let o = if x.is_null() || y.is_null() {
                 x.is_null().cmp(&y.is_null())
             } else {
-                let o = compare(kind, x, y);
+                let o = compare(x, y, &a.2, &b.2);
                 if desc { o.reverse() } else { o }
             };
             o.then_with(|| a.0.cmp(&b.0))
@@ -303,9 +372,9 @@ impl Dataset {
             table,
             plan,
             &self.snapshot(table),
-            start..end,
-            &cols,
-            q.get("filters"),
+            range,
+            cols,
+            filters,
             &page,
             |reverse, row| {
                 seq += 1;
@@ -315,7 +384,8 @@ impl Dataset {
                 if !bounded && seq > 100_000 {
                     return Err("400 narrow dataset query".into());
                 }
-                let entry = (if reverse { -seq } else { seq }, row);
+                let cached = cache(&row[pos]);
+                let entry = (if reverse { -seq } else { seq }, row, cached);
                 // The pivot remains in place between reductions. Reject rows
                 // behind it without repartitioning a large offset repeatedly.
                 if bounded && rows.len() >= cap && cmp(&entry, &rows[cap - 1]).is_gt() {
@@ -325,7 +395,7 @@ impl Dataset {
                 if bounded && (rows.len() == cap || rows.len() >= cap + cap.clamp(256, 8192)) {
                     rows.select_nth_unstable_by(cap - 1, cmp);
                     rows.truncate(cap);
-                    if key == 0 {
+                    if by_time {
                         page.cutoff.set(rows[cap - 1].1[pos].as_i64());
                     }
                 }
@@ -342,17 +412,11 @@ impl Dataset {
         if rows.len() > offset {
             rows[offset..].sort_unstable_by(cmp);
         }
-        Ok(query_result(
-            json!(names),
-            rows.into_iter()
-                .skip(offset)
-                .map(|(_, mut row)| {
-                    row.truncate(names.len());
-                    row
-                })
-                .collect(),
-            transpose,
-        ))
+        Ok(rows
+            .into_iter()
+            .skip(offset)
+            .map(|(_, row, _)| row)
+            .collect())
     }
 }
 
@@ -367,10 +431,59 @@ fn compare(kind: &str, x: &Value, y: &Value) -> Ordering {
             x.as_i64().cmp(&y.as_i64())
         }
         "boolean" => x.as_bool().cmp(&y.as_bool()),
-        "decimal" => {
-            let parse = |v: &Value| v.as_str()?.parse::<bigdecimal::BigDecimal>().ok();
-            parse(x).cmp(&parse(y))
-        }
         _ => x.as_str().cmp(&y.as_str()),
     }
+}
+
+#[test]
+fn decimal_sort_extracts_one_key_per_row_across_pivot_reductions() {
+    let root = std::env::temp_dir().join(format!("decimal-keys-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    write_json(
+        &root.join("profile.json"),
+        &json!({
+            "version":1,"lifecycle":"continuous","settings":{"flush_ms":60000,"flush_rows":50000,"flush_bytes":8388608},
+            "tables":{"points":[["time","timestamp_s",false],["cost","decimal",false]]}
+        }),
+    )
+    .unwrap();
+    let db = Dataset::open(root.clone(), false, Policy::default()).unwrap();
+    // Descending input keeps replacing the pivot of an ascending page.
+    let rows = (0..1024)
+        .map(|i| vec![json!(i), json!((1024 - i).to_string())])
+        .collect();
+    db.append("points", rows, 32768).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let order = PageOrder {
+        pos: 1,
+        desc: false,
+        by_time: false,
+        bounded: true,
+        offset: 10,
+        cap: 20,
+    };
+    let page = db
+        .ordered_rows(
+            "points",
+            &db.plans["points"],
+            0..1024,
+            &[0, 1],
+            None,
+            order,
+            |v| {
+                calls.set(calls.get() + 1);
+                v.as_str()
+                    .unwrap()
+                    .parse::<bigdecimal::BigDecimal>()
+                    .unwrap()
+            },
+            |_, _, a, b| a.cmp(b),
+        )
+        .unwrap();
+    assert_eq!(calls.get(), 1024);
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[0][1], "11");
+    assert_eq!(page[9][1], "20");
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
 }
