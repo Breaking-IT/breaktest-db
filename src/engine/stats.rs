@@ -86,8 +86,8 @@ impl Stats {
             s.n[i] = int64(&r[6 + 2 * i]);
         }
         if hist {
-            s.all = hist_decode(r[17].as_ref().unwrap()).into();
-            s.success = hist_decode(r[18].as_ref().unwrap()).into()
+            visit_hist(r[17].as_ref().unwrap(), |k, n| s.all.add(k, n));
+            visit_hist(r[18].as_ref().unwrap(), |k, n| s.success.add(k, n));
         }
         s
     }
@@ -151,9 +151,19 @@ fn put(mut v: u64, b: &mut Vec<u8>) {
     }
     b.push(v as u8)
 }
+#[inline]
 fn get(b: &mut &[u8]) -> u64 {
-    let mut v = 0;
-    for shift in (0..=63).step_by(7) {
+    let first = take(b, 1)[0];
+    if first < 128 {
+        return first as u64;
+    }
+    get_rest(b, first)
+}
+#[cold]
+#[inline(never)]
+fn get_rest(b: &mut &[u8], first: u8) -> u64 {
+    let mut v = (first & 127) as u64;
+    for shift in (7..=63).step_by(7) {
         let x = take(b, 1)[0];
         assert!(shift < 63 || x <= 1);
         v |= ((x & 127) as u64) << shift;
@@ -187,6 +197,7 @@ pub fn hist_encode(h: &impl Pairs) -> Vec<u8> {
     }
     b
 }
+#[cfg(any(test, feature = "experiments"))]
 pub fn hist_decode(b: &[u8]) -> BTreeMap<i32, u64> {
     let mut h = BTreeMap::new();
     visit_hist(b, |x, count| { h.insert(x, count); });
@@ -213,22 +224,43 @@ pub fn percentiles(h: &impl Pairs) -> Value {
     if n == 0 {
         return Value::Null;
     }
-    let rank = |rank: u64| {
-        let mut total = 0;
-        for (x, count) in h.pairs() {
-            total += count;
-            if total > rank {
-                return x as f64;
+    const PS: [f64; 5] = [0.5, 0.75, 0.9, 0.95, 0.99];
+    let mut xs = [0.0f64; 5];
+    let mut lo_ranks = [0u64; 5];
+    let mut hi_ranks = [0u64; 5];
+    for (i, &p) in PS.iter().enumerate() {
+        let x = p * (n - 1) as f64;
+        xs[i] = x;
+        lo_ranks[i] = x.floor() as u64;
+        hi_ranks[i] = x.ceil() as u64;
+    }
+    let mut lo_vals = [0.0f64; 5];
+    let mut hi_vals = [0.0f64; 5];
+    let mut lo_done = [false; 5];
+    let mut hi_done = [false; 5];
+    let mut total = 0u64;
+    for (x, count) in h.pairs() {
+        total += count;
+        let xf = x as f64;
+        for i in 0..5 {
+            if !lo_done[i] && total > lo_ranks[i] {
+                lo_vals[i] = xf;
+                lo_done[i] = true;
+            }
+            if !hi_done[i] && total > hi_ranks[i] {
+                hi_vals[i] = xf;
+                hi_done[i] = true;
             }
         }
-        panic!("hist rank")
-    };
-    json!([0.5, 0.75, 0.9, 0.95, 0.99].map(|p| {
-        let x = p * (n - 1) as f64;
-        let lo = rank(x.floor() as u64);
-        // Match the PostgreSQL benchmark build's single-rounding float8 lerp.
-        // Separate multiplication/addition differs by one ULP on real NLO tails.
-        (rank(x.ceil() as u64) - lo).mul_add(x - x.floor(), lo)
+        if hi_done[4] {
+            break;
+        }
+    }
+    assert!(lo_done.iter().all(|&b| b) && hi_done.iter().all(|&b| b), "hist rank");
+    // Match the PostgreSQL benchmark build's single-rounding float8 lerp.
+    // Separate multiplication/addition differs by one ULP on real NLO tails.
+    json!(std::array::from_fn::<_, 5, _>(|i| {
+        (hi_vals[i] - lo_vals[i]).mul_add(xs[i] - xs[i].floor(), lo_vals[i])
     }))
 }
 #[cfg(test)]

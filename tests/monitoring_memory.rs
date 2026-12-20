@@ -1,7 +1,7 @@
 //! The store can refuse a high-cardinality native read and resume ingestion within its memory budget.
 #![cfg(target_os = "linux")]
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::io::{Read, Write};

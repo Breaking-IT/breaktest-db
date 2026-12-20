@@ -78,11 +78,12 @@ impl LiveFiles {
                 let chunks = blocks.chunks(batch).skip(lane).step_by(workers.0);
                 let (init, add, window) = (&init, &add, &window);
                 scope.spawn(move || {
+                    let mut files = codec::OpenSegments::default();
                     for chunk in chunks {
                         let mut result = init();
                         for (path, offset, len) in chunk {
                             crate::engine::memory::allocation(4 * 1024 * 1024);
-                            codec::read_numeric_range(path, *offset, offset + len, cols, |r| {
+                            files.numeric(path, *offset, offset + len, cols, |r| {
                                 if window.contains(&r[0].unwrap()) {
                                     add(&mut result, r);
                                 }

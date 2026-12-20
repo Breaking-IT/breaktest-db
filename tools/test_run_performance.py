@@ -17,6 +17,46 @@ def series():
 
 
 class RunPerformance(unittest.TestCase):
+    def test_embedded_peak_margin_is_inclusive_and_specific(self):
+        samples = series()
+        for mode in ("embedded", "server"):
+            for row in samples[f"{mode}_profile"]:
+                row["peak_mib"] += 5
+                row["live_rss_mib"] += 1
+        summary, failures = report(samples)
+        self.assertIn("+5.00% | 16/16 | within margin", summary)
+        self.assertEqual(
+            failures, ["embedded.live_rss_mib", "server.live_rss_mib", "server.peak_mib"]
+        )
+
+    def test_embedded_peak_uses_median_of_paired_ratios(self):
+        samples = series()
+        base, candidate = samples["embedded_base"], samples["embedded_profile"]
+        # The ratio of medians exceeds 5%, but most pairs increase by 4%.
+        for i, (a, b) in enumerate(zip(base, candidate)):
+            a["peak_mib"] = 20 + i
+            b["peak_mib"] = a["peak_mib"] * (1.2 if i in (7, 8) else 1.04)
+        self.assertEqual(report(samples)[1], [])
+        for a, b in zip(base, candidate):
+            b["peak_mib"] = a["peak_mib"] * 1.0501
+        self.assertEqual(report(samples)[1], ["embedded.peak_mib"])
+
+    def test_embedded_peak_scales_with_baseline(self):
+        for baseline, expected in [(10, ["embedded.peak_mib"]), (40, [])]:
+            with self.subTest(baseline=baseline):
+                samples = series()
+                for row in samples["embedded_base"]:
+                    row["peak_mib"] = baseline
+                for row in samples["embedded_profile"]:
+                    row["peak_mib"] = baseline + 1
+                self.assertEqual(report(samples)[1], expected)
+
+    def test_embedded_peak_still_requires_consistency(self):
+        samples = series()
+        for row in samples["embedded_profile"][:10]:
+            row["peak_mib"] += 10
+        self.assertEqual(report(samples)[1], [])
+
     def test_outlier_and_improvements(self):
         samples = series()
         samples["server_profile"][0]["peak_mib"] = 5000

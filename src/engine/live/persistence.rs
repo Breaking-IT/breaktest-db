@@ -35,7 +35,7 @@ impl State {
         // Regular checkpoints stay small, and a restarted writer never saves
         // partial history as if it covered the entire run.
         if self.sealed {
-            if let Some(index) = self.transaction_index.as_ref().and_then(|i| i.encode()) {
+            if let Some(index) = self.transaction_index.get().and_then(|i| i.encode()) {
                 state["transaction_seconds_v1"] = index;
             }
         }
@@ -112,7 +112,7 @@ impl State {
             })
         }))
         .map_err(|_| "503 invalid unified checkpoint")?;
-        let Some(p) = loaded else {
+        let Some(mut p) = loaded else {
             if !writable {
                 return Err("409 unpublished bundle".into());
             }
@@ -142,9 +142,9 @@ impl State {
         s.unknown = p["unknown"].as_bool().unwrap();
         s.sealed = p["sealed"].as_bool().unwrap();
         s.transaction_index = if s.sealed {
-            transaction_summary::LiveIndex::decode(&p["transaction_seconds_v1"])
+            transaction_summary::LazyIndex::encoded(p["transaction_seconds_v1"].take())
         } else {
-            None
+            transaction_summary::LazyIndex::ready(None)
         };
         s.normal_closures = p["normal_closures"].as_u64().unwrap();
         s.corrections = p["corrections"].as_u64().unwrap();

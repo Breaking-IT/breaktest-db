@@ -3,7 +3,7 @@
 use super::*;
 use bt_ingest::{Batch, Series};
 
-fn auxiliary(run: &str, name: &str, rows: &[Row]) -> Result<()> {
+fn auxiliary(run: &str, name: &str, rows: &[Row]) -> Result<(Option<(i64, i64)>, usize)> {
     // requests_raw has a dedicated typed representation. JVM expansion is a
     // COPY writer feature, not part of the v1 Rust writer protocol.
     if !matches!(
@@ -20,27 +20,36 @@ fn auxiliary(run: &str, name: &str, rows: &[Row]) -> Result<()> {
         .get(name)
         .ok_or("400 unknown table")?
         .rules;
+    let (mut first, mut last) = (i64::MAX, i64::MIN);
+    let mut bytes = 0usize;
     for row in rows {
         if row.len() != rules.len() {
             return Err("400 wrong native column count".into());
         }
-        for (cell, rule) in row.iter().zip(rules) {
-            let Some(bytes) = cell.as_deref() else {
+        bytes += 24 + row.len() * 24;
+        for (idx, (cell, rule)) in row.iter().zip(rules).enumerate() {
+            let Some(bytes_cell) = cell.as_deref() else {
                 if rule.required || rule.run_id {
                     return Err("400 missing native field".into());
                 }
                 continue;
             };
-            if rule.width.is_some_and(|width| bytes.len() != width)
-                || (rule.run_id && bytes != run.as_bytes())
-                || (rule.boolean && bytes != [0] && bytes != [1])
-                || (rule.text && std::str::from_utf8(bytes).is_err())
+            if rule.width.is_some_and(|width| bytes_cell.len() != width)
+                || (rule.run_id && bytes_cell != run.as_bytes())
+                || (rule.boolean && bytes_cell != [0] && bytes_cell != [1])
+                || (rule.text && std::str::from_utf8(bytes_cell).is_err())
             {
                 return Err("400 invalid native field".into());
             }
+            bytes += bytes_cell.len();
+            if idx == 0 {
+                let t = i64v(bytes_cell);
+                first = first.min(t);
+                last = last.max(t);
+            }
         }
     }
-    Ok(())
+    Ok(((first <= last).then_some((first, last)), bytes))
 }
 
 pub(in crate::engine::live) fn decode_native(
@@ -87,9 +96,21 @@ pub(in crate::engine::live) fn decode_native(
             charts: Default::default(),
             jvm: vec![],
             errors: vec![],
+            transactions: Default::default(),
         };
+        d.admission.run = run.to_owned();
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         for (name, rows) in tables {
-            auxiliary(run, &name, &rows)?;
+            let (range, tbytes) = auxiliary(run, &name, &rows)?;
+            d.admission.aux_charge += tbytes;
+            *d.admission.table_bytes.entry(name.clone()).or_default() += tbytes;
+            if let Some((a, b)) = range {
+                lo = lo.min(a);
+                hi = hi.max(b);
+                d.admission.ranges.entry(name.clone())
+                    .and_modify(|(x, y)| { *x = (*x).min(a); *y = (*y).max(b); })
+                    .or_insert((a, b));
+            }
             match d.tables.entry(name) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(rows);
@@ -102,8 +123,8 @@ pub(in crate::engine::live) fn decode_native(
 
         // Separate worker dictionaries may contain the same series. Resolve
         // each distinct index once, in request order just like COPY.
-        let mut by_key = HashMap::<&Series, i32>::new();
-        let mut labels = HashMap::new();
+        let mut by_key = HashMap::<&Series, i32, crate::engine::FxBuild>::default();
+        let mut labels = HashMap::<(&String, &Option<String>), u32, crate::engine::FxBuild>::default();
         let mut series_labels = Vec::new();
         let mut ids = vec![None; batch.series.len()];
         // Keep only the most recent second per hot key. A late row goes
@@ -113,8 +134,12 @@ pub(in crate::engine::live) fn decode_native(
         let mut stats = Vec::<(i64, Stats)>::new();
         let mut locations = Vec::<(i64, (i64, i64))>::new();
         let mut numeric = BTreeMap::<(i64, i32), (i64, i64)>::new();
+        let mut req_lo = i64::MAX;
         for r in &batch.requests {
             crate::engine::memory::row();
+            req_lo = req_lo.min(r.time);
+            lo = lo.min(r.time);
+            hi = hi.max(r.time);
             let second = r.time.div_euclid(1_000_000);
             let start = second * 1_000_000;
             let index = r.series as usize;
@@ -209,6 +234,12 @@ pub(in crate::engine::live) fn decode_native(
         for (id, (time, loc)) in locations.into_iter().enumerate() {
             numeric.insert((time, id as i32), loc);
         }
+        if !d.packed.is_empty() {
+            d.admission.first_request = Some(req_lo);
+        }
+        if lo <= hi {
+            d.admission.times = Some((lo, hi));
+        }
         d.charts = chart_aggregates::finish_prepared(
             numeric,
             &d.series,
@@ -217,7 +248,8 @@ pub(in crate::engine::live) fn decode_native(
         d.jvm = metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[], Vec::as_slice));
         d.errors =
             error_groups::stream_rows(d.tables.get("requests_error").map_or(&[], Vec::as_slice));
-        d.prepare_admission(run);
+        d.transactions =
+            transaction_summary::prepare(d.tables.get("transactions").map_or(&[], Vec::as_slice));
         Ok((digest, d))
     })
     .map_err(|_| "400 invalid native batch")?

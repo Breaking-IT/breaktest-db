@@ -172,9 +172,9 @@ fn main() {
     }
     println!(
         "{}",
-        json!({"live_rss_mib":rss as f64/1048576.0,"ingest_cpu_ms":ingest_cpu_ms,"peak_rows_s":peak,"live_p95_us":live[23]/1000,"live_sha256":format!("{:x}",live_hash.finalize()),"rows_per_s":(BATCHES*ROWS) as f64/ingest,"seal_ms":seal*1000.,
+        json!({"live_rss_mib":rss as f64/1048576.0,"ingest_cpu_ms":ingest_cpu_ms,"peak_rows_s":peak,"live_p95_us":live[23]/1000,"live_sha256":hex::encode(live_hash.finalize()),"rows_per_s":(BATCHES*ROWS) as f64/ingest,"seal_ms":seal*1000.,
         "query_p50_us":times[19]/1000,"query_p95_us":times[37]/1000,"bundle_bytes":bytes,
-        "payload_sha256":format!("{:x}",digest.finalize()),"results_sha256":format!("{:x}",results.finalize())})
+        "payload_sha256":hex::encode(digest.finalize()),"results_sha256":hex::encode(results.finalize())})
     );
     fs::remove_dir_all(dir).unwrap();
 }

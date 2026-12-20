@@ -925,6 +925,49 @@ fn chart_aggregates_watermark_late_retry_restart_and_raw_edges() {
 }
 
 #[test]
+fn missed_aligned_checkpoint_does_not_split_the_next_block() {
+    let dir = std::env::temp_dir().join(format!("bt-missed-cut-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let config = json!({
+        "epochs":[1], "run_id":"cuts", "origin_us":0, "block_seconds":5,
+        "aligned_checkpoints":true, "checkpoint_ms":3600000
+    });
+    let mut s = State::empty(&dir, config.clone()).unwrap();
+    s.checkpoint().unwrap();
+    let initial = s.generation;
+    for second in 0..10 {
+        let body = full_batch("cuts", second * 1_000_000 + 100);
+        s.accept_full(0, 1, second as u64 + 1, "test-boundary", &body).unwrap();
+        // Miss the first boundary deterministically, as when a previous
+        // checkpoint is still publishing when the watermark arrives.
+        s.checkpoint_paused = second == 4;
+        mark(&mut s, 0, (second + 1) * 1_000_000).unwrap();
+        assert_eq!(s.generation, initial + u64::from(second == 9));
+    }
+    assert_eq!(s.checkpoint_seq, vec![10]);
+    let delta = storage::live::read_delta(&dir, initial);
+    let counts: Vec<_> = delta["blocks"].as_array().unwrap().iter()
+        .filter(|b| b["stream"] == "requests_raw")
+        .map(|b| b["rows"].as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, [5, 5]);
+
+    // A configured exposure limit must still cut a partial block.
+    s.config["checkpoint_exposure_bytes"] = json!(1);
+    s.accept_full(0, 1, 11, "test-boundary", &full_batch("cuts", 10_000_100)).unwrap();
+    mark(&mut s, 0, 11_000_000).unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.checkpoint_seq, vec![11]);
+    let before = s.verify_full();
+    let config = s.config.clone();
+    drop(s);
+    let restored = State::restore(&dir, config).unwrap();
+    assert_eq!(restored.verify_full(), before);
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn aligned_checkpoint_keeps_each_second_visible_and_restores_whole_batches() {
     let p=std::env::temp_dir().join(format!("bt-aligned-{}",now_inc()));fs::create_dir(&p).unwrap();
     let config=json!({"epochs":[1],"run_id":"aligned","recovery_contract":"checkpoint-gap-v1","origin_us":0,"block_seconds":10,"aligned_checkpoints":true,"block_buffer_bytes":1048576});
@@ -1093,7 +1136,7 @@ fn live_transaction_reduction_survives_checkpoint_and_filters_half_open_range() 
     s.accept_full(0,1,4,"test-boundary",&full_batch("tx",900)).unwrap();
     assert_eq!(old().unwrap(),before);
     assert_deferred_matches(&s,&q);
-    s.transaction_index=None; // Budget fallback retains exactly the raw answer.
+    s.transaction_index.clear(); // Budget fallback retains exactly the raw answer.
     assert_deferred_matches(&s,&q);
     let before=s.read(&q).unwrap();
     s.checkpoint().unwrap();let mut recovered=State::restore(&p,cfg).unwrap();
@@ -1572,7 +1615,7 @@ fn endurance_rollups_survive_rotation_restart_and_seal() {
                        "start_us":1,"end_us":180_000_000,"correct_connect":true});
         let mut tx = json!({"table":"transaction_live","start_us":2,"end_us":179_999_999,
                             "bucket_us":60_000_000});
-        s.transaction_index = None;
+        s.transaction_index.clear();
         let result = s.read(&q).unwrap();
         let minutes = s.read(&tx).unwrap();
         assert_eq!(minutes["rows"].as_array().unwrap().len(), 3);

@@ -76,7 +76,13 @@ fn fingerprint(name: &str, row: &Row) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(name);
     digest.update([0]);
-    serde_json::to_writer(&mut digest, row).expect("serializable row");
+    // digest 0.11 hashers no longer implement io::Write.
+    struct Feed<'a>(&'a mut Sha256);
+    impl std::io::Write for Feed<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.update(bytes); Ok(bytes.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    serde_json::to_writer(Feed(&mut digest), row).expect("serializable row");
     digest.finalize().into()
 }
 impl Recent {

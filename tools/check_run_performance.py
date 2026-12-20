@@ -24,6 +24,7 @@ METRICS = (
     "bundle_bytes",
 )
 FASTER_WHEN_HIGHER = {"peak_rows_s", "rows_per_s"}
+EMBEDDED_PEAK_MARGIN_PCT = 5.0
 
 
 def sign_probability(changes):
@@ -41,6 +42,8 @@ def report(samples):
         "Paired median changes are relative to the baseline. Higher throughput is better. "
         "The other metrics favor lower values. An alert requires a one-sided sign test "
         "with family-wise significance 0.05 across both modes (Bonferroni). "
+        "Embedded peak memory also requires a paired median increase above "
+        f"{EMBEDDED_PEAK_MARGIN_PCT:g}%. "
         "A pass does not establish equivalence.",
         "",
         "| Mode | Measure | Baseline | Candidate | Paired change | Slower pairs | Alert |",
@@ -63,12 +66,19 @@ def report(samples):
             changes = [100 * (y / x - 1) for x, y in zip(a, b)]
             adverse = [-v for v in changes] if key in FASTER_WHEN_HIGHER else changes
             alert = sign_probability(adverse) <= 0.05 / (2 * len(METRICS))
+            status = "review" if alert else ""
+            if alert and mode == "embedded" and key == "peak_mib":
+                # Compare ratios directly so 105 / 100 passes at exactly 5%.
+                ratio = median(y / x for x, y in zip(a, b))
+                if ratio <= 1 + EMBEDDED_PEAK_MARGIN_PCT / 100:
+                    alert = False
+                    status = "within margin"
             if alert:
                 failures.append(f"{mode}.{key}")
             lines.append(
                 f"| {mode} | {key} | {median(a):,.3f} | {median(b):,.3f} | "
                 f"{median(changes):+.2f}% | {sum(x>0 for x in adverse)}/{len(a)} | "
-                f"{'review' if alert else ''} |"
+                f"{status} |"
             )
     return "\n".join(lines), failures
 

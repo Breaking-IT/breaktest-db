@@ -582,7 +582,7 @@ impl Service {
             }
             if !verify {
                 // Hot live dashboard reads: plan under the lock, compute without it.
-                let planned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.read_deferred(&v)))
+                let planned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.read_deferred_wire(&v)))
                     .unwrap_or_else(|_| Err("503 storage read failed".into()));
                 match planned {
                     Ok(Some(deferred)) => {
@@ -590,7 +590,7 @@ impl Service {
                         let _deferred=crate::engine::profile::span("query_deferred");
                         // Published segment bytes are append-only; a run deleted or
                         // replaced meanwhile is a retryable miss, never a halt.
-                        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(deferred))
+                        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deferred(wire)))
                             .unwrap_or_else(|_| Err("409 run changed during read; retry".into()));
                         if directory_identity(&run.directory)!=Some(run.directory_identity) {
                             return Err("409 run changed during read; retry".into());
@@ -775,6 +775,8 @@ impl Service {
         {
             return Err("409 sealed run is immutable".into());
         }
+        #[cfg(feature = "server")]
+        let mut release_sealed = false;
         let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || -> Result<Value> {
                 if s.halted && op != "/delete" {
@@ -950,6 +952,10 @@ impl Service {
                         s.control("/seal", request)?;
                     }
                     bundle::publish(&s)?;
+                    #[cfg(feature = "server")]
+                    if self.readers.is_some() {
+                        release_sealed = true;
+                    }
                     return Ok(s.requested_snapshot(&v));
                 }
                 s.control(&op, v)
@@ -959,6 +965,22 @@ impl Service {
         match attempted {
             Ok(Ok(mut v)) => {
                 drop(s);
+                #[cfg(feature = "server")]
+                if release_sealed {
+                    // Published runs are served by disposable sealed readers;
+                    // drop the open-run resident state and writer cache in the supervisor.
+                    let removed = {
+                        let mut runs = self.runs.lock().unwrap();
+                        let removed = runs.remove(id);
+                        if runs.is_empty() {
+                            crate::engine::codec::cache::clear();
+                        }
+                        removed
+                    };
+                    drop(removed);
+                    drop(run);
+                    release_allocator_pages();
+                }
                 if let Some(wait) = pressure_wait {
                     v["ingest_pressure"] = super::pressure::feedback(wait);
                 }
@@ -977,6 +999,28 @@ impl Service {
         }
     }
 }
+
+fn release_allocator_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 #[cfg(feature="server")]
 fn scoped_token(key:&str,token:&str)->bool{
     std::env::var(key).is_ok_and(|value|value.len()>=32 && equal(&value,token))

@@ -216,7 +216,7 @@ mod tests {
             let plan = s.engine.as_ref().unwrap()
                 .plan_projected("transactions", 0, i64::MAX, &[0, 2, 3, 4, 7]);
             assert!(plan.sealed_ranges().is_none());
-            let tx = sealed(&plan, s.transaction_index.as_ref());
+            let tx = sealed(&plan, s.transaction_index.get());
             assert_eq!(tx.bounds, Some((10, 90_000_000)));
             assert_eq!(tx.locations().collect::<Vec<_>>(), vec![None]);
             assert_eq!(tx.groups.finish(&s), expected);
@@ -239,9 +239,9 @@ mod tests {
             "allow_incomplete":true,"compact":true})).unwrap();
         drop(s);
         let mut restored = State::restore_mode(&root,config,false).unwrap();
-        assert!(restored.transaction_index.is_some());
+        assert!(restored.transaction_index.get().is_some());
         for indexed in [true,false] {
-            if !indexed { restored.transaction_index = None; }
+            if !indexed { restored.transaction_index.clear(); }
             for _ in 0..2 {
                 for (q,expected) in &queries {
                     let result = restored.read(q).unwrap();
@@ -312,7 +312,7 @@ pub(super) fn live(s:&State,q:&Value)->Result<Value> {
     let width = q["bucket_us"].as_i64().ok_or("400 bucket_us")?;
     let aligned = index_aligned(width, bucket_origin(q)?);
     let (left, right) = whole_seconds(start, end);
-    let index = s.transaction_index.as_ref().filter(|i| !i.groups.is_empty())
+    let index = s.transaction_index.get().filter(|i| !i.groups.is_empty())
         .or_else(|| {
             let cache = s.saved_transactions.get()?.as_ref()?;
             (cache.start <= left && right <= cache.end).then_some(&cache.index)
@@ -402,6 +402,36 @@ impl Live {
 pub(super) type LiveGroups=BTreeMap<(i64,Option<String>),Live>;
 #[derive(Default)]
 pub(super) struct LiveIndex {groups:LiveGroups,charge:usize,cache:incremental::Cache}
+
+/// The sealed per-second index, decoded on first use. Read-only reopen
+/// would otherwise parse megabytes that minute plans usually make
+/// unnecessary; every access still observes exactly the decoded value.
+#[derive(Default)]
+pub(super) struct LazyIndex {
+    encoded: std::sync::Mutex<Option<Value>>,
+    decoded: std::sync::OnceLock<Option<LiveIndex>>,
+}
+impl LazyIndex {
+    pub(super) fn ready(index: Option<LiveIndex>) -> Self {
+        Self { encoded: Default::default(), decoded: std::sync::OnceLock::from(index) }
+    }
+    pub(super) fn encoded(value: Value) -> Self {
+        Self { encoded: std::sync::Mutex::new(Some(value)), decoded: Default::default() }
+    }
+    pub(super) fn get(&self) -> Option<&LiveIndex> {
+        self.decoded.get_or_init(|| {
+            let value = self.encoded.lock().unwrap_or_else(|p| p.into_inner()).take()?;
+            LiveIndex::decode(&value)
+        }).as_ref()
+    }
+    pub(super) fn get_mut(&mut self) -> Option<&mut LiveIndex> {
+        self.get();
+        self.decoded.get_mut().unwrap().as_mut()
+    }
+    pub(super) fn clear(&mut self) {
+        *self = Self::ready(None);
+    }
+}
 mod incremental;
 const INDEX_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -446,12 +476,29 @@ impl LiveIndex {
 
     pub(super) fn snapshot(&self,start:i64,end:i64)->LiveGroups {self.groups.range((start,None)..(end,None)).map(|(k,v)|(k.clone(),v.clone())).collect()}
 }
+pub(super) use incremental::{Prepared, prepare};
+pub(super) fn apply_prepared(s: &mut State, prepared: &Prepared) {
+    if s.config[MINUTES] == true
+        && s.transaction_minutes
+            .as_mut()
+            .is_some_and(|m| !incremental::apply_prepared_minutes(m, prepared))
+    {
+        s.transaction_minutes = None;
+    }
+    if s.transaction_index
+        .get_mut()
+        .is_some_and(|index| incremental::apply_prepared_index(index, prepared).is_none())
+    {
+        s.transaction_index.clear();
+    }
+}
+#[cfg(test)]
 pub(super) fn index_rows(s:&mut State,rows:&[Row]) {
     if s.config[MINUTES] == true && s.transaction_minutes.as_mut().is_some_and(|m| !m.update(rows)) {
         s.transaction_minutes = None;
     }
-    if s.transaction_index.as_mut().is_some_and(|index| incremental::update(index,rows).is_none()) {
-        s.transaction_index=None;
+    if s.transaction_index.get_mut().is_some_and(|index| incremental::update(index,rows).is_none()) {
+        s.transaction_index.clear();
     }
 }
 
@@ -509,6 +556,7 @@ impl Minutes {
         }
     }
 
+    #[cfg(test)]
     fn update(&mut self, rows: &[Row]) -> bool {
         for row in rows {
             let key = (int64(&row[0]).div_euclid(MINUTE) * MINUTE, text(&row[3]));
@@ -585,10 +633,29 @@ pub(super) fn minute_plan(s: &State, q: &Value) -> Result<Option<read::Deferred>
     let Some(minutes) = &s.transaction_minutes else {
         return Ok(None);
     };
-    let minutes = minutes.index.snapshot(left, right);
-    let edges: Vec<_> = [(start, left), (right, end)]
+    let mut snapshots = vec![minutes.index.snapshot(left, right)];
+    let mut raw_edges = Vec::new();
+    for (a, b) in [(start, left), (right, end)] {
+        if a >= b {
+            continue;
+        }
+        let (sl, sr) = whole_seconds(a, b);
+        if sl < sr
+            && let Some(sec_index) = s.transaction_index.get().filter(|i| !i.groups.is_empty())
+        {
+            snapshots.push(sec_index.snapshot(sl, sr));
+            if a < sl {
+                raw_edges.push((a, sl));
+            }
+            if sr < b {
+                raw_edges.push((sr, b));
+            }
+        } else {
+            raw_edges.push((a, b));
+        }
+    }
+    let edges: Vec<_> = raw_edges
         .into_iter()
-        .filter(|(a, b)| a < b)
         .map(|(a, b)| {
             (
                 a,
@@ -601,19 +668,36 @@ pub(super) fn minute_plan(s: &State, q: &Value) -> Result<Option<read::Deferred>
     let q = q.clone();
     Ok(Some(Box::new(move || {
         reduce(&q, coverage, None, |_, _, groups, bucket| {
-            for ((time, name), stats) in &minutes {
-                groups
-                    .entry((bucket(*time), name.clone()))
-                    .or_default()
-                    .merge(stats);
-            }
-            for (a, b, plan) in &edges {
-                plan.scan(*a, *b, |r| {
+            for snap in &snapshots {
+                for ((time, name), stats) in snap {
                     groups
-                        .entry((bucket(int64(&r[0])), text(&r[3])))
+                        .entry((bucket(*time), name.clone()))
                         .or_default()
-                        .add(&r)
+                        .merge(stats);
+                }
+            }
+            // Intern names so each edge row costs no allocation.
+            let mut names: Vec<Option<Vec<u8>>> = vec![None];
+            let mut ids = HashMap::<Vec<u8>, usize>::new();
+            let mut partial = HashMap::<(i64, usize), Live>::new();
+            for (a, b, plan) in &edges {
+                plan.scan_transactions(*a, *b, |t, name, ok, rt| {
+                    let id = match name {
+                        None => 0,
+                        Some(name) => match ids.get(name) {
+                            Some(&id) => id,
+                            None => {
+                                names.push(Some(name.to_vec()));
+                                ids.insert(name.to_vec(), names.len() - 1);
+                                names.len() - 1
+                            }
+                        },
+                    };
+                    partial.entry((bucket(t), id)).or_default().sample(ok, rt);
                 });
+            }
+            for ((t, id), stats) in partial {
+                groups.entry((t, text(&names[id]))).or_default().merge(&stats);
             }
         })
     })))
