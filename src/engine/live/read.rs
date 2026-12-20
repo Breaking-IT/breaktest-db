@@ -913,7 +913,11 @@ impl State {
                     if let Some(value)=r[4].as_ref().map(|b|i32v(b)).filter(|x|*x>=0) {
                         let series=&engine.series.rows[i32v(r[1].as_ref().unwrap()) as usize];
                         let id=labels[&(series[0].clone(),series[1].clone())];
-                        if let Some(s)=groups.get_mut(&key(int64(&r[0])/1_000_000*1_000_000,id)) {
+                        // The aggregate scan excludes seconds starting before
+                        // the window, even if a later second shares the bucket.
+                        let second = int64(&r[0]) / 1_000_000 * 1_000_000;
+                        if agg_bucket_us.is_some() && second < start { return; }
+                        if let Some(s)=groups.get_mut(&key(second,id)) {
                             s.sum[2]+=value as i64;s.n[2]+=1;
                         }
                     }
@@ -1817,6 +1821,37 @@ fn requests_aggregated_1s_honors_bucket_us_live_and_sealed() {
     s.control("/seal", json!({"incarnation": s.inc, "before_us": 120_000_000, "allow_incomplete": true, "compact": true})).unwrap();
     s.chart_cache.clear();
     check(&s, "sealed_disk");
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bucketed_connect_correction_excludes_partial_first_second() {
+    let dir = std::env::temp_dir().join(format!("bt-connect-bucket-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"legacy", "origin_us":0, "block_seconds":10,
+        "connect_null_aggregates":false
+    })).unwrap();
+    s.checkpoint().unwrap();
+    for (seq, t) in [(1, 100), (2, 1_000_100)] {
+        let body = super::tests::full_batch("legacy", t);
+        s.accept_full(0, 1, seq, "test-boundary", &body).unwrap();
+    }
+    let check = |s: &State| {
+        let q = json!({"table":"requests_aggregated_1s","start_us":1,"end_us":2_000_000,
+                       "correct_connect":true,"bucket_us":2_000_000});
+        let rows = &s.read(&q).unwrap()["rows"];
+        assert_eq!(rows[0][3], 1);
+        assert_eq!(rows[0][7][2], 1);
+        assert_eq!(rows[0][6][2], 17);
+    };
+    check(&s);
+    s.commit_watermark(0, 1, 2, 2_000_000).unwrap();
+    s.control("/seal", json!({"incarnation":s.inc,"before_us":2_000_000,
+                              "allow_incomplete":true,"compact":true})).unwrap();
+    s.chart_cache.clear();
+    check(&s);
     drop(s);
     fs::remove_dir_all(dir).unwrap();
 }
