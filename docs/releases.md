@@ -9,10 +9,10 @@ Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest
 | macOS | `.pkg` | `/usr/local/bin/breaktest-db` |
 | Linux or macOS | `.tar.gz` | Extract and run `./breaktest-db` |
 
-Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.3.0, run the following.
+Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.4.0, run the following.
 
 ```sh
-file=breaktest-db-0.3.0-linux-arm64.tar.gz
+file=breaktest-db-0.4.0-linux-arm64.tar.gz
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$file"
 ./breaktest-db --version
@@ -30,23 +30,31 @@ db_pid=$!
 
 ## Docker
 
-The image supports Linux AMD64 and ARM64. Set the token above, then use a published version tag for reproducible deployments. For example, after the 0.3.0 release, run the following.
+The image supports Linux AMD64 and ARM64. Set the token above, then use a published version tag for reproducible deployments. For example, after the 0.4.0 release, run the following.
 
 ```sh
 docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
   -p 127.0.0.1:8099:8099 -e BREAKTEST_DB_ADMIN_TOKEN \
-  -v bt-db-tutorial:/data ghcr.io/breaking-it/breaktest-db:0.3.0 \
+  -v bt-db-tutorial:/data ghcr.io/breaking-it/breaktest-db:0.4.0 \
   serve /data 0.0.0.0:8099
 ```
 
 [Check readiness](install.md#check-readiness) from the shell containing your token.
 
+## Changes in 0.4.0
+
+- Rust clients can negotiate [native binary ingestion](../ingest/README.md). Existing COPY clients continue to work.
+- Continuous datasets support selective deletion, rollup repair and optional shard compaction.
+- Filtered runtime metrics and request charts use faster query paths. For `requests_aggregated_1s`, `bucket_us` above 1,000,000 now combines seconds into larger buckets. Omit it for one row per second per series. Use whole-second query bounds when correcting connection times on older runs.
+- Watermark checkpoints wait for the next complete block when a previous checkpoint is still publishing. Time and byte limits can still trigger earlier checkpoints.
+
 ## Publishing a stable release
 
 1. Set the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock`, and commit both with the release changes. Confirm CI passes on the intended commit.
 2. Pushes to branches matching `codex/release-*` automatically rehearse the release. To rehearse manually after the workflow reaches the default branch, run **Actions → Release → Run workflow** on the branch. This tests the packages and both Docker architectures without publishing. Package artifacts remain available for seven days.
-3. From the reviewed commit, push a matching stable tag. For version 0.3.0, use `git tag -a v0.3.0 -m "BreakTest DB 0.3.0"` and `git push origin v0.3.0`. Keep historical tags unchanged.
-4. Verify the [workflow](../.github/workflows/release.yml), release assets and image pulls. The workflow publishes both the version and `latest` to GHCR before creating the GitHub Release. Each successful image push moves `latest`, so publish versions in ascending order. If only release creation fails, rerun the failed job.
+3. Verify the [crate publishing prerequisites](#publishing-the-rust-crates), including availability of the matching `bt-ingest` on crates.io.
+4. From the reviewed commit, push a matching stable tag. For version 0.4.0, use `git tag -a v0.4.0 -m "BreakTest DB 0.4.0"` and `git push origin v0.4.0`. Keep historical tags unchanged.
+5. Verify the [workflow](../.github/workflows/release.yml), release assets and image pulls. The workflow publishes both the version and `latest` to GHCR before creating the GitHub Release. Each successful image push moves `latest`, so publish versions in ascending order. If only release creation fails, rerun the failed job.
 
 Publishing uses the repository's built-in GitHub token. The organization must allow package creation and the workflow must have write access to the package. On the first release, check the GHCR package visibility and enable public access for anonymous pulls.
 
@@ -58,8 +66,10 @@ The [Compose quick start](docker.md) uses `docker.io/breakingit/breaktest-db-sta
 2. Run the release rehearsal. Both Linux images must pass the Compose smoke test before any image publication. The test checks readiness, access control, buffered and sync writes, then kills and recreates the container to check recovery. To run it locally, use `bash tools/release/smoke-docker.sh IMAGE ARCH` with a local image tag and either `amd64` or `arm64`. It removes its disposable project and volume.
 3. Publish a stable Git tag as described above. The Docker Hub job copies the complete GHCR index by digest, verifies the version tag, then publishes and verifies `latest`. Check the **Docker Hub** job for warnings and confirm the digest with `docker buildx imagetools inspect breakingit/breaktest-db-standalone:latest`. Publish in increasing version order. Replaying a previous release can move `latest` back.
 
-## Publishing the Rust crate
+## Publishing the Rust crates
 
-Run `cargo publish --locked --dry-run` and inspect `cargo package --list` before the first upload. The first publication requires a verified crates.io account and a token with permission to publish a new crate. Use `cargo login` locally and run `cargo publish --locked` from the reviewed checkout. Do not move an existing Git tag.
+Rehearse both crates with `cargo publish --workspace --locked --dry-run --registry crates-io`. Cargo builds the packaged database against the packaged ingest crate. A successful rehearsal can precede the first upload of `bt-ingest`.
 
-After the first upload, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for `breaktest-db` with owner `Breaking-IT`, repository `breaktest-db`, workflow `release.yml` and no environment. Revoke the initial token. Future stable tag pushes verify the crate before pushing Docker images and publish it after the GitHub Release. Manual and branch runs only verify packaging.
+For 0.4.0, publish `bt-ingest` 0.1.0 once from the reviewed checkout. Inspect `cargo package -p bt-ingest --list` first. The first upload requires a verified crates.io account and a token with permission to publish a new crate. After approval, use `cargo login` locally and run `cargo publish -p bt-ingest --locked --registry crates-io`. Keep published versions immutable.
+
+Before tagging the database, run `cargo publish -p breaktest-db --locked --dry-run --registry crates-io`. This checks that the database builds with the dependency from crates.io. The tag workflow repeats this check before pushing images and publishes only `breaktest-db` after the GitHub Release. It uses [Trusted Publishing](https://crates.io/docs/trusted-publishing) for owner `Breaking-IT`, repository `breaktest-db`, workflow `release.yml` and no environment.

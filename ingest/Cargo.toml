@@ -3,6 +3,7 @@ name = "bt-ingest"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/Breaking-IT/breaktest-db"
 description = "Typed performance-test batches and the BreakTest binary ingress codec"
 
 [dependencies]

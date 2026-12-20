@@ -6,7 +6,7 @@ Use Docker Compose v2.24 or newer, curl and OpenSSL. Run the commands in the sam
 
 ## Choose an image
 
-After the first standalone release, Compose pulls `breakingit/breaktest-db-standalone:latest` by default. For production, set `BT_DB_IMAGE` to a published version such as `breakingit/breaktest-db-standalone:0.3.0`.
+After the first standalone release, Compose pulls `breakingit/breaktest-db-standalone:latest` by default. For production, set `BT_DB_IMAGE` to a published version such as `breakingit/breaktest-db-standalone:0.4.0`.
 
 Before the first release or when testing a checkout, build locally first.
 
