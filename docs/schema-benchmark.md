@@ -251,7 +251,7 @@ The [CI workflow](../.github/workflows/ci.yml) builds both revisions in parallel
 
 The fixed-layout comparison requires exact compressed payloads and query hashes. The ten-second comparison permits differences in block boundaries. It checks query hashes independently of timings. The [performance check](../tools/check_run_performance.py) compares 24 alternating pairs. It flags a consistent adverse direction using a one-sided sign test with a Bonferroni correction across 20 metrics, at a family-wise error rate of 0.05. Ties count against an alert. At 24 pairs this requires at least 20 worse results for a metric.
 
-For embedded peak memory only, the median of the paired increases must also exceed 1 MiB. The report still shows consistent increases up to 1 MiB as within margin. The allowance stays fixed as the workload grows.
+For embedded peak memory only, the median percentage increase across pairs must also exceed 5%. Each pair uses its own baseline. The report marks consistent increases up to and including 5% as within margin.
 
 Correlated observations on a shared runner can distort the test. Review the paired magnitude and repeat any alert on an isolated host. A clean run cannot establish exact equivalence.
 

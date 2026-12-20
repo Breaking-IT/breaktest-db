@@ -24,7 +24,7 @@ METRICS = (
     "bundle_bytes",
 )
 FASTER_WHEN_HIGHER = {"peak_rows_s", "rows_per_s"}
-EMBEDDED_PEAK_MARGIN_MIB = 1.0
+EMBEDDED_PEAK_MARGIN_PCT = 5.0
 
 
 def sign_probability(changes):
@@ -43,7 +43,7 @@ def report(samples):
         "The other metrics favor lower values. An alert requires a one-sided sign test "
         "with family-wise significance 0.05 across both modes (Bonferroni). "
         "Embedded peak memory also requires a paired median increase above "
-        f"{EMBEDDED_PEAK_MARGIN_MIB:g} MiB. "
+        f"{EMBEDDED_PEAK_MARGIN_PCT:g}%. "
         "A pass does not establish equivalence.",
         "",
         "| Mode | Measure | Baseline | Candidate | Paired change | Slower pairs | Alert |",
@@ -68,10 +68,11 @@ def report(samples):
             alert = sign_probability(adverse) <= 0.05 / (2 * len(METRICS))
             status = "review" if alert else ""
             if alert and mode == "embedded" and key == "peak_mib":
-                delta = median(y - x for x, y in zip(a, b))
-                if delta <= EMBEDDED_PEAK_MARGIN_MIB:
+                # Compare ratios directly so 105 / 100 passes at exactly 5%.
+                ratio = median(y / x for x, y in zip(a, b))
+                if ratio <= 1 + EMBEDDED_PEAK_MARGIN_PCT / 100:
                     alert = False
-                    status = f"within margin ({delta:+.3f} MiB)"
+                    status = "within margin"
             if alert:
                 failures.append(f"{mode}.{key}")
             lines.append(
