@@ -958,6 +958,96 @@ fn write_raw_cell(out: &mut Vec<u8>, bytes: Option<&[u8]>, kind: &str, ibuf: &mu
     }
 }
 
+/// One equality / IN-list column filter evaluated directly inside `format_wire_ranges`.
+pub(super) struct WireFilter<'a> {
+    /// Logical schema column index (used for memory/JVM rows).
+    pub(super) col_idx: usize,
+    /// Index into the projected `physical` column array (`0..physical.len()`).
+    pub(super) phys_pos: usize,
+    /// Column SQL type string (`"text"`, `"integer"`, `"bigint"`, `"double precision"`, ...).
+    pub(super) kind: &'a str,
+    /// Wanted JSON value (scalar or array of options, matching `stream_rows` semantics).
+    pub(super) wanted: &'a Value,
+    /// Pre-parsed allowed `Option<i64>` values when filtering a numeric column (`tag != 0`).
+    pub(super) allowed_i64: Vec<Option<i64>>,
+}
+
+impl<'a> WireFilter<'a> {
+    pub(super) fn new(col_idx: usize, phys_pos: usize, kind: &'a str, wanted: &'a Value) -> Self {
+        let mut allowed_i64 = Vec::new();
+        let push_opt = |v: &Value, dst: &mut Vec<Option<i64>>| {
+            if v.is_null() {
+                dst.push(None);
+            } else if let Some(n) = v.as_i64() {
+                dst.push(Some(n));
+            }
+        };
+        if let Some(opts) = wanted.as_array() {
+            for opt in opts {
+                push_opt(opt, &mut allowed_i64);
+            }
+        } else {
+            push_opt(wanted, &mut allowed_i64);
+        }
+        Self { col_idx, phys_pos, kind, wanted, allowed_i64 }
+    }
+}
+
+fn raw_cell_value(bytes: Option<&[u8]>, kind: &str) -> Value {
+    let Some(v) = bytes else {
+        return Value::Null;
+    };
+    match kind {
+        "integer" => json!(i32v(v)),
+        "bigint" | "timestamp with time zone" => json!(i64v(v)),
+        "boolean" => json!(v[0] != 0),
+        "double precision" => json!(f64::from_be_bytes(v.try_into().unwrap())),
+        "uuid" => {
+            let h = hex::encode(v);
+            json!(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
+        }
+        "bytea" => json!(hex::encode(v)),
+        _ => Value::String(String::from_utf8(v.to_vec()).unwrap()),
+    }
+}
+
+fn wire_filter_matches_bytes(wanted: &Value, bytes: Option<&[u8]>, kind: &str) -> bool {
+    // Fast path for UTF-8 text columns (avoid allocating a String per dictionary entry).
+    if !matches!(kind, "integer" | "bigint" | "timestamp with time zone" | "boolean" | "double precision" | "uuid" | "bytea") {
+        let text = bytes.map(|b| std::str::from_utf8(b).unwrap());
+        let eq = |opt: &Value| match (text, opt) {
+            (None, Value::Null) => true,
+            (Some(s), Value::String(w)) => s == w,
+            _ => false,
+        };
+        return match wanted.as_array() {
+            Some(opts) => opts.iter().any(eq),
+            None => eq(wanted),
+        };
+    }
+    let actual = raw_cell_value(bytes, kind);
+    match wanted.as_array() {
+        Some(opts) => opts.contains(&actual),
+        None => wanted == &actual,
+    }
+}
+
+/// Evaluate all `filters` against a schema-indexed `Row` (for in-memory tail rows).
+pub(super) fn wire_filters_match_row(row: &Row, filters: &[WireFilter<'_>]) -> bool {
+    filters.iter().all(|f| {
+        let bytes = row.get(f.col_idx).and_then(|c| c.as_deref());
+        wire_filter_matches_bytes(f.wanted, bytes, f.kind)
+    })
+}
+
+/// Evaluate all `filters` against a projected-indexed `Row` (for `Projected::Jvm` rows).
+fn wire_filters_match_projected(row: &Row, filters: &[WireFilter<'_>]) -> bool {
+    filters.iter().all(|f| {
+        let bytes = row.get(f.phys_pos).and_then(|c| c.as_deref());
+        wire_filter_matches_bytes(f.wanted, bytes, f.kind)
+    })
+}
+
 fn format_block_into(
     block: Projected,
     physical: &[usize],
@@ -965,6 +1055,7 @@ fn format_block_into(
     kinds: &[&str],
     time_pos: Option<usize>,
     window: std::ops::Range<i64>,
+    filters: &[WireFilter<'_>],
     limit: usize,
     chunk: &mut WireChunk,
     total_rows: &mut usize,
@@ -976,6 +1067,7 @@ fn format_block_into(
                 if *total_rows >= limit { return; }
                 let t = int64(&r[0]);
                 if !window.contains(&t) { return; }
+                if !filters.is_empty() && !wire_filters_match_projected(&r, filters) { return; }
                 if !chunk.rows.is_empty() { chunk.body.push(b','); }
                 let at = chunk.body.len();
                 chunk.body.push(b'[');
@@ -993,16 +1085,38 @@ fn format_block_into(
             });
         }
         Projected::Columns(mut columns, count) => {
-            // Pre-format every dictionary entry of every tag==0 column ONCE per block!
-            // Store offsets into a flat buffer per column to avoid per-entry Vec allocations.
+            // Resolve dictionary and numeric filter predicates once per block.
+            // If any filter matches zero entries in this block's dictionary, prune the whole block immediately.
+            let mut dict_filters: Vec<(usize, Vec<bool>)> = Vec::new();
+            let mut num_filters: Vec<(usize, &[Option<i64>])> = Vec::new();
+            for f in filters {
+                let col = &columns[f.phys_pos];
+                if col.tag == 0 {
+                    let mask: Vec<bool> = (0..col.dict_len())
+                        .map(|idx| wire_filter_matches_bytes(f.wanted, col.dict_bytes(idx), f.kind))
+                        .collect();
+                    if !mask.iter().any(|&ok| ok) {
+                        return;
+                    }
+                    dict_filters.push((f.phys_pos, mask));
+                } else {
+                    if f.allowed_i64.is_empty() {
+                        return;
+                    }
+                    num_filters.push((f.phys_pos, f.allowed_i64.as_slice()));
+                }
+            }
+            let filtered = !filters.is_empty();
+            // Pre-format dictionary entries ONCE per block for low-cardinality columns
+            // (or all columns when unfiltered). When filtering, skip eager pre-formatting
+            // of high-cardinality columns (e.g. float metric_value) so filtered-out rows pay zero format cost.
             struct DictJson {
                 buf: Vec<u8>,
                 ranges: Vec<(usize, usize)>,
             }
             let mut dicts: Vec<Option<DictJson>> = Vec::with_capacity(columns.len());
             for (phys_idx, col) in columns.iter().enumerate() {
-                if col.tag == 0 {
-                    // Find kind of this physical column if selected; if unused (e.g. only for time), skip.
+                if col.tag == 0 && (!filtered || col.dict_len() <= 256) {
                     let kind = selected_pos.iter().position(|&p| p == phys_idx).map(|n| kinds[n]);
                     if let Some(kind) = kind {
                         let mut buf = Vec::with_capacity(col.dict_len() * 16);
@@ -1023,7 +1137,8 @@ fn format_block_into(
             let time_is_col0 = physical.first() == Some(&0) && columns[0].tag == 8;
             let mut nums = vec![None::<i64>; columns.len()];
             let mut dict_idxs = vec![0usize; columns.len()];
-            chunk.body.reserve(count.min(limit.saturating_sub(*total_rows)).saturating_mul(selected_pos.len() * 12));
+            let est_rows = if filtered { (count / 16).max(64) } else { count };
+            chunk.body.reserve(est_rows.min(limit.saturating_sub(*total_rows)).saturating_mul(selected_pos.len() * 12));
             for _ in 0..count {
                 if time_is_col0 {
                     let t = columns[0].next_number().unwrap();
@@ -1056,6 +1171,14 @@ fn format_block_into(
                         continue;
                     }
                 }
+                if filtered {
+                    if dict_filters.iter().any(|(pos, mask)| !mask[dict_idxs[*pos]]) {
+                        continue;
+                    }
+                    if num_filters.iter().any(|(pos, allowed)| !allowed.contains(&nums[*pos])) {
+                        continue;
+                    }
+                }
                 if !chunk.rows.is_empty() { chunk.body.push(b','); }
                 let at = chunk.body.len();
                 chunk.body.push(b'[');
@@ -1064,6 +1187,8 @@ fn format_block_into(
                     if let Some(dj) = &dicts[pos] {
                         let (a, b) = dj.ranges[dict_idxs[pos]];
                         chunk.body.extend_from_slice(&dj.buf[a..b]);
+                    } else if columns[pos].tag == 0 {
+                        write_raw_cell(&mut chunk.body, columns[pos].dict_bytes(dict_idxs[pos]), kinds[n], &mut ibuf);
                     } else {
                         match nums[pos] {
                             None => chunk.body.extend_from_slice(b"null"),
@@ -1100,8 +1225,12 @@ pub(super) fn format_wire_ranges(
     kinds: &[&str],
     time_pos: Option<usize>,
     window: std::ops::Range<i64>,
+    filters: &[WireFilter<'_>],
     limit: usize,
 ) -> Vec<WireChunk> {
+    if limit == 0 {
+        return Vec::new();
+    }
     if limit == usize::MAX {
         let mut all_chunks = Vec::new();
         parallel_reduce(ranges, physical, Vec::<WireChunk>::new, |chunks, range_idx, block| {
@@ -1114,7 +1243,7 @@ pub(super) fn format_wire_ranges(
                 max_t: i64::MIN,
             };
             let mut count = 0usize;
-            format_block_into(block, physical, selected_pos, kinds, time_pos, window.clone(), usize::MAX, &mut chunk, &mut count);
+            format_block_into(block, physical, selected_pos, kinds, time_pos, window.clone(), filters, usize::MAX, &mut chunk, &mut count);
             if !chunk.rows.is_empty() {
                 chunks.push(chunk);
             }
@@ -1132,7 +1261,7 @@ pub(super) fn format_wire_ranges(
         };
         let mut total = 0usize;
         parallel_blocks(ranges, physical, |block| {
-            format_block_into(block, physical, selected_pos, kinds, time_pos, window.clone(), limit, &mut chunk, &mut total);
+            format_block_into(block, physical, selected_pos, kinds, time_pos, window.clone(), filters, limit, &mut chunk, &mut total);
             total < limit
         });
         if chunk.rows.is_empty() { Vec::new() } else { vec![chunk] }

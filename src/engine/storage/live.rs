@@ -1985,6 +1985,7 @@ impl LiveFiles {
         selected_pos: &[usize],
         kinds: &[&str],
         time_pos: Option<usize>,
+        filters: &[codec::WireFilter<'_>],
         limit: usize,
     ) -> (Vec<codec::WireChunk>, Vec<Row>) {
         let mut paths = Vec::new();
@@ -1992,13 +1993,13 @@ impl LiveFiles {
             paths.push((self.files.out.join(file), offset, offset + length));
         });
         let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
-        let chunks = codec::format_wire_ranges(&ranges, physical, selected_pos, kinds, time_pos, start..end, limit);
+        let chunks = codec::format_wire_ranges(&ranges, physical, selected_pos, kinds, time_pos, start..end, filters, limit);
         let disk_rows: usize = chunks.iter().map(|c| c.rows.len()).sum();
         let mut mem_rows = Vec::new();
         if disk_rows < limit {
             let rem = limit - disk_rows;
             self.scan_memory(name, start, end, Some(physical), |row| {
-                if mem_rows.len() < rem {
+                if mem_rows.len() < rem && (filters.is_empty() || codec::wire_filters_match_row(&row, filters)) {
                     mem_rows.push(row);
                 }
             });
@@ -2285,12 +2286,13 @@ impl ScanPlan {
         selected_pos: &[usize],
         kinds: &[&str],
         time_pos: Option<usize>,
+        filters: &[codec::WireFilter<'_>],
         limit: usize,
     ) -> (Vec<codec::WireChunk>, Vec<Row>) {
         let paths: Vec<_> = self.disk.iter()
             .map(|b| (self.out.join(&*b.file), b.offset, b.offset + b.length)).collect();
         let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
-        let chunks = codec::format_wire_ranges(&ranges, &self.selected, selected_pos, kinds, time_pos, self.start..self.end, limit);
+        let chunks = codec::format_wire_ranges(&ranges, &self.selected, selected_pos, kinds, time_pos, self.start..self.end, filters, limit);
         let disk_rows: usize = chunks.iter().map(|c| c.rows.len()).sum();
         let mut mem_rows = Vec::new();
         if disk_rows < limit {
@@ -2298,13 +2300,18 @@ impl ScanPlan {
             for row in self.packed.iter().flat_map(|chunk| &chunk.rows) {
                 if mem_rows.len() >= rem { break; }
                 if row.time >= self.start && row.time < self.end {
-                    mem_rows.push(row.row(Some(&self.selected)));
+                    let full = row.row(Some(&self.selected));
+                    if filters.is_empty() || codec::wire_filters_match_row(&full, filters) {
+                        mem_rows.push(full);
+                    }
                 }
             }
             for r in &self.memory {
                 if mem_rows.len() >= rem { break; }
                 let t = int64(&r[0]);
-                if t >= self.start && t < self.end {
+                if t >= self.start && t < self.end
+                    && (filters.is_empty() || codec::wire_filters_match_row(r, filters))
+                {
                     mem_rows.push(r.clone());
                 }
             }
