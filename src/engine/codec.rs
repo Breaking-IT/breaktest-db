@@ -1400,10 +1400,14 @@ pub(super) fn run_scoped<'a>(bg: usize, worker: &(dyn Fn(usize) + Sync + 'a), lo
         state: std::sync::Mutex::new((bg, None)),
         done: std::sync::Condvar::new(),
     };
-    let guard = WaitGuard(&latch);
+    // Pool startup can panic if the OS cannot create another thread. Never
+    // wait for jobs that have not yet been submitted.
     let pool = query_pool();
+    let guard;
     {
         let mut q = pool.queue.lock().unwrap();
+        q.reserve(bg);
+        guard = WaitGuard(&latch);
         for lane in 0..bg {
             // SAFETY: `WaitGuard` blocks until all `bg` tasks complete before
             // `run_scoped` returns (even on unwind), so `worker` and `latch`
@@ -1738,6 +1742,20 @@ fn projected_file_blocks(file:&File,size:u64,offset:u64,end:u64,selected:&[usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn query_workers_finish_before_propagating_panics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let finished = AtomicUsize::new(0);
+        let worker = |_| { finished.fetch_add(1, Ordering::SeqCst); };
+        assert!(std::panic::catch_unwind(|| run_scoped(2, &worker, || panic!("local"))).is_err());
+        assert_eq!(finished.load(Ordering::SeqCst), 2);
+        assert!(std::panic::catch_unwind(|| {
+            run_scoped(1, &|_| panic!("worker"), || {});
+        }).is_err());
+        run_scoped(1, &worker, || {});
+        assert_eq!(finished.load(Ordering::SeqCst), 3);
+    }
+
     #[test]
     fn null_dictionary_delta_extremes() {
         let cols: Vec<(String, String)> =
