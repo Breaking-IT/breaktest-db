@@ -182,6 +182,11 @@ mod codec_experiment;
 #[cfg(feature = "server")]
 pub fn run_cli() {
     let args: Vec<String> = std::env::args().collect();
+    if Path::new(&args[0]).file_stem().is_some_and(|n| n == "btdb")
+        && engine::btdb(&args[1..])
+    {
+        return;
+    }
     match args.get(1).map(String::as_str) {
         Some("--help") | Some("-h") => println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | serve --config FILE | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | compact ROOT RUN_ID | optimize-copy ..."),
         Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),

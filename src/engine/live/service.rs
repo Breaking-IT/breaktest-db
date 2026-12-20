@@ -64,6 +64,10 @@ mod embedded;
 pub use embedded::{Embedded, RequestTiming};
 #[cfg(feature = "server")]
 mod readers;
+#[cfg(feature = "server")]
+mod daemon;
+#[cfg(feature = "server")]
+pub(crate) use daemon::btdb;
 
 struct Service {
     datasets: std::sync::OnceLock<crate::engine::datasets::Store>,
@@ -1384,6 +1388,19 @@ pub(super) fn main(a: &[String]) {
     fs::create_dir_all(&root).unwrap();
     let token = std::env::var("BREAKTEST_DB_ADMIN_TOKEN").expect("admin token required");
     assert!(token.len() >= 32);
+    let listener = TcpListener::bind(&address).unwrap();
+    run_server(root, listener, token, datasets, shutdown, |_| {});
+}
+
+#[cfg(feature = "server")]
+fn run_server(
+    root: PathBuf,
+    listener: TcpListener,
+    token: String,
+    datasets: std::sync::OnceLock<crate::engine::datasets::Store>,
+    shutdown: Option<u64>,
+    started: impl FnOnce(&Arc<Service>),
+) {
     let service = Arc::new(Service { datasets, readers: Some(readers::Pool::default()),
         root,
         admin: token,
@@ -1419,7 +1436,8 @@ pub(super) fn main(a: &[String]) {
         }
     });
     let timeout=Duration::from_secs(shutdown.or_else(||std::env::var("BT_SHUTDOWN_TIMEOUT_SECONDS").ok()?.parse().ok()).unwrap_or(30).clamp(1,300));
-    let remaining=serve(TcpListener::bind(&address).unwrap(),service.clone(),timeout);
+    started(&service);
+    let remaining=serve(listener,service.clone(),timeout);
     let (done,wait)=std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize> {

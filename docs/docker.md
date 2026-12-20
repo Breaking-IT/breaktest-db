@@ -17,6 +17,8 @@ docker build --build-arg BREAKTEST_ENVIRONMENT=development -t "$BT_DB_IMAGE" .
 
 ## Start the server
 
+The 0.4.0 image runs `btdb` in the foreground. With no arguments it uses `/data` and listens on `0.0.0.0:8099` inside the container. Publish only the interfaces you need on the host. The Compose example supplies `serve --config` explicitly. Let Docker manage the container lifecycle.
+
 Generate two independent credentials for this example. Save them in a secret manager and reuse them when restarting. The admin token controls the database. Give only the writer token to producers.
 
 ```sh

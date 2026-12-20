@@ -15,6 +15,8 @@ BreakTest DB is an embedded and standalone time-series database for performance 
 
 ## Quick start
 
+With 0.4.0 installed, run `btdb` in the foreground or `btdb start` to start a local daemon on `127.0.0.1:8099`. Use `btdb status`, `btdb restart` and `btdb stop` to manage it. See [running btdb locally](docs/install.md#run-btdb-locally) for credentials and external connections. The BreakTest CLI continues to use embedded storage by default.
+
 **[Run with Docker Compose](docs/docker.md)** on Linux AMD64 or ARM64. The [Compose example](examples/compose.yaml) mounts [one TOML file](examples/breaktest-db.toml), checks readiness and persists data in a named volume. The walkthrough writes two measurements and reads them back.
 
 For prebuilt Linux and macOS binaries, installers and Docker images, see the [release guide](docs/releases.md).

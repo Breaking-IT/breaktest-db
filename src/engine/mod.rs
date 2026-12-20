@@ -33,6 +33,8 @@ mod jmeter;
 pub mod schema;
 mod run_profile;
 mod live;
+#[cfg(feature = "server")]
+pub(crate) use live::btdb;
 pub use live::{Embedded, RequestTiming};
 mod storage;
 use storage::Files;

@@ -6,6 +6,52 @@ Use the standalone service for HTTP access on Linux or macOS. For an in-process 
 
 With stable Rust and a C compiler, run `cargo install --locked breaktest-db` and check `breaktest-db --version`. Set the admin token below and start the installed command with `breaktest-db serve ./data/tutorial 127.0.0.1:8099`.
 
+## Run btdb locally
+
+Version 0.4.0 installs both `btdb` and `breaktest-db`. On Linux and macOS, run `btdb` in the foreground or use these commands from a shell.
+
+```sh
+btdb start
+btdb status
+btdb restart
+btdb logs
+btdb stop
+```
+
+By default the server listens on `127.0.0.1:8099` and stores data in `$HOME/.local/share/btdb`. The start command waits for readiness. Status shows the PID, address, readiness, uptime, resident memory and available disk space. Stop waits for pending writes and checkpoints. Restart preserves the running address unless you override it. Use Ctrl-C or SIGTERM to shut down a foreground process.
+
+Select an instance by its data directory. Pass the same `--data-dir` to each command, or set `BTDB_DATA_DIR`. The directory lock prevents two managed servers from sharing one directory. A private Unix socket handles local control. Keep the directory on a local filesystem that supports Unix sockets and file locks.
+
+```sh
+btdb start --data-dir ./data/demo --port 9099
+btdb status --data-dir ./data/demo
+btdb stop --data-dir ./data/demo
+```
+
+Use `--listen 0.0.0.0` for all IPv4 interfaces on port 8099, or `--listen 0.0.0.0:9099` for a custom port. Use `--port 0` to ask the OS for a free port and check the assigned address in the output. The service uses plain HTTP. Restrict remote access to a private network and terminate TLS before the service.
+
+### Credentials and logs
+
+If `BREAKTEST_DB_ADMIN_TOKEN` is unset, the server generates a token on first launch and stores it in `.btdb/admin.token` under the data directory with owner-only permissions. Start prints the file location. If you supply a token of at least 32 bytes through the environment, provide it again for restart. The server does not save that value. Keep the token private. The backup command excludes the entire `.btdb` directory.
+
+`btdb logs` prints the current daemon log. At startup, a log of at least 10 MiB moves to `.btdb/btdb.log.1`, replacing the previous rotated log. Use a supervisor with foreground mode for automatic boot startup or continuous log management.
+
+### Connect the BreakTest CLI
+
+`bt run` uses its embedded database by default, even with a running daemon. To send one run to the local server using its generated credential, run these commands with the default data directory and port.
+
+```sh
+btdb start
+BREAKTEST_DB_ADMIN_TOKEN="$(cat "$HOME/.local/share/btdb/.btdb/admin.token")" \
+  bt run my-test --db-url http://127.0.0.1:8099
+```
+
+If you already exported your own admin token, omit the assignment. Setting `BT_DB_URL` also selects an external database. Leave it unset to keep the default embedded behavior.
+
+### Existing commands
+
+`breaktest-db serve ROOT ADDRESS` and `breaktest-db serve --config FILE` keep their original arguments and token requirements. The same commands work under the `btdb` name. These explicit `serve` commands remain foreground services managed by the caller. Use the existing [configuration guide](configuration.md) for TOML deployments.
+
 ## Get the source
 
 The following source installation methods build from this repository. If you already have a checkout, start in its root directory.

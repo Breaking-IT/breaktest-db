@@ -20,7 +20,7 @@ tar -xzf "$file"
 
 Linux archives use glibc and libgcc from the host. The release builds use Ubuntu 22.04. Install a local package with `sudo apt install ./<filename>.deb`, `sudo dnf install ./<filename>.rpm`, or the macOS Installer. Packages are unsigned and the macOS installer is not notarized. If local policy blocks installation, use the archive or [build from source](install.md). Checksums detect corruption and do not authenticate the publisher.
 
-The installers place the executable on disk. They leave service startup, credentials and data directories to the operator. To start a new local store after a package install, run the following and keep the token for restarts.
+The installers and archives include a relative `btdb` link beside `breaktest-db`. Keep both files together when moving them. They leave service startup, credentials and data directories to the operator. To start a new local store after a package install, run the following and keep the token for restarts.
 
 ```sh
 export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
@@ -43,6 +43,7 @@ docker run -d --rm --name bt-db-tutorial --user 1000:1000 \
 
 ## Changes in 0.4.0
 
+- [btdb](install.md#run-btdb-locally) runs in the foreground or as a local daemon. The original `breaktest-db` command remains available.
 - [Dataset queries](queries.md#filter-and-page-raw-rows) support filters, column selection, sorting and pagination. Aggregates add percentiles, standard deviation, reset-aware counters, calculated fields, gap filling and comparisons between time windows.
 - [Compare two runs](runs.md#compare-two-runs) by elapsed time to see changes in request counts, errors and mean response times. Each run is read independently. Use sealed runs for repeatable comparisons.
 - Rust clients can negotiate [native binary ingestion](../ingest/README.md). Existing COPY clients continue to work.
