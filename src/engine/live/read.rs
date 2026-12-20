@@ -201,7 +201,6 @@ impl State {
                 })))
             }
             "runtime_metrics" if v["latest"] != true && v["distinct"] != true
-                && v["filters"].as_object().is_none_or(|f| f.is_empty())
                 && !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
                 let p = projection(v, table)?;
                 let plan = engine.plan_projected(table, start, end, &p.physical);
@@ -209,7 +208,7 @@ impl State {
                 let coverage = self.stream_coverage();
                 Ok(Some(Box::new(move |wire| {
                     if let Some(out) = wire {
-                        stream_wire_plan(&p, &plan, limit, coverage, out);
+                        stream_wire_plan(&q, &p, &plan, limit, coverage, out);
                         return Ok(Value::Null);
                     }
                     let rows = stream_rows(&q, "runtime_metrics", start, end, &p, &mut |l, r, c| plan.scan(l, r, c), None)?;
@@ -479,7 +478,22 @@ impl State {
             let mut groups = BTreeMap::<(i64, u32), Stats>::new();
             let hist = v["histograms"].as_bool() == Some(true);
             let collapse = v["collapse_time"].as_bool() == Some(true);
-            let key = |t, id| (if collapse {0} else {t}, id);
+            let agg_bucket_us = (table == "requests_aggregated_1s"
+                && !collapse
+                && !v["metrics_bucket_us"].is_i64()
+                && !v["sampler_bucket_us"].is_i64())
+                .then(|| v["bucket_us"].as_i64())
+                .flatten()
+                .filter(|&w| w > 1_000_000);
+            let key = |t: i64, id: u32| {
+                if collapse {
+                    (0, id)
+                } else if let Some(w) = agg_bucket_us {
+                    (t.div_euclid(w) * w, id)
+                } else {
+                    (t, id)
+                }
+            };
             if table == "requests_reduced" {
                 let width=v["bucket_us"].as_i64().filter(|n| *n>=0).ok_or("400 bucket_us")?;
                 let labels:HashMap<_,_>=engine.labels.iter().map(|(&id,r)| ((r[0].clone(),r[1].clone()),id)).collect();
@@ -536,40 +550,106 @@ impl State {
                 let open_rows = self.open_groups.range(seconds).flat_map(|(&second, states)| {
                     states.iter().map(move |(&id, s)| (second * 1_000_000, id, ChartStats::from(s)))
                 });
+                if let Some(width) = agg_bucket_us {
+                    let mut rolled = BTreeMap::<(i64, u32), ChartStats>::new();
+                    for (t, id, s) in closed_rows.chain(open_rows) {
+                        rolled.entry((t.div_euclid(width) * width, id)).or_default().merge(&s);
+                    }
+                    let rows: Vec<_> = rolled.into_iter().map(|((t, id), s)| (t, id, s)).collect();
+                    return Self::render_chart_slice(&engine.labels, self.stream_coverage(), &rows, wire);
+                }
                 return self.scalar_chart(closed_rows.chain(open_rows), wire);
             }
             // Sealed / uncached scalar chart: decode aggregate_state in parallel
-            // into per-worker Vecs (zero hashing), merge into a dense flat array
-            // (already sorted by (time, label_id)!), then format JSON in parallel.
+            // into per-worker accumulators, merge into a dense flat array
+            // (already sorted by (bucket, label_id)!), then format JSON in parallel.
             if !cached && plain_scalar_chart {
                 const COLUMNS: [usize; 17] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
-                let base_sec = start.div_euclid(1_000_000);
-                let end_sec = (end + 999_999).div_euclid(1_000_000);
-                let num_secs = (end_sec - base_sec).max(0) as usize;
+                let step = agg_bucket_us.unwrap_or(1_000_000);
+                let base_bucket = start.div_euclid(step);
+                let end_bucket = (end - 1).div_euclid(step) + 1;
+                let num_buckets = (end_bucket - base_bucket).max(0) as usize;
                 let num_labels = engine.labels.keys().next_back().map_or(0, |&k| k as usize + 1);
-                let use_dense = num_secs > 0 && num_labels > 0
-                    && num_secs <= 14_400 && num_labels <= 512
-                    && num_secs.saturating_mul(num_labels) <= 262_144;
+                let total_slots = num_buckets.saturating_mul(num_labels);
+                let use_dense = num_buckets > 0 && num_labels > 0
+                    && num_buckets <= 14_400 && num_labels <= 512
+                    && total_slots <= 262_144;
                 if use_dense {
-                    let total_slots = num_secs * num_labels;
                     let mut slots = vec![ChartStats::default(); total_slots];
                     let mut present = vec![false; total_slots];
                     let mut overflow = BTreeMap::<(i64, u32), ChartStats>::new();
-                    engine.reduce_numeric(
-                        "aggregate_state",
-                        start,
-                        end,
-                        &COLUMNS,
-                        Vec::<(i64, u32, ChartStats)>::new,
-                        |acc, r| {
-                            acc.push((r[0].unwrap(), r[1].unwrap() as u32, ChartStats::from_numeric(r)));
-                        },
-                        |part| {
-                            for (t, id, cs) in part {
-                                if t % 1_000_000 == 0 && (id as usize) < num_labels {
-                                    let sec = t / 1_000_000;
-                                    if sec >= base_sec && sec < end_sec {
-                                        let idx = (sec - base_sec) as usize * num_labels + id as usize;
+                    let use_worker_dense = total_slots <= 32_768;
+                    if use_worker_dense {
+                        struct DenseAcc {
+                            slots: Vec<ChartStats>,
+                            present: Vec<bool>,
+                            overflow: BTreeMap<(i64, u32), ChartStats>,
+                        }
+                        engine.reduce_numeric(
+                            "aggregate_state",
+                            start,
+                            end,
+                            &COLUMNS,
+                            || DenseAcc {
+                                slots: vec![ChartStats::default(); total_slots],
+                                present: vec![false; total_slots],
+                                overflow: BTreeMap::new(),
+                            },
+                            |acc, r| {
+                                let t = r[0].unwrap();
+                                let id = r[1].unwrap() as u32;
+                                let cs = ChartStats::from_numeric(r);
+                                let b = t.div_euclid(step);
+                                if (agg_bucket_us.is_some() || t % 1_000_000 == 0)
+                                    && (id as usize) < num_labels
+                                    && b >= base_bucket && b < end_bucket
+                                {
+                                    let idx = (b - base_bucket) as usize * num_labels + id as usize;
+                                    if acc.present[idx] {
+                                        acc.slots[idx].merge(&cs);
+                                    } else {
+                                        acc.slots[idx] = cs;
+                                        acc.present[idx] = true;
+                                    }
+                                } else {
+                                    let bt = if agg_bucket_us.is_some() { b * step } else { t };
+                                    acc.overflow.entry((bt, id)).or_default().merge(&cs);
+                                }
+                            },
+                            |part| {
+                                for idx in 0..total_slots {
+                                    if part.present[idx] {
+                                        if present[idx] {
+                                            slots[idx].merge(&part.slots[idx]);
+                                        } else {
+                                            slots[idx] = part.slots[idx];
+                                            present[idx] = true;
+                                        }
+                                    }
+                                }
+                                for (k, cs) in part.overflow {
+                                    overflow.entry(k).or_default().merge(&cs);
+                                }
+                            },
+                        );
+                    } else {
+                        engine.reduce_numeric(
+                            "aggregate_state",
+                            start,
+                            end,
+                            &COLUMNS,
+                            Vec::<(i64, u32, ChartStats)>::new,
+                            |acc, r| {
+                                acc.push((r[0].unwrap(), r[1].unwrap() as u32, ChartStats::from_numeric(r)));
+                            },
+                            |part| {
+                                for (t, id, cs) in part {
+                                    let b = t.div_euclid(step);
+                                    if (agg_bucket_us.is_some() || t % 1_000_000 == 0)
+                                        && (id as usize) < num_labels
+                                        && b >= base_bucket && b < end_bucket
+                                    {
+                                        let idx = (b - base_bucket) as usize * num_labels + id as usize;
                                         if present[idx] {
                                             slots[idx].merge(&cs);
                                         } else {
@@ -578,18 +658,22 @@ impl State {
                                         }
                                         continue;
                                     }
+                                    let bt = if agg_bucket_us.is_some() { b * step } else { t };
+                                    overflow.entry((bt, id)).or_default().merge(&cs);
                                 }
-                                overflow.entry((t, id)).or_default().merge(&cs);
-                            }
-                        },
-                    );
-                    for (&sec, states) in self.open_groups.range(base_sec..end_sec) {
+                            },
+                        );
+                    }
+                    let open_start_sec = start.div_euclid(1_000_000);
+                    let open_end_sec = (end + 999_999).div_euclid(1_000_000);
+                    for (&sec, states) in self.open_groups.range(open_start_sec..open_end_sec) {
                         let t = sec * 1_000_000;
                         if t >= start && t < end {
+                            let b = t.div_euclid(step);
                             for (&id, s) in states {
                                 let cs = ChartStats::from(s);
-                                if (id as usize) < num_labels && sec >= base_sec && sec < end_sec {
-                                    let idx = (sec - base_sec) as usize * num_labels + id as usize;
+                                if (id as usize) < num_labels && b >= base_bucket && b < end_bucket {
+                                    let idx = (b - base_bucket) as usize * num_labels + id as usize;
                                     if present[idx] {
                                         slots[idx].merge(&cs);
                                     } else {
@@ -597,15 +681,16 @@ impl State {
                                         present[idx] = true;
                                     }
                                 } else {
-                                    overflow.entry((t, id)).or_default().merge(&cs);
+                                    let bt = if agg_bucket_us.is_some() { b * step } else { t };
+                                    overflow.entry((bt, id)).or_default().merge(&cs);
                                 }
                             }
                         }
                     }
                     let mut rows = Vec::with_capacity(total_slots.min(131_072));
-                    for s_idx in 0..num_secs {
-                        let t = (base_sec + s_idx as i64) * 1_000_000;
-                        let base = s_idx * num_labels;
+                    for b_idx in 0..num_buckets {
+                        let t = (base_bucket + b_idx as i64) * step;
+                        let base = b_idx * num_labels;
                         for id in 0..num_labels {
                             if present[base + id] {
                                 rows.push((t, id as u32, slots[base + id]));
@@ -626,7 +711,9 @@ impl State {
                     &COLUMNS,
                     || HashMap::<(i64, u32), ChartStats, crate::engine::FxBuild>::default(),
                     |acc, r| {
-                        let k = (r[0].unwrap(), r[1].unwrap() as u32);
+                        let t = r[0].unwrap();
+                        let bt = if let Some(w) = agg_bucket_us { t.div_euclid(w) * w } else { t };
+                        let k = (bt, r[1].unwrap() as u32);
                         acc.entry(k).or_default().merge(&ChartStats::from_numeric(r));
                     },
                     |part| {
@@ -641,8 +728,9 @@ impl State {
                 {
                     let t = sec * 1_000_000;
                     if t >= start && t < end {
+                        let bt = if let Some(w) = agg_bucket_us { t.div_euclid(w) * w } else { t };
                         for (&id, s) in states {
-                            merged.entry((t, id)).or_default().merge(&ChartStats::from(s));
+                            merged.entry((bt, id)).or_default().merge(&ChartStats::from(s));
                         }
                     }
                 }
@@ -825,7 +913,11 @@ impl State {
                     if let Some(value)=r[4].as_ref().map(|b|i32v(b)).filter(|x|*x>=0) {
                         let series=&engine.series.rows[i32v(r[1].as_ref().unwrap()) as usize];
                         let id=labels[&(series[0].clone(),series[1].clone())];
-                        if let Some(s)=groups.get_mut(&key(int64(&r[0])/1_000_000*1_000_000,id)) {
+                        // The aggregate scan excludes seconds starting before
+                        // the window, even if a later second shares the bucket.
+                        let second = int64(&r[0]) / 1_000_000 * 1_000_000;
+                        if agg_bucket_us.is_some() && second < start { return; }
+                        if let Some(s)=groups.get_mut(&key(second,id)) {
                             s.sum[2]+=value as i64;s.n[2]+=1;
                         }
                     }
@@ -898,11 +990,10 @@ impl State {
         } else {
             let p=projection(v,table)?;
             let plain=table!="requests_raw" && v["latest"]!=true && v["distinct"]!=true
-                && v["filters"].as_object().is_none_or(|f|f.is_empty())
                 && !(v["compact_series"]==true && v["sampler_bucket_us"].is_i64());
             if let (true, Some(out)) = (plain, wire.as_deref_mut()) {
                 let limit = v["limit"].as_u64().map_or(usize::MAX,|n|usize::try_from(n).unwrap_or(usize::MAX));
-                stream_wire_engine(&p, engine, table, start, end, limit, self.stream_coverage(), out);
+                stream_wire_engine(v, &p, engine, table, start, end, limit, self.stream_coverage(), out);
                 return Ok(Value::Null);
             }
             if table == "requests_raw" && v["distinct"] != true && !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) {
@@ -1404,15 +1495,43 @@ fn emit_wire_chunks(p: &Projection, mut chunks: Vec<codec::WireChunk>, mem_rows:
     out.extend_from_slice(b"]}");
 }
 
-fn stream_wire_engine(p: &Projection, engine: &storage::live::LiveFiles, table: &str, start: i64, end: i64, limit: usize, coverage: Value, out: &mut Vec<u8>) {
+/// Build wire filters for `v["filters"]`. Returns `None` if any filter references
+/// an unknown column (matching `stream_rows` semantics of returning zero rows).
+fn build_wire_filters<'a>(v: &'a Value, p: &'a Projection) -> Option<Vec<codec::WireFilter<'a>>> {
+    let mut out = Vec::new();
+    for (name, wanted) in v["filters"].as_object().into_iter().flatten() {
+        let col_idx = p.c.iter().position(|(n, _)| n == name)?;
+        let phys_pos = p.physical.binary_search(&col_idx).ok()?;
+        out.push(codec::WireFilter::new(col_idx, phys_pos, &p.c[col_idx].1, wanted));
+    }
+    Some(out)
+}
+
+fn emit_empty_wire(p: &Projection, coverage: Value, out: &mut Vec<u8>) {
+    out.extend_from_slice(br#"{"columns":"#);
+    serde_json::to_writer(&mut *out, &p.columns).unwrap();
+    out.extend_from_slice(br#","coverage":"#);
+    serde_json::to_writer(&mut *out, &coverage).unwrap();
+    out.extend_from_slice(br#","rows":[]}"#);
+}
+
+fn stream_wire_engine(v: &Value, p: &Projection, engine: &storage::live::LiveFiles, table: &str, start: i64, end: i64, limit: usize, coverage: Value, out: &mut Vec<u8>) {
+    let Some(filters) = build_wire_filters(v, p) else {
+        emit_empty_wire(p, coverage, out);
+        return;
+    };
     let (selected_pos, kinds, time_pos) = wire_positions(p);
-    let (chunks, mem_rows) = engine.format_wire(table, start, end, &p.physical, &selected_pos, &kinds, time_pos, limit);
+    let (chunks, mem_rows) = engine.format_wire(table, start, end, &p.physical, &selected_pos, &kinds, time_pos, &filters, limit);
     emit_wire_chunks(p, chunks, mem_rows, time_pos.is_some(), coverage, out);
 }
 
-fn stream_wire_plan(p: &Projection, plan: &storage::live::ScanPlan, limit: usize, coverage: Value, out: &mut Vec<u8>) {
+fn stream_wire_plan(v: &Value, p: &Projection, plan: &storage::live::ScanPlan, limit: usize, coverage: Value, out: &mut Vec<u8>) {
+    let Some(filters) = build_wire_filters(v, p) else {
+        emit_empty_wire(p, coverage, out);
+        return;
+    };
     let (selected_pos, kinds, time_pos) = wire_positions(p);
-    let (chunks, mem_rows) = plan.format_wire(&selected_pos, &kinds, time_pos, limit);
+    let (chunks, mem_rows) = plan.format_wire(&selected_pos, &kinds, time_pos, &filters, limit);
     emit_wire_chunks(p, chunks, mem_rows, time_pos.is_some(), coverage, out);
 }
 
@@ -1577,6 +1696,162 @@ fn transaction_scatter_preserves_filter_limit_and_snapshot_order() {
     s.engine.as_mut().unwrap().finish_checkpoint(true);
     assert_eq!(read().unwrap(), before);
     assert_eq!(pending().unwrap(), expected);
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn filtered_wire_matches_stream_rows_across_checkpoints() {
+    let dir = std::env::temp_dir().join(format!("bt-rm-wire-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"rmwire", "origin_us":0, "block_seconds":10
+    })).unwrap();
+    s.checkpoint().unwrap();
+    let columns = crate::schema::builtins().get("runtime_metrics").unwrap().layout();
+    let make_row = |t: i64, host: &str, metric: &str, val: f64, unit: Option<&str>| -> Row {
+        vec![
+            i64cell(t), Some(b"rmwire".to_vec()), Some(b"eu-west".to_vec()),
+            Some(host.as_bytes().to_vec()), Some(b"os".to_vec()),
+            Some(metric.as_bytes().to_vec()), Some(val.to_be_bytes().to_vec()),
+            unit.map(|u| u.as_bytes().to_vec()), Some(b"agent".to_vec()),
+        ]
+    };
+    let rows1 = vec![
+        make_row(1_000_000, "app-0a", "cpu_user_pct", 12.5, Some("percent")),
+        make_row(1_000_000, "app-0b", "cpu_user_pct", 22.5, Some("percent")),
+        make_row(2_000_000, "app-0a", "mem_used_mib", 4096.0, Some("MiB")),
+        make_row(2_000_000, "db-0", "cpu_user_pct", 55.0, None),
+    ];
+    s.engine.as_mut().unwrap().auxiliary("runtime_metrics", rows1, columns.clone());
+    s.engine.as_mut().unwrap().checkpoint(json!({}));
+    // Second block with only db-0 (tests instant dictionary block pruning when filtering for app-0a!)
+    let rows2 = vec![
+        make_row(3_000_000, "db-0", "disk_iops", 900.0, Some("iops")),
+    ];
+    s.engine.as_mut().unwrap().auxiliary("runtime_metrics", rows2, columns.clone());
+    s.engine.as_mut().unwrap().checkpoint(json!({}));
+    // Unflushed in-memory tail
+    let rows3 = vec![
+        make_row(4_000_000, "app-0a", "cpu_user_pct", 33.25, Some("percent")),
+        make_row(4_000_000, "app-0b", "mem_used_mib", 5120.0, Some("MiB")),
+    ];
+    s.engine.as_mut().unwrap().auxiliary("runtime_metrics", rows3, columns);
+
+    let queries = [
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"node_name":"app-0a"}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"metric_name":"cpu_user_pct"}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"node_name":["app-0a","db-0"],"metric_name":"cpu_user_pct"}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"unit":null}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"metric_value":4096.0}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"node_name":"missing"}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"unknown_col":"x"}}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"node_name":"app-0a"},"limit":2}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"filters":{"node_name":"app-0a"},"limit":0}),
+        json!({"table":"runtime_metrics","start_us":0,"end_us":5_000_000,"columns":["time","metric_name","metric_value"],"filters":{"node_name":"app-0a"}}),
+    ];
+    for q in &queries {
+        let expected = s.read(q).unwrap();
+        let mut wire = Vec::new();
+        s.read_into(q, Some(&mut wire)).unwrap();
+        let got: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(got, expected, "read_into wire mismatch for {q}");
+        let deferred = s.read_deferred_wire(q).unwrap().unwrap();
+        let mut dwire = Vec::new();
+        deferred(Some(&mut dwire)).unwrap();
+        let dgot: Value = serde_json::from_slice(&dwire).unwrap();
+        assert_eq!(dgot, expected, "read_deferred_wire mismatch for {q}");
+    }
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn requests_aggregated_1s_honors_bucket_us_live_and_sealed() {
+    let dir = std::env::temp_dir().join(format!("bt-agg-bucket-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"aggb", "origin_us":0, "block_seconds":10, "connect_null_aggregates":true
+    })).unwrap();
+    s.checkpoint().unwrap();
+    for sec in 0..120i64 {
+        let t = sec * 1_000_000 + 100;
+        let rows = vec![
+            vec![
+                i64cell(t), Some(b"aggb".to_vec()), Some(b"eu".to_vec()), Some(b"T1".to_vec()),
+                Some(b"S1".to_vec()), Some(vec![1]), i32cell(100), i32cell(200),
+                Some(b"200".to_vec()), i32cell(5), i32cell(10), i32cell(20 + (sec % 10) as i32),
+            ],
+            vec![
+                i64cell(t + 10), Some(b"aggb".to_vec()), Some(b"eu".to_vec()), Some(b"T1".to_vec()),
+                Some(b"S2".to_vec()), Some(vec![u8::from(sec % 5 != 0)]), i32cell(150), i32cell(250),
+                Some(if sec % 5 != 0 { b"200".to_vec() } else { b"500".to_vec() }), None, i32cell(15), i32cell(40),
+            ],
+        ];
+        let decoded = full::Decoded::prepare(BTreeMap::from([("requests_raw".into(), rows)]), "aggb");
+        s.accept_decoded(0, 1, (sec + 1) as u64, "b", &[], Some(Ok(decoded))).unwrap();
+        s.control("/watermark", json!({"incarnation": s.inc, "source": 0, "epoch": 1, "through": sec + 1, "before_us": (sec + 1) * 1_000_000})).unwrap();
+    }
+    let check = |s: &State, phase: &str| {
+        let q1s = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":120_000_000,"histograms":false});
+        let q1s_explicit = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":120_000_000,"histograms":false,"bucket_us":1_000_000});
+        let r1s = s.read(&q1s).unwrap();
+        let r1s_e = s.read(&q1s_explicit).unwrap();
+        assert_eq!(r1s["rows"], r1s_e["rows"], "{phase}: bucket_us=1s must match omitted");
+        assert_eq!(r1s["rows"].as_array().unwrap().len(), 240, "{phase}: 120s * 2 samplers");
+
+        let q60 = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":120_000_000,"histograms":false,"bucket_us":60_000_000});
+        let mut wire = Vec::new();
+        s.read_into(&q60, Some(&mut wire)).unwrap();
+        let r60: Value = serde_json::from_slice(&wire).unwrap();
+        let r60_val = s.read(&q60).unwrap();
+        assert_eq!(r60, r60_val, "{phase}: wire and value must match");
+        let rows60 = r60["rows"].as_array().unwrap();
+        assert_eq!(rows60.len(), 4, "{phase}: expected 4 rolled-up rows, got {}", rows60.len());
+        assert_eq!(rows60[0][0], 0);
+        assert_eq!(rows60[2][0], 60_000_000);
+        let sum_1s: i64 = r1s["rows"].as_array().unwrap().iter().map(|r| r[3].as_i64().unwrap()).sum();
+        let sum_60s: i64 = rows60.iter().map(|r| r[3].as_i64().unwrap()).sum();
+        assert_eq!(sum_60s, sum_1s, "{phase}: total request count must match");
+        let err_1s: i64 = r1s["rows"].as_array().unwrap().iter().map(|r| r[4].as_i64().unwrap()).sum();
+        let err_60s: i64 = rows60.iter().map(|r| r[4].as_i64().unwrap()).sum();
+        assert_eq!(err_60s, err_1s, "{phase}: total error count must match");
+    };
+    check(&s, "live_cached");
+    s.control("/seal", json!({"incarnation": s.inc, "before_us": 120_000_000, "allow_incomplete": true, "compact": true})).unwrap();
+    s.chart_cache.clear();
+    check(&s, "sealed_disk");
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bucketed_connect_correction_excludes_partial_first_second() {
+    let dir = std::env::temp_dir().join(format!("bt-connect-bucket-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(&dir, json!({
+        "epochs":[1], "run_id":"legacy", "origin_us":0, "block_seconds":10,
+        "connect_null_aggregates":false
+    })).unwrap();
+    s.checkpoint().unwrap();
+    for (seq, t) in [(1, 100), (2, 1_000_100)] {
+        let body = super::tests::full_batch("legacy", t);
+        s.accept_full(0, 1, seq, "test-boundary", &body).unwrap();
+    }
+    let check = |s: &State| {
+        let q = json!({"table":"requests_aggregated_1s","start_us":1,"end_us":2_000_000,
+                       "correct_connect":true,"bucket_us":2_000_000});
+        let rows = &s.read(&q).unwrap()["rows"];
+        assert_eq!(rows[0][3], 1);
+        assert_eq!(rows[0][7][2], 1);
+        assert_eq!(rows[0][6][2], 17);
+    };
+    check(&s);
+    s.commit_watermark(0, 1, 2, 2_000_000).unwrap();
+    s.control("/seal", json!({"incarnation":s.inc,"before_us":2_000_000,
+                              "allow_incomplete":true,"compact":true})).unwrap();
+    s.chart_cache.clear();
+    check(&s);
     drop(s);
     fs::remove_dir_all(dir).unwrap();
 }

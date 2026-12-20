@@ -582,7 +582,7 @@ def main():
     p.add_argument("--repeat", type=int, default=5)
     p.add_argument("--no-live", dest="live", action="store_false")
     p.add_argument("--live-pause", type=float, default=0.5)
-    p.add_argument("--keep", type=Path, help="keep data directories here")
+    p.add_argument("--keep", type=Path, help="keep new data directories here (must not already exist)")
     p.add_argument("--json", type=Path)
     a = p.parse_args()
     meta = json.loads((a.fixture / "meta.json").read_text())
@@ -593,8 +593,10 @@ def main():
     try:
         for store in ([BreakTest(a.breaktest, base / "breaktest")] if a.breaktest else []) + \
                      ([ClickHouse(a.clickhouse, base / "clickhouse")] if a.clickhouse else []):
-            shutil.rmtree(store.root, ignore_errors=True)
-            store.root.mkdir(parents=True)
+            try:
+                store.root.mkdir(parents=True)
+            except FileExistsError:
+                p.error(f"refusing to overwrite {store.root}. Choose a fresh --keep directory")
             r = measure(store, a.fixture, meta, a)
             print(json.dumps(r, indent=1), flush=True)
             results.append(r)
