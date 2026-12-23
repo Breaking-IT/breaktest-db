@@ -1087,13 +1087,18 @@ impl Store {
         let _ = tx.try_send(());
     }
 
-    pub(crate) fn drain(&self) -> Result<()> {
+    /// Publish pending rows and release every writer lock. Requires that no
+    /// request is active: another process may open the datasets on return.
+    pub(crate) fn close(&self) -> Result<()> {
+        // The worker owns dataset references only while it holds maintenance.
+        let _scan = self.catalog.maintenance.lock().unwrap();
+        let mut datasets = self.catalog.datasets.lock().unwrap();
         if self.worker.get().is_some() {
-            let _scan = self.catalog.maintenance.lock().unwrap();
-            for dataset in snapshot(&self.catalog) {
+            for dataset in datasets.values() {
                 dataset.persist(false)?;
             }
         }
+        datasets.clear();
         Ok(())
     }
 

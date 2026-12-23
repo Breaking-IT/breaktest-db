@@ -397,6 +397,8 @@ fn serve_managed(root: PathBuf, address: SocketAddr, daemon: bool) -> io::Result
     );
     let _ = fs::remove_file(CONTROL);
     drop(lock);
+    // run_server has released the listener and every writer lock, so the client
+    // may start a successor now, even though this process has yet to exit.
     if let Ok(mut client) = stopped.try_recv() {
         writeln!(client, "stopped")?;
     }
