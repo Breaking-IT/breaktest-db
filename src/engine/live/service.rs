@@ -278,6 +278,32 @@ impl Service {
         self.register(id, &run);
         Ok(run)
     }
+    /// Checkpoint everything and release every writer lock. Call after the last
+    /// request and timer tick: these own references that keep a lock held.
+    /// Process exit is too late, a successor may start once this is acknowledged.
+    #[cfg(feature = "server")]
+    fn close(&self) -> Result<usize> {
+        let mut runs = self.runs.lock().unwrap();
+        let mut saved = 0;
+        if !self.readonly {
+            for run in runs.values() {
+                let mut s = run.state.write().unwrap();
+                if !s.sealed {
+                    if s.halted {
+                        return Err("halted run requires recovery".into());
+                    }
+                    s.checkpoint()?;
+                    s.mark_clean_shutdown()?;
+                    saved += 1;
+                }
+            }
+        }
+        runs.clear();
+        if let Some(datasets) = self.datasets.get() {
+            datasets.close()?;
+        }
+        Ok(saved)
+    }
     #[cfg(feature = "server")]
     fn response_body(&self, path: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<readers::Body> {
         if let Some(pool) = &self.readers
@@ -1432,7 +1458,7 @@ fn run_server(
     operations::install();
     if let Err(error) = super::trim::cleanup(&service.root) { eprintln!("Trim staging cleanup deferred: {error}"); }
     let timer = service.clone();
-    std::thread::spawn(move || {
+    let ticks = std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(100));
             if operations::STOP.load(Ordering::SeqCst) {break;}
@@ -1462,10 +1488,9 @@ fn run_server(
     let (done,wait)=std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize> {
-            let runs=service.runs.lock().unwrap().values().cloned().collect::<Vec<_>>();let mut saved=0;
-            if !service.readonly {for run in runs {let mut s=run.state.write().unwrap();if !s.sealed {if s.halted {return Err("halted run requires recovery".into());}s.checkpoint()?;s.mark_clean_shutdown()?;saved+=1;}}}
-            if let Some(datasets)=service.datasets.get(){datasets.drain()?;}
-            Ok(saved)
+            // A tick owns run references and may write to them.
+            ticks.join().map_err(|_|"run timer failed")?;
+            service.close()
         })).unwrap_or_else(|_|Err("checkpoint failed".into()));
         let _=done.send(result);
     });
@@ -1540,6 +1565,66 @@ mod tests {
             }
         }
         drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn close_releases_writer_locks_before_the_process_exits() {
+        let root = std::env::temp_dir().join(format!("bt-close-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let admin = "a".repeat(48);
+        let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+        let open = || Service {
+            datasets: Default::default(),
+            readers: None,
+            root: root.clone(),
+            admin: admin.clone(),
+            readonly: false,
+            runs: Default::default(),
+            open_gates: Default::default(),
+            sealed_answers: Default::default(),
+        };
+        let call = |service: &Service, path: &str, body: Value| {
+            service.dispatch(path, &headers, &serde_json::to_vec(&body).unwrap())
+        };
+        let old = open();
+        call(
+            &old,
+            "/runs/create",
+            json!({"run_id":"live","source_tokens":["b".repeat(48)],"origin_us":0}),
+        )
+        .unwrap();
+        call(
+            &old,
+            "/datasets/demo/create",
+            json!({"version":1,"lifecycle":"continuous",
+            "settings":{"flush_ms":60000,"flush_bytes":65536,"flush_rows":500},
+            "tables":{"queue":[["time","timestamp_us",false],["depth","int64",false]]}}),
+        )
+        .unwrap();
+        // The append also starts the maintenance worker, which outlives close.
+        call(
+            &old,
+            "/datasets/demo/append",
+            json!({"table":"queue","rows":[[1000,7]]}),
+        )
+        .unwrap();
+        let query = json!({"table":"queue","start":0,"end":2000});
+        let new = open();
+        assert!(
+            call(&new, "/datasets/demo/query", query.clone())
+                .unwrap_err()
+                .starts_with("409")
+        );
+        assert!(new.load("live").err().unwrap().starts_with("409"));
+        assert_eq!(old.close().unwrap(), 1);
+        assert_eq!(
+            call(&new, "/datasets/demo/query", query).unwrap()["rows"],
+            json!([[1000, 7]])
+        );
+        new.load("live").unwrap();
+        drop(new);
+        drop(old);
         fs::remove_dir_all(root).unwrap();
     }
 
