@@ -33,7 +33,10 @@ impl LiveFiles {
                 key[6] = i32cell(owner as i32);
             }
         } else {
-            self.record_tag_set(bytes);
+            // Admission already collected the distinct values for this batch.
+            self.tag_bytes += bytes.len();
+            self.tag_sets
+                .insert(bytes.clone(), self.series.rows.len() as u32);
         }
     }
 

@@ -252,9 +252,9 @@ impl State {
             self.request_checkpoint()?;
         }
         self.poll_checkpoint();
-        if prepared.series.iter().any(|r| r.len()>6) {
-            tags::admit(self, source, &prepared.series)?;
-        }
+        let tag_values = if prepared.series.iter().any(|r| r.len()>6) {
+            tags::admit(self, source, &prepared.series)?
+        } else { Default::default() };
         let label_span=crate::engine::profile::span("full_label");
         // One global dictionary lookup per distinct label, not per sample.
         let ids:Vec<_>=prepared.labels.into_iter().map(|key|self.engine.as_mut().unwrap().label(key)).collect::<Result<_>>()?;
@@ -262,15 +262,14 @@ impl State {
         // Boundary is part of the retry identity, not just the compressed bytes.
         drop(label_span);
         let apply_span=crate::engine::profile::span("full_apply");
-        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((prepared.series,prepared.series_hash,prepared.packed,groups,facts.first_request)))?;
+        let raw = storage::live::PreparedRaw {
+            keys: prepared.series, hashes: prepared.series_hash, rows: prepared.packed,
+            binding: prepared.binding, tag_values,
+        };
+        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((raw,groups,facts.first_request)))?;
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {
-            if let Some(binding)=prepared.binding {
-                // Publication follows successful admission of every key, never a
-                // rejected batch. Series identities only append within a Run.
-                let _=binding.set(self.engine.as_ref().unwrap().last_mapping.clone());
-            }
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
                 if name==tags::TX {

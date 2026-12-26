@@ -3,7 +3,13 @@
 use super::*;
 use std::sync::OnceLock;
 #[derive(Default)]
-pub(in crate::engine::live) struct Cache([Mutex<Option<Arc<Plan>>>; 4]);
+pub(in crate::engine::live) struct Cache([Mutex<Slot>; 4]);
+#[derive(Default)]
+struct Slot {
+    plan: Option<Arc<Plan>>,
+    misses: u8,
+    skip: u8,
+}
 struct Plan {
     source: usize,
     dictionary: bt_ingest::Dictionary,
@@ -13,6 +19,17 @@ struct Plan {
     mapping: Arc<OnceLock<Vec<i32>>>,
 }
 impl Cache {
+    // A rotating set of unrelated dictionaries makes copying the next plan
+    // counterproductive. After three misses, sample one pair of consecutive
+    // batches every ten calls until reuse resumes.
+    pub(super) fn probe(&self, source: usize) -> bool {
+        let mut slot = self.0[source % self.0.len()].lock().unwrap();
+        if slot.skip != 0 {
+            slot.skip -= 1;
+            return false;
+        }
+        true
+    }
     pub(super) fn remember(
         &self,
         source: usize,
@@ -29,6 +46,15 @@ impl Cache {
         if d.series.iter().any(|r| r[4] != first[4]) {
             return;
         }
+        {
+            let mut slot = self.0[source % self.0.len()].lock().unwrap();
+            if slot.misses >= 2 {
+                slot.misses = 1;
+                slot.skip = 8;
+                slot.plan = None;
+                return;
+            }
+        }
         let Some(dictionary) = frame.dictionary() else {
             return;
         };
@@ -39,7 +65,9 @@ impl Cache {
             .collect();
         let mapping = Arc::new(OnceLock::new());
         d.binding = Some(mapping.clone());
-        *self.0[source % self.0.len()].lock().unwrap() = Some(Arc::new(Plan {
+        let mut slot = self.0[source % self.0.len()].lock().unwrap();
+        slot.misses = slot.misses.saturating_add(1);
+        slot.plan = Some(Arc::new(Plan {
             source,
             dictionary,
             slots,
@@ -54,12 +82,13 @@ impl Cache {
         source: usize,
         frame: &bt_ingest::Frame<'_>,
     ) -> Option<Decoded> {
-        let plan = self.0[source % self.0.len()].lock().unwrap().clone()?;
+        let plan = self.0[source % self.0.len()].lock().unwrap().plan.clone()?;
         if plan.source != source {
             return None;
         }
         let mapping = plan.mapping.get()?;
         let (ids, requests) = frame.repeated(&plan.dictionary)?;
+        self.0[source % self.0.len()].lock().unwrap().misses = 0;
         let slots: Vec<_> = ids
             .iter()
             .map(|&i| {
@@ -132,4 +161,80 @@ impl Cache {
         }
         Some(d)
     }
+}
+
+#[test]
+fn reuse_requires_accepted_source_and_exact_series_and_tags() {
+    let cache = Cache::default();
+    let mut batch = Batch::default();
+    for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+        batch.tag_sets.push(vec![("cohort".into(), name.into())]);
+        batch.series.push(Series {
+            run_id: "r".into(),
+            sampler: "checkout".into(),
+            location: "east".into(),
+            success: i != 1,
+            tag_set: i as u32 + 1,
+            ..Default::default()
+        });
+    }
+    for time in [900_000, 1_500_000, 200_000, 3_000_000, 1_100_000] {
+        for series in 0..3 {
+            batch.requests.push(bt_ingest::Request {
+                time,
+                series,
+                elapsed: 10 + series as i32,
+                ..Default::default()
+            });
+        }
+    }
+    let wire = bt_ingest::encode(&batch).unwrap();
+    let frame = bt_ingest::Frame::new(&wire).unwrap();
+    let (_, first) = decode_native("r", &wire, None, Some((&cache, 0))).unwrap();
+    assert!(cache.hit("r", 0, &frame).is_none());
+    first.binding.unwrap().set(vec![41, 90, 8]).unwrap();
+    assert!(cache.hit("r", 4, &frame).is_none());
+    batch.series.reverse();
+    batch.tag_sets.reverse();
+    for s in &mut batch.series {
+        s.tag_set = 4 - s.tag_set;
+    }
+    let mut encoder = bt_ingest::Encoder::default();
+    let mut plain = encoder.encode_plain(&batch).unwrap().to_vec();
+    let (digest, fast) = decode_native("r", &plain, None, Some((&cache, 0))).unwrap();
+    let (expected, cold) = decode_native("r", &plain, None, None).unwrap();
+    assert!(fast.series.is_empty());
+    assert_eq!(
+        fast.packed.iter().map(|r| r.series).collect::<Vec<_>>(),
+        [8, 90, 41].repeat(5)
+    );
+    assert_eq!(digest, expected);
+    assert_eq!(fast.charts, cold.charts);
+    assert_eq!(fast.groups.len(), cold.groups.len());
+    for (&sec, g) in &cold.groups {
+        assert_eq!(
+            fast.groups[&sec][&0].row(sec, 0, true),
+            g[&0].row(sec, 0, true)
+        );
+    }
+    *plain.last_mut().unwrap() ^= 1;
+    assert!(decode_native("r", &plain, None, Some((&cache, 0))).is_err());
+    let misses = |b: &Batch| {
+        let w = bt_ingest::encode(b).unwrap();
+        assert!(
+            cache
+                .hit("r", 0, &bt_ingest::Frame::new(&w).unwrap())
+                .is_none()
+        );
+    };
+    batch.series[0].code = "404".into();
+    misses(&batch);
+    batch.series[0].code.clear();
+    batch.tag_sets[0][0].1 = "new".into();
+    misses(&batch);
+    batch.tag_sets[0][0].1 = "c".into();
+    batch
+        .metadata
+        .push((1, vec![("trace".into(), "traceid".into())]));
+    misses(&batch);
 }

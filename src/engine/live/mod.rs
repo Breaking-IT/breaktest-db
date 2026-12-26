@@ -722,7 +722,7 @@ impl State {
     }
     fn accept_prepared_records(
         &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
-        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
+        prepared:Option<(storage::live::PreparedRaw,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
             return Err("409 source epoch".into());
@@ -764,7 +764,8 @@ impl State {
         // legacy row adapter for scalar ingestion only. A packed row scan
         // under the lock is needed only to diagnose a rejected watermark.
         let watermark = self.sources[source].watermark;
-        let (n, seconds) = if let Some((_, _, packed, groups, first)) = &prepared {
+        let (n, seconds) = if let Some((raw, groups, first)) = &prepared {
+            let packed = &raw.rows;
             if first.is_some_and(|t| t < watermark) {
                 let (offset, row) = packed.iter().enumerate().find(|(_, r)| r.time < watermark).unwrap();
                 return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={offset} timestamp_us={} watermark_us={watermark}",row.time));
@@ -815,10 +816,10 @@ impl State {
         if self.receipts.len()>=receipt_budget && !self.checkpoint_paused {self.request_checkpoint()?;}
         drop(admission_span);
         if prepared.is_none() {if let Some(t)=rows.iter().map(|r|r.time).max() {self.prepared_charts.reset_through(t);}}
-        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups,_))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
+        let (prepared_raw,prepared_groups)=match prepared {Some((raw,groups,_))=>(Some(raw),Some(groups)),None=>(None,None)};
         let raw_span=crate::engine::profile::span("apply_raw");
         let file = if let Some(engine) = &mut self.engine {
-            if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed,&self.config);} else {for r in &rows {
+            if let Some(raw)=prepared_raw {engine.prepared_raw(raw,source,&self.config);} else {for r in &rows {
                 if let Some(full) = &r.full {
                     engine.raw_full(r.group(), r.source, full);
                 } else {

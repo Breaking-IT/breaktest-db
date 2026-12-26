@@ -232,3 +232,102 @@ fn projected_rollups_merge_series_and_fall_back_for_other_dimensions() {
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn permuted_wire_ids_retain_tags_and_dense_payloads_after_reopen() {
+    let root = std::env::temp_dir().join(format!("bt-wire-tags-{}", std::process::id()));
+    let admin = "a".repeat(48);
+    let db = Embedded::open(&root, admin.clone(), false).unwrap();
+    let token = "b".repeat(48);
+    let mut config = json!({"run_id":"demo","source_tokens":[token],"origin_us":0,
+        "max_tag_values":2,"tag_rollups":true,"tag_rollup_by":["service"],
+        "compact_request_columns":1});
+    assert!(db.admin("/runs/create", &config).is_err());
+    config["compact_request_columns"] = json!(true);
+    let cfg = db.admin("/runs/create", &config).unwrap();
+    let mut h = HashMap::from([
+        ("authorization".into(), format!("Bearer {token}")),
+        (
+            "x-incarnation".into(),
+            cfg["incarnation"].as_str().unwrap().into(),
+        ),
+        ("x-sequence".into(), "1".into()),
+        ("content-type".into(), bt_ingest::CONTENT_TYPE_V2.into()),
+    ]);
+    let mut b = sample();
+    b.tables.clear();
+    b.metadata.clear();
+    b.tag_sets[0][0].1 = "api\"v1".into();
+    for r in &mut b.requests {
+        r.sent = r.elapsed + 5;
+        r.received = 10000 - r.elapsed;
+        r.latency = r.elapsed / 2;
+    }
+    db.dispatch(PATH, &h, &bt_ingest::encode(&b).unwrap())
+        .unwrap();
+    h.insert("x-sequence".into(), "2".into());
+    b.tag_sets.reverse();
+    b.series.reverse();
+    for s in &mut b.series {
+        s.tag_set = 3 - s.tag_set;
+    }
+    for r in &mut b.requests {
+        r.series = 2 - r.series;
+    }
+    let mut encoder = bt_ingest::Encoder::default();
+    let plain = encoder.encode_plain(&b).unwrap();
+    db.dispatch(PATH, &h, plain).unwrap();
+    assert_eq!(
+        db.dispatch(PATH, &h, &bt_ingest::encode(&b).unwrap())
+            .unwrap()["duplicate"],
+        true
+    );
+    h.insert("x-sequence".into(), "3".into());
+    let mut bad = b.clone();
+    bad.tag_sets[0][0].1 = "unadmitted".into();
+    for _ in 0..2 {
+        assert!(
+            db.dispatch(PATH, &h, &bt_ingest::encode(&bad).unwrap())
+                .unwrap_err()
+                .starts_with("413")
+        );
+    }
+    h.insert("x-watermark-us".into(), "1000000".into());
+    db.dispatch(PATH, &h, plain).unwrap();
+    let check = |db: &Embedded| {
+        for end in [999999, 1000000] {
+            let stats = query(
+                db,
+                json!({"table":"requests_by_tag","group_by":["service"],"start_us":0,"end_us":end}),
+            );
+            assert_eq!(stats["rollup"], end == 1000000);
+            assert_eq!(
+                stats["rows"],
+                json!([
+                    [0, "api\"v1", 6, 3, 150.0, 200.0, 200.0],
+                    [0, "store", 3, 0, 300.0, 300.0, 300.0]
+                ])
+            );
+        }
+        let raw = query(
+            db,
+            json!({"table":"requests_raw","start_us":0,"end_us":1000000,"limit":20}),
+        );
+        assert_eq!(raw["rows"].as_array().unwrap().len(), 9);
+        for row in raw["rows"].as_array().unwrap() {
+            let ms = row[11].as_i64().unwrap();
+            assert_eq!(row[6], ms + 5);
+            assert_eq!(row[7], 10000 - ms);
+            assert_eq!(row[10], ms / 2);
+        }
+    };
+    check(&db);
+    db.dispatch("/runs/demo/finish", &h, b"").unwrap();
+    db.admin("/runs/demo/prepare-finalize", &json!({})).unwrap();
+    db.admin("/runs/demo/finalize", &json!({})).unwrap();
+    drop(db);
+    let db = Embedded::open(&root, admin, false).unwrap();
+    check(&db);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -85,7 +85,12 @@ pub(super) fn validate(v: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn admit(s: &State, source: usize, keys: &[Row]) -> Result<()> {
+pub(super) fn admit(
+    s: &State,
+    source: usize,
+    keys: &[Row],
+) -> Result<BTreeMap<String, HashSet<String>>> {
+    let mut added = BTreeMap::<String, HashSet<String>>::new();
     let e = s.engine.as_ref().unwrap();
     let mut new = HashSet::new();
     for key in keys {
@@ -102,28 +107,34 @@ pub(super) fn admit(s: &State, source: usize, keys: &[Row]) -> Result<()> {
         // Validate the delta without mutating the committed catalog. Repeated
         // series do not rebuild or walk the run's distinct-value sets.
         let mut bytes = e.tag_bytes;
-        let mut added = BTreeMap::<String, HashSet<String>>::new();
-        let mut insert = |k: String, v: String| {
-            if !e.tag_values.get(&k).is_some_and(|vs| vs.contains(&v)) {
-                added.entry(k).or_default().insert(v);
+        // Borrow the usual unescaped strings, allocating only for a new
+        // distinct key/value or a JSON escape that needs decoding.
+        use std::borrow::Cow;
+        #[derive(serde::Deserialize)]
+        struct Pair<'a>(#[serde(borrow)] Cow<'a, str>, #[serde(borrow)] Cow<'a, str>);
+        let mut insert = |k: &str, v: &str| {
+            if !e.tag_values.get(k).is_some_and(|vs| vs.contains(v))
+                && !added.get(k).is_some_and(|vs| vs.contains(v))
+            {
+                added.entry(k.to_owned()).or_default().insert(v.to_owned());
             }
         };
         for (k, v) in defaults(&s.config)? {
-            insert(k, v);
+            insert(&k, &v);
         }
         for set in new {
             bytes += set.len();
             if bytes > s.setting("max_tag_bytes", 16 << 20) as usize {
                 return Err("413 tag dictionary bytes".into());
             }
-            let pairs: bt_ingest::TagSet = serde_json::from_slice(set).unwrap();
-            for (k, v) in pairs {
-                insert(k, v);
+            let pairs: Vec<Pair<'_>> = serde_json::from_slice(set).unwrap();
+            for Pair(k, v) in pairs {
+                insert(&k, &v);
             }
         }
         let mut key_count = e.tag_values.len();
-        for (k, values) in added {
-            let existing = e.tag_values.get(&k);
+        for (k, values) in &added {
+            let existing = e.tag_values.get(k);
             key_count += usize::from(existing.is_none());
             if values.len() + existing.map_or(0, HashSet::len)
                 > s.setting("max_tag_values", 10_000) as usize
@@ -155,7 +166,7 @@ pub(super) fn admit(s: &State, source: usize, keys: &[Row]) -> Result<()> {
             return Err("413 tagged series limit".into());
         }
     }
-    Ok(())
+    Ok(added)
 }
 #[derive(Default)]
 pub(crate) struct Index {

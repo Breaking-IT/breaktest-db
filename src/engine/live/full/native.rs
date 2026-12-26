@@ -95,14 +95,16 @@ pub(in crate::engine::live) fn decode_native(
             None => {
                 let f = bt_ingest::Frame::new(wire)?;
                 let hash = f.digest;
-                if let Some((cache, source)) = cache
-                    && f.tagged()
+                let probe = cache.filter(|(cache, source)| f.tagged() && cache.probe(*source));
+                if let Some((cache, source)) = probe
                     && let Some(d) = cache.hit(run, source, &f)
                 {
                     return Ok((receipt(hash), d));
                 }
                 remote = f.project(|pairs| serde_json::to_vec(pairs).unwrap())?;
-                frame = Some(f);
+                if probe.is_some() {
+                    frame = Some(f);
+                }
                 (
                     &remote.series,
                     &remote.requests,

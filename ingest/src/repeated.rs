@@ -149,3 +149,67 @@ impl<'a> Parts<'a> {
         self.tags.get(self.id(i)).copied()
     }
 }
+
+#[test]
+fn repeated_matches_only_validated_series_and_checks_the_raw_block() {
+    let batch = Batch {
+        series: vec![
+            Series {
+                run_id: "r".into(),
+                tag_set: 1,
+                ..Series::default()
+            },
+            Series {
+                run_id: "r".into(),
+                tag_set: 2,
+                ..Series::default()
+            },
+        ],
+        requests: (0..BLOCK + 1)
+            .map(|i| Request {
+                series: (i % 2) as u32,
+                time: i as i64,
+                connect: Some(i as i32),
+                ..Request::default()
+            })
+            .collect(),
+        tag_sets: vec![
+            vec![("region".into(), "a".into())],
+            vec![("region".into(), "b".into())],
+        ],
+        ..Batch::default()
+    };
+    let wire = encode(&batch).unwrap();
+    let frame = Frame::new(&wire).unwrap();
+    let dict = frame.dictionary().unwrap();
+    let (ids, requests) = frame.repeated(&dict).unwrap();
+    assert_eq!(ids, [0, 1]);
+    assert_eq!(requests, batch.requests);
+    let mut scratch = frame.bytes.to_vec();
+    let parts = frame.parts().unwrap();
+    let offset = |slice: &[u8]| slice.as_ptr() as usize - frame.bytes.as_ptr() as usize;
+    let refs = offset(parts.refs);
+    let last = offset(parts.raw) + STRIDE * BLOCK;
+    // Every malformed frame has a valid outer checksum. This exercises the
+    // reference, nullable column, final short block and tag bounds checks.
+    for (pos, value) in [
+        (refs, 3),
+        (last + 8, 2),
+        (last + 11, 0),
+        (offset(parts.tags[1]), 255),
+    ] {
+        let saved = scratch[pos];
+        scratch[pos] = value;
+        let mut wire = scratch.clone();
+        wire.extend_from_slice(&Sha256::digest(&scratch));
+        assert!(decode(&wire).is_err());
+        assert!(Frame::new(&wire).unwrap().repeated(&dict).is_none());
+        scratch[pos] = saved;
+    }
+    // A valid but unused dictionary entry must go through the full parser.
+    scratch[refs] = 2;
+    let digest = Sha256::digest(&scratch);
+    scratch.extend_from_slice(&digest);
+    assert!(decode(&scratch).is_ok());
+    assert!(Frame::new(&scratch).unwrap().repeated(&dict).is_none());
+}

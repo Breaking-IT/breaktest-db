@@ -178,6 +178,13 @@ pub(crate) struct PackedRaw {
     values: [i32; 5],
     present: u8,
 }
+pub(crate) struct PreparedRaw {
+    pub keys: Vec<Row>,
+    pub hashes: Vec<u64>,
+    pub rows: Vec<PackedRaw>,
+    pub tag_values: BTreeMap<String, std::collections::HashSet<String>>,
+    pub binding: Option<std::sync::Arc<std::sync::OnceLock<Vec<i32>>>>,
+}
 impl PackedRaw {
     pub(crate) fn new(time: i64, series: i32, cells: [Option<i32>; 5]) -> Self {
         let mut present = 0;
@@ -602,7 +609,6 @@ pub(crate) struct LiveFiles {
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
     // (source, decode-side key hash) -> series ids; a cache over `series`.
-    pub(crate) last_mapping:Vec<i32>,
     series_by_hash: HashMap<(usize, u64), Vec<u32>, FxBuild>,
     published_labels: std::collections::BTreeSet<u32>,
     aux_schemas: BTreeMap<String, Vec<(String, String)>>,
@@ -821,7 +827,6 @@ impl LiveFiles {
             tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),
             label_ids: HashMap::default(),
-            last_mapping:Vec::new(),
             series_by_hash: HashMap::default(),
             published_labels: Default::default(),
             aux_schemas: BTreeMap::new(),
@@ -1580,17 +1585,19 @@ impl LiveFiles {
     }
     /// Prepared outside the run lock. Dictionary remapping is per distinct series,
     /// and insertion is batched while retaining the existing pressure-flush bound.
-    pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, mut rows:Vec<PackedRaw>, config:&Value) {
+    pub(crate) fn prepared_raw(&mut self, raw:PreparedRaw, source:usize, config:&Value) {
+        let PreparedRaw { keys, hashes, mut rows, tag_values, binding } = raw;
+        for (key, values) in tag_values {
+            self.tag_values.entry(key).or_default().extend(values);
+        }
         self.publish_encoded(false);
         self.compact_request_columns = config["compact_request_columns"] == true;
         let source_cell=Some(source.to_string().into_bytes());
         // Producers repeat the same series every batch: find them by the hash
         // computed while decoding, comparing cells without building a key.
         // The native dictionary cache can supply already resolved IDs.
-        let mut ids=std::mem::take(&mut self.last_mapping);
-        ids.clear();
-        ids.reserve(keys.len());
-        for (mut key,&hash) in keys.into_iter().zip(hashes) {
+        let mut ids = Vec::with_capacity(keys.len());
+        for (mut key,hash) in keys.into_iter().zip(hashes) {
             if key.len()==7 { self.intern_tags(&mut key,&source_cell); }
             let bucket=self.series_by_hash.entry((source,hash)).or_default();
             let srows=&self.series.rows;
@@ -1603,8 +1610,6 @@ impl LiveFiles {
                 let id=self.series.intern(key);bucket.push(id);id
             }) as i32);
         }
-        self.last_mapping=ids;
-        let ids=&self.last_mapping;
         if rows.is_empty() { return; }
         let width = self.block_seconds * 1_000_000;
         let first_block = rows[0].time.div_euclid(width);
@@ -1615,6 +1620,8 @@ impl LiveFiles {
                 single_block = false;
             }
         }
+        // All admission checks passed and IDs are now append-only in this run.
+        if let Some(binding) = binding { let _ = binding.set(ids); }
         if config["tag_rollups"]==true {self.tag_rollups(&rows,config);}
         if single_block {
             for chunk in rows.chunks(CHUNK_ROWS) {
