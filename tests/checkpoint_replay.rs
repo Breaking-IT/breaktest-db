@@ -8,6 +8,23 @@ const PATH: &str = "/runs/demo/ingest/batch";
 const HELLO: &str = "/runs/demo/hello";
 const CHECKPOINT: &str = "/runs/demo/checkpoint-replay";
 
+struct Store(std::path::PathBuf);
+
+impl Store {
+    fn new() -> Self {
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("bt-replay-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn batch(time: i64) -> Batch {
     Batch {
         tag_sets: vec![vec![("service".into(), "checkout".into())]],
@@ -31,9 +48,9 @@ fn batch(time: i64) -> Batch {
 
 #[test]
 fn replay_prefix_survives_receipt_eviction_and_reopen() {
-    let root = std::env::temp_dir().join(format!("bt-replay-{}", std::process::id()));
+    let root = Store::new();
     let admin = "a".repeat(48);
-    let open = || Embedded::open(&root, admin.clone(), false).unwrap();
+    let open = || Embedded::open(&root.0, admin.clone(), false).unwrap();
     let db = open();
     let token = "b".repeat(48);
     db.admin(
@@ -123,5 +140,90 @@ fn replay_prefix_survives_receipt_eviction_and_reopen() {
     assert_eq!(second["accepted_sequence"], 0);
     assert_eq!(second["replay_hash"], "0".repeat(64));
     drop(db);
-    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn crash_rolls_back_receipt_count_and_watermark_together() {
+    // Exit a child process with a live Embedded handle. Running its Drop
+    // implementation would checkpoint the tail and hide the rollback.
+    const CHILD: &str = "BT_TEST_REPLAY_CHILD_ROOT";
+    let token = "b".repeat(48);
+    let mut h = HashMap::from([
+        ("authorization".into(), format!("Bearer {token}")),
+        ("x-checkpoint-replay".into(), "1".into()),
+        ("content-type".into(), bt_ingest::CONTENT_TYPE_V2.into()),
+    ]);
+    let hello = br#"{"checkpoint_replay":true,"clock_contract":"sample-end-monotonic-v1","source_clock_us":12000000}"#;
+    let first = bt_ingest::encode(&batch(1)).unwrap();
+    let tail = bt_ingest::encode(&batch(10_000_001)).unwrap();
+    if let Some(root) = std::env::var_os(CHILD) {
+        let db = Embedded::open(std::path::Path::new(&root), "a".repeat(48), false).unwrap();
+        db.admin(
+            "/runs/create",
+            &json!({"run_id":"demo","source_tokens":[token],"origin_us":0,"block_seconds":10}),
+        )
+        .unwrap();
+        let live = db.dispatch(HELLO, &h, hello).unwrap();
+        h.insert(
+            "x-incarnation".into(),
+            live["incarnation"].as_str().unwrap().into(),
+        );
+        h.insert("x-sequence".into(), "1".into());
+        // The aligned watermark requests an async checkpoint. Immediately
+        // ask for a synchronous replay barrier covering that same cut.
+        h.insert("x-watermark-us".into(), "10000000".into());
+        let ack = db.dispatch(PATH, &h, &first).unwrap();
+        assert_eq!(ack["watermark_us"], 10_000_000);
+        let saved = db.dispatch(CHECKPOINT, &h, b"{}").unwrap();
+        assert_eq!(saved["checkpoint_sequence"], 1);
+        assert_eq!(saved["replay_hash"], ack["replay_hash"]);
+        db.admin("/runs/demo/fault", &json!({"pause_checkpoint":true}))
+            .unwrap();
+        h.insert("x-sequence".into(), "2".into());
+        h.insert("x-watermark-us".into(), "11000000".into());
+        let ack = db.dispatch(PATH, &h, &tail).unwrap();
+        assert_eq!(ack["accepted"], 2);
+        assert_eq!(ack["watermark_us"], 11_000_000);
+        assert_eq!(ack["checkpoint_sequence"], 1);
+        assert_eq!(ack["replay_request_rows"], 2);
+        std::process::exit(86);
+    }
+    let root = Store::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "crash_rolls_back_receipt_count_and_watermark_together",
+        ])
+        .env(CHILD, &root.0)
+        .env("BT_LIVE_FAULTS", "1")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let db = Embedded::open(&root.0, "a".repeat(48), false).unwrap();
+    let restored = db.dispatch(HELLO, &h, hello).unwrap();
+    assert_eq!(restored["accepted_sequence"], 1);
+    assert_eq!(restored["checkpoint_sequence"], 1);
+    assert_eq!(restored["replay_request_rows"], 1);
+    assert_eq!(restored["watermark_us"], 10_000_000);
+    let hash = Sha256::new()
+        .chain_update([0; 32])
+        .chain_update(1u64.to_le_bytes())
+        .chain_update(Sha256::digest(first))
+        .finalize();
+    assert_eq!(restored["replay_hash"], hex::encode(hash));
+    h.insert(
+        "x-incarnation".into(),
+        restored["incarnation"].as_str().unwrap().into(),
+    );
+    h.insert("x-sequence".into(), "2".into());
+    h.insert("x-watermark-us".into(), "11000000".into());
+    assert_eq!(db.dispatch(PATH, &h, &tail).unwrap()["duplicate"], false);
+    let retry = db.dispatch(PATH, &h, &tail).unwrap();
+    assert_eq!(retry["duplicate"], true);
+    assert_eq!(retry["watermark_us"], 11_000_000);
+    assert_eq!(retry["replay_request_rows"], 2);
+    assert_eq!(
+        db.dispatch("/runs/demo/finish", &h, b"{}").unwrap()["checkpoint_sequence"],
+        2
+    );
 }

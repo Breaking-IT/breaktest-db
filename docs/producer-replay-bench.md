@@ -58,6 +58,12 @@ To check the effect of finish time, we increased each run to 13,107,200 requests
 
 On macOS the extra finish time stayed near 60 ms while the throughput penalty fell from 20.6% to 8.7%. The Linux ranges overlap. These short trials include the producer and final publication. They cannot establish sustained throughput during an outage.
 
+## Compatibility and recovery checks
+
+The replay-disabled producer passed the engine's tagged and untagged HTTP round trips against DB revisions `15d0c4d` (initial native V2) and `7dfc38f`. The replay-enabled producer passed those tests against the candidate. A separate local smoke test substituted `Writer::start_for_run` with backdated samples for native negotiation to exercise multipart COPY over HTTP. Its one-lane replay restored all 327,680 rows across two server kills. These checks are separate from the native timing tables.
+
+Run `cargo test --locked --test checkpoint_replay` for the embedded regression tests. One exits a child process with an acknowledged, uncheckpointed batch after an aligned watermark and a synchronous checkpoint barrier. The parent checks the restored sequence, prefix, count and watermark before retrying the missing frame twice. The second test covers receipt eviction and mixed-mode rejection on reopen.
+
 ## Reproduction
 
 Build both DB revisions in release mode and build the Linux images with `tools/Dockerfile.bench`. In each corresponding BreakTest checkout build `cargo build --locked --release -p bt-writer-db --example checkpoint_replay`. For the earlier producer, copy the candidate example and omit its output fields referencing `totals.replay*`, `totals.reconciliations` and `totals.verified_request_rows`. Preserve the workspace's sibling DB dependency path. From the candidate DB directory run the following with paths to those executables and image tags.
