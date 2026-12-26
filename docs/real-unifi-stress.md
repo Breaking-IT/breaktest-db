@@ -35,3 +35,30 @@ confirms the deletion while appending another window. After a second restart
 it retries the committed deletion and checks both automatic and forced raw
 queries. Both must show zero rows in the retired interval, exactly 885,500
 remaining rows and correct aggregates for the recovered and latest windows.
+
+## Measured results
+
+The first six buffered runs per build measured 838k rows/s on the previous
+build and 635k on the candidate. A repeat with the binary arguments
+reversed and twelve runs per build measured 920k and 930k respectively.
+The initial slowdown did not repeat. Combined medians across all 18 runs
+were 913k and 914k rows/s, with identical 635,260-byte stores. Tagged
+rollup reads took 2.25 and 2.26 ms, and raw reads took 9.36 and 9.13 ms.
+The data does not establish a meaningful change in buffered ingestion.
+
+The durable replay used three alternating runs per build. Every run
+recovered the pending last window, verified the aggregate oracle, retired
+exactly 63,250 rows on a disposable copy and passed the restart and retry
+checks. The [raw observations](tag-scale-results.json) identify the builds
+by their actual role, including the reverse-order trials.
+
+| Metric | Previous | Candidate |
+| --- | ---: | ---: |
+| Durable POST rows/s | 251,929 | 265,039 |
+| Wall rows/s | 246,358 | 259,177 |
+| Concurrent median read, ms | 9.62 | 6.08 |
+| Median of maximum read times, ms | 19.50 | 20.14 |
+| Sampled peak RSS, KiB | 36,592 | 38,128 |
+| Restart through first count, ms | 110.13 | 107.28 |
+| Recovered rows | 885,500 | 885,500 |
+| Store bytes before forced stop | 12,243,750 | 12,243,750 |

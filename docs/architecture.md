@@ -57,7 +57,7 @@ Continuous streams already seal smaller units. Keep this distinction. A day can 
 
 There are three separate artifacts.
 
-1. **DB bundle.** The sealed directory with `bundle.json` and inventoried files is the canonical exchange unit. Preserve the storage ID, time origin, coverage, retained detail and file bytes. The current reader recognizes v1, v2 and retained v3. A supported version alone does not guarantee every optional block can be read by older binaries.
+1. **DB bundle.** The sealed directory with `bundle.json` and inventoried files is the canonical exchange unit. Preserve the storage ID, time origin, coverage, retained detail and file bytes. The current reader recognizes v1, v2, retained v3, compact v4 and retained compact v5. A supported version alone does not guarantee every optional block can be read by older binaries.
 2. **Studio archive.** Engine's `crates/bt-results/src/archive.rs` packages results and metadata into a ZIP envelope. A project can keep `run.json` beside `data/`. An Enterprise bundle can be opened with a fallback name. A DB backup cannot recreate Studio metadata.
 3. **Enterprise record.** Publishing files makes the run readable by DB. The controller still needs a customer-authorized test record, storage binding and display metadata for it to appear in the product.
 

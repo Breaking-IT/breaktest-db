@@ -22,9 +22,11 @@ Check the listed flags, schema and inventory before offering a feature.
 
 | Artifact | Accepted identifier | Available data and capabilities | Migration |
 | --- | --- | --- | --- |
+| Live run `config.json` | `storage_format_version: 2` | Compact request columns enabled. | Default on new runs. Upgrade readers before use. |
+| Sealed run | Bundle v4 or retained v5 | Compact-capable variant of v2 or v3 respectively. Marker and numeric version must agree. | Use updated tools or make a legacy copy. |
 | Live run `config.json` | `storage_format_version: 1` or absent on older runs | Checkpoint recovery follows `recovery_contract`. Inspect the aggregate flags for available reductions. | Resume and seal normally. |
 | Sealed run `bundle.json` | `breaktest-run-bundle-v1` | Individual compressed checkpoint deltas, with files listed in the inventory. | Read directly. |
-| Sealed run | `breaktest-run-bundle-v2` and storage version 2 | Indexed checkpoints in `sealed-manifest.bin`. Check the inventory for optional summaries and hardware snapshots. | Current standard bundle. |
+| Sealed run | `breaktest-run-bundle-v2` and storage version 2 | Indexed checkpoints in `sealed-manifest.bin`. Check the inventory for optional summaries and hardware snapshots. | Compatibility output with compact columns disabled. |
 | Sealed run | `breaktest-run-bundle-v3` and storage version 3 | V2 layout plus a retained TimescaleDB aggregate snapshot. Expired raw samples cannot be recovered from it. | Used for retained imports. Keep ordinary V2 runs as they are. |
 | Dataset `profile.json` | Storage version 1 or an older profile without a partition | Generation directories. Bounded datasets can seal. Legacy continuous datasets can keep appending generations. | Optional for continuous datasets only. |
 | Dataset `profile.json` | Storage version 2 or an older profile with a calendar partition | Yearly or monthly containers plus any historical generations. Tables specify timestamp units. Rollups specify available resolutions. | Default continuous layout. Existing summaries can accelerate compatible aggregate requests. |
@@ -105,7 +107,7 @@ runs. Never run it concurrently with a writer, backup or directory replacement.
 
 The JSON result reports `changed`, `before_bytes` and `after_bytes` for the
 checkpoint files. A rewrite that saves no space leaves the original in place.
-A smaller v1 bundle becomes v2. Packed v2 and retained v3 bundles keep their
+A smaller v1 bundle becomes v2. Packed v2 through v5 bundles keep their
 versions. Reopen the result and check coverage and totals before discarding
 the backup. Compaction preserves any gaps and incomplete-run warnings.
 
@@ -133,7 +135,7 @@ The Python 3.12+ restore helper checks sealed inventory file hashes and recreate
 
 For generic continuous datasets, follow the [container upgrade sequence](continuous-storage.md#compatibility-and-retention). Verify recent and historical ranges on the restored root. Switching a dataset to containers is explicit. Older binaries cannot read the upgraded profile.
 
-The engine reads breaktest-run-bundle-v1, v2 and retained v3 directories. Existing readers may have additional limits on sampler counts, metadata sizes or packed JVM blocks. New writes must be tested with the intended rollback binary. Use the same admin secret across restarts. Keep an untouched backup and prior image digest.
+The engine reads breaktest-run-bundle-v1 through v5 directories. Existing readers may have additional limits on sampler counts, metadata sizes or packed JVM blocks. New writes must be tested with the intended rollback binary. Use the same admin secret across restarts. Keep an untouched backup and prior image digest.
 
 ```sh
 python3 tools/roundtrip.py target/release/breaktest-db --previous /path/to/previous/breaktest-db
@@ -197,3 +199,29 @@ For example, with a 60,000 ms timeout, send activity every 10 seconds.
   finish, the application can finalize normally. The sealed result retains
   `run_complete=false` and the gap. A database timeout cannot stop an external
   generator or complete an application's separate scheduling workflow.
+
+## Changing request column formats
+
+New runs default to live format 2 and sealed format 4 (5 for retained
+snapshots). For legacy readers set `compact_request_columns` to false
+at run creation. The wire protocol stays the same. Historical opt-in
+compact runs may still carry older markers. Use the new reader for them.
+
+Back up the store first. Use a current writable server on loopback and
+set `BREAKTEST_DB_ADMIN_TOKEN` in the environment. Allow free space for
+a second complete copy. Choose an unused run ID.
+
+```sh
+python3 tools/migrate_run_columns.py shop shop_compact --port 8080
+python3 tools/migrate_run_columns.py shop_compact shop_legacy --port 8080 --legacy
+```
+
+The tool calls the admin trim endpoint with the full time range. It
+requires sealed input and a different target ID. It leaves the original
+directory in place, recreates derived data and verifies row counts and
+distinct tags after publication. The copy has a new run identity and
+new replay receipts. Source numbers, coverage gaps and per-request tag
+associations survive replay. It cannot reconstruct removed detail or
+rewrite retained TimescaleDB snapshots. Back up retained runs as-is.
+Keep the original until the intended application and rollback readers
+have opened the copy.

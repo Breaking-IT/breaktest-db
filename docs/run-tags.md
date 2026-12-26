@@ -43,25 +43,27 @@ for reserved names and lengths.
 
 ## Dynamic tags and storage
 
-Send one dictionary per batch as usual. The server can reuse a previous
-source's series IDs within the same run even when dictionary order changes.
+Send one dictionary per batch as usual. The server can reuse previously admitted
+series IDs from the same source within the same run even when dictionary order changes.
 It checks both the exact series bytes and tag bytes and still validates
 request references, frame integrity, sequence and watermark. Changed values
 take the full admission path. The server backs off after repeated misses.
 
 This optimization covers request-only native v2 wire batches with one
 location, up to 256 sampler/transaction pairs, up to 8,192 series and at
-most 512 KiB of dictionary and header data. Four slots per run hold the
-most recent eligible dictionaries. Sources sharing a slot can evict each
-other. Embedded typed batches, metadata, transactions and mixed locations
-use the ordinary decoder. No client option is required.
+most 512 KiB of dictionary and header data per frame. Four slots per run
+hold accepted dictionaries. Each catalog can combine up to 8,192 entries
+and 2 MiB of key bytes. Sources sharing a slot can evict each other.
+After repeated misses the decoder skips the next five probes. Embedded
+typed batches, metadata, transactions and mixed locations use the ordinary
+decoder. No client option is required.
 
-For smaller stores, set `"compact_request_columns": true` on
-`/runs/create` or `/profiles/create`. This omits presence flags in
-fully populated sent-byte, received-byte and latency columns. A column with
-any missing cells keeps the normal encoding. The default is off.
-**Upgrade every reader and backup or trim tool before enabling this option.**
-Older readers cannot decode dense columns. The wire protocol is unchanged.
+New runs use compact request columns by default. Fully populated sent-byte,
+received-byte and latency columns omit presence flags. A column with any
+missing cells keeps the normal encoding. On a mixed-version installation
+set `"compact_request_columns": false` on `/runs/create` or
+`/profiles/create` until all readers, backup tools and editors are upgraded.
+Existing runs retain their settings. See [migration and rollback](operations.md#changing-request-column-formats).
 
 ## Query a run
 
@@ -89,6 +91,49 @@ order, count, errors, avg_ms, p95_ms and p99_ms. Errors count failed
 samples. Timings use all matching non-null values, including failures unless
 filtered out. Exact histograms are merged before percentile interpolation.
 Only occupied buckets are returned. Check the coverage object for gaps.
+
+### Filters, discovery and ranking
+
+`tag_filters` supports the following forms for each key. Keys combine with
+AND. The same predicates work for discovery and both grouped queries.
+
+| JSON value | Match |
+| --- | --- |
+| `"api"` | Exact string |
+| `["api","store"]` or `{"in":["api","store"]}` | Any listed value |
+| `{"not_in":["debug"]}` | Present value outside the list |
+| `{"regex":"^api-[0-9]+$"}` | Present value matching the regex |
+| `{"exists":true}` or `{"exists":false}` | Present or missing, after applying defaults |
+
+Only one operator per key is allowed. Lists are nonempty with at most
+4,096 entries across the query. Patterns use regex-lite and are limited to
+4,096 bytes and 256 KiB of compiled state. Invalid expressions return HTTP 400.
+
+Use `{"table":"tags","tag_filters":{"stage":"test"}}` to populate a
+dependent dropdown. The response includes `matching_series`, filtered
+distinct values, a per-key `cardinality` map and a proposed
+`recommended_tag_rollup_by`. The latter suggests up to three custom keys
+with 2–64 values each and at most 256 combinations allowing for missing
+keys. Inspect the proposal before using it on a future run. The server
+does not change existing rollups. `series`, `tag_sets` and `tag_bytes`
+remain whole-run counts.
+
+To find the five slowest services per minute, send the following query.
+
+```json
+{
+  "table": "requests_by_tag", "start_us": 0, "end_us": 600000000,
+  "bucket_us": 60000000, "group_by": ["service"],
+  "tag_filters": {"stage": ["test","dev"], "device": {"exists": true}},
+  "top_n": 5, "rank_by": "p95_ms"
+}
+```
+
+Choose one of `top_n` and `bottom_n` from 1 to 100,000. Each bucket ranks
+independently by count (default), errors, avg_ms, p95_ms or p99_ms.
+Ties use ascending grouping keys. Missing statistics sort last. Limits
+apply before ranking. Projections with incompatible predicates fall back
+to the raw stream so the filter remains exact.
 
 Use `transactions_by_tag` for **explicitly tagged transaction samples**.
 The available built-ins are transaction, location, success and run_id.
@@ -142,4 +187,11 @@ A query supports at most 16 grouping dimensions, 64 predicates, 100,000
 occupied groups across buckets and two million distinct histogram bins.
 Use shorter windows or fewer keys if a query exceeds a budget.
 
-See the [dynamic tag benchmarks](dynamic-tags-performance.md) and [original comparison](run-tags-benchmark.md).
+Use `BT_MEMORY_LIMIT_BYTES` for a process memory budget. The server uses
+HTTP 429 to slow producers under memory or decode pressure. Retry an
+unacknowledged batch with the same sequence and body using bounded backoff.
+A 413 cardinality rejection requires reducing dimensions or choosing
+appropriate limits for a new run.
+
+See [high-cardinality and concurrent measurements](tag-scale.md),
+the [dynamic tag benchmarks](dynamic-tags-performance.md) and [original comparison](run-tags-benchmark.md).
