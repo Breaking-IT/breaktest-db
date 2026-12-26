@@ -61,6 +61,9 @@ impl State {
     /// Same as `read_deferred`, but lets the off-lock closure serialize straight
     /// into the HTTP response buffer when `wire` is provided.
     pub(super) fn read_deferred_wire(&self, v: &Value) -> Result<Option<DeferredWire>> {
+        if matches!(v["table"].as_str(),Some("tags"|"transactions_by_tag"|"requests_by_tag"|"request_metadata")) {
+            return tags::plan(self,v).map(Some);
+        }
         let (Some(engine), Some(start), Some(end), Some(table)) =
             (self.engine.as_ref(), v["start_us"].as_i64(), v["end_us"].as_i64(), v["table"].as_str()) else {return Ok(None)};
         if history_metrics::supports(table) {
@@ -416,6 +419,9 @@ impl State {
     }
 
     pub(super) fn read_into(&self, v: &Value, mut wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        if matches!(v["table"].as_str(),Some("tags"|"transactions_by_tag"|"requests_by_tag"|"request_metadata")) {
+            return tags::plan(self,v)?(wire);
+        }
         if v["table"] == "pooled_timings" {
             if !self.sealed { return Err("409 seal before pooled timings".into()); }
             if v.get("start_us").is_some() || v.get("end_us").is_some() {

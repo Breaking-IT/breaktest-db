@@ -12,7 +12,7 @@ curl --fail-with-body -H "Authorization: Token $BREAKTEST_DB_INFLUX_TOKEN" \
 
 The v1 equivalent is `/write?db=metrics&precision=s`. Both accept Token or Bearer authentication, plain or gzip bodies and timestamps in seconds, milliseconds, microseconds or nanoseconds (default). Measurements select tables. Tags and fields map to columns. Unknown keys require an overflow JSON column. Unknown measurements and incompatible types reject the batch. Requests are limited to 8 MiB before and after decompression and 65,536 points, subject to expansion limits.
 
-HTTP 204 acknowledges the validated batch. Buffered writes become queryable immediately and may be lost before a flush. For crash recovery, calendar datasets with aligned rollups disabled can opt into `settings.durable_writes=true` at creation. The writer then syncs a write-ahead log before acknowledging the batch. Both modes use append semantics. Retry the same ordered batch with explicit timestamps. The last 128 normalized batch hashes are remembered in memory and persist across restarts only in durable mode.
+HTTP 204 acknowledges the validated batch. Buffered writes become queryable immediately and may be lost before a flush. For crash recovery, calendar datasets with aligned rollups disabled can opt into `settings.durable_writes=true` at creation. The writer then syncs a write-ahead log before acknowledging the batch, or publishes the final data and catalog when [direct commits](dataset-wal.md#direct-durable-commits) are enabled. Both modes use append semantics. Retry the same ordered batch with explicit timestamps. The last 128 normalized batch hashes are remembered in memory and persist across restarts only in durable mode.
 
 ## Route multiple buckets into one dataset
 

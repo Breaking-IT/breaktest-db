@@ -2,13 +2,14 @@
 //! No SQL connection and no alternate persistence engine.
 use super::*;
 mod native;
-pub(super) use native::decode_native;
+pub(super) use native::{decode_native,Cache};
 // Untrusted transport bounds, not run-size limits: producers split work into
 // many batches. The HTTP layer enforces the body cap before allocating it.
 pub(super) const FULL_WIRE: usize = 8 * 1024 * 1024;
 const FULL_DECODED: usize = 32 * 1024 * 1024;
 const FULL_WINDOW_LOG: u32 = 18;
 pub(super) struct Decoded {
+    binding:Option<Arc<std::sync::OnceLock<Vec<i32>>>>,
     tables:BTreeMap<String,Vec<Row>>,
     labels:Vec<Row>,
     admission: Admission,
@@ -43,7 +44,7 @@ impl Decoded {
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
             let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());if let Some(hashes)=hashes{hashes.push(hash);}bucket.push(id);id
         }
-        let mut d=Self{tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![],transactions:Default::default()};
+        let mut d=Self{binding:None,tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![],transactions:Default::default()};
         // The label is the first two cells of the series key. Resolve it
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
@@ -123,12 +124,14 @@ impl Decoded {
         for r in &raw {
             assert_eq!(r[1].as_deref(),Some(run_id.as_bytes()),"run identity");
             let series_key=[4,3,5,8,2,1].map(|i|r[i].as_deref());
-            let id=*series_map.entry(series_key).or_insert_with(|| {
+            let id=*series_map.entry((series_key,r.get(12))).or_insert_with(|| {
                 let label_key=[series_key[0],series_key[1]];
                 let label=*label_map.entry(label_key).or_insert_with(|| {let id=labels.len() as u32;labels.push(vec![r[4].clone(),r[3].clone()]);id});
                 series_labels.push(label);
                 let id=series.len() as i32;
-                series.push([4,3,5,8,2,1].map(|i|r[i].clone()).to_vec());
+                let mut key=[4,3,5,8,2,1].map(|i|r[i].clone()).to_vec();
+                if let Some(tags)=r.get(12){key.push(tags.clone());}
+                series.push(key);
                 id
             });
             let label=series_labels[id as usize];
@@ -142,7 +145,7 @@ impl Decoded {
         let jvm=metric_charts::jvm_rows(tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         let errors=error_groups::stream_rows(tables.get("requests_error").map_or(&[],Vec::as_slice));
         let transactions=transaction_summary::prepare(tables.get("transactions").map_or(&[],Vec::as_slice));
-        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,transactions,admission:Admission::default()};d.prepare_admission(run_id);d
+        let mut d=Self{binding:None,tables,labels,series,series_hash,packed,groups,charts,jvm,errors,transactions,admission:Admission::default()};d.prepare_admission(run_id);d
     }
 }
 
@@ -197,7 +200,7 @@ impl State {
         decoded: Option<Result<Decoded>>,
     ) -> Result<Value> {
         let digest = copy_digest(boundary, body)?;
-        self.accept_identified(source, epoch, seq, digest, decoded)
+        self.accept_identified(source, epoch, seq, digest, decoded, None)
     }
 
     pub(super) fn accept_identified(
@@ -207,6 +210,7 @@ impl State {
         seq: u64,
         digest: String,
         decoded: Option<Result<Decoded>>,
+        replay: Option<replay::ReplayReceipt>,
     ) -> Result<Value> {
         let _profile=crate::engine::profile::span("full_ingest");
         if self.engine.is_none() || self.config["run_id"].as_str().is_none() {
@@ -249,6 +253,9 @@ impl State {
             self.request_checkpoint()?;
         }
         self.poll_checkpoint();
+        let tag_values = if prepared.series.iter().any(|r| r.len()>6) {
+            tags::admit(self, source, &prepared.series)?
+        } else { Default::default() };
         let label_span=crate::engine::profile::span("full_label");
         // One global dictionary lookup per distinct label, not per sample.
         let ids:Vec<_>=prepared.labels.into_iter().map(|key|self.engine.as_mut().unwrap().label(key)).collect::<Result<_>>()?;
@@ -256,12 +263,31 @@ impl State {
         // Boundary is part of the retry identity, not just the compressed bytes.
         drop(label_span);
         let apply_span=crate::engine::profile::span("full_apply");
-        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((prepared.series,prepared.series_hash,prepared.packed,groups,facts.first_request)))?;
+        let raw = storage::live::PreparedRaw {
+            keys: prepared.series, hashes: prepared.series_hash, rows: prepared.packed,
+            binding: prepared.binding, tag_values,
+        };
+        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((raw,groups,facts.first_request)), replay)?;
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
+                if name==tags::TX {
+                    self.engine.as_mut().unwrap().auxiliary(&name,rows,tags::tx_columns());
+                    continue;
+                }
+                if name==tags::METADATA {
+                    let mut rows=rows;
+                    for row in &mut rows {
+                        if row[6].is_none() {
+                            row[6]=i64cell(source as i64);
+                            row[7]=i64cell(seq as i64);
+                        }
+                    }
+                    self.engine.as_mut().unwrap().auxiliary(&name,rows,tags::metadata_columns());
+                    continue;
+                }
                 let range = facts.ranges.get(&name).copied();
                 let tbytes = facts.table_bytes.get(&name).copied().unwrap_or(0);
                 if name=="transactions" {transaction_summary::apply_prepared(self,&tx_prepared);}

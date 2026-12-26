@@ -71,6 +71,9 @@ fn main() {
     let block_seconds =
         std::env::var("BT_BENCH_BLOCK_SECONDS").map_or(300, |n| n.parse::<u32>().unwrap());
     let mut config = json!({"run_id":"example","source_tokens":[producer],"origin_us":0,"block_seconds":block_seconds});
+    if std::env::var("BT_BENCH_LEGACY_COLUMNS").as_deref() == Ok("1") {
+        config["compact_request_columns"] = json!(false);
+    }
     let path = if let Some(file) = std::env::var_os("BT_RUN_PROFILE") {
         config["profile"] = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         config["profile"]["settings"]["block_seconds"] = json!(block_seconds);

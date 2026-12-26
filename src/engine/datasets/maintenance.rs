@@ -347,6 +347,7 @@ impl Dataset {
         // we may replace. Release the flush gate before scanning any blocks.
         let snapshot = {
             let _gate = self.flush.lock().unwrap();
+            self.finish_direct()?;
             let mut state = self.state.lock().unwrap();
             let index = state
                 .index
@@ -492,6 +493,7 @@ impl Dataset {
         let index = current()?;
         let mut result = if op == "compact" {
             let _gate = self.flush.lock().unwrap();
+            self.finish_direct()?;
             let before = current()?;
             let result = self.compact(&before, bytes);
             if current()?.commits != before.commits {
@@ -519,6 +521,7 @@ impl Dataset {
                     return Err("409 windows advanced, preview again".into());
                 }
                 let _gate = self.flush.lock().unwrap();
+                self.finish_direct()?;
                 let mut next = (*current()?).clone();
                 for (&addr, bits) in &p.masks {
                     let (rows, len) = p.sizes[&addr];

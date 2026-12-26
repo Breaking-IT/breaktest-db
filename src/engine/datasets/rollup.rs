@@ -1,6 +1,8 @@
 //! Optional format-3 calendar streams for ad hoc aggregates. Each field has
 //! one independent BTC4 column. The atomic catalog publishes them with raw rows.
 use super::{Result, buffer::Chunk, segments::Schema, time::Time};
+mod accumulate;
+pub(super) use accumulate::Accumulator;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -477,5 +479,33 @@ impl Levels {
                 .map(|(i, _)| (i.to_string(), "binary".into())),
         );
         schema
+    }
+}
+
+/// A suffix of committed raw blocks whose grouped summaries can be built
+/// together. Only the watermark and bounds go on disk. The writer can cache
+/// either immutable chunks or their reduction. Readers only use committed data.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Deferred {
+    pub table: String,
+    pub period: u32,
+    pub first: (usize, u64),
+    pub lo: i64,
+    pub hi: i64,
+    pub rows: usize,
+    pub bytes: usize,
+    pub blocks: usize,
+    #[serde(skip)]
+    pub chunks: Vec<Arc<Chunk>>,
+    #[serde(skip)]
+    pub accumulator: Option<Arc<std::sync::Mutex<Option<Accumulator>>>>,
+}
+
+impl Deferred {
+    // Writers serialize publication. Consume the previous view's cache before
+    // modifying it and install a fresh slot only in the candidate view. On a
+    // failed commit the old slot stays empty, forcing recovery from raw frames.
+    pub fn take_accumulator(&self) -> Option<Accumulator> {
+        self.accumulator.as_ref()?.lock().unwrap().take()
     }
 }

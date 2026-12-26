@@ -26,6 +26,8 @@ Check [time units and origins](queries.md#use-the-right-clock) before reusing a 
 
 ## Performance runs
 
+For optional recovery of acknowledged batches after a database crash, see [producer checkpoint replay](producer-replay.md).
+
 For a local BreakTest project, [connect with `--db-url`](install.md#connect-the-breaktest-cli). The steps below describe how a controller provisions a run for separate producers.
 
 1. An administrator creates the run with POST /runs/create. Use an ID of 1–64 ASCII letters, digits, underscores or hyphens. Generate distinct random tokens of at least 32 bytes per source. Set origin_us to the test start in microseconds since **2000-01-01 UTC**. Subtract 946684800000000 from Unix microseconds.

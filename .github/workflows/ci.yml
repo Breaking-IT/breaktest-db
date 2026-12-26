@@ -44,7 +44,7 @@ jobs:
           prefix-key: database-v1
           cache-bin: false
       - if: matrix.suite != 'library'
-        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets --test aggregation --test automatic_rollups
+        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test request_tags --test checkpoint_replay --test datasets --test aggregation --test automatic_rollups
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --no-default-features --lib checkpoint_survives_reader_denying_inventory_replacement
       - if: runner.os != 'Windows' && matrix.suite != 'integration'
@@ -128,7 +128,7 @@ jobs:
           path: candidate
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.14'
       - run: command -v zstd || (sudo apt-get update && sudo apt-get install -y zstd)
       - name: Check compiler parity before comparing on one runner
         run: |
@@ -139,12 +139,26 @@ jobs:
           chmod +x {pin,candidate}/{server,embedded}
           sha256sum {pin,candidate}/{server,embedded} > results/binaries.txt
           python tools/benchmark_profile.py > results/profile.json
+      - name: Check out the v0.4.0 dataset writer
+        if: matrix.check == 'compatibility'
+        uses: actions/checkout@v7
+        with:
+          ref: f5695a0902a8827572cacb7b0a007043b48c3c6d
+          path: legacy-dataset
+          persist-credentials: false
+      - name: Check WAL recovery and rollback after flush
+        if: matrix.check == 'compatibility'
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path legacy-dataset/Cargo.toml --locked --bin breaktest-db
+          python tools/check_column_compatibility.py legacy-dataset/target/debug/breaktest-db candidate/server > results/wal-recovery.jsonl
       - name: Service compatibility and dataset benchmarks
         if: matrix.check == 'compatibility'
         run: |
           set -euo pipefail
           candidate/embedded
           python tools/roundtrip.py candidate/server
+          python tools/tag_recovery.py candidate/server
           python tools/recovery_compat.py candidate/server
           python tools/continuous_compat.py candidate/server
           python tools/continuous_bench.py candidate/server --years 1 --aggregate
@@ -155,7 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           python tools/recovery_compat.py candidate/server --previous pin/server --profile results/profile.json
-          BT_BENCH_BLOCK_SECONDS=300 python tools/run_profile_bench.py pin --candidate candidate \
+          BT_COMPARE_LEGACY_PAYLOAD=1 BT_BENCH_BLOCK_SECONDS=300 python tools/run_profile_bench.py pin --candidate candidate \
             --baseline-profile --profile results/profile.json --rounds 2 > results/fixed.json
           python tools/workload_bench.py pin/server candidate/server results/profile.json \
             --seconds 6 --pairs 1 > results/workloads.json
@@ -166,6 +180,7 @@ jobs:
         run: |
           set -euo pipefail
           python tools/test_run_performance.py
+          python tools/check_tag_performance.py candidate/server > results/tag-throughput.json
           BT_BENCH_BLOCK_SECONDS=10 python tools/run_profile_bench.py pin --candidate candidate \
             --baseline-profile --profile results/profile.json --rounds 24 --live-repeats 12 \
             --record-payload-variation > results/comparison.json

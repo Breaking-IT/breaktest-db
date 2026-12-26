@@ -3,6 +3,12 @@
 use sha2::{Digest, Sha256};
 use zstd::zstd_safe::{self, CParameter};
 
+mod repeated;
+mod tags;
+pub use repeated::{Dictionary, Frame};
+pub use tags::*;
+
+pub const CONTENT_TYPE_V2: &str = "application/x-breaktest-binary-v2";
 pub const CONTENT_TYPE: &str = "application/x-breaktest-binary-v1";
 pub const MAX_WIRE: usize = 8 << 20;
 pub const MAX_PLAIN: usize = 32 << 20;
@@ -11,6 +17,7 @@ const MAX_SERIES: usize = 262_144;
 const MAX_TABLES: usize = 128;
 const MAX_ROWS: usize = 100_000;
 const MAX_CELLS: usize = 1_000_000;
+const MAGIC_V2: &[u8; 4] = b"BTI2";
 const MAGIC: &[u8; 4] = b"BTI1";
 const BLOCK: usize = 512;
 const STRIDE: usize = 32;
@@ -19,8 +26,15 @@ const BAD: &str = "400 invalid native batch";
 
 pub type Row = Vec<Option<Vec<u8>>>;
 
+pub type Batch = Decoded<TagSet>;
+
+/// A native batch with the tag dictionary projected into the consumer's representation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Batch {
+pub struct Decoded<T> {
+    /// One-based dictionary of sorted tag sets. Zero means no tags.
+    pub tag_sets: Vec<T>,
+    /// Sorted, sparse pairs of zero-based request index and metadata.
+    pub metadata: Vec<(u32, TagSet)>,
     pub series: Vec<Series>,
     pub requests: Vec<Request>,
     pub tables: Vec<(String, Vec<Row>)>,
@@ -34,6 +48,8 @@ pub struct Series {
     pub sampler: String,
     pub success: bool,
     pub code: String,
+    /// Batch-local reference into Batch::tag_sets. Zero means no tags.
+    pub tag_set: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,12 +94,16 @@ fn plain_len(batch: &Batch) -> Result<usize, String> {
     {
         return Err(BAD.into());
     }
-    let mut total = 16 + STRIDE * batch.requests.len();
+    let mut total = 16 + STRIDE * batch.requests.len() + batch.annotation_len()?;
+    bounded(total, MAX_PLAIN)?;
     let mut charge = |n: usize| {
         total = total.checked_add(n).ok_or(SIZE)?;
         bounded(total, MAX_PLAIN)
     };
     for s in &batch.series {
+        if s.tag_set as usize > batch.tag_sets.len() {
+            return Err(BAD.into());
+        }
         charge(5 * 4 + 1)?;
         for n in [
             s.run_id.len(),
@@ -127,7 +147,7 @@ fn value(emit: &mut impl FnMut(&[u8]), data: Option<&[u8]>) {
 // One canonical representation for receipts and transport. Column blocks keep
 // scratch bounded for direct ingestion and give Zstd long runs of like values.
 fn emit_batch(b: &Batch, mut emit: impl FnMut(&[u8])) {
-    emit(MAGIC);
+    emit(if b.has_annotations() { MAGIC_V2 } else { MAGIC });
     for count in [b.series.len(), b.requests.len(), b.tables.len()] {
         emit(&(count as u32).to_le_bytes());
     }
@@ -173,6 +193,7 @@ fn emit_batch(b: &Batch, mut emit: impl FnMut(&[u8])) {
             }
         }
     }
+    b.emit_annotations(emit);
 }
 
 /// SHA-256 of the uncompressed canonical batch without allocating a wire buffer.
@@ -270,7 +291,12 @@ impl<'a> Cursor<'a> {
     fn required(&mut self) -> Result<String, String> {
         self.text()?.ok_or_else(|| BAD.into())
     }
-    fn requests(&mut self, out: &mut Vec<Request>, n: usize, dict_size: usize) -> Result<(), String> {
+    fn requests(
+        &mut self,
+        out: &mut Vec<Request>,
+        n: usize,
+        dict_size: usize,
+    ) -> Result<(), String> {
         let stamps = self.take(n * 8)?;
         let ids = self.take(n * 4)?;
         let sent = self.take(n * 4)?;
@@ -305,8 +331,15 @@ impl<'a> Cursor<'a> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Batch, String> {
+    parse_projected(bytes, tags::owned)
+}
+fn parse_projected<T>(
+    bytes: &[u8],
+    project: impl FnMut(&[(&str, &str)]) -> T,
+) -> Result<Decoded<T>, String> {
     let mut c = Cursor(bytes);
-    if c.take(4)? != MAGIC {
+    let magic = c.take(4)?;
+    if magic != MAGIC && magic != MAGIC_V2 {
         return Err(BAD.into());
     }
     let ns = c.count()?;
@@ -331,6 +364,7 @@ fn parse(bytes: &[u8]) -> Result<Batch, String> {
                 _ => return Err(BAD.into()),
             },
             code: c.required()?,
+            tag_set: 0,
         });
     }
     let mut requests = Vec::with_capacity(nr);
@@ -365,19 +399,27 @@ fn parse(bytes: &[u8]) -> Result<Batch, String> {
         }
         tables.push((name, rows));
     }
-    if !c.0.is_empty() {
-        return Err(BAD.into());
-    }
-    Ok(Batch {
+    let mut batch = Decoded {
         series,
         requests,
         tables,
-    })
+        tag_sets: vec![],
+        metadata: vec![],
+    };
+    if magic == MAGIC_V2 {
+        c.annotations(&mut batch, project)?;
+    } else if batch.has_annotations() {
+        return Err(BAD.into());
+    }
+    if !c.0.is_empty() {
+        return Err(BAD.into());
+    }
+    Ok(batch)
 }
 
 /// Accept a single bounded Zstd frame or a checksummed canonical batch.
 pub fn decode(body: &[u8]) -> Result<Batch, String> {
-    if body.starts_with(MAGIC) {
+    if body.starts_with(MAGIC) || body.starts_with(MAGIC_V2) {
         return decode_with_digest(body).map(|(batch, _)| batch);
     }
     parse(&decompress(body)?)
@@ -386,18 +428,18 @@ pub fn decode(body: &[u8]) -> Result<Batch, String> {
 /// Decode and identify the same canonical bytes as [digest] with no second
 /// columnization pass on HTTP. Parsing rejects noncanonical encodings.
 pub fn decode_with_digest(body: &[u8]) -> Result<(Batch, [u8; 32]), String> {
-    if body.starts_with(MAGIC) {
-        bounded(body.len(), MAX_WIRE)?;
-        let (plain, checksum) = body.split_at(body.len().checked_sub(32).ok_or(BAD)?);
-        let hash: [u8; 32] = Sha256::digest(plain).into();
-        if checksum != hash {
-            return Err(BAD.into());
-        }
-        return Ok((parse(plain)?, hash));
-    }
-    let buf = decompress(body)?;
-    let batch = parse(&buf)?;
-    Ok((batch, Sha256::digest(&buf).into()))
+    decode_projected(body, tags::owned)
+}
+
+/// Validate and project each tag set directly from borrowed wire strings.
+/// The projection must be side-effect free: later bytes may still fail validation.
+/// The returned receipt always covers the original canonical bytes.
+pub fn decode_projected<T>(
+    body: &[u8],
+    project: impl FnMut(&[(&str, &str)]) -> T,
+) -> Result<(Decoded<T>, [u8; 32]), String> {
+    let frame = Frame::new(body)?;
+    Ok((frame.project(project)?, frame.digest))
 }
 
 fn decompress(body: &[u8]) -> Result<Vec<u8>, String> {
@@ -438,10 +480,14 @@ mod tests {
     fn plain_and_zstd_share_receipts_and_reject_corruption() {
         let mut encoder = Encoder::default();
         let mut b = Batch::default();
-        b.tables.push(("events".into(), vec![vec![None, Some(vec![1, 2, 3])]]));
+        b.tables
+            .push(("events".into(), vec![vec![None, Some(vec![1, 2, 3])]]));
         let mut plain = encoder.encode_plain(&b).unwrap().to_vec();
         let compressed = encoder.encode(&b).unwrap();
-        assert_eq!(decode_with_digest(&plain).unwrap(), decode_with_digest(compressed).unwrap());
+        assert_eq!(
+            decode_with_digest(&plain).unwrap(),
+            decode_with_digest(compressed).unwrap()
+        );
         assert_eq!(decode(&plain).unwrap(), b);
         for n in 0..plain.len() {
             assert!(decode(&plain[..n]).is_err());
@@ -466,7 +512,7 @@ mod tests {
         }
     }
 
-    fn fixture(n: usize) -> Batch {
+    pub(super) fn fixture(n: usize) -> Batch {
         let first = Series {
             run_id: "run".into(),
             location: "test".into(),
@@ -474,6 +520,7 @@ mod tests {
             sampler: "api-λ".into(),
             success: true,
             code: "200".into(),
+            tag_set: 0,
         };
         let second = Series {
             transaction: Some(String::new()),
@@ -499,9 +546,10 @@ mod tests {
                 "aux".into(),
                 vec![vec![None, Some(vec![]), Some(vec![0, 255])]],
             )],
+            ..Default::default()
         }
     }
-    fn plain(b: &Batch) -> Vec<u8> {
+    pub(super) fn plain(b: &Batch) -> Vec<u8> {
         let mut bytes = Vec::new();
         emit_batch(b, |x| bytes.extend_from_slice(x));
         bytes
@@ -542,6 +590,7 @@ mod tests {
                 ..Default::default()
             }],
             tables: vec![],
+            ..Default::default()
         };
         let reference = b"BTI1\x01\0\0\0\x01\0\0\0\0\0\0\0\
           \0\0\0\0\0\0\0\0\xff\xff\xff\xff\0\0\0\0\0\0\0\0\0\
@@ -613,5 +662,122 @@ mod tests {
         bytes[20] = b'r';
         bytes[33] = 2; // invalid success flag
         assert!(parse(&bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::tests::{fixture, plain};
+    use super::*;
+
+    fn annotated(n: usize) -> Batch {
+        let mut b = fixture(n);
+        b.tag_sets.push(vec![
+            ("device".into(), "mobile".into()),
+            ("payload.type".into(), "utf8-λ".into()),
+            ("service".into(), "checkout".into()),
+        ]);
+        b.series[0].tag_set = 1;
+        b.metadata
+            .push((1, vec![("request_id".into(), "unique".into())]));
+        b
+    }
+
+    #[test]
+    fn v2_receipts_and_dense_width() {
+        let b = annotated(BLOCK + 2);
+        let mut encoder = Encoder::default();
+        let compressed = encoder.encode(&b).unwrap().to_vec();
+        let frame = encoder.encode_plain(&b).unwrap();
+        assert_eq!(b.content_type(), CONTENT_TYPE_V2);
+        assert!(frame.starts_with(b"BTI2"));
+        assert_eq!(frame.len() - 32, plain_len(&b).unwrap());
+        assert_eq!(
+            plain_len(&b).unwrap() - plain_len(&annotated(2)).unwrap(),
+            32 * BLOCK
+        );
+        for bytes in [frame, &compressed] {
+            assert_eq!(decode(bytes).unwrap(), b);
+            let (projected, receipt) = decode_projected(bytes, |pairs| pairs.len()).unwrap();
+            assert_eq!(receipt, digest(&b).unwrap());
+            assert_eq!(projected.tag_sets, vec![3usize]);
+            assert_eq!(projected.metadata, b.metadata);
+            assert_eq!(projected.requests, b.requests);
+            assert_eq!(projected.series, b.series);
+            assert_eq!(
+                decode_with_digest(bytes).unwrap(),
+                (b.clone(), digest(&b).unwrap())
+            );
+        }
+        let mut edit = b.clone();
+        edit.metadata[0].1[0].1.push('!');
+        assert_ne!(digest(&edit), digest(&b));
+        let mut edit = b.clone();
+        edit.tag_sets[0][0].1.push('!');
+        assert_ne!(digest(&edit), digest(&b));
+        let mut edit = b.clone();
+        edit.series[1].tag_set = 1;
+        assert_ne!(digest(&edit), digest(&b));
+        for only_metadata in [true, false] {
+            let mut edit = b.clone();
+            if only_metadata {
+                edit.series[0].tag_set = 0;
+                edit.tag_sets.clear();
+            } else {
+                edit.metadata.clear();
+            }
+            assert_eq!(decode(encoder.encode_plain(&edit).unwrap()).unwrap(), edit);
+        }
+        let mut b = b;
+        b.series[0].tag_set = 0;
+        b.tag_sets.clear();
+        b.metadata.clear();
+        assert_eq!(b.content_type(), CONTENT_TYPE);
+        assert!(encoder.encode_plain(&b).unwrap().starts_with(b"BTI1"));
+    }
+
+    #[test]
+    fn v2_truncation_and_invalid_mutations() {
+        let b = annotated(3);
+        let bytes = plain(&b);
+        for n in 0..bytes.len() {
+            assert!(parse(&bytes[..n]).is_err());
+        }
+        let trailer = bytes.len() - b.annotation_len().unwrap();
+        for pos in [trailer, trailer + 4, trailer + 8, trailer + 16] {
+            let mut buf = bytes.clone();
+            buf[pos] = 255;
+            assert!(parse(&buf).is_err());
+        }
+        let mut v1 = plain(&fixture(3));
+        v1[3] = b'2';
+        v1.extend_from_slice(&[0; 16]);
+        assert!(parse(&v1).is_err());
+
+        let invalid = |edit: fn(&mut Batch)| {
+            let mut b = annotated(3);
+            edit(&mut b);
+            assert!(validate(&b).is_err());
+            assert!(parse(&plain(&b)).is_err());
+        };
+        invalid(|b| b.series[1].tag_set = 2);
+        invalid(|b| b.metadata[0].0 = 3);
+        invalid(|b| b.metadata.push(b.metadata[0].clone()));
+        invalid(|b| b.metadata[0].1.clear());
+        invalid(|b| b.tag_sets[0].clear());
+        invalid(|b| b.tag_sets[0].swap(0, 1));
+        invalid(|b| b.tag_sets[0][0].0 = "payload.type".into());
+        invalid(|b| b.tag_sets[0][0].0 = "location".into());
+        invalid(|b| b.tag_sets[0][0].0 = "a".repeat(65));
+        invalid(|b| b.tag_sets[0][0].0 = "0invalid".into());
+        invalid(|b| b.metadata[0].1[0].1 = "a".repeat(1025));
+        invalid(|b| {
+            b.metadata[0].1 = (0..65)
+                .map(|i| (format!("key{i:02}"), String::new()))
+                .collect()
+        });
+        let mut b = fixture(2);
+        b.series[1].tag_set = 1;
+        assert!(validate(&b).is_err());
     }
 }

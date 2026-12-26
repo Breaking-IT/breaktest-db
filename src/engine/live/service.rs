@@ -17,6 +17,7 @@ struct Run {
     directory_identity: (u64,u64),
     state: RwLock<State>,
     writer_gate: Mutex<()>,
+    native_cache: super::full::Cache,
     dashboard: dashboard::Dashboard,
     sealing_metrics: Mutex<Option<Arc<metric_charts::Snapshot>>>,
     source_by_hash: HashMap<String, usize>,
@@ -205,6 +206,10 @@ impl Service {
                     if config["run_id"] != id {
                         return Err("409 bundle identity mismatch".into());
                     }
+                    if marker["storage_format_version"].as_u64().unwrap_or(1) >= 4
+                        && config["compact_request_columns"] != true {
+                        return Err("409 bundle column format mismatch".into());
+                    }
                     let state = State::restore_mode(&data, config, false)?;
                     if state.generation
                         != marker["generation"]
@@ -221,7 +226,7 @@ impl Service {
                 directory_identity:directory_identity(&data).ok_or("404 bundle directory")?,
                 source_by_hash: source_index(&attempt.config),
                 state: RwLock::new(attempt),
-                writer_gate: Mutex::new(()),
+                writer_gate: Mutex::new(()),native_cache:Default::default(),
                 sealing_metrics: Mutex::new(None),
                 dashboard: Default::default(),
                 readers_waiting: AtomicUsize::new(0),
@@ -241,7 +246,10 @@ impl Service {
         // Disk-only fields must stay out of checkpoint configuration comparisons.
         let fields = config.as_object_mut().ok_or("503 run config")?;
         fields.remove("breaktest_db_version");
-        if fields.remove("storage_format_version").is_some_and(|v| v != LIVE_FORMAT) {
+        // Legacy version 1 includes earlier opt-in compact runs. Never
+        // change their settings or rewrite their checkpoint metadata on open.
+        if fields.remove("storage_format_version").is_some_and(|v|
+            v != 1 && (v != LIVE_FORMAT || fields.get("compact_request_columns") != Some(&Value::Bool(true)))) {
             return Err("409 unsupported live storage format version".into());
         }
         let lock = crate::platform::private_options()
@@ -259,7 +267,7 @@ impl Service {
             source_by_hash: source_index(&config),
             state: RwLock::new(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||State::restore(&root.join("data"), config)))
                 .map_err(|_| "503 invalid run")??),
-            writer_gate: Mutex::new(()),
+            writer_gate: Mutex::new(()),native_cache:Default::default(),
                 sealing_metrics: Mutex::new(None),
                 dashboard: Default::default(),
             readers_waiting: AtomicUsize::new(0),
@@ -269,6 +277,32 @@ impl Service {
         run.state.write().unwrap().enable_async_checkpoints();
         self.register(id, &run);
         Ok(run)
+    }
+    /// Checkpoint everything and release every writer lock. Call after the last
+    /// request and timer tick: these own references that keep a lock held.
+    /// Process exit is too late, a successor may start once this is acknowledged.
+    #[cfg(feature = "server")]
+    fn close(&self) -> Result<usize> {
+        let mut runs = self.runs.lock().unwrap();
+        let mut saved = 0;
+        if !self.readonly {
+            for run in runs.values() {
+                let mut s = run.state.write().unwrap();
+                if !s.sealed {
+                    if s.halted {
+                        return Err("halted run requires recovery".into());
+                    }
+                    s.checkpoint()?;
+                    s.mark_clean_shutdown()?;
+                    saved += 1;
+                }
+            }
+        }
+        runs.clear();
+        if let Some(datasets) = self.datasets.get() {
+            datasets.close()?;
+        }
+        Ok(saved)
     }
     #[cfg(feature = "server")]
     fn response_body(&self, path: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<readers::Body> {
@@ -371,7 +405,7 @@ impl Service {
                 return Err("403 admin required".into());
             }
             return Ok(
-                json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v2","readable_bundle_versions":[1,2,3],"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
+                json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v4","readable_bundle_versions":[1,2,3,4,5],"readable_live_versions":[1,2],"compact_request_columns":true,"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
             );
         }
         if path == "/runs/list" {
@@ -411,6 +445,10 @@ impl Service {
             if !valid_id(&id) {
                 return Err("400 run_id".into());
             }
+            if config.get("compact_request_columns").is_none() {
+                config["compact_request_columns"] = json!(true);
+            }
+            super::tags::validate(&config)?;
             let tokens = config["source_tokens"]
                 .as_array()
                 .ok_or("400 source_tokens")?;
@@ -436,6 +474,9 @@ impl Service {
             config.as_object_mut().unwrap().remove("source_tokens");
             config["epochs"] = json!(vec![1; count]);
             config["recovery_contract"] = json!("checkpoint-gap-v1");
+            // A new run can reuse an ID and source tokens. Never accept a
+            // producer's old uncheckpointed suffix into its replacement.
+            config["run_generation"] = json!(now_inc());
             // Flush thresholds control batching, not admission or run cardinality.
             // Holds ~4s of 1M rows/s, so blocks are not flushed in small pieces.
             config["block_buffer_bytes"] = json!(settings.block_buffer_bytes);
@@ -456,7 +497,7 @@ impl Service {
             config["grace_ms"] = json!(settings.grace_ms);
             State::empty(&self.root, config.clone())?;
             config.as_object_mut().unwrap().remove("breaktest_db_version");
-            config["storage_format_version"] = json!(LIVE_FORMAT);
+            config["storage_format_version"] = json!(if config["compact_request_columns"]==true {LIVE_FORMAT} else {1});
             let root = self.root.join(&id);
             // Cooperate with directory publishers; never race a handoff for this ID.
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{id}.lock")))
@@ -490,8 +531,14 @@ impl Service {
             if !admin {return Err("403 admin required".into());}
             return self.compare_runs(id,body);
         }
+        #[cfg(feature="server")]
+        let tag_reader = !admin && parts[3..]==["query"] && scoped_token("BREAKTEST_DB_RUN_TAGS_READ_TOKEN",token)
+            && std::env::var("BREAKTEST_DB_RUN_TAGS_READ_IDS").is_ok_and(|ids|ids.split(',').any(|allowed|allowed.trim()==id))
+            && matches!(json()?["table"].as_str(),Some("tags"|"transactions_by_tag"|"requests_by_tag"));
+        #[cfg(not(feature="server"))]
+        let tag_reader=false;
         // Reject foreign credentials before opening the writer or recording recovery gaps.
-        if !admin {
+        if !admin && !tag_reader {
             if self.readonly {
                 return Err("403 main storage accepts application readers only".into());
             }
@@ -511,7 +558,7 @@ impl Service {
             if !authorized { return Err("403 token outside run scope".into()); }
         }
 
-        let query = (admin && parts[3..] == ["query"]).then(json).transpose()?;
+        let query = ((admin || tag_reader) && parts[3..] == ["query"]).then(json).transpose()?;
         let sealed_key = query.as_ref().filter(|v| immutable_reduction(v))
             .map(Value::to_string).filter(|k| k.len() <= 4096);
         if let Some(key) = &sealed_key {
@@ -552,7 +599,7 @@ impl Service {
         }
         // Independent application reads share the state; mutations still require
         // exclusive access. The existing 32-connection admission bound still applies.
-        if admin && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
+        if (admin || tag_reader) && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
             if let Some(view) = query.as_ref().and_then(|q| run.dashboard.read(q,wire.as_deref_mut())) {
                 return Ok(view);
             }
@@ -645,6 +692,8 @@ impl Service {
                 Value::Null => id.to_string(),
                 t => t.as_str().filter(|t| valid_id(t)).ok_or("400 target_run_id")?.to_string(),
             };
+            let compact=v.get("compact_request_columns").map(|v|v.as_bool().ok_or("400 compact_request_columns")).transpose()?;
+            if compact.is_some() && target==id {return Err("400 format migration needs a new target_run_id".into());}
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{target}.lock")))
                 .map_err(|_| "503 publication lock")?;
             if publication_lock.try_lock().is_err() {
@@ -675,7 +724,7 @@ impl Service {
                 super::trim::snapshot(&state.root, &snapshot.0)?;
             }
             let staging = super::trim::Temporary(self.root.join(format!(".trim-{id}-{}", now_inc())));
-            let result = super::trim::trim(&snapshot.0, &staging.0, id, &target, start, end)?;
+            let result = super::trim::replay(&snapshot.0, &staging.0, id, &target, start, end, compact)?;
             if let Some(operation) = operation {
                 let mut marker = result["bundle"].clone();
                 marker["trim_operation_id"] = json!(operation);
@@ -702,11 +751,20 @@ impl Service {
         // Decode producer batches before the exclusive lock: queries and other
         // sources proceed meanwhile. The token was checked against this run above.
         let native = typed.is_some() || h.get("content-type").is_some_and(|t|
-            t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(bt_ingest::CONTENT_TYPE));
+            [bt_ingest::CONTENT_TYPE,bt_ingest::CONTENT_TYPE_V2].iter().any(|kind|t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(kind)));
         let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];
+        let replay = match h.get("x-checkpoint-replay").map(String::as_str) {
+            None => false,
+            Some("1") if typed.is_none() => true,
+            _ => return Err("400 checkpoint replay requires a wire frame".into()),
+        };
+        // Hash large bodies outside the exclusive run lock, only for opted-in writers.
+        let wire_hash: Option<[u8; 32]> =
+            (producer_batch && replay).then(|| Sha256::digest(body).into());
         let permit = (producer_batch && native)
             .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
-        let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed));
+        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+        let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed,source.map(|i|(&run.native_cache,i))));
         // Only decode needs the shared scratch budget. A blocked run must
         // not reserve a slot while waiting for its own writer queue.
         let decode_wait = permit.map(super::pressure::Permit::release);
@@ -716,11 +774,11 @@ impl Service {
             let digest = super::full::copy_digest(boundary, body)?;
             Ok::<_, String>((digest, super::full::decode_full(id, boundary, body)))
         });
-        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+
         // Only a matching receipt with no barrier to advance can bypass the
         // writer queue. A concurrent writer, stale source or malformed header
         // takes the normal ordered path, including its precise errors.
-        if producer_batch && let Some(i) = source
+        if producer_batch && !replay && let Some(i) = source
             && let Ok(state) = run.state.try_read()
             && !state.sealed && !state.halted && state.engine.is_some()
             && h.get("x-incarnation") == Some(&state.inc)
@@ -728,6 +786,7 @@ impl Service {
             && seq <= state.sources[i].seq && state.sources[i].epoch == 1
             && !state.sources[i].expired && !state.sources[i].retired && !state.sources[i].finished
             && let Some(old) = state.receipts.get(&(i, seq))
+            && old.get("replay_hash").is_none()
             && h.get("x-watermark-us").is_none_or(|v|v.parse::<i64>().is_ok_and(|t|
                 (0..=MAX_SECONDS*1_000_000).contains(&t) && t <= state.sources[i].watermark))
         {
@@ -800,6 +859,12 @@ impl Service {
                 if op == "/hello" {
                     let i = source.ok_or("403 producer token required")?;
                     let v = json()?;
+                    // Older generator proxies can forward the body but strip
+                    // the extension header. Reject before the first batch.
+                    if replay != (v["checkpoint_replay"] == true) {
+                        return Err("409 checkpoint replay handshake mismatch".into());
+                    }
+                    if replay { s.replay_supported(i)?; }
                     if !s.sealed
                         && s.gaps
                             .iter()
@@ -809,11 +874,13 @@ impl Service {
                         s.control("/hello", request)?;
                     }
                     if !s.sealed { s.touch(i); }
-                    return Ok(
-                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v1":true,"native_v1_plain":true}),
-                    );
+                    let mut reply = json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v2":true,"native_v1":true,"native_v1_plain":true});
+                    if v["checkpoint_replay"] == true {
+                        s.replay_hello(i, &mut reply)?;
+                    }
+                    return Ok(reply);
                 }
-                if op == "/ingest/batch" || op == "/finish" || (op == "/watermark" && !admin) {
+                if matches!(op.as_str(), "/ingest/batch" | "/finish" | "/checkpoint-replay") || (op == "/watermark" && !admin) {
                     let i = source.ok_or("403 producer token required")?;
                     if h.get("x-incarnation") != Some(&s.inc) {
                         return Err("409 stale incarnation".into());
@@ -825,25 +892,61 @@ impl Service {
                         .get("x-sequence")
                         .and_then(|s| s.parse::<u64>().ok())
                         .ok_or("400 X-Sequence")?;
+                    if replay {
+                        s.replay_supported(i)?;
+                    } else if s.receipts.get(&(i, s.sources[i].seq))
+                        .is_some_and(|receipt| receipt.get("replay_hash").is_some()) {
+                        return Err("409 checkpoint replay required for this source".into());
+                    }
+                    if op == "/checkpoint-replay" {
+                        if !replay || seq != s.sources[i].seq {
+                            return Err("409 invalid replay checkpoint barrier".into());
+                        }
+                        s.touch(i);
+                        if s.checkpoint_seq[i] < seq {
+                            s.checkpoint()?;
+                        }
+                        let mut reply = json!({"accepted_sequence":seq});
+                        s.replay_ack(i, &mut reply)?;
+                        return Ok(reply);
+                    }
                     if op == "/watermark" {
                         let v = json()?;
                         let epoch = s.sources[i].epoch;
                         s.commit_watermark(i, epoch, seq, num(&v, "before_us")?)?;
-                        return Ok(
-                            json!({"accepted_sequence":seq,"watermark_us":s.sources[i].watermark}),
-                        );
+                        let mut reply = json!({"accepted_sequence":seq,"watermark_us":s.sources[i].watermark});
+                        if replay { s.replay_ack(i, &mut reply)?; }
+                        return Ok(reply);
                     }
                     if op == "/finish" {
                         if seq != s.sources[i].seq {
                             return Err("409 unaccepted final barrier".into());
                         }
-                        s.touch(i);
-                        s.sources[i].finished = true;
-                        s.sources[i].watermark =
-                            (s.sources[i].last_time / 1_000_000 + 1) * 1_000_000;
-                        s.advance()?;
-                        s.checkpoint_soon()?;
-                        return Ok(json!({"accepted_sequence":seq,"finished":true}));
+                        let defer = super::replay::defer_finish(body, replay)?;
+                        if !s.sources[i].finished {
+                            s.touch(i);
+                            s.sources[i].finished = true;
+                            s.sources[i].finish_needs_sync = true;
+                            s.sources[i].watermark =
+                                (s.sources[i].last_time / 1_000_000 + 1) * 1_000_000;
+                            s.checkpoint_dirty = true;
+                            s.advance()?;
+                        }
+                        let mut reply = json!({"accepted_sequence":seq,"finished":true});
+                        if replay {
+                            if defer {
+                                // A staged ACK is never a durable finish proof.
+                                reply["finish_deferred"] = json!(true);
+                            } else if s.sources[i].finish_needs_sync {
+                                // Covers every staged lane in this run. Subsequent
+                                // confirmations still verify each source separately.
+                                s.checkpoint()?;
+                            }
+                            s.replay_ack(i, &mut reply)?;
+                        } else {
+                            s.checkpoint_soon()?;
+                        }
+                        return Ok(reply);
                     }
                     // A batch may carry its safe event-time barrier. Validate before
                     // accepting any bytes; commit after acceptance under the same lock.
@@ -854,15 +957,19 @@ impl Service {
                             return Err("409 invalid batch watermark".into());
                         }
                     }
-                    let (mut result,samples) = if let Some(native) = prepared {
-                        let (digest,batch)=native?;
-                        let samples=batch.request_count();
-                        (s.accept_identified(i,1,seq,digest,Some(Ok(batch))),samples)
+                    let (digest, batch) = if let Some(native) = prepared {
+                        let (digest, batch) = native?;
+                        (digest, Ok(batch))
                     } else {
-                        let (digest, batch) = decoded.ok_or("400 batch")??;
-                        let samples = batch.as_ref().map_or(0, |d| d.request_count());
-                        (s.accept_identified(i, 1, seq, digest, Some(batch)), samples)
+                        decoded.ok_or("400 batch")??
                     };
+                    let samples = batch.as_ref().map_or(0, |d| d.request_count());
+                    let receipt = wire_hash.as_ref()
+                        .map(|wire| s.replay_next(i, seq, wire, samples)).transpose()?.flatten();
+                    let mut result = s.accept_identified(i, 1, seq, digest, Some(batch), receipt);
+                    if let (Ok(v), true) = (&mut result, replay) {
+                        s.replay_ack(i, v)?;
+                    }
                     if let (Ok(v),Some(t))=(&mut result,watermark) {
                         // An old acknowledged retry cannot roll the barrier back or
                         // claim coverage of later sequences.
@@ -1033,7 +1140,7 @@ fn scoped_token(key:&str,token:&str)->bool{
 #[cfg(feature="server")]
 fn dataset_reader(path:&str,token:&str)->bool{
     let Ok(id)=std::env::var("BREAKTEST_DB_INFLUX_BUCKET") else{return false};
-    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"))
+    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"|"tags"))
         && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN",token)
 }
 
@@ -1141,7 +1248,7 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             return Ok(readers::Body::Bytes(Vec::new()));
         }
         dataset_read = path.starts_with("/datasets/") &&
-            (path.ends_with("/query") || path.ends_with("/aggregate"));
+            (path.ends_with("/query") || path.ends_with("/aggregate") || path.ends_with("/tags"));
         gzip = dataset_read && headers.get("accept-encoding").is_some_and(|v| accepts_gzip(v));
         service.response_body(&path, &headers, &body)
     })();
@@ -1411,7 +1518,7 @@ fn run_server(
     operations::install();
     if let Err(error) = super::trim::cleanup(&service.root) { eprintln!("Trim staging cleanup deferred: {error}"); }
     let timer = service.clone();
-    std::thread::spawn(move || {
+    let ticks = std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_millis(100));
             if operations::STOP.load(Ordering::SeqCst) {break;}
@@ -1441,10 +1548,9 @@ fn run_server(
     let (done,wait)=std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize> {
-            let runs=service.runs.lock().unwrap().values().cloned().collect::<Vec<_>>();let mut saved=0;
-            if !service.readonly {for run in runs {let mut s=run.state.write().unwrap();if !s.sealed {if s.halted {return Err("halted run requires recovery".into());}s.checkpoint()?;s.mark_clean_shutdown()?;saved+=1;}}}
-            if let Some(datasets)=service.datasets.get(){datasets.drain()?;}
-            Ok(saved)
+            // A tick owns run references and may write to them.
+            ticks.join().map_err(|_|"run timer failed")?;
+            service.close()
         })).unwrap_or_else(|_|Err("checkpoint failed".into()));
         let _=done.send(result);
     });
@@ -1519,6 +1625,66 @@ mod tests {
             }
         }
         drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn close_releases_writer_locks_before_the_process_exits() {
+        let root = std::env::temp_dir().join(format!("bt-close-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let admin = "a".repeat(48);
+        let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+        let open = || Service {
+            datasets: Default::default(),
+            readers: None,
+            root: root.clone(),
+            admin: admin.clone(),
+            readonly: false,
+            runs: Default::default(),
+            open_gates: Default::default(),
+            sealed_answers: Default::default(),
+        };
+        let call = |service: &Service, path: &str, body: Value| {
+            service.dispatch(path, &headers, &serde_json::to_vec(&body).unwrap())
+        };
+        let old = open();
+        call(
+            &old,
+            "/runs/create",
+            json!({"run_id":"live","source_tokens":["b".repeat(48)],"origin_us":0}),
+        )
+        .unwrap();
+        call(
+            &old,
+            "/datasets/demo/create",
+            json!({"version":1,"lifecycle":"continuous",
+            "settings":{"flush_ms":60000,"flush_bytes":65536,"flush_rows":500},
+            "tables":{"queue":[["time","timestamp_us",false],["depth","int64",false]]}}),
+        )
+        .unwrap();
+        // The append also starts the maintenance worker, which outlives close.
+        call(
+            &old,
+            "/datasets/demo/append",
+            json!({"table":"queue","rows":[[1000,7]]}),
+        )
+        .unwrap();
+        let query = json!({"table":"queue","start":0,"end":2000});
+        let new = open();
+        assert!(
+            call(&new, "/datasets/demo/query", query.clone())
+                .unwrap_err()
+                .starts_with("409")
+        );
+        assert!(new.load("live").err().unwrap().starts_with("409"));
+        assert_eq!(old.close().unwrap(), 1);
+        assert_eq!(
+            call(&new, "/datasets/demo/query", query).unwrap()["rows"],
+            json!([[1000, 7]])
+        );
+        new.load("live").unwrap();
+        drop(new);
+        drop(old);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1671,6 +1837,65 @@ mod tests {
             .unwrap();
         assert_eq!(result["run_complete"], false);
         assert_eq!(result["gaps"][0]["source"], 1);
+        drop(run);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_finish_must_be_newer_than_an_inflight_checkpoint_of_the_same_sequence() {
+        let root = std::env::temp_dir().join(format!("bt-finish-cut-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let service = Service {
+            datasets: Default::default(),
+            readers: None,
+            root: root.clone(),
+            admin: "a".repeat(48),
+            readonly: false,
+            runs: Default::default(),
+            open_gates: Default::default(),
+            sealed_answers: Default::default(),
+        };
+        let admin = HashMap::from([("authorization".into(), format!("Bearer {}", service.admin))]);
+        let config = json!({"run_id":"cuts","source_tokens":["b".repeat(48),"c".repeat(48)],"origin_us":0});
+        let created = service.dispatch("/runs/create", &admin, &serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut h = HashMap::from([
+            ("authorization".into(), format!("Bearer {}", "b".repeat(48))),
+            ("x-incarnation".into(), created["incarnation"].as_str().unwrap().into()),
+            ("x-sequence".into(), "0".into()),
+            ("x-checkpoint-replay".into(), "1".into()),
+        ]);
+        let run = service.load("cuts").unwrap();
+        let path = "/runs/cuts/finish";
+        let stage = br#"{"defer_checkpoint":true}"#;
+        {
+            let mut s = run.state.write().unwrap();
+            s.request_checkpoint().unwrap();
+            assert!(s.checkpoint_cut.is_some());
+        }
+        service.dispatch(path, &h, stage).unwrap();
+        let cut = {
+            let mut s = run.state.write().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while s.checkpoint_cut.is_some() {
+                assert!(Instant::now() < deadline);
+                s.poll_checkpoint();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(s.checkpoint_seq[0], s.sources[0].seq);
+            assert!(s.sources[0].finish_needs_sync);
+            s.generation
+        };
+        service.dispatch(path, &h, b"").unwrap();
+        assert_eq!(run.state.read().unwrap().generation, cut + 1);
+
+        // A separate synchronous publication after staging covers that
+        // finish too. Its confirmation must not trigger another sync.
+        h.insert("authorization".into(), format!("Bearer {}", "c".repeat(48)));
+        service.dispatch(path, &h, stage).unwrap();
+        service.dispatch("/runs/cuts/checkpoint", &admin, b"{}").unwrap();
+        service.dispatch(path, &h, b"").unwrap();
+        assert_eq!(run.state.read().unwrap().generation, cut + 2);
         drop(run);
         drop(service);
         fs::remove_dir_all(root).unwrap();
@@ -1884,7 +2109,7 @@ mod tests {
         let root=std::env::temp_dir().join(format!("bt-fair-writers-{}",now_inc()));
         fs::create_dir(&root).unwrap();
         let run=Run {directory:root.clone(),directory_identity:(0,0),source_by_hash:HashMap::new(),
-            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),sealing_metrics:Mutex::new(None),dashboard:Default::default(),
+            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),native_cache:Default::default(),sealing_metrics:Mutex::new(None),dashboard:Default::default(),
             readers_waiting:AtomicUsize::new(0),summary_cache:Default::default(),_lock:None};
         let held=run.write();let order=Mutex::new(Vec::new());
         std::thread::scope(|scope| {

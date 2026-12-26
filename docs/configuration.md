@@ -2,6 +2,8 @@
 
 Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db serve --config /etc/breaktest-db.toml`. Settings load at startup. Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
 
+See [performance testing, settings and recovery](performance-settings.md) for native run profiles, generic dataset tuning and how to reconcile missing samples.
+
 ## Docker
 
 Use the [Docker quick start](docker.md) with the [Compose example](../examples/compose.yaml) and [TOML file](../examples/breaktest-db.toml) in the same folder. Set `BT_DB_IMAGE` to select a version or a local build. Supply independent random tokens of at least 32 characters through the host environment.
@@ -27,11 +29,11 @@ For example, the sample gives both databases a 100,000-row threshold. The metric
 
 A buffered write is visible before disk persistence. A crash can lose data since the last completed flush. The oldest pending row's age, row count and byte count each trigger background flushing. Explicit flushes, shutdown and materialized windows can flush sooner. These thresholds do not guarantee disk completion by a deadline.
 
-Sync mode syncs the write-ahead log before acknowledging each batch. Flush thresholds still control when blocks are published. Sync requires a continuous dataset with calendar partitions and `align_rollups` disabled. An incompatible global policy requires an explicit buffered override for the affected database. The server validates existing profiles at startup and checks new profiles at creation.
+Sync mode normally synchronizes the write-ahead log before acknowledging each batch. The optional [direct commit mode](dataset-wal.md#direct-durable-commits) publishes final blocks and the catalog before acknowledging instead. Flush thresholds still control when blocks are published. Sync requires a continuous dataset with calendar partitions and `align_rollups` disabled. An incompatible global policy requires an explicit buffered override for the affected database. The server validates existing profiles at startup and checks new profiles at creation.
 
 ## Changing settings
 
-Edit TOML and restart the writer gracefully. Allow more than the configured shutdown timeout. Keep the same data directory and never edit `profile.json` or `catalog.bt`. The catalog fingerprint keeps the original profile for compatibility. Changes to runtime policy require no data migration. On first writable open, the server recovers pending WAL records and checkpoints them before it accepts buffered writes. Recovery errors block that dataset. Before downgrading to an older binary, explicitly flush and verify a clean shutdown with the current binary.
+Edit TOML and restart the writer gracefully. Allow more than the configured shutdown timeout. Keep the same data directory and never edit `profile.json` or `catalog.bt`. The catalog fingerprint keeps the original profile for compatibility. Changes to runtime policy require no data migration. On first writable open, the server recovers pending WAL records and checkpoints them before it accepts buffered writes. Recovery errors block that dataset. Before downgrading to an older binary, explicitly flush and verify a clean shutdown with the current binary. Version 0.4.0 cannot replay pending binary WAL. It also requires a compatible stored profile without the new tag declarations. See [dataset recovery](dataset-wal.md#wal-mode).
 
 With TOML enabled, `POST /datasets/ID/status` returns the active thresholds and `durable_writes` under `effective_settings`. The original settings remain under `profile.settings`. A create request can omit any flush threshold supplied by TOML. For omitted thresholds the stored compatibility defaults are 60 seconds, 50,000 rows and 8 MiB. If the application omits `durable_writes`, the stored fallback is buffered. Removing TOML overrides restores these stored values.
 

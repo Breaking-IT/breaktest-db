@@ -2,6 +2,7 @@
 //! A checkpoint syncs appended extents and publishes an immutable compressed delta.
 //! A bounded stream/time index avoids re-reading checkpoint metadata per query.
 mod reduce;
+mod tags;
 use super::*;
 use std::io::{Seek, SeekFrom};
 
@@ -177,6 +178,13 @@ pub(crate) struct PackedRaw {
     values: [i32; 5],
     present: u8,
 }
+pub(crate) struct PreparedRaw {
+    pub keys: Vec<Row>,
+    pub hashes: Vec<u64>,
+    pub rows: Vec<PackedRaw>,
+    pub tag_values: BTreeMap<String, std::collections::HashSet<String>>,
+    pub binding: Option<std::sync::Arc<std::sync::OnceLock<Vec<i32>>>>,
+}
 impl PackedRaw {
     pub(crate) fn new(time: i64, series: i32, cells: [Option<i32>; 5]) -> Self {
         let mut present = 0;
@@ -238,11 +246,13 @@ pub(crate) fn key_hash<'a>(cells: impl Iterator<Item = Option<&'a [u8]>>) -> u64
     for c in cells {c.hash(&mut h);}
     h.finish()
 }
+pub(crate) use tags::SeriesDict;
 // A live snapshot can outlast the arrival of new series. Share completed
 // dictionary pages and copy at most the partial page on the next insertion.
 const PAGE_ROWS: usize = 128;
 #[derive(Clone, Default)]
 pub(crate) struct SeriesRows {
+    pub(crate) tag_index:std::sync::Arc<std::sync::OnceLock<crate::engine::live::tags::Index>>,
     pages: Vec<std::sync::Arc<Vec<Row>>>,
     len: usize,
 }
@@ -264,7 +274,14 @@ impl std::ops::Index<usize> for SeriesRows {
 }
 impl Extend<Row> for SeriesRows {
     fn extend<T: IntoIterator<Item = Row>>(&mut self, input: T) {
+        // Append to an uncontended index. A reader pinning the previous
+        // series pages must retain exactly its original postings and owners.
+        if std::sync::Arc::get_mut(&mut self.tag_index).is_none() {
+            self.tag_index = Default::default();
+        }
+        let mut index = std::sync::Arc::get_mut(&mut self.tag_index).unwrap().get_mut();
         for row in input {
+            if let Some(idx) = index.as_mut() { idx.append(&row); }
             if self.len % PAGE_ROWS == 0 { self.pages.push(Default::default()); }
             std::sync::Arc::make_mut(self.pages.last_mut().unwrap()).push(row);
             self.len += 1;
@@ -425,9 +442,12 @@ pub(crate) struct EncodedBlock {
 }
 /// Encode `rows` in `order` (at most `codec::MAX_ROWS`). Needs no run state.
 pub(crate) fn encode_packed(level: i32, rows: &(impl std::ops::Index<usize, Output = PackedRaw> + Sync + ?Sized), order: Vec<u32>) -> EncodedBlock {
+    encode_packed_mode(level, rows, order, false)
+}
+fn encode_packed_mode(level: i32, rows: &(impl std::ops::Index<usize, Output = PackedRaw> + Sync + ?Sized), order: Vec<u32>, compact: bool) -> EncodedBlock {
     let _profile = crate::engine::profile::span("encode_block");
     let c = raw_columns();
-    let bytes = codec::encode_numeric(order.len(), &c, level, |r, col| rows[order[r] as usize].value(col));
+    let bytes = codec::encode_numeric(order.len(), &c, level, compact, |r, col| rows[order[r] as usize].value(col));
     EncodedBlock {
         bytes, rows: order.len(),
         min_time: order.iter().map(|&i| rows[i as usize].time).min(),
@@ -436,7 +456,7 @@ pub(crate) fn encode_packed(level: i32, rows: &(impl std::ops::Index<usize, Outp
     }
 }
 /// Sort and encode a whole raw buffer into decoder-bounded blocks.
-fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>) -> Vec<EncodedBlock> {
+fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>, compact: bool) -> Vec<EncodedBlock> {
     // Subdivide only large mixed buffers (>80k rows, keeping 75k-row pinned
     // benchmark payloads byte-identical). When subdividing, co-locate all
     // series of each sampler via `ranks` so sampler-filtered queries prune
@@ -448,13 +468,13 @@ fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>) -> Vec<En
     let mixed = split_candidate
         && rows[order[0] as usize].series != rows[*order.last().unwrap() as usize].series;
     let size = if mixed { PART } else { codec::MAX_ROWS };
-    if order.len() <= size { return vec![encode_packed(level, rows, order)]; }
+    if order.len() <= size { return vec![encode_packed_mode(level, rows, order, compact)]; }
     let lanes = if mixed { 6 } else { 1 };
     let mut blocks = Vec::new();
     for batch in order.chunks(size * lanes) {
         std::thread::scope(|scope| {
             let tasks: Vec<_> = batch.chunks(size)
-                .map(|part| scope.spawn(move || encode_packed(level, rows, part.to_vec())))
+                .map(|part| scope.spawn(move || encode_packed_mode(level, rows, part.to_vec(), compact)))
                 .collect();
             for task in tasks { blocks.push(task.join().unwrap()); }
         });
@@ -588,11 +608,14 @@ pub(crate) struct LiveFiles {
     raw_bytes: BTreeMap<(i64, String), usize>,
     packed: BTreeMap<(i64,String),PackedRows>,
     aggregates: BTreeMap<(i64, u32), Stats>,
-    pub series: Dict<SeriesRows>,
+    pub series: SeriesDict,
+    pub(crate) tag_sets: HashMap<Vec<u8>,u32>,
+    pub(crate) tag_values: BTreeMap<String,std::collections::HashSet<String>>,
+    tag_projection: crate::engine::live::tags::Projection,
+    compact_request_columns: bool,
+    pub(crate) tag_bytes: usize,
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
-    // (source, decode-side key hash) -> series ids; a cache over `series`.
-    series_by_hash: HashMap<(usize, u64), Vec<u32>, FxBuild>,
     published_labels: std::collections::BTreeSet<u32>,
     aux_schemas: BTreeMap<String, Vec<(String, String)>>,
     published_series: usize,
@@ -805,10 +828,12 @@ impl LiveFiles {
             raw_bytes: BTreeMap::new(),
             packed: BTreeMap::new(),
             aggregates: BTreeMap::new(),
-            series: Dict::default(),
+            series: SeriesDict::default(),
+            tag_projection: Default::default(),
+            compact_request_columns: false,
+            tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),
             label_ids: HashMap::default(),
-            series_by_hash: HashMap::default(),
             published_labels: Default::default(),
             aux_schemas: BTreeMap::new(),
             published_series: 0,
@@ -988,6 +1013,7 @@ impl LiveFiles {
             // A full flush encodes every buffer in parallel, then waits below.
             if !synchronous && !self.asynchronous {while self.inflight.len()>=MAX_INFLIGHT {self.publish_oldest();}}
             let rows=self.packed.remove(&key).unwrap();let charge=rows.len()*PACKED_CHARGE;
+            let compact = self.compact_request_columns && key.1=="requests_raw";
             let ranks = (rows.len() > 80_000 && key.1 == "requests_raw")
                 .then(|| sampler_ranks(&self.series.rows))
                 .flatten();
@@ -995,7 +1021,7 @@ impl LiveFiles {
             self.inflight_bytes+=job.rows.len()*PACKED_CHARGE;
             let (worker,level)=(job.clone(),self.files.level);
             encode_later(move || {
-                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffer(level,&worker.rows,ranks.as_deref())));
+                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffer(level,&worker.rows,ranks.as_deref(), compact)));
                 *worker.blocks.lock().unwrap()=Some(result);
                 worker.done.notify_all();
             });
@@ -1278,6 +1304,9 @@ impl LiveFiles {
                 self.series.rows.len()
             );
             for row in decoded_series(&d) {
+                if let Some(Some(set))=row.get(7) {
+                    if set.len()!=4 {self.record_tag_set(set);}
+                }
                 self.series.intern(row);
             }
             for f in d["files"].as_array().unwrap() {
@@ -1562,22 +1591,27 @@ impl LiveFiles {
     }
     /// Prepared outside the run lock. Dictionary remapping is per distinct series,
     /// and insertion is batched while retaining the existing pressure-flush bound.
-    pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, mut rows:Vec<PackedRaw>) {
+    pub(crate) fn prepared_raw(&mut self, raw:PreparedRaw, source:usize, config:&Value) {
+        let PreparedRaw { keys, hashes, mut rows, tag_values, binding } = raw;
+        for (key, values) in tag_values {
+            self.tag_values.entry(key).or_default().extend(values);
+        }
         self.publish_encoded(false);
+        self.compact_request_columns = config["compact_request_columns"] == true;
         let source_cell=Some(source.to_string().into_bytes());
         // Producers repeat the same series every batch: find them by the hash
         // computed while decoding, comparing cells without building a key.
-        let mut ids=Vec::with_capacity(keys.len());
-        for (mut key,&hash) in keys.into_iter().zip(hashes) {
-            let bucket=self.series_by_hash.entry((source,hash)).or_default();
-            let srows=&self.series.rows;
-            let found=bucket.iter().copied().find(|&id| {
-                let row=&srows[id as usize];
+        // The native dictionary cache can supply already resolved IDs.
+        let mut ids = Vec::with_capacity(keys.len());
+        for (mut key,hash) in keys.into_iter().zip(hashes) {
+            if key.len()==7 { self.intern_tags(&mut key,&source_cell); }
+            let source_key = (source,hash);
+            let found = self.series.find(source_key, |row| {
                 row.len()==key.len()+1 && row[..5]==key[..5] && row[5]==source_cell && row[6..]==key[5..]
             });
             ids.push(found.unwrap_or_else(|| {
                 key.insert(5,source_cell.clone());
-                let id=self.series.intern(key);bucket.push(id);id
+                self.series.insert(source_key,key)
             }) as i32);
         }
         if rows.is_empty() { return; }
@@ -1585,11 +1619,14 @@ impl LiveFiles {
         let first_block = rows[0].time.div_euclid(width);
         let mut single_block = true;
         for row in &mut rows {
-            row.series = ids[row.series as usize];
+            if !ids.is_empty() {row.series = ids[row.series as usize];}
             if row.time.div_euclid(width) != first_block {
                 single_block = false;
             }
         }
+        // All admission checks passed and IDs are now append-only in this run.
+        if let Some(binding) = binding { let _ = binding.set(ids); }
+        if config["tag_rollups"]==true {self.tag_rollups(&rows,config);}
         if single_block {
             for chunk in rows.chunks(CHUNK_ROWS) {
                 let dst = self.packed.entry((first_block, "requests_raw".into())).or_default();
@@ -2159,6 +2196,13 @@ impl ScanPlan {
         if series.len() > 4096 { return; }
         // The request dictionary stores sampler first and parent transaction second.
         self.samplers = series.iter().map(|row| row[0].as_deref() == Some(name.as_bytes())).collect();
+        self.prune();
+    }
+    pub(crate) fn restrict_tags(&mut self, matched:Vec<bool>) {
+        self.samplers=matched;
+        self.prune();
+    }
+    fn prune(&mut self) {
         if self.disk.is_empty() { return; }
         let ids: Vec<_> = self.samplers.iter().enumerate()
             .filter_map(|(i, yes)| yes.then_some(i as u32)).collect();

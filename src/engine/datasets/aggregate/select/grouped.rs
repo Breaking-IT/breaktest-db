@@ -1,13 +1,15 @@
 //! Dimension-aware aggregates. Raw blocks, summary fragments and pending
 //! batches share the same slots. Keys preserve field boundaries and nulls.
 use super::*;
+mod histogram;
+mod scan;
 
 use crate::engine::datasets::filters::{Test, filters};
 struct Grouped<'a> {
     query: Query<'a>,
     dims: Vec<usize>,
     project: Vec<usize>,
-    filters: Vec<(usize, Test)>,
+    filters: Arc<[(usize, Test)]>,
     profile: Option<Timings>,
     ordered: Vec<((i64, crate::Row), usize)>,
     slots: BTreeMap<(i64, crate::Row), usize>,
@@ -41,7 +43,7 @@ impl Query<'_> {
             query: self,
             dims,
             project,
-            filters,
+            filters: filters.into(),
             profile,
             ordered: Vec::new(),
             slots: BTreeMap::new(),
@@ -101,6 +103,9 @@ impl Grouped<'_> {
                 }
             }
         };
+        if let Some(budget) = &self.query.budget {
+            budget.reserve(bytes, self.query.metrics.len() + self.dims.len())?;
+        }
         self.query.bytes += bytes;
         if next >= 100_000
             || (next + 1) * (self.query.metrics.len() + self.dims.len()) > MAX_CELLS
@@ -119,7 +124,7 @@ impl Grouped<'_> {
         if !(self.query.start..self.query.end).contains(&t) {
             return Ok(());
         }
-        for (pos, test) in &self.filters {
+        for (pos, test) in self.filters.iter() {
             let col = self.project[*pos];
             let value = segments::cell(&row[col], &self.query.plan.columns[col].1)?;
             if !test.matches(value.as_deref()) {
@@ -279,12 +284,24 @@ impl Grouped<'_> {
         let (start, end, plan) = (q.start, q.end, q.plan);
         let mut ranges = vec![(start, end)];
         let mut decoder = project::Decoder::new().map_err(storage)?;
-        if use_rollups && let Some(choice) = q.choose(Some(&self.project)) {
+        if use_rollups && let Some(mut choice) = q.choose(Some(&self.project)) {
             let index = snapshot
                 .index
                 .as_ref()
                 .ok_or("503 missing grouped catalog")?;
 
+            // The deferred suffix is durable raw data. Preserve completed
+            // buckets before it, then scan from the first affected bucket in
+            // raw order. A late write can move that boundary arbitrarily far
+            // back. The snapshot pins both the roots and this watermark.
+            if let Some(d) = &index.deferred
+                && d.table == table
+                && d.lo < choice.hi
+                && d.hi >= choice.lo
+            {
+                let phase = q.origin.rem_euclid(choice.width);
+                choice.hi = (d.lo - (d.lo - phase).rem_euclid(choice.width)).max(choice.lo);
+            }
             let mut replay = BTreeSet::new();
             let scanning = self.profile.as_ref().map(|_| Instant::now());
             index.blocks(
@@ -359,6 +376,22 @@ impl Grouped<'_> {
                 }
             }
             if let Some(index) = &snapshot.index {
+                report.scan_workers = report.scan_workers.max(1);
+                if self.histogram(index, &dataset.root, table, a, b, report)? {
+                    continue;
+                }
+                if self.numeric_scan() {
+                    self.scan_range(
+                        index,
+                        &dataset.root,
+                        table,
+                        a,
+                        b,
+                        snapshot.paths.is_empty(),
+                        report,
+                    )?;
+                    continue;
+                }
                 index.blocks(&dataset.root, table, 0, a, b, |block, deleted, _| {
                     report.raw_blocks += 1;
                     self.raw_block(

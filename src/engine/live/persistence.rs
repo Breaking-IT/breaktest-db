@@ -16,6 +16,12 @@ impl State {
         self.generation = self.engine.as_ref().unwrap().next_delta;
         self.previous_checkpoint = self.generation.checked_sub(1);
         self.checkpoint_seq = coverage;
+        // The synchronous publication above covers all current finishes.
+        // An older async cut can cover the same sequences but predate a
+        // finish, so poll_checkpoint must not clear these flags.
+        for source in &mut self.sources {
+            source.finish_needs_sync = false;
+        }
         self.exposure = 0;
         self.oldest = None;
         self.last_checkpoint = Instant::now();

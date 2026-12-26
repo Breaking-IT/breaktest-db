@@ -1,6 +1,6 @@
 //! Dense timestamp and cell buffers. Snapshots share sealed chunks with the writer.
 use super::{Plan, Result, Row, segments};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 type Cells = crate::Row;
 const NULL: u32 = 1 << 31;
 
@@ -21,6 +21,12 @@ impl Column {
             "text" | "decimal" => self
                 .data
                 .extend_from_slice(value.as_str().unwrap().as_bytes()),
+            "bigint" => self
+                .data
+                .extend_from_slice(&value.as_i64().unwrap().to_be_bytes()),
+            "uint64" => self
+                .data
+                .extend_from_slice(&value.as_u64().unwrap().to_be_bytes()),
             "integer" => self
                 .data
                 .extend_from_slice(&(value.as_i64().unwrap() as i32).to_be_bytes()),
@@ -63,6 +69,8 @@ impl Column {
 #[derive(Clone)]
 pub(super) struct Chunk {
     pub period: u32,
+    // Direct writers can encode a sealed block before taking the sequence lock.
+    pub(super) encoded: OnceLock<Vec<u8>>,
     times: Vec<i64>,
     columns: Vec<Column>,
     bytes: usize,
@@ -85,6 +93,7 @@ impl Chunk {
             .collect();
         Arc::new(Self {
             period: self.period,
+            encoded: OnceLock::new(),
             min: *times.iter().min().unwrap(),
             max: *times.iter().max().unwrap(),
             bytes: 8 * times.len()
@@ -167,6 +176,25 @@ pub(super) struct Prepared {
     rows: Vec<(u32, i64, usize)>,
 }
 
+impl Prepared {
+    pub(super) fn ticks(&self) -> impl ExactSizeIterator<Item = i64> + '_ {
+        self.rows.iter().map(|r| r.1)
+    }
+
+    pub(super) fn column_bytes(&self, index: usize) -> &[u8] {
+        &self.columns[index - 1].data
+    }
+
+    pub(super) fn lengths(&self, index: usize) -> impl Iterator<Item = Option<u32>> + '_ {
+        let mut start = 0;
+        self.columns[index - 1].ends.iter().map(move |end| {
+            let size = (end & !NULL) - start;
+            start += size;
+            (end & NULL == 0).then_some(size)
+        })
+    }
+}
+
 // Prepare outside the writer lock. Invalid input cannot publish a partial batch.
 pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prepared> {
     let mut batch = Prepared {
@@ -240,10 +268,15 @@ pub(super) fn append(chunks: &mut Vec<Arc<Chunk>>, batch: Prepared, limit: usize
     while start < batch.rows.len() {
         let (period, t, _) = batch.rows[start];
         if chunks.last().is_none_or(|c| {
-            c.period != period || c.len() >= limit || c.bytes >= 4 << 20 || Arc::strong_count(c) > 1
+            c.encoded.get().is_some()
+                || c.period != period
+                || c.len() >= limit
+                || c.bytes >= 4 << 20
+                || Arc::strong_count(c) > 1
         }) {
             chunks.push(Arc::new(Chunk {
                 period,
+                encoded: OnceLock::new(),
                 times: vec![],
                 columns: vec![Column::default(); batch.columns.len()],
                 bytes: 0,
@@ -377,5 +410,70 @@ mod tests {
             assert_eq!(size, chunk.bytes);
         }
         assert_eq!(index, expected.len());
+    }
+}
+
+mod columns;
+pub(super) use columns::{columns, decode_frame};
+
+impl Chunk {
+    pub(super) fn size(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recover a deferred suffix in the original binary representation.
+    /// No JSON conversions, including for large counters and signed zero.
+    pub(super) fn restore(
+        decoder: &mut crate::engine::codec::adaptive::project::Decoder,
+        data: &[u8],
+        width: usize,
+        period: u32,
+        mut budget: usize,
+    ) -> Result<Arc<Self>> {
+        use crate::engine::codec::adaptive::project;
+        let mut times = Vec::new();
+        let mut columns = Vec::with_capacity(width - 1);
+        let bytes = budget;
+        decoder.scan(
+            project::Block::VerifiedContainer(data),
+            width,
+            u64::MAX,
+            |c, n, data| {
+                if c == 0 {
+                    budget = budget
+                        .checked_sub((8 + 4 * (width - 1)) * n)
+                        .ok_or("503 invalid deferred block size")?;
+                    times = project::times(data, n);
+                    return Ok(());
+                }
+                let mut column = Column {
+                    data: vec![],
+                    ends: Vec::with_capacity(n),
+                };
+                project::visit_bytes(data, n, |_, value| {
+                    if let Some(value) = value {
+                        budget = budget
+                            .checked_sub(value.len())
+                            .ok_or("503 invalid deferred cell size")?;
+                        column.data.extend_from_slice(value);
+                    }
+                    column
+                        .ends
+                        .push(column.data.len() as u32 | if value.is_none() { NULL } else { 0 });
+                    Ok(())
+                })?;
+                columns.push(column);
+                Ok(())
+            },
+        )?;
+        Ok(Arc::new(Self {
+            period,
+            encoded: OnceLock::new(),
+            min: *times.iter().min().ok_or("503 empty deferred block")?,
+            max: *times.iter().max().unwrap(),
+            bytes: bytes - budget,
+            times,
+            columns,
+        }))
     }
 }

@@ -25,14 +25,14 @@ RUN = "/runs/demo"
 NOW = time.time_ns() // 1000
 
 
-def local_client(port):
+def local_client(port, *, timeout=15):
     def post(path, payload=None, token=ADMIN, **headers):
         if not isinstance(payload, bytes):
             payload = json.dumps(payload or {}).encode()
             headers["Content-Type"] = "application/json"
         headers["Authorization"] = "Bearer " + token
         headers["Connection"] = "close"
-        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as conn:
             conn.request("POST", path, payload, headers)
             reply = conn.getresponse()
             body = json.loads(reply.read())
@@ -45,7 +45,7 @@ def local_client(port):
 
 
 @contextlib.contextmanager
-def serve(binary, root, *, crash=False):
+def serve(binary, root, *, crash=False, timeout=15):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -53,7 +53,7 @@ def serve(binary, root, *, crash=False):
     env.pop("BREAKTEST_DB_ROLE", None)
     process = subprocess.Popen([binary, "serve", root, f"127.0.0.1:{port}"], env=env)
 
-    post = local_client(port)
+    post = local_client(port, timeout=timeout)
     post.pid = process.pid
 
     try:
@@ -107,8 +107,11 @@ def batch(second=0):
     return subprocess.check_output(["zstd", "--zstd=wlog=18", "-q", "-c"], input=wire)
 
 
-def populate(post):
-    post("/runs/create", {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0})
+def populate(post, *, legacy=False):
+    config = {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0}
+    if legacy:
+        config["compact_request_columns"] = False
+    post("/runs/create", config)
     hello = post(RUN + "/hello", {}, PRODUCER)
     headers = {"X-Incarnation": hello["incarnation"], "X-Sequence": "1"}
     data = batch()
@@ -214,7 +217,7 @@ def main():
     for writer in binaries:
         with tempfile.TemporaryDirectory() as root:
             with serve(writer, root) as post:
-                populate(post)
+                populate(post, legacy=bool(args.previous) and writer == args.binary)
                 queue = register_queue(post) if writer == args.binary else None
                 if queue:
                     write_dataset(post)

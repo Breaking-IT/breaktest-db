@@ -1,0 +1,15 @@
+# Linux replay image with the shell, sync, find and cgroup tools used by the
+# benchmark drivers. Build from the repository root, for local tests only.
+FROM rust:1.100.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY ingest/Cargo.toml ./ingest/
+COPY ingest/src ./ingest/src
+COPY src ./src
+COPY tests ./tests
+RUN cargo build --locked --release --bin breaktest-db
+
+FROM rust:1.100.1-bookworm
+COPY --from=build /src/target/release/breaktest-db /usr/local/bin/breaktest-db
+ENTRYPOINT ["/usr/local/bin/breaktest-db"]
+CMD ["serve", "/data", "0.0.0.0:8099"]

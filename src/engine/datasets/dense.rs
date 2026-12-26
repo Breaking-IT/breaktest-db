@@ -50,7 +50,7 @@ impl Store {
             }
         };
         let p = plan::<N>(&dataset, table)?;
-        dataset.check_append(&dataset.state.lock().unwrap())?;
+        drop(dataset.admit_append(dataset.state.lock().unwrap())?);
         let monthly = dataset.profile.settings.partition.as_deref() == Some("month");
         if dataset.effective.durable_writes {
             let batch = rows

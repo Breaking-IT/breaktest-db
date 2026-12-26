@@ -1,6 +1,7 @@
 //! Multi-source ingestion, watermark tracking and live queries.
 mod chart_changes;
 mod pressure;
+mod replay;
 mod overview;
 mod missing;
 mod leases;
@@ -21,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const WIRE: usize = 64 * 1024;
 #[cfg(any(test, feature = "experiments"))]
 const DECODED: usize = 256 * 1024;
-const LIVE_FORMAT: u32 = 1;
+const LIVE_FORMAT: u32 = 2;
 const RECORD_CHARGE: usize = 512;
 const EVENT_LIMIT: usize = 64;
 const MAX_GROUPS: usize = 4096;
@@ -151,6 +152,9 @@ struct Source {
     expired: bool,
     last_contact: Option<Instant>,
     finished: bool,
+    // A finish does not advance seq. Even an empty lane needs a checkpoint
+    // after its finish. Never persist this bit: restored finishes are durable.
+    finish_needs_sync: bool,
     last_time: i64,
 }
 #[derive(Clone)]
@@ -318,6 +322,7 @@ impl State {
                 expired: false,
                 last_contact: None,
                 finished: false,
+                finish_needs_sync: false,
                 last_time: origin,
             })
             .collect::<Vec<_>>();
@@ -718,11 +723,12 @@ impl State {
         body: &[u8],
         rows: Vec<Record>,
     ) -> Result<Value> {
-        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None)
+        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None,None)
     }
     fn accept_prepared_records(
         &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
-        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
+        prepared:Option<(storage::live::PreparedRaw,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
+        replay: Option<replay::ReplayReceipt>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
             return Err("409 source epoch".into());
@@ -764,7 +770,8 @@ impl State {
         // legacy row adapter for scalar ingestion only. A packed row scan
         // under the lock is needed only to diagnose a rejected watermark.
         let watermark = self.sources[source].watermark;
-        let (n, seconds) = if let Some((_, _, packed, groups, first)) = &prepared {
+        let (n, seconds) = if let Some((raw, groups, first)) = &prepared {
+            let packed = &raw.rows;
             if first.is_some_and(|t| t < watermark) {
                 let (offset, row) = packed.iter().enumerate().find(|(_, r)| r.time < watermark).unwrap();
                 return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={offset} timestamp_us={} watermark_us={watermark}",row.time));
@@ -815,10 +822,10 @@ impl State {
         if self.receipts.len()>=receipt_budget && !self.checkpoint_paused {self.request_checkpoint()?;}
         drop(admission_span);
         if prepared.is_none() {if let Some(t)=rows.iter().map(|r|r.time).max() {self.prepared_charts.reset_through(t);}}
-        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups,_))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
+        let (prepared_raw,prepared_groups)=match prepared {Some((raw,groups,_))=>(Some(raw),Some(groups)),None=>(None,None)};
         let raw_span=crate::engine::profile::span("apply_raw");
         let file = if let Some(engine) = &mut self.engine {
-            if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed);} else {for r in &rows {
+            if let Some(raw)=prepared_raw {engine.prepared_raw(raw,source,&self.config);} else {for r in &rows {
                 if let Some(full) = &r.full {
                     engine.raw_full(r.group(), r.source, full);
                 } else {
@@ -954,16 +961,16 @@ impl State {
 "min_second":min,
 "max_second":max}));
         }
-        self.receipts.insert(
-            (source, seq),
-            json!({
-"source":source,
-"seq":seq,
-"hash":digest,
-"count":n,
-"min_second":min,
-"max_second":max}),
-        );
+        let mut receipt = json!({
+            "source":source, "seq":seq, "hash":digest, "count":n,
+            "min_second":min, "max_second":max
+        });
+        if let Some(r) = replay {
+            receipt["replay_request_rows"] = json!(r.request_rows);
+            receipt["replay_hash"] = json!(r.hash);
+            receipt["replay_wire"] = json!(r.wire);
+        }
+        self.receipts.insert((source, seq), receipt);
         self.sources[source].seq = seq;
         self.touch(source);
         self.checkpoint_dirty = true;
@@ -1825,6 +1832,7 @@ mod history_metrics;
 mod full;
 mod persistence;
 mod read;
+pub(crate) mod tags;
 mod sealed_summary;
 mod retained;
 mod transaction_summary;

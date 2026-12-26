@@ -151,11 +151,13 @@ impl std::hash::Hasher for FxHasher {
     fn finish(&self) -> u64 {self.0}
 }
 pub(crate) type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+#[cfg(feature = "experiments")]
 #[derive(Default)]
 struct Dict<R = Vec<Row>> {
     ids: HashMap<Row, u32, FxBuild>,
     rows: R,
 }
+#[cfg(feature = "experiments")]
 impl<R: Extend<Row>> Dict<R> {
     fn intern(&mut self, r: Row) -> u32 {
         if let Some(id) = self.ids.get(&r) {

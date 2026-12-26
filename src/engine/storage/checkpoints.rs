@@ -13,6 +13,8 @@ pub(crate) fn bundle_version(marker: &Value) -> Option<u32> {
         "breaktest-run-bundle-v1" if marker.get("storage_format_version").is_none_or(|v| v == 1) => Some(1),
         "breaktest-run-bundle-v2" if marker["storage_format_version"] == 2 => Some(2),
         "breaktest-run-bundle-v3" if marker["storage_format_version"] == 3 => Some(3),
+        "breaktest-run-bundle-v4" if marker["storage_format_version"] == 4 => Some(4),
+        "breaktest-run-bundle-v5" if marker["storage_format_version"] == 5 => Some(5),
         _ => None,
     }
 }

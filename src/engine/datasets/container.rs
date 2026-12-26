@@ -10,12 +10,15 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
 };
 
+mod delta;
+const INCREMENTAL: &[u8; 8] = b"BTCONT04";
+const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
 // Older binaries must fail closed instead of silently ignoring deletion masks.
 const LEGACY_MASKS: &[u8; 8] = b"BTCONT02";
@@ -40,6 +43,7 @@ impl Deleted<'_> {
         }
     }
 }
+const PENDING: &str = ".catalog.pending";
 const CATALOG: &str = "catalog.bt";
 const FANOUT: usize = 16;
 const HEADER: u64 = 40;
@@ -47,7 +51,7 @@ const MAX_FRAME: u64 = 128 << 20;
 
 // Roots form a base-16 counter. Carrying writes one immutable page containing
 // the last 16 equally tall subtrees. No previous block or page is rewritten.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Node {
     lo: i64,
     hi: i64,
@@ -56,7 +60,7 @@ struct Node {
     depth: u8,
     digest: String,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Part {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     // An empty mask denotes an entirely dead leaf. Skip before seek and decode.
@@ -70,6 +74,10 @@ struct Part {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Index {
+    #[serde(skip)]
+    link: Option<delta::Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<super::rollup::Deferred>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub audit: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -101,7 +109,21 @@ fn header(schema: &str) -> Result<Vec<u8>> {
     bytes.extend(hex::decode(schema).map_err(storage)?);
     Ok(bytes)
 }
+pub(super) fn checkpoint(dataset: &Dataset, index: &Index) -> Result<Index> {
+    if index.deferred.is_some() {
+        return consolidate::consolidate(dataset, index);
+    }
+    let mut next = index.clone();
+    next.link = None;
+    next.publish(&dataset.root)?;
+    Ok(next)
+}
+
 impl Index {
+    pub fn needs_checkpoint(&self) -> bool {
+        self.link.is_some() || self.deferred.is_some()
+    }
+
     pub fn init(root: &Path, profile: &super::Profile) -> Result<()> {
         Self {
             schema: fingerprint(profile)?,
@@ -110,16 +132,15 @@ impl Index {
         .publish(root)
     }
     fn publish(&self, root: &Path) -> Result<()> {
-        let data = serde_json::to_vec(self).map_err(storage)?;
-        let (magic, data) = if self.audit.is_empty() {
-            (MAGIC, data)
-        } else {
-            (
-                MAINTAINED,
-                zstd::encode_all(data.as_slice(), 1).map_err(storage)?,
-            )
-        };
-        let tmp = root.join(".catalog.pending");
+        self.stage(root)?;
+        publish(root.join(PENDING), root.join(CATALOG)).map_err(storage)
+    }
+    fn stage(&self, root: &Path) -> Result<()> {
+        self.write_pending(root)?.sync_all().map_err(storage)
+    }
+    fn write_pending(&self, root: &Path) -> Result<File> {
+        let (magic, data) = self.catalog_bytes()?;
+        let tmp = root.join(PENDING);
         let mut f = private_options()
             .write(true)
             .create(true)
@@ -129,28 +150,57 @@ impl Index {
         f.write_all(magic)
             .and_then(|_| f.write_all(&Sha256::digest(&data)))
             .and_then(|_| f.write_all(&data))
-            .and_then(|_| f.sync_all())
             .map_err(storage)?;
-        drop(f);
-        publish(tmp, root.join(CATALOG)).map_err(storage)
+        Ok(f)
     }
-    pub fn open(root: &Path, profile: &super::Profile, readonly: bool) -> Result<Self> {
+    fn catalog_bytes(&self) -> Result<(&'static [u8; 8], Vec<u8>)> {
+        if let Some(data) = delta::encode(self)? {
+            return Ok((INCREMENTAL, data));
+        }
+        let data = serde_json::to_vec(self).map_err(storage)?;
+        Ok(if self.deferred.is_some() {
+            (DEFERRED, zstd::bulk::compress(&data, 1).map_err(storage)?)
+        } else if self.audit.is_empty() {
+            (MAGIC, data)
+        } else {
+            (
+                MAINTAINED,
+                zstd::encode_all(data.as_slice(), 1).map_err(storage)?,
+            )
+        })
+    }
+    fn read_catalog(root: &Path, schema: &str) -> Result<Self> {
         let bytes = fs::read(root.join(CATALOG)).map_err(storage)?;
         if bytes.len() < 40
-            || (&bytes[..8] != MAGIC && &bytes[..8] != MAINTAINED && &bytes[..8] != LEGACY_MASKS)
+            || (&bytes[..8] != MAGIC
+                && &bytes[..8] != MAINTAINED
+                && &bytes[..8] != LEGACY_MASKS
+                && &bytes[..8] != INCREMENTAL
+                && &bytes[..8] != DEFERRED)
             || Sha256::digest(&bytes[40..]).as_slice() != &bytes[8..40]
         {
             return Err(storage("invalid container catalog"));
         }
-        let index: Self = if &bytes[..8] != MAGIC {
+        let index: Self = if &bytes[..8] == INCREMENTAL {
+            delta::read(root, &bytes[40..], schema)?
+        } else if &bytes[..8] != MAGIC {
             serde_json::from_reader(zstd::Decoder::new(&bytes[40..]).map_err(storage)?)
                 .map_err(storage)?
         } else {
             serde_json::from_slice(&bytes[40..]).map_err(storage)?
         };
-        if index.schema != fingerprint(profile)? {
+        if index.deferred.is_some() && &bytes[..8] != INCREMENTAL && &bytes[..8] != DEFERRED {
+            return Err(storage("unexpected deferred rollup metadata"));
+        }
+        if index.schema != schema {
             return Err(storage("container schema mismatch"));
         }
+        Ok(index)
+    }
+    pub fn open(root: &Path, profile: &super::Profile, readonly: bool) -> Result<Self> {
+        let index = Self::read_catalog(root, &fingerprint(profile)?)?;
+        index.validate_deferred(profile)?;
+        let mut tails = Vec::new();
         let valid_file = |name: &str| {
             (name.starts_with("period-")
                 || name.starts_with("compact-")
@@ -177,7 +227,7 @@ impl Index {
                 let mut f = private_options()
                     .read(true)
                     .write(!readonly)
-                    .open(file)
+                    .open(&file)
                     .map_err(storage)?;
                 let len = f.metadata().map_err(storage)?.len();
                 let mut h = [0; HEADER as usize];
@@ -186,13 +236,54 @@ impl Index {
                     return Err(storage("invalid committed container"));
                 }
                 if !readonly && len > part.len {
-                    f.set_len(part.len).map_err(storage)?;
+                    tails.push((file, part.len));
                 }
             }
         }
-        // Interrupted rotation may have created a file with no published prefix.
-        // Leave it invisible. A retry reinitializes that exact shard.
+        if !readonly {
+            // Validate every committed prefix first. Pin the observed catalog
+            // before reclaiming bytes if the last writer died during rename.
+            sync_directory(root).map_err(storage)?;
+            for (file, len) in tails {
+                let f = private_options().write(true).open(file).map_err(storage)?;
+                f.set_len(len).and_then(|_| f.sync_all()).map_err(storage)?;
+            }
+            Self::discard_unpublished(root, &names)?;
+        }
         Ok(index)
+    }
+
+    fn discard_unpublished(root: &Path, names: &std::collections::BTreeSet<String>) -> Result<()> {
+        let mut changed = false;
+        for item in fs::read_dir(root).map_err(storage)? {
+            let item = item.map_err(storage)?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name != PENDING {
+                let Some((period, shard)) = name
+                    .strip_prefix("period-")
+                    .and_then(|s| s.strip_suffix(".breaktest-db"))
+                    .and_then(|s| s.split_once('-'))
+                else {
+                    continue;
+                };
+                let (Ok(period), Ok(shard)) = (period.parse::<u32>(), shard.parse::<usize>())
+                else {
+                    continue;
+                };
+                if name != file_name(period, shard) || names.contains(name) {
+                    continue;
+                }
+            }
+            if item.file_type().map_err(storage)?.is_file() {
+                fs::remove_file(item.path()).map_err(storage)?;
+                changed = true;
+            }
+        }
+        if changed {
+            sync_directory(root).map_err(storage)?;
+        }
+        Ok(())
     }
     pub fn files(&self) -> usize {
         self.partitions.values().map(Vec::len).sum()
@@ -238,6 +329,25 @@ impl Index {
             });
             result
         })
+    }
+
+    /// Approximate the number of blocks and time span for parallel scans.
+    pub(super) fn scan_size(&self, table: &str, start: i64, end: i64) -> (i64, i64, usize) {
+        let key = format!("{table}/0");
+        let (mut lo, mut hi, mut blocks) = (end, start, 0.0);
+        for part in self.partitions.values().flatten() {
+            if let Some(nodes) = part.trees.get(&key) {
+                for n in nodes.iter().filter(|n| n.intersects(start, end)) {
+                    let a = start.max(n.lo);
+                    let b = end.min(n.hi.saturating_add(1));
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                    blocks += (FANOUT as f64).powi(n.depth.into()) * (b as i128 - a as i128) as f64
+                        / (n.hi as i128 + 1 - n.lo as i128) as f64;
+                }
+            }
+        }
+        (lo, hi, blocks as usize)
     }
 
     /// Traverse the same time-pruned, checksummed frames for row and column readers.
@@ -456,8 +566,14 @@ impl Node {
     fn intersects(&self, start: i64, end: i64) -> bool {
         self.hi >= start && (self.lo < end || end == i64::MAX)
     }
-    fn write(f: &mut File, lo: i64, hi: i64, depth: u8, data: &[u8]) -> Result<Self> {
-        let at = f.stream_position().map_err(storage)?;
+    fn write(
+        f: &mut BufWriter<File>,
+        at: u64,
+        lo: i64,
+        hi: i64,
+        depth: u8,
+        data: &[u8],
+    ) -> Result<Self> {
         if data.len() as u64 > MAX_FRAME {
             return Err(storage("oversized frame"));
         }
@@ -487,7 +603,9 @@ struct Transaction<'a> {
     root: &'a Path,
     limit: u64,
     next: Index,
-    active: Option<(PathBuf, File)>,
+    active: Option<pipeline::Writer>,
+    parked: Option<Vec<pipeline::Writer>>,
+    new_shard: bool,
 }
 impl Transaction<'_> {
     fn summaries(
@@ -517,8 +635,9 @@ impl Transaction<'_> {
         self.block(period, key, &rows, schema)
     }
     fn close(&mut self) -> Result<()> {
-        if let Some((_, f)) = self.active.take() {
-            f.sync_all().map_err(storage)?;
+        if let Some((_, mut f)) = self.active.take() {
+            f.flush().map_err(storage)?;
+            f.get_ref().sync_all().map_err(storage)?;
         }
         Ok(())
     }
@@ -574,7 +693,9 @@ impl Transaction<'_> {
             .root
             .join(parts.last().unwrap().name(period, parts.len() - 1));
         if self.active.as_ref().is_none_or(|(p, _)| p != &path) {
-            self.close()?;
+            self.switch(&path)?;
+        }
+        if self.active.is_none() {
             let part = self
                 .next
                 .partitions
@@ -588,13 +709,19 @@ impl Transaction<'_> {
                 .truncate(false)
                 .open(&path)
                 .map_err(storage)?;
-            if f.metadata().map_err(storage)?.len() < part.len {
+            let len = f.metadata().map_err(storage)?.len();
+            if len < part.len {
                 return Err(storage("short container"));
             }
-            f.set_len(part.len).map_err(storage)?;
+            if len > part.len {
+                f.set_len(part.len).map_err(storage)?;
+            }
             f.seek(SeekFrom::Start(part.len)).map_err(storage)?;
+            let mut f = BufWriter::with_capacity(256 << 10, f);
             if part.len == 0 {
+                self.new_shard = true;
                 f.write_all(&header(&self.next.schema)?).map_err(storage)?;
+                part.len = HEADER;
             }
             self.active = Some((path, f));
         }
@@ -606,17 +733,24 @@ impl Transaction<'_> {
             .last_mut()
             .unwrap();
         let f = &mut self.active.as_mut().unwrap().1;
-        let trees = part.trees.entry(key.to_string()).or_default();
-        let mut node = Node::write(f, min, max, 0, data)?;
+        // The transaction's logical offset includes bytes still in the writer.
+        // Querying the file cursor here would force a flush for every frame.
+        let trees = if let Some(trees) = part.trees.get_mut(key) {
+            trees
+        } else {
+            part.trees.entry(key.to_owned()).or_default()
+        };
+        let mut node = Node::write(f, part.len, min, max, 0, data)?;
+        part.len = node.at + node.len;
         while trees.len() >= FANOUT - 1 && trees[trees.len() - (FANOUT - 1)].depth == node.depth {
             let mut children = trees.split_off(trees.len() - (FANOUT - 1));
             children.push(node);
             let lo = children.iter().map(|n| n.lo).min().unwrap();
             let hi = children.iter().map(|n| n.hi).max().unwrap();
             let encoded = serde_json::to_vec(&children).map_err(storage)?;
-            node = Node::write(f, lo, hi, children[0].depth + 1, &encoded)?;
+            node = Node::write(f, part.len, lo, hi, children[0].depth + 1, &encoded)?;
+            part.len = node.at + node.len;
         }
-        part.len = node.at + node.len;
         trees.push(node);
         Ok(())
     }
@@ -646,6 +780,12 @@ fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
     data
 }
 
+mod consolidate;
+mod pipeline;
+mod prepare;
+mod small;
+pub(super) use prepare::prepare_blocks;
+
 // Each helper owns a stripe of blocks. A rendezvous channel limits it to
 // one outstanding result. Only the caller writes, in original block order.
 // Dropping receivers on any write error also releases all blocked helpers.
@@ -655,6 +795,16 @@ fn compress_ordered(
     workers: usize,
     mut write: impl FnMut(&Chunk, &[u8]) -> Result<()>,
 ) -> Result<()> {
+    if chunks.iter().any(|chunk| chunk.encoded.get().is_some()) {
+        for chunk in chunks {
+            if let Some(data) = chunk.encoded.get() {
+                write(chunk, data)?;
+            } else {
+                write(chunk, &compress(chunk, columns))?;
+            }
+        }
+        return Ok(());
+    }
     let lanes = workers.min(chunks.len());
     if lanes <= 1 {
         for chunk in chunks {
@@ -687,8 +837,35 @@ fn compress_ordered(
     })
 }
 
-pub(super) fn commit(dataset: &Dataset, index: &Index, buffer: &Buffer) -> Result<Index> {
-    commit_repaired(dataset, index.clone(), buffer, &[])
+pub(super) fn commit(
+    dataset: &Dataset,
+    index: &Index,
+    buffer: &Buffer,
+    retry: bool,
+) -> Result<Index> {
+    if retry {
+        // Directory sync can fail *after* replacement. A retry owns the
+        // same frozen buffer under the flush lock. Never truncate the bytes
+        // already reachable from the new catalog, even transiently.
+        let disk = Index::read_catalog(&dataset.root, &index.schema)?;
+        if disk.commits != index.commits {
+            if Some(disk.commits) != index.commits.checked_add(1)
+                || disk.checkpoint.as_ref().map(|m| m.seq)
+                    != buffer
+                        .checkpoint
+                        .as_ref()
+                        .or(index.checkpoint.as_ref())
+                        .map(|m| m.seq)
+            {
+                return Err(storage("unexpected container checkpoint"));
+            }
+            sync_directory(&dataset.root).map_err(storage)?;
+            return Ok(disk);
+        }
+    }
+    let next = write_commit(dataset, index.clone(), buffer, &[], Some(index))?;
+    sync_directory(&dataset.root).map_err(storage)?;
+    Ok(next)
 }
 pub(super) fn commit_repaired(
     dataset: &Dataset,
@@ -696,13 +873,30 @@ pub(super) fn commit_repaired(
     buffer: &Buffer,
     repairs: &[super::repair::Frame],
 ) -> Result<Index> {
+    write_commit(dataset, index, buffer, repairs, None)
+}
+
+fn write_commit(
+    dataset: &Dataset,
+    mut index: Index,
+    buffer: &Buffer,
+    repairs: &[super::repair::Frame],
+    previous: Option<&Index>,
+) -> Result<Index> {
+    // Every non-incremental transaction must start a fresh chain. In
+    // particular, maintenance can change masks and retire old shards.
+    index.link = None;
     let s = &dataset.profile.settings;
+    let small = dataset.direct_commit && repairs.is_empty() && small::enabled(buffer);
     let mut tx = Transaction {
         root: &dataset.root,
         limit: s.max_file_bytes,
         next: index,
         active: None,
+        parked: (dataset.direct_commit && pipeline::enabled()).then(Vec::new),
+        new_shard: false,
     };
+    let deferred = tx.defer_grouped(dataset, buffer, previous.is_some())?;
     for frame in repairs {
         tx.append_block(frame.period, &frame.key, frame.lo, frame.hi, &frame.bytes)?;
     }
@@ -712,6 +906,9 @@ pub(super) fn commit_repaired(
         let key = format!("{name}/0");
         for section in chunks.chunk_by(|a, b| a.period == b.period) {
             let period = section[0].period;
+            if !deferred && small && tx.append_small(name, &key, plan, section, s.max_block_rows)? {
+                continue;
+            }
             let workers =
                 if section.len() > 1 && section.iter().map(|c| c.len()).sum::<usize>() >= 8192 {
                     compression_workers()
@@ -730,7 +927,7 @@ pub(super) fn commit_repaired(
                     |key, rows, columns| tx.block(period, key, rows, columns),
                 )?;
             }
-            if let Some(grouped) = &plan.grouped {
+            if !deferred && let Some(grouped) = &plan.grouped {
                 grouped.write(name, section, s.max_block_rows, |key, rows, columns| {
                     tx.block(period, key, rows, columns)
                 })?;
@@ -770,15 +967,23 @@ pub(super) fn commit_repaired(
             }
         }
     }
-    tx.close()?;
-    sync_directory(&dataset.root).map_err(storage)?;
     tx.next.tails = tails;
-    tx.next.commits += 1;
+    tx.next.commits = tx
+        .next
+        .commits
+        .checked_add(1)
+        .ok_or("503 container commit overflow")?;
     if let Some(mark) = &buffer.checkpoint {
         tx.next.checkpoint = Some(mark.clone());
     }
-    tx.next.publish(&dataset.root)?;
-    Ok(tx.next)
+    if dataset.direct_commit
+        && buffer.count <= 16_384
+        && let Some(old) = previous
+        && dataset.direct_delta
+    {
+        delta::append(old, &mut tx)?;
+    }
+    tx.finish(small)
 }
 
 #[cfg(test)]
@@ -927,7 +1132,9 @@ impl Dataset {
                         partitions: BTreeMap::from([(period, vec![part])]),
                         ..Default::default()
                     },
-                    active: Some((path.clone(), f)),
+                    active: Some((path.clone(), BufWriter::with_capacity(256 << 10, f))),
+                    parked: None,
+                    new_shard: false,
                 };
                 let mut shard_saved = 0;
                 for key in old.trees.keys() {
@@ -1007,6 +1214,7 @@ impl Dataset {
         )
     }
     fn publish_compaction(&self, mut next: Index) -> Result<()> {
+        next.link = None;
         next.commits += 1;
         sync_directory(&self.root).map_err(storage)?;
         next.publish(&self.root)?;
@@ -1014,3 +1222,6 @@ impl Dataset {
         sync_directory(&self.root).map_err(storage)
     }
 }
+
+#[cfg(test)]
+mod recovery;
