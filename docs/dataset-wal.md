@@ -2,6 +2,8 @@
 
 The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for acknowledged appends to datasets with effective `durable_writes` enabled. The server applies runtime durability overrides before choosing the write path. The native performance-run API uses its own checkpoints.
 
+See [durability benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
+
 ## Direct durable commits
 
 Set `BREAKTEST_DB_DIRECT_COMMIT=1` on the writer process before opening a **continuous** dataset with `settings.durable_writes=true` or an effective `durability="sync"` override. The process reads the flag once per dataset open. The setting affects all eligible writes in that process, including Influx-compatible writes. It leaves buffered datasets and native performance runs unchanged. Unset the variable and restart the writer to return to WAL mode.
@@ -10,11 +12,15 @@ The direct path writes final container blocks and publishes the existing catalog
 
 When a publication has another batch waiting or encoding, large appends can prepare immutable blocks before acquiring their sequence numbers. The writer rechecks admission after preparation. Up to eight producers per dataset can prepare concurrently, using a shared pool of compression helpers with no queued jobs. The pool uses the existing `BREAKTEST_DB_CONTINUOUS_WORKERS` setting and reserves one lane for the caller. A busy pool leaves the work to the producers. The writer reverts to ordinary preparation after eight eligible arrivals without renewed contention.
 
-A leader can wait for an overlapping encoder for up to 250 microseconds from the start of the active buffer. A full buffer or a lone producer skips that wait. Only the publisher updates the files and catalog. Previously encoded blocks retain their original bytes across publication retries. The same durable acknowledgement and recovery rules apply on both paths.
+A leader can wait for an overlapping encoder for up to 250 microseconds from the start of the active buffer. The process setting `BREAKTEST_DB_DIRECT_GATHER_US` can set this budget to 0–2,000 microseconds. Zero disables the wait. Values above 2,000 are capped, and invalid inputs use 250. A full buffer or a lone producer skips that wait. Only the publisher updates the files and catalog. Previously encoded blocks retain their original bytes across publication retries. The same durable acknowledgement and recovery rules apply on both paths.
 
 Under transient backpressure, up to eight callers per dataset can wait for space for up to 16 ms per admission check. Checks can occur before decoding, before preparing blocks and before assigning a sequence. A buffer swap wakes waiters. Admission still enforces the existing byte and row limits. An explicit backlog rejection can be retried. A connection failure after submission has an uncertain outcome.
 
-Container writes combine adjacent frames in a 256 KiB buffer per open transaction. The writer drains it before the existing file sync. Offsets include pending bytes, and the block layout, checksums and catalog are unchanged. The BTC decoder can retain one idle decompression buffer of up to 8 MiB across connections.
+Serial sync remains the default. To try parallel sync with direct commits, set `BREAKTEST_DB_DIRECT_SYNC=parallel` alongside `BREAKTEST_DB_DIRECT_COMMIT=1` and restart the writer. Unset the sync variable or use `serial` to return to the original behavior.
+
+The parallel sync path keeps up to four shard writers per direct publication. This avoids repeated syncs when a backfill switches between the same months. Up to four shared helper threads can sync flushed shard files while the publisher writes and syncs the private catalog. There is no background job queue. A busy pool makes the publisher do the work. Publication waits for every sync, including the directory barrier for new shards, before replacing the catalog. The publisher drains outstanding work even after failure. The final directory barrier still precedes every successful acknowledgement.
+
+Container writes combine adjacent frames in a 256 KiB buffer per open writer. The writer drains it before the existing file sync. Offsets include pending bytes, and the block layout, checksums and catalog are unchanged. The BTC decoder can retain one idle decompression buffer of up to 8 MiB across connections.
 
 On writable reopen, the writer validates the catalog and committed file prefixes before discarding unpublished tails. On a switch to direct or buffered mode, the writer first replays and checkpoints any pending WAL from the previous writer. The on-disk profile, blocks, checksums and catalog layout are unchanged. No conversion is needed when switching modes between builds that understand the same dataset and WAL versions.
 
@@ -22,7 +28,7 @@ A failed request or lost response can leave the outcome unknown. A later retry o
 
 ## WAL mode
 
-Each accepted batch gets one immutable file. Its first 32 bytes are SHA-256 over all subsequent bytes. The reader accepts three formats.
+By default each accepted batch gets one immutable file. Its first 32 bytes are SHA-256 over all subsequent bytes. The reader accepts three formats.
 
 * Legacy JSON containing `seq`, `retry` and `rows`. Small batches below 4,096 logical bytes use this format.
 * Version 1 has magic bytes `42 54 57 01`, the little-endian 64-bit sequence, a one-byte retry flag (0 or 1), then Zstandard-compressed JSON for the rows map. For batches over 2,796,202 logical bytes the writer uses version 1 if it shrinks the data, otherwise it uses legacy JSON.
@@ -37,6 +43,18 @@ The server synchronizes the file before publication and the directory before ack
 **Before downgrading** to a version that cannot replay version 2, stop producers, successfully flush every durable dataset using the newer server, and verify there are no pending writes before shutting it down. If the server crashed, first restart the newer version to recover and flush. Never delete uncheckpointed WAL files.
 
 Run `cargo test --test influx_wal` for crash recovery, mixed replay, corruption and retry checks.
+
+### Optional grouped WAL
+
+Set `BREAKTEST_DB_WAL_GROUP=1` before opening durable datasets to combine overlapping appends to each dataset. This setting applies to WAL writers only. Direct commits take precedence when enabled for that dataset. Buffered operation is unchanged. Disable the option and reopen with this version to resume ordinary WAL publication. Reading grouped WAL files is independent of the setting.
+
+One producer publishes at a time. Up to eight more prepared requests can wait. A full queue returns HTTP 429 before assigning a sequence or retry key. For an isolated producer the writer skips the gather timer and uses the ordinary file format. With another producer in flight it may wait up to 250 microseconds for companions. Each group admits up to eight entries, 64 MiB of normalized input and 18 MiB on disk, subject to the existing backlog checks for each entry. A single accepted entry keeps the original format. Timestamped duplicates inside a group share its durability result.
+
+The publisher writes and syncs a private file, then rechecks admission and the preceding sequence. It renames the file, stages all admitted rows as one checkpoint prefix under the state lock and syncs the directory before responding. An I/O error can leave the outcome unknown. A panic with the state locked can require a restart. No caller receives a successful durable response on a failed barrier.
+
+A group uses the filename of its **last** sequence. It contains a 32-byte manifest digest, the magic bytes `42 54 47 01`, the entry count as a byte, little-endian 32-bit entry lengths, then the ordinary checksummed records in sequence order. The digest covers the ordered inner checksums followed by the magic, count and lengths. Recovery checks the manifest, each record and the contiguous sequence ending at the filename. A flush checkpoints all members together before retiring the file.
+
+**Before rolling back to a build without grouped WAL support**, stop producers, recover and flush all affected datasets using a group-aware build, and confirm no pending writes remain before shutdown. Disabling the flag alone does not convert an uncheckpointed file. The stored blocks and catalog retain their existing formats.
 
 ## Optional columnar HTTP append
 
