@@ -36,7 +36,7 @@ impl Default for Coalescer {
         let micros = std::env::var("BREAKTEST_DB_DIRECT_COALESCE_US")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
+            .unwrap_or(1000)
             .min(2000);
         Self {
             budget: Duration::from_micros(micros),

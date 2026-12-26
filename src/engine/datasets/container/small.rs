@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 pub(super) fn enabled(buffer: &Buffer) -> bool {
     static SMALL: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("BREAKTEST_DB_DIRECT_SMALL").as_deref() == Some("1".as_ref())
+        std::env::var_os("BREAKTEST_DB_DIRECT_SMALL").as_deref() != Some("0".as_ref())
     });
     *SMALL && buffer.count <= 16_384 && buffer.bytes <= 4 << 20
 }
@@ -37,6 +37,7 @@ impl Transaction<'_> {
         let rows: usize = chunks.iter().map(|c| c.len()).sum();
         if plan.summaries.is_some()
             || plan.rollup.is_some()
+            || rows < 512
             || chunks.len() > 2
             || max_rows < 512
             || chunks.iter().any(|c| c.encoded.get().is_some())
