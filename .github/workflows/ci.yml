@@ -44,7 +44,7 @@ jobs:
           prefix-key: database-v1
           cache-bin: false
       - if: matrix.suite != 'library'
-        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test datasets --test aggregation --test automatic_rollups
+        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test request_tags --test datasets --test aggregation --test automatic_rollups
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --no-default-features --lib checkpoint_survives_reader_denying_inventory_replacement
       - if: runner.os != 'Windows' && matrix.suite != 'integration'
@@ -145,6 +145,7 @@ jobs:
           set -euo pipefail
           candidate/embedded
           python tools/roundtrip.py candidate/server
+          python tools/tag_recovery.py candidate/server
           python tools/recovery_compat.py candidate/server
           python tools/continuous_compat.py candidate/server
           python tools/continuous_bench.py candidate/server --years 1 --aggregate
@@ -166,6 +167,7 @@ jobs:
         run: |
           set -euo pipefail
           python tools/test_run_performance.py
+          python tools/check_tag_performance.py candidate/server > results/tag-throughput.json
           BT_BENCH_BLOCK_SECONDS=10 python tools/run_profile_bench.py pin --candidate candidate \
             --baseline-profile --profile results/profile.json --rounds 24 --live-repeats 12 \
             --record-payload-variation > results/comparison.json
