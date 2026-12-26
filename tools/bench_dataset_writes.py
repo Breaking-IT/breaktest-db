@@ -119,7 +119,8 @@ def trial(binary, build, mode, fmt, args, lib, expected):
         patch.dict(os.environ, BREAKTEST_DB_DIRECT_COMMIT=str(int(mode == "direct"))),
     ):
         with (
-            serve(binary, root) as post,
+            # Full 100M-row scans can exceed the normal 15s loopback timeout.
+            serve(binary, root, timeout=120) as post,
             ThreadPoolExecutor(max_workers=args.writers) as pool,
         ):
             post(ROUTE + "create", spec)
