@@ -1,0 +1,51 @@
+# Durable dataset writes
+
+The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for acknowledged appends to datasets with effective `durable_writes` enabled. The server applies runtime durability overrides before choosing the write path. The native performance-run API uses its own checkpoints.
+
+## Direct durable commits
+
+Set `BREAKTEST_DB_DIRECT_COMMIT=1` on the writer process before opening a **continuous** dataset with `settings.durable_writes=true` or an effective `durability="sync"` override. The process reads the flag once per dataset open. The setting affects all eligible writes in that process, including Influx-compatible writes. It leaves buffered datasets and native performance runs unchanged. Unset the variable and restart the writer to return to WAL mode.
+
+The direct path writes final container blocks and publishes the existing catalog with its sequence and recent retry keys. One caller leads publication while concurrent arrivals can share the next commit. No timer is required to flush a single append. In-process queries continue to read the last committed snapshot. A successful durable response waits for the data files, replacement catalog and directory publication barriers. This can trade fewer disk writes for longer acknowledgements, particularly with small batches.
+
+When a publication has another batch waiting or encoding, large appends can prepare immutable blocks before acquiring their sequence numbers. The writer rechecks admission after preparation. Up to eight producers per dataset can prepare concurrently, using a shared pool of compression helpers with no queued jobs. The pool uses the existing `BREAKTEST_DB_CONTINUOUS_WORKERS` setting and reserves one lane for the caller. A busy pool leaves the work to the producers. The writer reverts to ordinary preparation after eight eligible arrivals without renewed contention.
+
+A leader can wait for an overlapping encoder for up to 250 microseconds from the start of the active buffer. A full buffer or a lone producer skips that wait. Only the publisher updates the files and catalog. Previously encoded blocks retain their original bytes across publication retries. The same durable acknowledgement and recovery rules apply on both paths.
+
+Under transient backpressure, up to eight callers per dataset can wait for space for up to 16 ms per admission check. Checks can occur before decoding, before preparing blocks and before assigning a sequence. A buffer swap wakes waiters. Admission still enforces the existing byte and row limits. An explicit backlog rejection can be retried. A connection failure after submission has an uncertain outcome.
+
+Container writes combine adjacent frames in a 256 KiB buffer per open transaction. The writer drains it before the existing file sync. Offsets include pending bytes, and the block layout, checksums and catalog are unchanged. The BTC decoder can retain one idle decompression buffer of up to 8 MiB across connections.
+
+On writable reopen, the writer validates the catalog and committed file prefixes before discarding unpublished tails. On a switch to direct or buffered mode, the writer first replays and checkpoints any pending WAL from the previous writer. The on-disk profile, blocks, checksums and catalog layout are unchanged. No conversion is needed when switching modes between builds that understand the same dataset and WAL versions.
+
+A failed request or lost response can leave the outcome unknown. A later retry of a failed publication can still commit the batch. Plain append requests lack exactly-once semantics. Timestamped Influx retries use the existing bounded retry-key history.
+
+## WAL mode
+
+Each accepted batch gets one immutable file. Its first 32 bytes are SHA-256 over all subsequent bytes. The reader accepts three formats.
+
+* Legacy JSON containing `seq`, `retry` and `rows`. Small batches below 4,096 logical bytes use this format.
+* Version 1 has magic bytes `42 54 57 01`, the little-endian 64-bit sequence, a one-byte retry flag (0 or 1), then Zstandard-compressed JSON for the rows map. For batches over 2,796,202 logical bytes the writer uses version 1 if it shrinks the data, otherwise it uses legacy JSON.
+* Version 2 uses `42 54 57 02` and the same sequence and retry fields. The Zstandard frame contains [binary columns](../src/engine/datasets/wal/binary.rs) copied from the prepared batch. The writer uses version 2 from 4,096 through 2,796,202 logical bytes. This keeps even the worst-case binary expansion within the 16 MiB replay limit.
+
+Each binary table begins with the name length (one byte), the ASCII table name and the little-endian 32-bit row count. The first column holds signed little-endian 64-bit timestamp deltas from an initial zero. Later columns follow the dataset schema. Nullable or variable-width columns store a little-endian 32-bit length per row, using 0xffffffff for null. Then come the concatenated non-null values in the existing dataset cell representation. A required fixed-width column needs only its values. The last table ends at the end of the frame.
+
+Logical bytes are measured using the compact normalized JSON size to preserve admission limits and flush triggers. Non-retry appends to version 2 count integer and ordinary string sizes directly. Escaped strings, floating values and nested data use the JSON serializer to determine their exact size. Timestamped retries still hash the original compact JSON representation, so retry identity survives a format change. Compression uses Zstandard level 1 before acquiring the sequence lock.
+
+The server synchronizes the file before publication and the directory before acknowledgement. Flushing writes the compressed dataset blocks and checkpoints their sequence before deleting covered WAL files. A restart can replay a mix of old and new records. A corrupt pending record fails recovery.
+
+**Before downgrading** to a version that cannot replay version 2, stop producers, successfully flush every durable dataset using the newer server, and verify there are no pending writes before shutting it down. If the server crashed, first restart the newer version to recover and flush. Never delete uncheckpointed WAL files.
+
+Run `cargo test --test influx_wal` for crash recovery, mixed replay, corruption and retry checks.
+
+## Optional columnar HTTP append
+
+Send a POST to the existing `/datasets/{id}/append` endpoint with the same admin credentials and `Content-Type: application/octet-stream`. JSON remains supported. This binary option handles one calendar-partitioned table per request. It works in buffered, WAL and direct modes. Use the table's exact column order and declared time unit. The server validates the complete frame before publishing any rows.
+
+* Begin with four bytes `42 54 43 01` for raw columns or `42 54 43 02` for a single Zstandard frame containing the same columns. The HTTP body and the decompressed data each have an 8 MiB limit.
+* Write one byte for the ASCII table name length, the name itself and a little-endian u32 count of 1–65,536 rows. Write signed little-endian i64 timestamp deltas starting at zero. Each reconstructed tick must be nonnegative and representable in the UTC calendar.
+* Each subsequent column can be required or nullable. Supported types are `text`, `int32`, `int64` and `float64`. For text and for every nullable column, first write one little-endian u32 byte length per row. Use `0xffffffff` for null and zero for an empty string. Each non-null numeric length must equal the width of the type. Omit the length array for required numeric columns.
+* After the lengths for a column, concatenate its non-null values in row order before starting the next column. Encode text as UTF-8, at most 65,536 bytes per string. Encode signed integers as big-endian two's complement and finite floats as big-endian IEEE 754 binary64. The server rejects trailing bytes.
+* The 16 MiB normalized JSON accounting limit still applies. In WAL mode durable binary appends use the existing version 2 log for every size. The server can retain a validated compressed frame without recompressing it. Version selection by logical size above applies to the JSON input path. Delivery semantics match JSON append, including the possibility of duplicates if an acknowledgement is lost.
+
+See the [C++ fixture encoder for required text and int64 columns](../tools/request_fixture.cpp) and [cross-version crash check](../tools/check_column_compatibility.py).

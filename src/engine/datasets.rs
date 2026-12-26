@@ -9,6 +9,7 @@ mod dense;
 #[cfg(feature = "server")]
 mod derived;
 mod filters;
+mod group_commit;
 #[cfg(feature = "server")]
 mod influx;
 mod maintenance;
@@ -362,6 +363,10 @@ impl Buffer {
 
 #[derive(Default)]
 struct State {
+    committing: bool,
+    waiting_for_space: usize,
+    preparing: usize,
+    pipeline_remaining: usize,
     #[cfg(feature = "server")]
     influx_retries: std::collections::VecDeque<[u8; 32]>,
     active: Buffer,
@@ -431,6 +436,11 @@ impl Policy {
 }
 
 struct Dataset {
+    committed: std::sync::Condvar,
+    space: std::sync::Condvar,
+    prepared: std::sync::Condvar,
+    direct_commit: bool,
+    recovered_seq: u64,
     effective: Effective,
     root: PathBuf,
     profile: Profile,
@@ -447,6 +457,15 @@ struct Dataset {
 
 impl Dataset {
     fn open(root: PathBuf, readonly: bool, policy: Policy) -> Result<Self> {
+        Self::open_policy(root, readonly, policy, wal::direct_enabled())
+    }
+
+    #[cfg(test)]
+    fn open_with_direct(root: PathBuf, readonly: bool, direct: bool) -> Result<Self> {
+        Self::open_policy(root, readonly, Policy::default(), direct)
+    }
+
+    fn open_policy(root: PathBuf, readonly: bool, policy: Policy, direct: bool) -> Result<Self> {
         if !root.is_dir() {
             return Err("404 dataset".into());
         }
@@ -512,7 +531,12 @@ impl Dataset {
             }
             state.sealed = true;
         }
-        let dataset = Self {
+        let mut dataset = Self {
+            direct_commit: effective.durable_writes && profile.lifecycle == "continuous" && direct,
+            recovered_seq: 0,
+            committed: std::sync::Condvar::new(),
+            space: std::sync::Condvar::new(),
+            prepared: std::sync::Condvar::new(),
             effective,
             #[cfg(feature = "server")]
             windows: if readonly {
@@ -536,10 +560,12 @@ impl Dataset {
             {
                 return Err("503 WAL incompatible with dataset layout".into());
             }
-            dataset.recover_wal()?;
+            dataset.recovered_seq = dataset.recover_wal()?;
             // Complete the previous sync writer's checkpoint before admitting
             // any buffered requests, even when starting without a config.
-            if !dataset.effective.durable_writes {
+            if (!dataset.effective.durable_writes || dataset.direct_commit)
+                && dataset.state.get_mut().unwrap().active.count > 0
+            {
                 dataset.persist(false)?;
             }
         }
@@ -646,6 +672,9 @@ impl Dataset {
 
     fn due(&self) -> bool {
         let state = self.state.lock().unwrap();
+        if self.direct_commit && state.committing && state.error.is_none() {
+            return false;
+        }
         let a = &state.active;
         let s = &self.effective;
         state.frozen.is_some()
@@ -723,12 +752,20 @@ impl Dataset {
     }
 
     fn publish_buffer(&self, seal: bool, background: bool) -> Result<()> {
+        self.publish_through(seal, background, None)
+    }
+
+    fn publish_through(&self, seal: bool, background: bool, seq: Option<u64>) -> Result<()> {
         let _gate = self.flush.lock().unwrap_or_else(|e| e.into_inner());
         if seal && self.profile.lifecycle != "bounded" {
             return Err("409 continuous dataset".into());
         }
         let mut state = self.state.lock().unwrap();
-        if state.sealed {
+        // A concurrent background or explicit flush can cover our entire group.
+        if background && self.direct_commit && state.committing && state.error.is_none() {
+            return Ok(());
+        }
+        if state.sealed || seq.is_some_and(|s| state.published(s)) {
             return Ok(());
         }
         state.sealing = seal;
@@ -759,6 +796,11 @@ impl Dataset {
                     frozen = std::mem::take(active);
                 }
                 state.frozen = Some(Arc::new(frozen));
+                // The new buffer is available before disk I/O. Only admission
+                // waiters can proceed here; acknowledgements still require sync.
+                if state.waiting_for_space != 0 {
+                    self.space.notify_all();
+                }
             }
             let rows = state.frozen.clone().unwrap();
             let target = self
@@ -769,26 +811,33 @@ impl Dataset {
                 .as_ref()
                 .and_then(|i| i.checkpoint.as_ref())
                 .map_or(0, |m| m.seq);
+            let retry = state.error.is_some();
             drop(state);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match index {
-                Some(i) => container::commit(self, &i, &rows).map(|v| Some(Arc::new(v))),
+                Some(i) => container::commit(self, &i, &rows, retry).map(|v| Some(Arc::new(v))),
                 None => self.write(&rows, &target).map(|_| None),
             }))
             .unwrap_or_else(|_| Err("503 dataset encoding failed".into()));
+            // The container commits and syncs the catalog before returning.
+            // On a mode change, only recovered batches have WAL files to retire.
+            if result.is_ok()
+                && let Some(mark) = &rows.checkpoint
+            {
+                let last = if self.direct_commit {
+                    mark.seq.min(self.recovered_seq)
+                } else {
+                    mark.seq
+                };
+                if last > previous {
+                    self.retire_wal(previous, last);
+                }
+            }
             state = self.state.lock().unwrap();
             if let Err(e) = result {
                 state.sealing = false;
                 state.error = Some(e.clone());
+                self.space.notify_all();
                 return Err(e);
-            }
-            // The new catalog must survive a crash before retiring any WAL.
-            if let Some(mark) = &rows.checkpoint {
-                if let Err(e) = sync_directory(&self.root) {
-                    state.sealing = false;
-                    state.error = Some(storage(e));
-                    return Err(state.error.clone().unwrap());
-                }
-                self.retire_wal(previous, mark.seq);
             }
             state.frozen = None;
             if let Some(index) = result.unwrap() {
@@ -798,7 +847,9 @@ impl Dataset {
             }
         }
         state.sealing = false;
-        sync_directory(&self.root).map_err(storage)?;
+        if state.index.is_none() {
+            sync_directory(&self.root).map_err(storage)?;
+        }
         state.error = None;
         if seal {
             let stage = self.root.join(".sealing");
@@ -847,6 +898,16 @@ fn add(groups: &mut Groups, row: &Row, dim: usize, val: usize, width: i64) {
 impl Dataset {
     fn snapshot(&self, table: &str) -> Snapshot {
         let state = self.state.lock().unwrap();
+        // Direct batches are visible only after the catalog publication barrier.
+        if self.direct_commit {
+            return Snapshot {
+                paths: state.generations.clone(),
+                index: state.index.clone(),
+                frozen: None,
+                active: Vec::new(),
+                chunks: Vec::new(),
+            };
+        }
         Snapshot {
             paths: state.generations.clone(),
             frozen: state.frozen.clone(),
@@ -936,7 +997,9 @@ impl Dataset {
                     |r| accept(Cow::Owned(r), true),
                 )?;
             } else {
-                segments::range_rows(&raw, Some(start), Some(end - 1), |r| accept(Cow::Owned(r), false))?;
+                segments::range_rows(&raw, Some(start), Some(end - 1), |r| {
+                    accept(Cow::Owned(r), false)
+                })?;
             }
         }
         if let Some(index) = index {
@@ -1217,7 +1280,7 @@ impl Store {
         if op == "append" {
             // Avoid parsing and preparing a rejected batch. Always recheck
             // under the writer lock because other appends can race this one.
-            dataset.check_append(&dataset.state.lock().unwrap())?;
+            drop(dataset.admit_append(dataset.state.lock().unwrap())?);
             #[derive(Deserialize)]
             struct Append {
                 table: String,
@@ -1225,6 +1288,11 @@ impl Store {
             }
             if bytes.len() > 8 << 20 {
                 return Err("400 invalid batch size".into());
+            }
+            if bytes.starts_with(b"BTC") {
+                let answer = dataset.append_columns(bytes)?;
+                self.wake();
+                return Ok(answer);
             }
             if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
                 return Err("400 expected object".into());
@@ -1299,11 +1367,15 @@ impl Drop for Store {
 fn slow_append_uses_configured_backlog_while_flush_is_frozen() {
     let root = std::env::temp_dir().join(format!("dataset-backlog-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    write_json(&root.join("profile.json"), &json!({
-        "version":1,"lifecycle":"continuous",
-        "settings":{"flush_ms":60000,"flush_rows":50000,"flush_bytes":64 << 20},
-        "tables":{"check":[["time","timestamp_s",false],["value","int32",false]]}
-    })).unwrap();
+    write_json(
+        &root.join("profile.json"),
+        &json!({
+            "version":1,"lifecycle":"continuous",
+            "settings":{"flush_ms":60000,"flush_rows":50000,"flush_bytes":64 << 20},
+            "tables":{"check":[["time","timestamp_s",false],["value","int32",false]]}
+        }),
+    )
+    .unwrap();
     let dataset = Dataset::open(root.clone(), false, Policy::default()).unwrap();
     let mut state = dataset.state.lock().unwrap();
     state.active.since = Some(Instant::now() - Duration::from_secs(30));
@@ -1316,7 +1388,10 @@ fn slow_append_uses_configured_backlog_while_flush_is_frozen() {
     state.active.bytes = (128 << 20) - 1;
     dataset.check_append(&state).unwrap();
     state.active.bytes += 1;
-    assert_eq!(dataset.check_append(&state).unwrap_err(), "429 dataset flush backlog");
+    assert_eq!(
+        dataset.check_append(&state).unwrap_err(),
+        "429 dataset flush backlog"
+    );
     drop(state);
     drop(dataset);
     fs::remove_dir_all(root).unwrap();

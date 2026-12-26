@@ -1,8 +1,15 @@
-//! One immutable log record per accepted request. The container catalog
-//! checkpoints a complete prefix, including the recent timestamped retry keys.
+//! Durability via immutable WAL records or direct container commits.
+//! Both checkpoint a complete prefix, including recent timestamped retry keys.
+mod binary;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::Write;
+
+// Sample once per dataset open. Changing mode with pending direct appends
+// could leave a gap between the durable checkpoint and the first WAL record.
+pub(super) fn direct_enabled() -> bool {
+    std::env::var_os("BREAKTEST_DB_DIRECT_COMMIT").as_deref() == Some("1".as_ref())
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Checkpoint {
@@ -15,6 +22,74 @@ struct Entry {
     seq: u64,
     retry: bool,
     rows: Batch,
+}
+
+const MAX_ROWS_BYTES: usize = 16 << 20;
+const MAGIC: &[u8; 4] = b"BTW\x01";
+const HEADER_BYTES: usize = MAGIC.len() + 8 + 1;
+
+// Keep legacy tiny records and exceptionally large inputs as JSON. Each
+// binary cell takes at most six times its compact JSON size including
+// length markers, so the binary path stays below the 16 MiB replay cap.
+const BINARY_LIMIT: usize = MAX_ROWS_BYTES / 6;
+enum Payload {
+    Json(Vec<u8>),
+    Compressed(&'static [u8; 4], Vec<u8>),
+}
+
+fn write_entry(
+    out: &mut impl Write,
+    seq: u64,
+    retry: bool,
+    payload: &Payload,
+) -> std::io::Result<()> {
+    let mut header = [0; HEADER_BYTES];
+    let prefix;
+    let (before, payload, after): (&[u8], &[u8], &[u8]) = match payload {
+        Payload::Compressed(magic, frame) => {
+            header[..4].copy_from_slice(*magic);
+            header[4..12].copy_from_slice(&seq.to_le_bytes());
+            header[12] = u8::from(retry);
+            (&header, frame, b"")
+        }
+        Payload::Json(rows) => {
+            prefix = format!("{{\"seq\":{seq},\"retry\":{retry},\"rows\":");
+            (prefix.as_bytes(), rows, b"}")
+        }
+    };
+    let digest = Sha256::new()
+        .chain_update(before)
+        .chain_update(payload)
+        .chain_update(after)
+        .finalize();
+    out.write_all(&digest)?;
+    out.write_all(before)?;
+    out.write_all(payload)?;
+    out.write_all(after)
+}
+
+fn read_entry(plans: &BTreeMap<String, Plan>, bytes: &[u8]) -> Result<Entry> {
+    if bytes.len() < 32 || Sha256::digest(&bytes[32..]).as_slice() != &bytes[..32] {
+        return Err(storage("WAL checksum mismatch"));
+    }
+    let body = &bytes[32..];
+    if !body.starts_with(MAGIC) && !body.starts_with(binary::MAGIC) {
+        return serde_json::from_slice(body).map_err(storage);
+    }
+    if body.len() <= HEADER_BYTES || body[12] > 1 {
+        return Err(storage("invalid WAL header"));
+    }
+    let seq = u64::from_le_bytes(body[4..12].try_into().unwrap());
+    let data = zstd::bulk::decompress(&body[HEADER_BYTES..], MAX_ROWS_BYTES).map_err(storage)?;
+    Ok(Entry {
+        seq,
+        retry: body[12] == 1,
+        rows: if body.starts_with(MAGIC) {
+            serde_json::from_slice(&data).map_err(storage)?
+        } else {
+            binary::decode(plans, &data)?
+        },
+    })
 }
 
 fn path(root: &Path, seq: u64) -> PathBuf {
@@ -53,11 +128,27 @@ impl Dataset {
         if count == 0 {
             return Err("400 empty batch".into());
         }
-        let data = serde_json::to_vec(&rows).map_err(storage)?;
-        if data.len() > 16 << 20 {
+        let mut canonical = if retry {
+            Some(serde_json::to_vec(&rows).map_err(storage)?)
+        } else {
+            None
+        };
+        let logical = if let Some(data) = &canonical {
+            data.len()
+        } else {
+            binary::json_size(&rows)?
+        };
+        if logical > MAX_ROWS_BYTES {
             return Err("413 expanded batch too large".into());
         }
-        let key = retry.then(|| hex::encode(Sha256::digest(&data)));
+        let key = canonical
+            .as_ref()
+            .map(|data| hex::encode(Sha256::digest(data)));
+        let use_binary = (4096..=BINARY_LIMIT).contains(&logical);
+        let log = !self.direct_commit && recovery.is_none();
+        if log && !use_binary && canonical.is_none() {
+            canonical = Some(serde_json::to_vec(&rows).map_err(storage)?);
+        }
         let mut prepared = Vec::new();
         let monthly = self.profile.settings.partition.as_deref() == Some("month");
         for (table, batch) in rows {
@@ -66,14 +157,135 @@ impl Dataset {
                 buffer::prepare(&self.plans[&table], batch, monthly)?,
             ));
         }
+        // Compression runs concurrently across producers before the sequence lock.
+        let payload = if !log {
+            None
+        } else if use_binary {
+            Some(Payload::Compressed(
+                binary::MAGIC,
+                binary::encode(&self.plans, &prepared, logical)?,
+            ))
+        } else {
+            let data = canonical.unwrap();
+            if logical > BINARY_LIMIT {
+                let frame = zstd::bulk::compress(&data, 1).map_err(storage)?;
+                if frame.len() < logical {
+                    Some(Payload::Compressed(MAGIC, frame))
+                } else {
+                    Some(Payload::Json(data))
+                }
+            } else {
+                Some(Payload::Json(data))
+            }
+        };
+        self.commit_batch(prepared, count, logical, key, recovery, payload)
+    }
+
+    // A validated column batch has the binary WAL layout, including nullable
+    // cell lengths, so durable writes can reuse its compressed bytes.
+    pub(super) fn append_columns(&self, body: &[u8]) -> Result<Value> {
+        let settings = &self.profile.settings;
+        let partition = settings
+            .partition
+            .as_deref()
+            .ok_or("400 calendar storage required")?;
+        let parse = |frame: &[u8]| buffer::columns(&self.plans, frame, partition == "month");
+        let ((table, data, logical), encoded) = if let Some(frame) = body.strip_prefix(b"BTC\x01") {
+            (parse(frame)?, false)
+        } else if let Some(bytes) = body.strip_prefix(b"BTC\x02") {
+            (buffer::decode_frame(bytes, parse)?, true)
+        } else {
+            return Err("400 unsupported column format".into());
+        };
+        if logical > MAX_ROWS_BYTES {
+            return Err("413 expanded batch too large".into());
+        }
+        let count = data.ticks().len();
+        if !self.effective.durable_writes {
+            return self.accept(&table, Vec::new(), Some(data), count, logical);
+        }
+        if self.direct_commit {
+            return self.commit_batch(vec![(table, data)], count, logical, None, None, None);
+        }
+        let compressed = if encoded {
+            body[4..].to_vec()
+        } else {
+            zstd::bulk::compress(&body[4..], 1).map_err(storage)?
+        };
+        self.commit_batch(
+            vec![(table, data)],
+            count,
+            logical,
+            None,
+            None,
+            Some(Payload::Compressed(binary::MAGIC, compressed)),
+        )
+    }
+
+    fn commit_batch(
+        &self,
+        mut prepared: Vec<(String, buffer::Prepared)>,
+        count: usize,
+        logical: usize,
+        key: Option<String>,
+        recovery: Option<u64>,
+        payload: Option<Payload>,
+    ) -> Result<Value> {
+        let retry = key.is_some();
         let mut state = self.state.lock().unwrap();
+        // Large direct appends build immutable blocks on the caller's thread.
+        // No sequence or retry key is reserved until all encoding succeeds.
+        // Admission must still recheck the watermark and backlog after relocking.
+        let mut ready = Vec::new();
+        let admit_direct = self.direct_commit && recovery.is_none() && !retry;
+        if admit_direct {
+            // Waiting can release the lock, so count preparers only afterwards.
+            state = self.admit_append(state)?;
+        }
+        if self.direct_commit
+            && recovery.is_none()
+            && count >= 8192
+            && self.profile.settings.max_block_rows >= 512
+            && prepared.len() <= 8
+            && state.preparing < group_commit::PREPARE_LIMIT
+            && state.pipeline_busy()
+        {
+            state.preparing += 1;
+            drop(state);
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                    for (name, batch) in prepared.drain(..) {
+                        let mut chunks = Vec::new();
+                        buffer::append(&mut chunks, batch, self.profile.settings.max_block_rows);
+                        container::prepare_blocks(&chunks, &self.plans[&name].columns)?;
+                        ready.push((name, chunks));
+                    }
+                    Ok(())
+                }));
+            state = self.state.lock().unwrap();
+            state.preparing -= 1;
+            self.prepared.notify_one();
+            result.map_err(|_| storage("block preparation failed"))??;
+        }
+        // Waiting releases the state lock. Compute the sequence and retry
+        // watermark only after admission, while holding it through staging.
+        if admit_direct && !ready.is_empty() {
+            state = self.admit_append(state)?;
+        }
         let mut mark = Self::watermark(&state);
         if let Some(key) = key {
             if mark.recent.contains(&key) {
                 if recovery.is_some() {
                     return Err(storage("duplicate WAL record"));
                 }
-                sync_directory(&self.root).map_err(storage)?;
+                if self.direct_commit {
+                    // A concurrent retry can find the original key in a
+                    // frozen or active batch before publication.
+                    drop(state);
+                    self.group_commit(mark.seq)?;
+                } else {
+                    sync_directory(&self.root).map_err(storage)?;
+                }
                 return Ok(json!({"accepted":count,"duplicate":true}));
             }
             if mark.recent.len() >= 128 {
@@ -86,8 +298,13 @@ impl Dataset {
             if seq != mark.seq {
                 return Err(storage("missing WAL record"));
             }
-        } else {
+        } else if !self.direct_commit || retry {
             self.check_append(&state)?;
+        }
+        if recovery.is_none() && !self.direct_commit {
+            let payload = payload
+                .as_ref()
+                .ok_or_else(|| storage("missing WAL payload"))?;
             let tmp = self.root.join(".write.pending");
             let mut f = crate::platform::private_options()
                 .write(true)
@@ -95,18 +312,7 @@ impl Dataset {
                 .truncate(true)
                 .open(&tmp)
                 .map_err(storage)?;
-            // Hash the metadata and the payload. Reuse the already serialized
-            // rows so the retry key and durable representation agree.
-            let prefix = format!("{{\"seq\":{},\"retry\":{},\"rows\":", mark.seq, retry);
-            let digest = Sha256::new()
-                .chain_update(prefix.as_bytes())
-                .chain_update(&data)
-                .chain_update(b"}")
-                .finalize();
-            f.write_all(&digest)
-                .and_then(|_| f.write_all(prefix.as_bytes()))
-                .and_then(|_| f.write_all(&data))
-                .and_then(|_| f.write_all(b"}"))
+            write_entry(&mut f, mark.seq, retry, payload)
                 .and_then(|_| f.sync_all())
                 .map_err(storage)?;
             drop(f);
@@ -116,9 +322,13 @@ impl Dataset {
         // Never overwrite a record that may have reached disk.
         let a = &mut state.active;
         a.since.get_or_insert_with(Instant::now);
-        a.bytes += data.len();
+        a.bytes += logical;
         a.count += count;
+        let seq = mark.seq;
         a.checkpoint = Some(mark);
+        for (name, chunks) in ready {
+            a.chunks.entry(name).or_default().extend(chunks);
+        }
         for (name, batch) in prepared {
             buffer::append(
                 a.chunks.entry(name).or_default(),
@@ -126,13 +336,18 @@ impl Dataset {
                 self.profile.settings.max_block_rows,
             );
         }
-        if recovery.is_none() {
+        // Recovery stages the previous writer's WAL prefix before admitting
+        // new appends. Its records already protect that prefix until flush.
+        if self.direct_commit && recovery.is_none() {
+            drop(state);
+            self.group_commit(seq)?;
+        } else if recovery.is_none() {
             sync_directory(&self.root).map_err(storage)?;
         }
         Ok(json!({"accepted":count,"durable":true}))
     }
 
-    pub(super) fn recover_wal(&self) -> Result<()> {
+    pub(super) fn recover_wal(&self) -> Result<u64> {
         sync_directory(&self.root).map_err(storage)?;
         let checkpoint = Self::watermark(&self.state.lock().unwrap()).seq;
         let mut pending = BTreeSet::new();
@@ -155,18 +370,16 @@ impl Dataset {
                 }
             }
         }
+        let last = pending.last().copied().unwrap_or(checkpoint);
         for seq in pending {
             let bytes = fs::read(path(&self.root, seq)).map_err(storage)?;
-            if bytes.len() < 32 || Sha256::digest(&bytes[32..]).as_slice() != &bytes[..32] {
-                return Err(storage("WAL checksum mismatch"));
-            }
-            let entry: Entry = serde_json::from_slice(&bytes[32..]).map_err(storage)?;
+            let entry = read_entry(&self.plans, &bytes)?;
             if entry.seq != seq {
                 return Err(storage("WAL sequence mismatch"));
             }
             self.durable_batch(entry.rows, entry.retry, Some(seq))?;
         }
-        Ok(())
+        Ok(last)
     }
 
     pub(super) fn retire_wal(&self, previous: u64, next: u64) {
@@ -176,4 +389,154 @@ impl Dataset {
             }
         }
     }
+}
+
+#[test]
+fn column_frames_preserve_wal_replay_and_reject_malformed_batches() {
+    let dir = std::env::temp_dir().join(format!("column-wal-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let profile = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,"durable_writes":true},
+        "tables":{"a":[["time","timestamp_us",false],["tag","text",false],["v","int64",false]]}});
+    let store = Store::default();
+    store
+        .dispatch(
+            &dir,
+            "/datasets/test/create",
+            &serde_json::to_vec(&profile).unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+    let root = dir.join(".datasets/dataset-test");
+    let dataset = Dataset::open_with_direct(root.clone(), false, false).unwrap();
+    let rows = json!({"a":[[10,"ø\n",i64::MIN],[1,"",i64::MAX]]});
+    let mut frame = b"\x01a\x02\0\0\0".to_vec();
+    frame.extend(10i64.to_le_bytes());
+    frame.extend((-9i64).to_le_bytes());
+    frame.extend(3u32.to_le_bytes());
+    frame.extend(0u32.to_le_bytes());
+    frame.extend("ø\n".as_bytes());
+    frame.extend(i64::MIN.to_be_bytes());
+    frame.extend(i64::MAX.to_be_bytes());
+    let plain = [b"BTC\x01".as_slice(), &frame].concat();
+    let compressed = [
+        b"BTC\x02".as_slice(),
+        &zstd::bulk::compress(&frame, 1).unwrap(),
+    ]
+    .concat();
+    for body in [&plain, &compressed] {
+        for n in 0..body.len() {
+            assert!(dataset.append_columns(&body[..n]).is_err());
+        }
+        let mut bad = body.clone();
+        bad.push(0);
+        assert!(dataset.append_columns(&bad).is_err());
+    }
+    for (offset, byte) in [(5, 1), (17, 0x80), (29, 1), (34, 255)] {
+        let mut bad = plain.clone();
+        bad[offset] = byte;
+        assert!(dataset.append_columns(&bad).is_err());
+    }
+    assert_eq!(dataset.state.lock().unwrap().active.count, 0);
+    for (seq, body) in [(1, &plain), (2, &compressed)] {
+        assert_eq!(dataset.append_columns(body).unwrap()["durable"], true);
+        let entry = read_entry(&dataset.plans, &fs::read(path(&root, seq)).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(entry.rows).unwrap(), rows);
+    }
+    let bytes = 2 * serde_json::to_vec(&rows).unwrap().len();
+    assert_eq!(dataset.state.lock().unwrap().active.bytes, bytes);
+    drop(dataset);
+    let restored = Dataset::open_with_direct(root, false, false).unwrap();
+    assert_eq!(restored.state.lock().unwrap().active.count, 4);
+    assert_eq!(restored.state.lock().unwrap().active.bytes, bytes);
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn direct_commit_checkpoints_inherited_logs_and_retries_before_return() {
+    let dir = std::env::temp_dir().join(format!("direct-replay-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let profile = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,"durable_writes":true},
+        "tables":{"a":[["time","timestamp_us",false],["v","int64",false]]}});
+    Store::default()
+        .dispatch(
+            &dir,
+            "/datasets/test/create",
+            &serde_json::to_vec(&profile).unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+    let root = dir.join(".datasets/dataset-test");
+    let open = |direct| Dataset::open_with_direct(root.clone(), false, direct).unwrap();
+    let query = json!({"table":"a","start":0,"end":10,"interval":10,
+        "aggregates":[["count","v"],["sum","v"]]});
+    let rows = |t: i64| BTreeMap::from([("a".to_owned(), vec![vec![json!(t), json!(t)]])]);
+    let d = open(false);
+    d.durable_batch(rows(1), true, None).unwrap();
+    assert!(path(&root, 1).exists());
+    drop(d);
+
+    let profile_bytes = fs::read(root.join("profile.json")).unwrap();
+    let d = open(true);
+    assert_eq!(d.recovered_seq, 1);
+    assert!(!path(&root, 1).exists());
+    assert_eq!(
+        d.aggregate(&query, None).unwrap()["rows"],
+        json!([[0, 1, 1]])
+    );
+    assert_eq!(
+        d.durable_batch(rows(2), true, None).unwrap()["durable"],
+        true
+    );
+    assert!(!path(&root, 2).exists());
+    for t in 1..=2 {
+        assert_eq!(
+            d.durable_batch(rows(t), true, None).unwrap()["duplicate"],
+            true
+        );
+    }
+
+    // Prevent publication and check that a duplicate cannot acknowledge
+    // an uncommitted key from the failed batch.
+    let pending = root.join(".catalog.pending");
+    fs::create_dir(&pending).unwrap();
+    assert!(d.durable_batch(rows(3), true, None).is_err());
+    assert!(d.durable_batch(rows(3), true, None).is_err());
+    assert_eq!(
+        d.aggregate(&query, None).unwrap()["rows"],
+        json!([[0, 2, 3]])
+    );
+    fs::remove_dir(pending).unwrap();
+    d.persist(false).unwrap();
+    assert_eq!(
+        d.durable_batch(rows(3), true, None).unwrap()["duplicate"],
+        true
+    );
+    drop(d);
+
+    let d = open(false);
+    assert_eq!(fs::read(root.join("profile.json")).unwrap(), profile_bytes);
+    assert_eq!(
+        d.durable_batch(rows(2), true, None).unwrap()["duplicate"],
+        true
+    );
+    d.durable_batch(rows(4), true, None).unwrap();
+    assert!(path(&root, 4).exists());
+    drop(d);
+    let d = open(true);
+    assert_eq!(
+        d.durable_batch(rows(4), true, None).unwrap()["duplicate"],
+        true
+    );
+    assert!(!path(&root, 4).exists());
+    assert_eq!(
+        d.aggregate(&query, None).unwrap()["rows"],
+        json!([[0, 4, 10]])
+    );
+    drop(d);
+    fs::remove_dir_all(dir).unwrap();
 }

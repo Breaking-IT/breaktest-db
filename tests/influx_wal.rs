@@ -21,7 +21,11 @@ impl Drop for Server {
     }
 }
 fn start(root: &PathBuf, addr: &str) -> Child {
+    start_with_direct(root, addr, false)
+}
+fn start_with_direct(root: &PathBuf, addr: &str, direct: bool) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_breaktest-db"));
+    command.env("BREAKTEST_DB_DIRECT_COMMIT", if direct { "1" } else { "0" });
     let routes = root.join("routes.json");
     command.env_remove("BREAKTEST_DB_INFLUX_ROUTES");
     if routes.exists() {
@@ -53,9 +57,12 @@ fn start(root: &PathBuf, addr: &str) -> Child {
 }
 impl Server {
     fn reboot(&mut self) {
+        self.reboot_with_direct(false);
+    }
+    fn reboot_with_direct(&mut self, direct: bool) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        self.child = start(&self.root, &self.addr);
+        self.child = start_with_direct(&self.root, &self.addr, direct);
     }
     fn post(&self, path: &str, token: &str, gzip: bool, data: &[u8], status: u16) -> Value {
         let mut socket = TcpStream::connect(&self.addr).unwrap();
@@ -297,7 +304,13 @@ fn routed_points_and_materialized_windows_survive_retries() {
     );
     let means = json!({"table":"means","start":start,"end":start+10_000_000});
     assert_eq!(
-        s.post("/datasets/demo/query", "r", false, means.to_string().as_bytes(), 200)["rows"],
+        s.post(
+            "/datasets/demo/query",
+            "r",
+            false,
+            means.to_string().as_bytes(),
+            200
+        )["rows"],
         json!([[start, "12.5"]])
     );
 }
@@ -463,7 +476,13 @@ token_env = "SECOND_WRITER"
         204,
     );
     // TOML writers still suppress exact batch retries before WAL recovery.
-    s.post("/api/v2/write?bucket=west&precision=us", "w", false, point, 204);
+    s.post(
+        "/api/v2/write?bucket=west&precision=us",
+        "w",
+        false,
+        point,
+        204,
+    );
     let wal = dir.join("write-00000000000000000001.wal");
     assert!(wal.exists());
     s.configure("[storage]\ndurability='buffered'\nflush_interval='100ms'\n[ingestion.influxdb]\nenabled=false");
@@ -645,4 +664,186 @@ fn failed_window_checkpoint_invalidates_pending_source_delete() {
         std::thread::sleep(Duration::from_millis(30));
     }
     panic!("expected window checkpoint failure");
+}
+
+#[test]
+fn mixed_json_and_compressed_wal_replay_and_retry() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    let root = std::env::temp_dir().join(format!(
+        "bt-wal-compressed-{}-{}",
+        std::process::id(),
+        socket.local_addr().unwrap().port()
+    ));
+    drop(socket);
+    let mut s = Server {
+        child: start(&root, &addr),
+        root,
+        addr,
+    };
+    let spec = json!({
+        "version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":5000,"flush_bytes":1048576,"durable_writes":true},
+        "tables":{"net":[["time","timestamp_us",false],["bytes","uint64",false]]}
+    });
+    s.post(
+        "/datasets/demo/create",
+        "a",
+        false,
+        spec.to_string().as_bytes(),
+        200,
+    );
+    let route = "/write?db=demo&precision=ms";
+    s.post(route, "w", false, b"net bytes=42u 1", 204);
+    let points: String = (2..=1001)
+        .map(|ms| format!("net bytes=18446744073709551615u {ms}\n"))
+        .collect();
+    s.post(route, "w", false, points.as_bytes(), 204);
+
+    let dir = s.root.join(".datasets/dataset-demo");
+    let small = dir.join("write-00000000000000000001.wal");
+    let large = dir.join("write-00000000000000000002.wal");
+    assert_eq!(fs::read(&small).unwrap()[32], b'{');
+    let mut bytes = fs::read(&large).unwrap();
+    assert_eq!(&bytes[32..36], b"BTW\x02");
+    assert!(bytes.len() < points.len() / 2);
+
+    s.reboot();
+    let status = "/datasets/demo/status";
+    let query = "/datasets/demo/query";
+    let window = br#"{"table":"net","start":0,"end":2000000}"#;
+    let mut expected = vec![json!([1000, 42])];
+    expected.extend((2..=1001).map(|ms| json!([ms * 1000, u64::MAX])));
+    s.post(route, "w", false, points.as_bytes(), 204);
+    assert_eq!(s.post(status, "r", false, b"{}", 200)["pending_rows"], 1001);
+    assert_eq!(
+        s.post(query, "r", false, window, 200)["rows"],
+        json!(expected)
+    );
+
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    bytes[45] ^= 1;
+    fs::write(&large, &bytes).unwrap();
+    s.child = start(&s.root, &s.addr);
+    s.post(status, "r", false, b"{}", 503);
+
+    s.child.kill().unwrap();
+    s.child.wait().unwrap();
+    bytes[45] ^= 1;
+    fs::write(&large, bytes).unwrap();
+    s.child = start(&s.root, &s.addr);
+    s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+    assert!(!small.exists() && !large.exists());
+    s.reboot();
+    s.post(route, "w", false, points.as_bytes(), 204);
+    assert_eq!(s.post(status, "r", false, b"{}", 200)["pending_rows"], 0);
+    assert_eq!(
+        s.post(query, "r", false, window, 200)["rows"],
+        json!(expected)
+    );
+}
+
+#[test]
+fn durable_dataset_replays_all_types_and_v1_fallback() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    let root = std::env::temp_dir().join(format!(
+        "bt-wal-types-{}-{}",
+        std::process::id(),
+        socket.local_addr().unwrap().port()
+    ));
+    drop(socket);
+    let mut s = Server {
+        child: start(&root, &addr),
+        root,
+        addr,
+    };
+    let spec = json!({
+        "version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":5000,"flush_bytes":8388608,"durable_writes":true},
+        "tables":{"events":[
+            ["time","timestamp_us",false], ["n","int64",false], ["text","text",true],
+            ["small","int16",true], ["int","int32",true], ["u","uint32",true],
+            ["unsigned","uint64",true], ["price","decimal",true], ["data","binary",true],
+            ["event","uuid_v7",true], ["metadata","json",true], ["ok","boolean",true],
+            ["f","float32",true], ["g","float64",true]
+        ],"large":[["time","timestamp_us",false],["text","text",false]]}
+    });
+    let send = |op: &str, data: Value| {
+        s.post(
+            &format!("/datasets/demo/{op}"),
+            "a",
+            false,
+            data.to_string().as_bytes(),
+            200,
+        )
+    };
+    send("create", spec);
+    let points = json!([
+        [3,i64::MIN,"abc\t\n\"ä",i16::MIN,i32::MIN,u32::MAX,u64::MAX,"-123.0",STANDARD.encode([85u8;65536]),"017f22e2-79b0-7cc3-98c4-dc0c0c07398f",{"features":[true,null]},false,-0.0,-0.0],
+        [2,0,null,null,null,null,null,null,null,null,null,null,null,null],
+        [3,i64::MAX,"",0,-1,0,0,"0","",null,true,true,-0.125,f64::MIN]
+    ]);
+    send("append", json!({"table":"events","rows":points}));
+    let large: Vec<_> = (1..=44).map(|t| json!([t, "x".repeat(65536)])).collect();
+    send("append", json!({"table":"large","rows":large}));
+    let dir = s.root.join(".datasets/dataset-demo");
+    for (seq, version) in [(1, 2), (2, 1)] {
+        let data = fs::read(dir.join(format!("write-{seq:020}.wal"))).unwrap();
+        assert_eq!(&data[32..36], &[b'B', b'T', b'W', version]);
+    }
+    let read = |s: &Server, table: &str| {
+        s.post(
+            "/datasets/demo/query",
+            "r",
+            false,
+            json!({"table":table,"start":0,"end":50})
+                .to_string()
+                .as_bytes(),
+            200,
+        )["rows"]
+            .to_string()
+    };
+    let initial = read(&s, "events");
+    s.reboot();
+    assert_eq!(initial, read(&s, "events"));
+    assert_eq!(read(&s, "large"), json!(large).to_string());
+}
+
+#[test]
+fn direct_commit_honors_runtime_policy_and_checkpoints_inherited_wal() {
+    let mut s = dataset(false);
+    let status = "/datasets/demo/status";
+    let route = "/write?db=demo&precision=us";
+    let query = br#"{"table":"net","start":0,"end":3000}"#;
+    let first = b"net bytes=42u 1000";
+    let second = b"net bytes=43u 2000";
+    let dir = s.root.join(".datasets/dataset-demo");
+    s.configure("[storage]\ndurability='sync'\nflush_interval='2m'\n");
+    s.post(route, "w", false, first, 204);
+    let wal = dir.join("write-00000000000000000001.wal");
+    assert!(wal.exists());
+    s.reboot_with_direct(true);
+    assert_eq!(s.post(status, "a", false, b"{}", 200)["pending_rows"], 0);
+    assert!(!wal.exists());
+    s.post(route, "w", false, first, 204);
+    s.post(route, "w", false, second, 204);
+    assert!(!dir.join("write-00000000000000000002.wal").exists());
+    s.reboot();
+    s.post(route, "w", false, second, 204);
+    assert_eq!(
+        s.post("/datasets/demo/query", "a", false, query, 200)["rows"],
+        json!([[1000, 42], [2000, 43]])
+    );
+    fs::remove_file(s.root.join("server.toml")).unwrap();
+    s.reboot_with_direct(true);
+    s.post(route, "w", false, b"net bytes=44u 2100", 204);
+    assert_eq!(s.post(status, "a", false, b"{}", 200)["pending_rows"], 1);
+    s.reboot();
+    assert_eq!(
+        s.post("/datasets/demo/query", "a", false, query, 200)["rows"],
+        json!([[1000, 42], [2000, 43]])
+    );
 }
