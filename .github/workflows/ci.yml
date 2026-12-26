@@ -44,7 +44,7 @@ jobs:
           prefix-key: database-v1
           cache-bin: false
       - if: matrix.suite != 'library'
-        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test request_tags --test datasets --test aggregation --test automatic_rollups
+        run: cargo +stable test --locked --no-default-features --test embedded --test schema --test request_tags --test checkpoint_replay --test datasets --test aggregation --test automatic_rollups
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --no-default-features --lib checkpoint_survives_reader_denying_inventory_replacement
       - if: runner.os != 'Windows' && matrix.suite != 'integration'

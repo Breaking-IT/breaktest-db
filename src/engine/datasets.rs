@@ -370,6 +370,8 @@ struct State {
     coalescer: group_commit::Coalescer,
     committing: bool,
     waiting_for_space: usize,
+    #[cfg(test)]
+    space_wait_for_test: Option<Duration>,
     preparing: usize,
     pipeline_remaining: usize,
     #[cfg(feature = "server")]

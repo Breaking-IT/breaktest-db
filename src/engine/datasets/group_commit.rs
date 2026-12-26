@@ -168,9 +168,12 @@ impl Dataset {
                 return Err(error);
             }
             state.waiting_for_space += 1;
+            let budget = SPACE_BUDGET;
+            #[cfg(test)]
+            let budget = state.space_wait_for_test.unwrap_or(budget);
             (state, _) = self
                 .space
-                .wait_timeout_while(state, SPACE_BUDGET, |s| {
+                .wait_timeout_while(state, budget, |s| {
                     draining(s) && self.check_append(s).is_err()
                 })
                 .unwrap();
@@ -411,11 +414,16 @@ fn full_direct_group_releases_admission_on_freeze_and_times_out_without_staging(
         let next = || dataset.append("a", vec![vec![json!(2), json!(2)]], 16);
         assert_eq!(next().unwrap_err(), "429 dataset flush backlog");
         {
-            let state = dataset.state.lock().unwrap();
+            let mut state = dataset.state.lock().unwrap();
             assert_eq!(state.waiting_for_space, 0);
             assert_eq!(state.active.count, 2);
             assert_eq!(state.active.checkpoint.as_ref().unwrap().seq, 1);
+            // The first attempt tested the real 16 ms timeout. The second
+            // tests notification on freeze. Let a busy runner schedule the
+            // observer without racing that short production deadline.
+            state.space_wait_for_test = Some(Duration::from_secs(10));
         }
+        let until = Instant::now() + Duration::from_secs(5);
         let second = scope.spawn(next);
         while dataset.state.lock().unwrap().waiting_for_space == 0 {
             assert!(Instant::now() < until && !second.is_finished());
