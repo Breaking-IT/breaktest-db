@@ -202,3 +202,73 @@ fn concurrent_flushes_never_split_a_group_or_drop_an_acknowledged_retry() {
     drop(d);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn full_queue_rejects_excess_before_reserving_sequence_or_retry_key() {
+    let (dir, d) = open("capacity", 500);
+    let q = &d.wal_queue;
+    q.pending.lock().unwrap().busy = true;
+    thread::scope(|scope| {
+        let dataset = &d;
+        let (tx, rx) = mpsc::channel();
+        for i in 0..=MAX_GROUP {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                tx.send((i, dataset.durable_batch(row(i), true, None)))
+                    .unwrap();
+            });
+        }
+        // Release all workers even if a future regression removes the limit.
+        let first = rx.recv_timeout(Duration::from_secs(5));
+        let mut pending = q.pending.lock().unwrap();
+        let queued = pending.queue.len();
+        pending.busy = false;
+        q.changed.notify_all();
+        drop(pending);
+        assert_eq!(queued, MAX_GROUP);
+        let (rejected, response) = first.unwrap();
+        assert!(response.unwrap_err().starts_with("429"));
+        for _ in 0..MAX_GROUP {
+            let (_, answer) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(answer.unwrap()["durable"], true);
+        }
+        let bytes = fs::read(path(&d.root, MAX_GROUP as u64)).unwrap();
+        assert_eq!(records(&bytes).unwrap().len(), MAX_GROUP);
+        assert_eq!(
+            d.durable_batch(row(rejected), true, None).unwrap()["durable"],
+            true
+        );
+    });
+    let root = d.root.clone();
+    drop(d);
+    let reopened = Dataset::open_with_direct(root, false, false).unwrap();
+    assert_eq!(reopened.recovered_seq, MAX_GROUP as u64 + 1);
+    for i in 0..=MAX_GROUP {
+        assert_eq!(
+            reopened.durable_batch(row(i), true, None).unwrap()["duplicate"],
+            true
+        );
+    }
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn panicking_leader_releases_group_and_fails_closed() {
+    let (dir, d) = open("poisoned", 500);
+    // Model an earlier internal panic that left state unusable. The leader
+    // will panic on its first state lock. No caller may receive success or
+    // remain stuck waiting for that leader.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = d.state.lock().unwrap();
+        panic!("test poisoned state");
+    }));
+    let answers = together(&d, 3, |i| d.durable_batch(row(i), true, None));
+    for answer in answers {
+        assert!(answer.unwrap_err().contains("WAL publication failed"));
+    }
+    assert!(!d.wal_queue.pending.lock().unwrap().busy);
+    assert!(!path(&d.root, 3).exists());
+    drop(d);
+    fs::remove_dir_all(dir).unwrap();
+}

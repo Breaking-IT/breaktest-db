@@ -9,9 +9,11 @@ Use Python 3.14+ or install the zstandard module for BTC2 compression.
 """
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 from unittest.mock import patch
 
@@ -33,7 +35,8 @@ def samples(window):
 
 @contextmanager
 def writer(binary, root, direct=False, crash=True):
-    with patch.dict(os.environ, {"BREAKTEST_DB_DIRECT_COMMIT": "1" if direct else "0"}):
+    with patch.dict(os.environ, {"BREAKTEST_DB_DIRECT_COMMIT": "1" if direct else "0",
+                                 "BREAKTEST_DB_WAL_GROUP": "0"}):
         with serve(binary, root, crash=crash) as post:
             yield post
 
@@ -115,6 +118,40 @@ def scenario(old, new, direct):
                     old_json_replay=True, btc2_replay=True, clean_rollback=True)
 
 
+def group_rollback(old, new):
+    """Independently exercise the grouped file spec without timing assumptions."""
+    config = profile(False)
+    config["settings"]["durable_writes"] = True
+    rows = samples(0) + samples(1)
+    with tempfile.TemporaryDirectory() as root:
+        with writer(new, root) as post:
+            post(ROUTE+"create", config)
+            append(post, samples(0), "plain")
+            append(post, samples(1), "zstd")
+            verify(post, rows, 2*COUNT)
+
+        # Build a deterministic two-entry fixture in this stopped test store.
+        # The Rust tests cover production grouping with racing writers.
+        first, last = sorted(Path(root, ".datasets").rglob("write-*.wal"))
+        a, b = first.read_bytes(), last.read_bytes()
+        header = b"BTG\x01\x02" + struct.pack("<II", len(a), len(b))
+        digest = hashlib.sha256(a[:32] + b[:32] + header).digest()
+        last.write_bytes(digest + header + a + b)
+        first.unlink()
+        logs(root, b"BTG\x01")
+
+        # A writer with grouping disabled must replay, flush and fully retire it.
+        with writer(new, root, crash=False) as post:
+            verify(post, rows, 2*COUNT)
+            post(ROUTE+"flush")
+            verify(post, rows, 0)
+        logs(root)
+        with writer(old, root, crash=False) as post:
+            verify(post, rows, 0)
+    return dict(restart="grouped-to-wal", recovered_rows=len(rows),
+                grouped_replay=True, clean_rollback=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("v040")
@@ -122,6 +159,7 @@ def main():
     args = parser.parse_args()
     for direct in (False, True):
         print(json.dumps(scenario(args.v040, args.candidate, direct)), flush=True)
+    print(json.dumps(group_rollback(args.v040, args.candidate)), flush=True)
 
 
 if __name__ == "__main__":

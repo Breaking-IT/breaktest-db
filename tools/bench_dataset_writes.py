@@ -2,7 +2,11 @@
 
 Build tools/request_fixture.cpp as described in docs/optimization-audit.md.
 The client includes encoding, bounded retry backoff and an explicit flush.
-All database servers use disposable directories on the same local disk.
+Servers run in fresh native temporary directories or Docker volumes.
+--paired compares a pre-optimization build against the current one. Without
+it, the baseline is v0.4.0, used only for the supported JSON control.
+Reported throughput includes encoding. Append p95 excludes encoding and
+includes any backoff. Resource counters stop before read validation.
 """
 
 import argparse
@@ -13,9 +17,10 @@ import os
 from pathlib import Path
 from statistics import median
 import tempfile
-from time import perf_counter, sleep
+from time import perf_counter, process_time, sleep
 from unittest.mock import patch
 
+from docker_bench import delta, docker_serve, docker_volume, snapshot, stored_bytes
 from roundtrip import serve
 
 ROUTE = "/datasets/scale/"
@@ -47,7 +52,16 @@ def prepare(path, rows):
 
 
 def trial(binary, build, mode, fmt, args, lib, expected):
+    env = {
+        "BREAKTEST_DB_DIRECT_COMMIT": str(int(mode.startswith("direct"))),
+        "BREAKTEST_DB_WAL_GROUP": str(int(mode == "grouped")),
+        "BREAKTEST_DB_DIRECT_SYNC": "serial" if mode == "direct-serial" else "parallel",
+        "BREAKTEST_DB_DIRECT_GATHER_US": str(args.gather_us),
+    }
+    docker = args.runtime == "docker"
+
     def write(post, worker):
+        latencies = []
         retries = total = 0
         length = ct.c_int()
         for start in range(worker * BATCH, args.rows, args.writers * BATCH):
@@ -62,6 +76,7 @@ def trial(binary, build, mode, fmt, args, lib, expected):
                 raise RuntimeError("Cannot encode frame. Build with BT_COLUMNS_ZSTD.")
             body = ct.string_at(ptr, length.value)
             total += len(body)
+            sent = perf_counter()
             for attempt in range(25):
                 try:
                     reply = post(ROUTE + "append", body)
@@ -75,7 +90,8 @@ def trial(binary, build, mode, fmt, args, lib, expected):
                         raise
                     retries += 1
                     sleep(0.001 * 2 ** min(attempt, 4))
-        return retries, total
+            latencies.append(1000 * (perf_counter() - sent))
+        return retries, total, latencies
 
     spec = dict(
         version=1,
@@ -115,31 +131,43 @@ def trial(binary, build, mode, fmt, args, lib, expected):
             raise ValueError((groups, expected))
 
     with (
-        tempfile.TemporaryDirectory() as root,
-        patch.dict(os.environ, BREAKTEST_DB_DIRECT_COMMIT=str(int(mode == "direct"))),
+        docker_volume() if docker else tempfile.TemporaryDirectory() as root,
+        patch.dict(os.environ, env),
     ):
         with (
             # Full 100M-row scans can exceed the normal 15s loopback timeout.
-            serve(binary, root, timeout=120) as post,
+            (
+                docker_serve(binary, root, env=env, timeout=120)
+                if docker
+                else serve(binary, root, timeout=120)
+            ) as post,
             ThreadPoolExecutor(max_workers=args.writers) as pool,
         ):
             post(ROUTE + "create", spec)
+            initial = snapshot(post)
+            cpu = process_time()
             start = perf_counter()
             jobs = [pool.submit(write, post, i) for i in range(args.writers)]
-            retries, wire = zip(*(task.result() for task in jobs))
+            retries, wire, durations = zip(*(task.result() for task in jobs))
             ack = perf_counter()
             post(ROUTE + "flush")
             drain = perf_counter()
+            client = process_time() - cpu
+            counters = delta(initial, snapshot(post))
+            size = stored_bytes(post, ".datasets", root=root)
             times = []
             for _ in range(1 + args.reads):
                 before = perf_counter()
                 result = post(ROUTE + "aggregate", query)
                 times.append(1000 * (perf_counter() - before))
                 check(result)
-        size = sum(
-            p.stat().st_size for p in Path(root, ".datasets").rglob("*") if p.is_file()
-        )
+        latencies = sorted(v for worker in durations for v in worker)
         return dict(
+            runtime=args.runtime,
+            gather_us=args.gather_us if mode.startswith("direct") else None,
+            client_cpu_s=round(client, 4),
+            append_p95_ms=round(latencies[(len(latencies) * 95 - 1) // 100], 3),
+            **counters,
             build=build,
             mode=mode,
             format=fmt,
@@ -158,8 +186,15 @@ def trial(binary, build, mode, fmt, args, lib, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
-    parser.add_argument("baseline", type=Path)
-    parser.add_argument("candidate", type=Path)
+    parser.add_argument("baseline")
+    parser.add_argument("candidate")
+    parser.add_argument("--runtime", choices=["native", "docker"], default="native")
+    parser.add_argument(
+        "--paired",
+        action="store_true",
+        help="Compare both builds for each pre-existing mode",
+    )
+    parser.add_argument("--gather-us", type=int, default=250)
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--rows", type=int, default=4_000_000)
     parser.add_argument("--rounds", type=int, default=3)
@@ -173,24 +208,27 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=["buffered", "wal", "direct"],
+        choices=["buffered", "wal", "direct", "grouped", "direct-serial"],
         default=["buffered", "wal", "direct"],
     )
     args = parser.parse_args()
     if (
-        not 1 <= args.writers <= 64
+        not 0 <= args.gather_us <= 2000
+        or not 1 <= args.writers <= 64
         or not 1 <= args.rows <= 1_000_000_000
         or args.rows % (args.writers * BATCH)
         or min(args.reads, args.rounds) < 1
     ):
         parser.error(
-            "Use 1-64 writers, positive counts and a multiple of 50000 rows per writer up to 1B total"
+            "Use 1-64 writers, 0-2000 gather microseconds, positive counts and a multiple of 50000 rows per writer up to 1B total"
         )
     lib, expected = prepare(args.fixture, args.rows)
     cases = []
     for fmt in args.formats:
         for mode in args.modes:
-            if fmt == "json" and mode != "direct":
+            if args.paired and mode in ("buffered", "wal", "direct"):
+                cases.append((args.baseline, "baseline", mode, fmt))
+            elif not args.paired and fmt == "json" and mode in ("buffered", "wal"):
                 cases.append((args.baseline, "v040", mode, fmt))
             cases.append((args.candidate, "candidate", mode, fmt))
     for r in range(args.rounds):
