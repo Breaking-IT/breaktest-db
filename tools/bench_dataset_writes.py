@@ -59,11 +59,15 @@ def trial(binary, build, mode, fmt, args, lib, expected):
         "BREAKTEST_DB_DIRECT_SYNC": "serial" if mode == "direct-serial" else "parallel",
         "BREAKTEST_DB_DIRECT_GATHER_US": str(args.gather_us),
     }
-    if mode.startswith("direct") and build == "candidate":
-        if args.delta is not None:
-            env["BREAKTEST_DB_DIRECT_DELTA"] = args.delta
-        if args.rollups is not None:
-            env["BREAKTEST_DB_DIRECT_ROLLUPS"] = args.rollups
+    if mode.startswith("direct"):
+        flags = {
+            "baseline": ("0", "0", "0"),
+            "current": ("1", "1", "0"),
+            "candidate": (args.delta, args.rollups, args.accumulate),
+        }[build]
+        for key, value in zip(("DELTA", "ROLLUPS", "ACCUMULATE"), flags):
+            if value is not None:
+                env["BREAKTEST_DB_DIRECT_" + key] = value
     docker = args.runtime == "docker"
 
     def write(post, worker):
@@ -173,6 +177,7 @@ def trial(binary, build, mode, fmt, args, lib, expected):
             runtime=args.runtime,
             delta=env.get("BREAKTEST_DB_DIRECT_DELTA"),
             rollups=env.get("BREAKTEST_DB_DIRECT_ROLLUPS"),
+            accumulate=env.get("BREAKTEST_DB_DIRECT_ACCUMULATE"),
             gather_us=args.gather_us if mode.startswith("direct") else None,
             client_cpu_s=round(client, 4),
             append_p95_ms=round(latencies[(len(latencies) * 95 - 1) // 100], 3),
@@ -203,8 +208,11 @@ def main():
     parser.add_argument(
         "--paired",
         action="store_true",
-        help="Compare both builds for each pre-existing mode",
+        help="compare baseline in each pre-existing mode, or only direct modes with --current-direct",
     )
+    parser.add_argument("--current-direct", metavar="PATH_OR_IMAGE",
+                        help="include the current direct build with delta catalogs and consolidated rollups")
+    parser.add_argument("--accumulate", choices=["0", "1"], help="override ingestion-time rollup accumulation on the candidate")
     parser.add_argument("--delta", choices=["0", "1"], help="override incremental direct catalogs on the candidate")
     parser.add_argument("--rollups", choices=["0", "1"], help="override direct rollup consolidation on the candidate")
     parser.add_argument("--gather-us", type=int, default=250)
@@ -242,10 +250,16 @@ def main():
     cases = []
     for fmt in args.formats:
         for mode in args.modes:
-            if args.paired and mode in ("buffered", "wal", "direct", "direct-serial"):
-                cases.append((args.baseline, "baseline", mode, fmt))
-            elif not args.paired and fmt == "json" and mode in ("buffered", "wal"):
-                cases.append((args.baseline, "v040", mode, fmt))
+            if mode.startswith("direct"):
+                if args.paired:
+                    cases.append((args.baseline, "baseline", mode, fmt))
+                if args.current_direct:
+                    cases.append((args.current_direct, "current", mode, fmt))
+            elif mode in ("buffered", "wal") and not args.current_direct:
+                if args.paired:
+                    cases.append((args.baseline, "baseline", mode, fmt))
+                elif fmt == "json":
+                    cases.append((args.baseline, "v040", mode, fmt))
             cases.append((args.candidate, "candidate", mode, fmt))
     for r in range(args.rounds):
         for case in cases:

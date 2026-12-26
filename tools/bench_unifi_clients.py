@@ -1,8 +1,10 @@
-"""Measure batching and concurrent HTTP sends with a real, anonymized UniFi CSV.
+"""Measure batching and concurrent HTTP sends with a private UniFi CSV or generated telemetry.
 
 Examples (one disposable server per combination):
   python3 tools/bench_unifi_clients.py ports.csv ./breaktest-db --batches 4096 16384 --writers 1 4
   python3 tools/bench_unifi_clients.py ports.csv bt-durable:baseline --runtime docker --copies 4
+
+  python3 tools/bench_unifi_clients.py ./breaktest-db --synthetic-series 16384 --copies 2
 
 Every mode explicitly flushes the timed data. For durable modes, send another
 untimed burst and kill the server before another explicit flush. Every row
@@ -30,6 +32,27 @@ from bench_unifi_columns import (PACK, ROUTE, SCHEMA, STEP, TABLE, columns, enco
                                  exact, grouped, load, profile, read_rows)
 from docker_bench import delta, docker_serve, docker_volume, snapshot, stored_bytes
 from roundtrip import ADMIN, serve
+
+
+DIRECT_FLAGS = ("delta", "rollups", "accumulate")
+
+
+def synthetic_rows(series):
+    """Cycle through all series in one five-minute window, 64 ports per device."""
+    rows = []
+    start = 1_735_689_600_000_000  # 2025-01-01 UTC
+    for i in range(65_536):
+        sample, sid = divmod(i, series)
+        device, port = divmod(sid, 64)
+        # Interleaved keys, intermittent nulls, counters above 2**53, and
+        # exactly representable power values for independent sum checks.
+        tick = start + i * STEP // 65_536
+        rows.append([tick, f"edge-{device:05}", port,
+                     (None, "auto", "manual")[sid % 3],
+                     None if i % 23 == 0 else ((sid * 37 + sample) % 512) / 8,
+                     None if i % 31 == 0 else (1 << 53) + sid * 100_000 + sample * 97,
+                     None if i % 17 == 0 else sid * 30_000 + sample * 47])
+    return rows
 
 
 def packed(rows):
@@ -67,11 +90,10 @@ def server(args, root, mode, crash):
     env = {"BREAKTEST_DB_DIRECT_COMMIT": str(int(mode.startswith("direct"))),
            "BREAKTEST_DB_DIRECT_SYNC": "serial" if mode == "direct-serial" else "parallel",
            "BREAKTEST_DB_WAL_GROUP": str(int(mode == "grouped"))}
-    if mode.startswith("direct") and args.build != "previous":
-        if getattr(args, "delta", None) is not None:
-            env["BREAKTEST_DB_DIRECT_DELTA"] = args.delta
-        if getattr(args, "rollups", None) is not None:
-            env["BREAKTEST_DB_DIRECT_ROLLUPS"] = args.rollups
+    if mode.startswith("direct"):
+        for flag in DIRECT_FLAGS:
+            if getattr(args, flag, None) is not None:
+                env["BREAKTEST_DB_DIRECT_" + flag.upper()] = getattr(args, flag)
     if args.runtime == "docker":
         with docker_serve(args.server, root, env=env, crash=crash) as post:
             yield post
@@ -205,12 +227,14 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
                           store_bytes=stored_bytes(post, ".datasets", root=root), **counters)
             verify(post)
             record["publications"] = post(ROUTE+"status")["generations"]
+            if getattr(args, "synthetic_series", None):
+                record["synthetic_series"] = args.synthetic_series
             if history:
                 record.update(history_months=months, history_rows=len(history),
                               initial_store_bytes=initial_size)
                 record["publications"] -= generations
-            if mode.startswith("direct") and args.build != "previous":
-                for flag in ("delta", "rollups"):
+            if mode.startswith("direct"):
+                for flag in DIRECT_FLAGS:
                     if getattr(args, flag, None) is not None:
                         record[flag] = int(getattr(args, flag))
             record.update(grouped(post, rows, start, start+span, tagged, args.reads, track_fallback=True))
@@ -237,11 +261,15 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("csv")
+    parser.add_argument("csv", nargs="?", help="anonymized export, omit with --synthetic-series")
+    parser.add_argument("--synthetic-series", type=int, help="generate 65,536 rows across 1–65,536 series")
     parser.add_argument("server", help="native binary or local Docker image")
     parser.add_argument("--runtime", choices=["native", "docker"], default="native")
     parser.add_argument("--build", default="candidate")
     parser.add_argument("--previous-direct", help="pair serial direct trials with this older binary or image")
+    parser.add_argument("--current-direct", metavar="PATH_OR_IMAGE",
+                        help="include the current direct build with delta catalogs and consolidated rollups")
+    parser.add_argument("--accumulate", choices=["0", "1"], help="override ingestion-time rollup accumulation on the candidate")
     parser.add_argument("--delta", choices=["0", "1"], help="override incremental direct catalogs on the candidate")
     parser.add_argument("--rollups", choices=["0", "1"], help="override direct rollup consolidation on the candidate")
     parser.add_argument("--history-months", type=int, default=0,
@@ -263,7 +291,14 @@ def main():
     if min(args.rounds, args.reads, args.copies, *args.batches, *args.writers) <= 0 \
             or max(args.batches) > 65536 or (args.limit is not None and args.limit < 1):
         parser.error("positive counts and batch <= 65536 required")
-    rows = sorted(load(args.csv)[:args.limit], key=lambda r: r[0])
+    if args.synthetic_series is not None:
+        if args.csv or args.limit or not 1 <= args.synthetic_series <= 65_536:
+            parser.error("--synthetic-series requires 1–65,536, without CSV or --limit")
+        rows = synthetic_rows(args.synthetic_series)
+    elif args.csv:
+        rows = sorted(load(args.csv)[:args.limit], key=lambda r: r[0])
+    else:
+        parser.error("provide a CSV or --synthetic-series")
     if len(rows) > 100000 or not any(r[4] is not None for r in rows):
         parser.error("need 1–100000 rows with at least one PoE reading")
     if "bulk" in args.encoders and packed(rows) != columns(rows):
@@ -275,7 +310,13 @@ def main():
         if case[3] == "direct-serial" and args.previous_direct:
             previous = argparse.Namespace(**vars(args))
             previous.server, previous.build = args.previous_direct, "previous"
+            previous.delta = previous.rollups = previous.accumulate = "0"
             paired.append((previous, case))
+        if case[3].startswith("direct") and args.current_direct:
+            current = argparse.Namespace(**vars(args))
+            current.server, current.build = args.current_direct, "current"
+            current.delta, current.rollups, current.accumulate = "1", "1", "0"
+            paired.append((current, case))
         paired.append((args, case))
     cases = paired
     for i in range(args.rounds):

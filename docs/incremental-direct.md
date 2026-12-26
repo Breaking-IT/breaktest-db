@@ -2,6 +2,8 @@
 
 **Keep both options off by default.** Choose consolidation for repeated grouped queries over small direct commits. Consider incremental publication when write traffic on a populated catalog matters more than peak throughput. Ordinary WAL is still a better starting point for single-writer durability. See [settings and downgrade steps](dataset-wal.md#incremental-catalogs-and-grouped-rollup-consolidation) before enabling either option.
 
+For the follow-up experiment that updates groups during ingestion, see [incremental accumulation](accumulation.md).
+
 ## What we measured
 
 The previous implementation is `546cd6a`. The two options in `c17d26e` are independent. “Both” means serial direct commits with `BREAKTEST_DB_DIRECT_DELTA=1` and `BREAKTEST_DB_DIRECT_ROLLUPS=1`. The WAL and buffered columns use the candidate binary. Every main rate includes an explicit flush. Buffered acknowledgements before that flush have weaker durability. All **rates are thousands of rows per second**. Comparisons are within each environment.

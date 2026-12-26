@@ -2,7 +2,7 @@
 
 The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for acknowledged appends to datasets with effective `durable_writes` enabled. The server applies runtime durability overrides before choosing the write path. The native performance-run API uses its own checkpoints.
 
-See the [incremental publication results](incremental-direct.md), [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
+See the [ingestion-time accumulation results](accumulation.md), [incremental publication results](incremental-direct.md), [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
 
 ## Direct durable commits
 
@@ -27,6 +27,12 @@ This reduces repeated metadata writes for a large catalog. Frames remain in the 
 **Grouped rollup consolidation** (`BREAKTEST_DB_DIRECT_ROLLUPS=1`) lets eligible direct publications share one reduction across several requests. A publication must have at most 16,384 rows, one table, one calendar period and no pre-encoded chunks. Datasets with deletion audit records or retained ranges use eager summaries. The raw blocks, retry keys and description of the unsummarized rows are durable before acknowledgement. A full catalog with outstanding grouped summaries uses `BTCONT05`. Queries read completed buckets from summaries and the affected suffix from raw blocks, including after late arrivals. Global summaries keep their ordinary publication rules.
 
 The writer caches up to 65,536 rows, 8 MiB of logical cells and 1,024 chunks. These limits exclude allocator overhead, compression buffers and query snapshots. The writer drains the suffix before exceeding a limit or switching tables or periods, on an explicit flush, and when the background worker observes the flush interval has elapsed. The worker can defer work while a direct commit is active. Two independent resolution levels can encode concurrently using the existing worker permits. Read-only opens never publish. A writable reopen reconstructs outstanding summaries from committed raw frames before accepting appends, even when both options have since been disabled.
+
+**Ingestion-time accumulation** (`BREAKTEST_DB_DIRECT_ACCUMULATE=1`) is an additional opt-in for grouped consolidation. Set it before opening the writer alongside `BREAKTEST_DB_DIRECT_COMMIT=1` and `BREAKTEST_DB_DIRECT_ROLLUPS=1`. Incremental catalogs are optional. The accumulator has no effect on ordinary WAL writes, buffered writes, global rollups or ineligible publications.
+
+For each eligible publication the writer updates every configured grouped interval while it has access to the incoming rows. It retains one copy of each distinct dimension tuple and running aggregate states in place of the old chunk cache. Raw compression can run alongside reduction using available worker permits. A flush sorts groups and encodes the summaries. For 512 or more groups it uses the existing BTC4 plain transform plus zstd for binary states, avoiding repeated compression trials. Storage size can vary with the data.
+
+The same suffix limits apply. An 8 MiB estimate for aggregate state, the 4 MiB per-level estimate or the block row boundary can cause the writer to switch back to chunk consolidation for that suffix. This can require reading the previously committed raw prefix once. These estimates exclude temporary allocations and are not process memory caps. A failed publication discards the changed accumulator. Retries and recovery can rebuild from the published raw blocks. No accumulator data goes into the catalog or WAL. The [benchmarks](accumulation.md) compare peak memory, acknowledgement, flush, query speed and write traffic.
 
 **Before downgrading**, stop producers and flush every affected dataset using a build with support for these catalogs. Check that the flush succeeded and shut down cleanly. The flush publishes a conventional full catalog, preserving existing format requirements for tags and selective deletion. A zero pending row count alone only establishes that raw rows were published. Older builds reject the new catalog types. Do not remove the catalog, truncate shards or delete WAL files manually.
 

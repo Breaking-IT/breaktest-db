@@ -2,6 +2,8 @@
 
 Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db serve --config /etc/breaktest-db.toml`. Settings load at startup. Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
 
+See [performance testing, settings and recovery](performance-settings.md) for native run profiles, generic dataset tuning and how to reconcile missing samples.
+
 ## Docker
 
 Use the [Docker quick start](docker.md) with the [Compose example](../examples/compose.yaml) and [TOML file](../examples/breaktest-db.toml) in the same folder. Set `BT_DB_IMAGE` to select a version or a local build. Supply independent random tokens of at least 32 characters through the host environment.
