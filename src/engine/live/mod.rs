@@ -1,6 +1,7 @@
 //! Multi-source ingestion, watermark tracking and live queries.
 mod chart_changes;
 mod pressure;
+mod replay;
 mod overview;
 mod missing;
 mod leases;
@@ -718,11 +719,12 @@ impl State {
         body: &[u8],
         rows: Vec<Record>,
     ) -> Result<Value> {
-        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None)
+        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None,None)
     }
     fn accept_prepared_records(
         &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
         prepared:Option<(storage::live::PreparedRaw,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
+        replay: Option<replay::ReplayReceipt>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
             return Err("409 source epoch".into());
@@ -955,16 +957,16 @@ impl State {
 "min_second":min,
 "max_second":max}));
         }
-        self.receipts.insert(
-            (source, seq),
-            json!({
-"source":source,
-"seq":seq,
-"hash":digest,
-"count":n,
-"min_second":min,
-"max_second":max}),
-        );
+        let mut receipt = json!({
+            "source":source, "seq":seq, "hash":digest, "count":n,
+            "min_second":min, "max_second":max
+        });
+        if let Some(r) = replay {
+            receipt["replay_request_rows"] = json!(r.request_rows);
+            receipt["replay_hash"] = json!(r.hash);
+            receipt["replay_wire"] = json!(r.wire);
+        }
+        self.receipts.insert((source, seq), receipt);
         self.sources[source].seq = seq;
         self.touch(source);
         self.checkpoint_dirty = true;

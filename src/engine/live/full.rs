@@ -200,7 +200,7 @@ impl State {
         decoded: Option<Result<Decoded>>,
     ) -> Result<Value> {
         let digest = copy_digest(boundary, body)?;
-        self.accept_identified(source, epoch, seq, digest, decoded)
+        self.accept_identified(source, epoch, seq, digest, decoded, None)
     }
 
     pub(super) fn accept_identified(
@@ -210,6 +210,7 @@ impl State {
         seq: u64,
         digest: String,
         decoded: Option<Result<Decoded>>,
+        replay: Option<replay::ReplayReceipt>,
     ) -> Result<Value> {
         let _profile=crate::engine::profile::span("full_ingest");
         if self.engine.is_none() || self.config["run_id"].as_str().is_none() {
@@ -266,7 +267,7 @@ impl State {
             keys: prepared.series, hashes: prepared.series_hash, rows: prepared.packed,
             binding: prepared.binding, tag_values,
         };
-        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((raw,groups,facts.first_request)))?;
+        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((raw,groups,facts.first_request)), replay)?;
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {

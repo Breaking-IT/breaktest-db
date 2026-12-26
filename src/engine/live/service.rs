@@ -474,6 +474,9 @@ impl Service {
             config.as_object_mut().unwrap().remove("source_tokens");
             config["epochs"] = json!(vec![1; count]);
             config["recovery_contract"] = json!("checkpoint-gap-v1");
+            // A new run can reuse an ID and source tokens. Never accept a
+            // producer's old uncheckpointed suffix into its replacement.
+            config["run_generation"] = json!(now_inc());
             // Flush thresholds control batching, not admission or run cardinality.
             // Holds ~4s of 1M rows/s, so blocks are not flushed in small pieces.
             config["block_buffer_bytes"] = json!(settings.block_buffer_bytes);
@@ -750,6 +753,14 @@ impl Service {
         let native = typed.is_some() || h.get("content-type").is_some_and(|t|
             [bt_ingest::CONTENT_TYPE,bt_ingest::CONTENT_TYPE_V2].iter().any(|kind|t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(kind)));
         let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];
+        let replay = match h.get("x-checkpoint-replay").map(String::as_str) {
+            None => false,
+            Some("1") if typed.is_none() => true,
+            _ => return Err("400 checkpoint replay requires a wire frame".into()),
+        };
+        // Hash large bodies outside the exclusive run lock, only for opted-in writers.
+        let wire_hash: Option<[u8; 32]> =
+            (producer_batch && replay).then(|| Sha256::digest(body).into());
         let permit = (producer_batch && native)
             .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
         let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
@@ -767,7 +778,7 @@ impl Service {
         // Only a matching receipt with no barrier to advance can bypass the
         // writer queue. A concurrent writer, stale source or malformed header
         // takes the normal ordered path, including its precise errors.
-        if producer_batch && let Some(i) = source
+        if producer_batch && !replay && let Some(i) = source
             && let Ok(state) = run.state.try_read()
             && !state.sealed && !state.halted && state.engine.is_some()
             && h.get("x-incarnation") == Some(&state.inc)
@@ -775,6 +786,7 @@ impl Service {
             && seq <= state.sources[i].seq && state.sources[i].epoch == 1
             && !state.sources[i].expired && !state.sources[i].retired && !state.sources[i].finished
             && let Some(old) = state.receipts.get(&(i, seq))
+            && old.get("replay_hash").is_none()
             && h.get("x-watermark-us").is_none_or(|v|v.parse::<i64>().is_ok_and(|t|
                 (0..=MAX_SECONDS*1_000_000).contains(&t) && t <= state.sources[i].watermark))
         {
@@ -847,6 +859,12 @@ impl Service {
                 if op == "/hello" {
                     let i = source.ok_or("403 producer token required")?;
                     let v = json()?;
+                    // Older generator proxies can forward the body but strip
+                    // the extension header. Reject before the first batch.
+                    if replay != (v["checkpoint_replay"] == true) {
+                        return Err("409 checkpoint replay handshake mismatch".into());
+                    }
+                    if replay { s.replay_supported(i)?; }
                     if !s.sealed
                         && s.gaps
                             .iter()
@@ -856,11 +874,13 @@ impl Service {
                         s.control("/hello", request)?;
                     }
                     if !s.sealed { s.touch(i); }
-                    return Ok(
-                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v2":true,"native_v1":true,"native_v1_plain":true}),
-                    );
+                    let mut reply = json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v2":true,"native_v1":true,"native_v1_plain":true});
+                    if v["checkpoint_replay"] == true {
+                        s.replay_hello(i, &mut reply)?;
+                    }
+                    return Ok(reply);
                 }
-                if op == "/ingest/batch" || op == "/finish" || (op == "/watermark" && !admin) {
+                if matches!(op.as_str(), "/ingest/batch" | "/finish" | "/checkpoint-replay") || (op == "/watermark" && !admin) {
                     let i = source.ok_or("403 producer token required")?;
                     if h.get("x-incarnation") != Some(&s.inc) {
                         return Err("409 stale incarnation".into());
@@ -872,13 +892,31 @@ impl Service {
                         .get("x-sequence")
                         .and_then(|s| s.parse::<u64>().ok())
                         .ok_or("400 X-Sequence")?;
+                    if replay {
+                        s.replay_supported(i)?;
+                    } else if s.receipts.get(&(i, s.sources[i].seq))
+                        .is_some_and(|receipt| receipt.get("replay_hash").is_some()) {
+                        return Err("409 checkpoint replay required for this source".into());
+                    }
+                    if op == "/checkpoint-replay" {
+                        if !replay || seq != s.sources[i].seq {
+                            return Err("409 invalid replay checkpoint barrier".into());
+                        }
+                        s.touch(i);
+                        if s.checkpoint_seq[i] < seq {
+                            s.checkpoint()?;
+                        }
+                        let mut reply = json!({"accepted_sequence":seq});
+                        s.replay_ack(i, &mut reply)?;
+                        return Ok(reply);
+                    }
                     if op == "/watermark" {
                         let v = json()?;
                         let epoch = s.sources[i].epoch;
                         s.commit_watermark(i, epoch, seq, num(&v, "before_us")?)?;
-                        return Ok(
-                            json!({"accepted_sequence":seq,"watermark_us":s.sources[i].watermark}),
-                        );
+                        let mut reply = json!({"accepted_sequence":seq,"watermark_us":s.sources[i].watermark});
+                        if replay { s.replay_ack(i, &mut reply)?; }
+                        return Ok(reply);
                     }
                     if op == "/finish" {
                         if seq != s.sources[i].seq {
@@ -889,8 +927,15 @@ impl Service {
                         s.sources[i].watermark =
                             (s.sources[i].last_time / 1_000_000 + 1) * 1_000_000;
                         s.advance()?;
-                        s.checkpoint_soon()?;
-                        return Ok(json!({"accepted_sequence":seq,"finished":true}));
+                        let mut reply = json!({"accepted_sequence":seq,"finished":true});
+                        if replay {
+                            // The producer drops its retained frames after this barrier.
+                            s.checkpoint()?;
+                            s.replay_ack(i, &mut reply)?;
+                        } else {
+                            s.checkpoint_soon()?;
+                        }
+                        return Ok(reply);
                     }
                     // A batch may carry its safe event-time barrier. Validate before
                     // accepting any bytes; commit after acceptance under the same lock.
@@ -901,15 +946,19 @@ impl Service {
                             return Err("409 invalid batch watermark".into());
                         }
                     }
-                    let (mut result,samples) = if let Some(native) = prepared {
-                        let (digest,batch)=native?;
-                        let samples=batch.request_count();
-                        (s.accept_identified(i,1,seq,digest,Some(Ok(batch))),samples)
+                    let (digest, batch) = if let Some(native) = prepared {
+                        let (digest, batch) = native?;
+                        (digest, Ok(batch))
                     } else {
-                        let (digest, batch) = decoded.ok_or("400 batch")??;
-                        let samples = batch.as_ref().map_or(0, |d| d.request_count());
-                        (s.accept_identified(i, 1, seq, digest, Some(batch)), samples)
+                        decoded.ok_or("400 batch")??
                     };
+                    let samples = batch.as_ref().map_or(0, |d| d.request_count());
+                    let receipt = wire_hash.as_ref()
+                        .map(|wire| s.replay_next(i, seq, wire, samples)).transpose()?.flatten();
+                    let mut result = s.accept_identified(i, 1, seq, digest, Some(batch), receipt);
+                    if let (Ok(v), true) = (&mut result, replay) {
+                        s.replay_ack(i, v)?;
+                    }
                     if let (Ok(v),Some(t))=(&mut result,watermark) {
                         // An old acknowledged retry cannot roll the barrier back or
                         // claim coverage of later sequences.

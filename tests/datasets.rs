@@ -184,6 +184,7 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
     v["run_id"] = json!("reference");
     v["breaktest_db_version"] = json!("spoof");
     v["storage_format_version"] = json!(999);
+    v["run_generation"] = json!("spoof");
     db.admin("/runs/create", &v).unwrap();
     let config = |id: &str| {
         let mut c: Value =
@@ -193,9 +194,14 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
         assert_eq!(c["storage_format_version"], 2);
         assert_eq!(c["compact_request_columns"], true);
         c.as_object_mut().unwrap().remove("run_id");
-        c
+        let generation = c.as_object_mut().unwrap().remove("run_generation").unwrap();
+        assert!(generation.as_str().is_some_and(|s| !s.is_empty() && s != "spoof"));
+        (c, generation)
     };
-    assert_eq!(config("example"), config("reference"));
+    let (profile, first) = config("example");
+    let (reference, second) = config("reference");
+    assert_ne!(first, second);
+    assert_eq!(profile, reference);
 }
 
 #[test]

@@ -131,6 +131,8 @@ Each name below begins with `BREAKTEST_DB_`. Set before starting the process. Le
 
 ### Native runs
 
+The [checkpoint-aware writer](producer-replay.md) automates retention, prefix verification, ordered replay and final count checks for a surviving producer. Set `BT_DB_CHECKPOINT_REPLAY_BYTES` on each generator to a positive per-lane byte budget. It defaults to 0. Keep an independent record if the producer can also fail. Follow the manual recovery guidance below only when no live replay writer owns the lane.
+
 1. Keep a producer-side manifest per source and sequence with sample counts, time bounds, a payload digest and the original payload or a replayable source. Retain the data until a verified checkpoint covers it and any gaps are reconciled. Record generator-side drops separately. This is a producer responsibility.
 2. On uncertain delivery within an incarnation, retry the same sequence and identical body. A successful response may still be uncheckpointed. Do not advance the watermark past events that may still arrive.
 3. On restart reconnect promptly through `/runs/{id}/hello` with a non-regressing `source_clock_us`. Check the new incarnation, `accepted_sequence`, `checkpoint_sequence` and the snapshot’s `resume_instruction`. Follow that instruction for unacknowledged batches. Never automatically resend acknowledged payloads. A sequence number counts batches and can include explicit retired gaps.
