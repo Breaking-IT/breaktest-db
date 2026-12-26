@@ -51,10 +51,10 @@ def columns(rows):
     return bytes(body)
 
 
-def encode(rows, wire):
+def encode(rows, wire, encoder=columns):
     if wire == "json":
         return json.dumps(dict(table=TABLE, rows=rows), separators=(",", ":")).encode()
-    data = columns(rows)
+    data = encoder(rows)
     if wire == "plain":
         return b"BTC\x01" + data
     try:
