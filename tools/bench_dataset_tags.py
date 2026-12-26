@@ -116,15 +116,18 @@ def main():
     parser.add_argument("candidate")
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--reads", type=int, default=7)
+    parser.add_argument("--tagged-baseline", action="store_true",
+                        help="also declare tags and exercise aliases on the previous tagged build")
     args = parser.parse_args()
+    if args.rounds < 1 or args.reads < 1:
+        parser.error("rounds and reads must be positive")
     rows = load(args.csv)
     payloads = [json.dumps({"table": TABLE, "rows": rows[i:i+4096]}).encode()
                 for i in range(0, len(rows), 4096)]
     results = {"baseline": [], "candidate": []}
-    binaries = [(args.baseline, False), (args.candidate, True)]
+    binaries = [("baseline", args.baseline, args.tagged_baseline), ("candidate", args.candidate, True)]
     for i in range(args.rounds):
-        for binary, tagged in (binaries if i % 2 == 0 else reversed(binaries)):
-            name = "candidate" if tagged else "baseline"
+        for name, binary, tagged in (binaries if i % 2 == 0 else reversed(binaries)):
             results[name].append(replay(binary, tagged, rows, payloads, args.reads))
     summary = {k: {m: median(r[m] for r in reps) for m in reps[0]} for k, reps in results.items()}
     print(json.dumps({"rows": len(rows), "medians": summary, "runs": results}, indent=2))
