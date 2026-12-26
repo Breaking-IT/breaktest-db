@@ -16,6 +16,9 @@ use std::{
     thread,
 };
 
+mod delta;
+const INCREMENTAL: &[u8; 8] = b"BTCONT04";
+const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
 // Older binaries must fail closed instead of silently ignoring deletion masks.
 const LEGACY_MASKS: &[u8; 8] = b"BTCONT02";
@@ -48,7 +51,7 @@ const MAX_FRAME: u64 = 128 << 20;
 
 // Roots form a base-16 counter. Carrying writes one immutable page containing
 // the last 16 equally tall subtrees. No previous block or page is rewritten.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Node {
     lo: i64,
     hi: i64,
@@ -57,7 +60,7 @@ struct Node {
     depth: u8,
     digest: String,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Part {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     // An empty mask denotes an entirely dead leaf. Skip before seek and decode.
@@ -71,6 +74,10 @@ struct Part {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Index {
+    #[serde(skip)]
+    link: Option<delta::Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<super::rollup::Deferred>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub audit: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,7 +109,21 @@ fn header(schema: &str) -> Result<Vec<u8>> {
     bytes.extend(hex::decode(schema).map_err(storage)?);
     Ok(bytes)
 }
+pub(super) fn checkpoint(dataset: &Dataset, index: &Index) -> Result<Index> {
+    if index.deferred.is_some() {
+        return consolidate::consolidate(dataset, index);
+    }
+    let mut next = index.clone();
+    next.link = None;
+    next.publish(&dataset.root)?;
+    Ok(next)
+}
+
 impl Index {
+    pub fn needs_checkpoint(&self) -> bool {
+        self.link.is_some() || self.deferred.is_some()
+    }
+
     pub fn init(root: &Path, profile: &super::Profile) -> Result<()> {
         Self {
             schema: fingerprint(profile)?,
@@ -118,15 +139,7 @@ impl Index {
         self.write_pending(root)?.sync_all().map_err(storage)
     }
     fn write_pending(&self, root: &Path) -> Result<File> {
-        let data = serde_json::to_vec(self).map_err(storage)?;
-        let (magic, data) = if self.audit.is_empty() {
-            (MAGIC, data)
-        } else {
-            (
-                MAINTAINED,
-                zstd::encode_all(data.as_slice(), 1).map_err(storage)?,
-            )
-        };
+        let (magic, data) = self.catalog_bytes()?;
         let tmp = root.join(PENDING);
         let mut f = private_options()
             .write(true)
@@ -140,20 +153,45 @@ impl Index {
             .map_err(storage)?;
         Ok(f)
     }
+    fn catalog_bytes(&self) -> Result<(&'static [u8; 8], Vec<u8>)> {
+        if let Some(data) = delta::encode(self)? {
+            return Ok((INCREMENTAL, data));
+        }
+        let data = serde_json::to_vec(self).map_err(storage)?;
+        Ok(if self.deferred.is_some() {
+            (DEFERRED, zstd::bulk::compress(&data, 1).map_err(storage)?)
+        } else if self.audit.is_empty() {
+            (MAGIC, data)
+        } else {
+            (
+                MAINTAINED,
+                zstd::encode_all(data.as_slice(), 1).map_err(storage)?,
+            )
+        })
+    }
     fn read_catalog(root: &Path, schema: &str) -> Result<Self> {
         let bytes = fs::read(root.join(CATALOG)).map_err(storage)?;
         if bytes.len() < 40
-            || (&bytes[..8] != MAGIC && &bytes[..8] != MAINTAINED && &bytes[..8] != LEGACY_MASKS)
+            || (&bytes[..8] != MAGIC
+                && &bytes[..8] != MAINTAINED
+                && &bytes[..8] != LEGACY_MASKS
+                && &bytes[..8] != INCREMENTAL
+                && &bytes[..8] != DEFERRED)
             || Sha256::digest(&bytes[40..]).as_slice() != &bytes[8..40]
         {
             return Err(storage("invalid container catalog"));
         }
-        let index: Self = if &bytes[..8] != MAGIC {
+        let index: Self = if &bytes[..8] == INCREMENTAL {
+            delta::read(root, &bytes[40..], schema)?
+        } else if &bytes[..8] != MAGIC {
             serde_json::from_reader(zstd::Decoder::new(&bytes[40..]).map_err(storage)?)
                 .map_err(storage)?
         } else {
             serde_json::from_slice(&bytes[40..]).map_err(storage)?
         };
+        if index.deferred.is_some() && &bytes[..8] != INCREMENTAL && &bytes[..8] != DEFERRED {
+            return Err(storage("unexpected deferred rollup metadata"));
+        }
         if index.schema != schema {
             return Err(storage("container schema mismatch"));
         }
@@ -161,6 +199,7 @@ impl Index {
     }
     pub fn open(root: &Path, profile: &super::Profile, readonly: bool) -> Result<Self> {
         let index = Self::read_catalog(root, &fingerprint(profile)?)?;
+        index.validate_deferred(profile)?;
         let mut tails = Vec::new();
         let valid_file = |name: &str| {
             (name.starts_with("period-")
@@ -741,6 +780,7 @@ fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
     data
 }
 
+mod consolidate;
 mod pipeline;
 mod prepare;
 mod small;
@@ -823,7 +863,7 @@ pub(super) fn commit(
             return Ok(disk);
         }
     }
-    let next = commit_repaired(dataset, index.clone(), buffer, &[])?;
+    let next = write_commit(dataset, index.clone(), buffer, &[], Some(index))?;
     sync_directory(&dataset.root).map_err(storage)?;
     Ok(next)
 }
@@ -833,6 +873,19 @@ pub(super) fn commit_repaired(
     buffer: &Buffer,
     repairs: &[super::repair::Frame],
 ) -> Result<Index> {
+    write_commit(dataset, index, buffer, repairs, None)
+}
+
+fn write_commit(
+    dataset: &Dataset,
+    mut index: Index,
+    buffer: &Buffer,
+    repairs: &[super::repair::Frame],
+    previous: Option<&Index>,
+) -> Result<Index> {
+    // Every non-incremental transaction must start a fresh chain. In
+    // particular, maintenance can change masks and retire old shards.
+    index.link = None;
     let s = &dataset.profile.settings;
     let small = dataset.direct_commit && repairs.is_empty() && small::enabled(buffer);
     let mut tx = Transaction {
@@ -843,6 +896,7 @@ pub(super) fn commit_repaired(
         parked: (dataset.direct_commit && pipeline::enabled()).then(Vec::new),
         new_shard: false,
     };
+    let deferred = tx.defer_grouped(dataset, buffer, previous.is_some())?;
     for frame in repairs {
         tx.append_block(frame.period, &frame.key, frame.lo, frame.hi, &frame.bytes)?;
     }
@@ -852,7 +906,7 @@ pub(super) fn commit_repaired(
         let key = format!("{name}/0");
         for section in chunks.chunk_by(|a, b| a.period == b.period) {
             let period = section[0].period;
-            if small && tx.append_small(name, &key, plan, section, s.max_block_rows)? {
+            if !deferred && small && tx.append_small(name, &key, plan, section, s.max_block_rows)? {
                 continue;
             }
             let workers =
@@ -873,7 +927,7 @@ pub(super) fn commit_repaired(
                     |key, rows, columns| tx.block(period, key, rows, columns),
                 )?;
             }
-            if let Some(grouped) = &plan.grouped {
+            if !deferred && let Some(grouped) = &plan.grouped {
                 grouped.write(name, section, s.max_block_rows, |key, rows, columns| {
                     tx.block(period, key, rows, columns)
                 })?;
@@ -921,6 +975,13 @@ pub(super) fn commit_repaired(
         .ok_or("503 container commit overflow")?;
     if let Some(mark) = &buffer.checkpoint {
         tx.next.checkpoint = Some(mark.clone());
+    }
+    if dataset.direct_commit
+        && buffer.count <= 16_384
+        && let Some(old) = previous
+        && dataset.direct_delta
+    {
+        delta::append(old, &mut tx)?;
     }
     tx.finish(small)
 }
@@ -1153,6 +1214,7 @@ impl Dataset {
         )
     }
     fn publish_compaction(&self, mut next: Index) -> Result<()> {
+        next.link = None;
         next.commits += 1;
         sync_directory(&self.root).map_err(storage)?;
         next.publish(&self.root)?;

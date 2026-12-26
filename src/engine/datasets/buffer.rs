@@ -415,3 +415,65 @@ mod tests {
 
 mod columns;
 pub(super) use columns::{columns, decode_frame};
+
+impl Chunk {
+    pub(super) fn size(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recover a deferred suffix in the original binary representation.
+    /// No JSON conversions, including for large counters and signed zero.
+    pub(super) fn restore(
+        decoder: &mut crate::engine::codec::adaptive::project::Decoder,
+        data: &[u8],
+        width: usize,
+        period: u32,
+        mut budget: usize,
+    ) -> Result<Arc<Self>> {
+        use crate::engine::codec::adaptive::project;
+        let mut times = Vec::new();
+        let mut columns = Vec::with_capacity(width - 1);
+        let bytes = budget;
+        decoder.scan(
+            project::Block::VerifiedContainer(data),
+            width,
+            u64::MAX,
+            |c, n, data| {
+                if c == 0 {
+                    budget = budget
+                        .checked_sub((8 + 4 * (width - 1)) * n)
+                        .ok_or("503 invalid deferred block size")?;
+                    times = project::times(data, n);
+                    return Ok(());
+                }
+                let mut column = Column {
+                    data: vec![],
+                    ends: Vec::with_capacity(n),
+                };
+                project::visit_bytes(data, n, |_, value| {
+                    if let Some(value) = value {
+                        budget = budget
+                            .checked_sub(value.len())
+                            .ok_or("503 invalid deferred cell size")?;
+                        column.data.extend_from_slice(value);
+                    }
+                    column
+                        .ends
+                        .push(column.data.len() as u32 | if value.is_none() { NULL } else { 0 });
+                    Ok(())
+                })?;
+                columns.push(column);
+                Ok(())
+            },
+        )?;
+        Ok(Arc::new(Self {
+            period,
+            encoded: OnceLock::new(),
+            min: *times.iter().min().ok_or("503 empty deferred block")?,
+            max: *times.iter().max().unwrap(),
+            bytes: bytes - budget,
+            times,
+            columns,
+        }))
+    }
+}

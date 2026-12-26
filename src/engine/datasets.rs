@@ -363,6 +363,10 @@ impl Buffer {
 
 #[derive(Default)]
 struct State {
+    // Direct raw rows are already published. Bound how long their grouped
+    // summaries can remain outstanding, even if the last producer goes idle.
+    deferred_since: Option<Instant>,
+    checkpoint_sync: bool,
     coalescer: group_commit::Coalescer,
     committing: bool,
     waiting_for_space: usize,
@@ -377,6 +381,13 @@ struct State {
     sealed: bool,
     sealing: bool,
     error: Option<String>,
+}
+
+impl State {
+    fn deferred_due(&self, ms: u64) -> bool {
+        self.deferred_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
+    }
 }
 
 struct Snapshot {
@@ -442,6 +453,8 @@ struct Dataset {
     space: std::sync::Condvar,
     prepared: std::sync::Condvar,
     direct_commit: bool,
+    direct_delta: bool,
+    direct_rollups: bool,
     recovered_seq: u64,
     effective: Effective,
     root: PathBuf,
@@ -536,6 +549,10 @@ impl Dataset {
         let mut dataset = Self {
             wal_queue: wal::Queue::default(),
             direct_commit: effective.durable_writes && profile.lifecycle == "continuous" && direct,
+            direct_delta: std::env::var_os("BREAKTEST_DB_DIRECT_DELTA").as_deref()
+                == Some("1".as_ref()),
+            direct_rollups: std::env::var_os("BREAKTEST_DB_DIRECT_ROLLUPS").as_deref()
+                == Some("1".as_ref()),
             recovered_seq: 0,
             committed: std::sync::Condvar::new(),
             space: std::sync::Condvar::new(),
@@ -557,6 +574,11 @@ impl Dataset {
             preview: Default::default(),
             _owner: owner,
         };
+        // Resolve a previous writer's direct catalog before switching modes
+        // or replaying WAL. Read-only opens never publish a checkpoint.
+        if !readonly {
+            dataset.finish_direct()?;
+        }
         if !readonly && (dataset.effective.durable_writes || has_wal) {
             if dataset.profile.settings.partition.is_none()
                 || dataset.profile.settings.align_rollups
@@ -685,6 +707,8 @@ impl Dataset {
         let a = &state.active;
         let s = &self.effective;
         state.frozen.is_some()
+            || state.checkpoint_sync
+            || state.deferred_due(s.flush_ms)
             || a.count >= s.flush_rows
             || a.bytes >= super::ingest_buffer::dataset(s.flush_bytes, a.since, a.bytes)
             || a.since
@@ -848,6 +872,11 @@ impl Dataset {
             }
             state.frozen = None;
             if let Some(index) = result.unwrap() {
+                if index.deferred.is_some() {
+                    state.deferred_since.get_or_insert_with(Instant::now);
+                } else {
+                    state.deferred_since = None;
+                }
                 state.index = Some(index)
             } else {
                 state.generations.push(target);
@@ -867,6 +896,40 @@ impl Dataset {
             publish(&stage, self.root.join("sealed.json")).map_err(storage)?;
             state.sealed = true;
             sync_directory(&self.root).map_err(storage)?;
+        }
+        if seq.is_none()
+            && (!background || state.deferred_due(self.effective.flush_ms) || state.checkpoint_sync)
+        {
+            drop(state);
+            self.finish_direct()?;
+        }
+        Ok(())
+    }
+
+    // Only on exclusive writer open or under the flush lock. Keep serving the
+    // old immutable index while writing the consolidated summary blocks.
+    fn finish_direct(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.frozen.is_some() {
+            return Err("409 outstanding publication, retry flush".into());
+        }
+        if let Some(index) = state.index.clone().filter(|i| i.needs_checkpoint()) {
+            drop(state);
+            let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                container::checkpoint(self, &index)
+            }))
+            .map_err(|_| storage("dataset checkpoint failed"))??;
+            state = self.state.lock().unwrap();
+            // The replacement is visible even if the final directory sync
+            // fails. A retry must never truncate its newly published blocks.
+            state.index = Some(Arc::new(next));
+            state.deferred_since = None;
+            state.checkpoint_sync = true;
+        }
+        if state.checkpoint_sync {
+            drop(state);
+            sync_directory(&self.root).map_err(storage)?;
+            self.state.lock().unwrap().checkpoint_sync = false;
         }
         Ok(())
     }

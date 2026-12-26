@@ -16,7 +16,7 @@ pub(super) fn direct_enabled() -> bool {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Checkpoint {
     pub seq: u64,
-    recent: Vec<String>,
+    pub(super) recent: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]

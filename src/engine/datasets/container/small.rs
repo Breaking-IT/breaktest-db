@@ -58,25 +58,64 @@ impl Transaction<'_> {
                 return Ok(None);
             }
             let range = begin * tasks / lanes..end * tasks / lanes;
-            encode(name, key, plan, chunks, max_rows, range).map(Some)
+            encode(name, key, plan, chunks, max_rows, range, usize::MAX)
         });
         // Only the caller touches shard writers. Restore the exact raw then
         // rollup order before calculating offsets and immutable page carries.
-        for part in parts {
-            let Some(frames) = part? else {
-                return Ok(false);
-            };
+        self.append_frames(chunks[0].period, parts)
+    }
+
+    fn append_frames(
+        &mut self,
+        period: u32,
+        parts: Vec<Result<Option<Vec<Frame>>>>,
+    ) -> Result<bool> {
+        // Check the entire reduction before writing. A worker exceeding its
+        // staging budget must not leave the other level partially published.
+        let staged = parts.into_iter().collect::<Result<Vec<_>>>()?;
+        if staged.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+        for frames in staged.into_iter().flatten() {
             for frame in frames {
-                self.append_block(
-                    chunks[0].period,
-                    &frame.key,
-                    frame.lo,
-                    frame.hi,
-                    &frame.data,
-                )?;
+                self.append_block(period, &frame.key, frame.lo, frame.hi, &frame.data)?;
             }
         }
         Ok(true)
+    }
+
+    pub(super) fn append_consolidated(
+        &mut self,
+        d: &super::super::rollup::Deferred,
+        plan: &Plan,
+        max_rows: usize,
+    ) -> Result<bool> {
+        let grouped = plan.grouped.as_ref().unwrap();
+        if d.rows < 1024
+            || d.rows * grouped.schema.len() > 524_288
+            || max_rows < 512
+            || grouped.measures.widths.len() != 2
+            || compression_workers() < 2
+        {
+            return Ok(false);
+        }
+        let parts = codec::parallel_chunks(2, 1, |begin, end| {
+            if end - begin != 1 {
+                // Both levels assigned to the caller. Stream them instead.
+                return Ok(None);
+            }
+            let start = d.chunks.len() + begin;
+            encode(
+                &d.table,
+                "",
+                plan,
+                &d.chunks,
+                max_rows,
+                start..start + 1,
+                2 << 20,
+            )
+        });
+        self.append_frames(d.period, parts)
     }
 }
 
@@ -87,7 +126,8 @@ fn encode(
     chunks: &[Arc<Chunk>],
     max_rows: usize,
     range: std::ops::Range<usize>,
-) -> Result<Vec<Frame>> {
+    mut remaining: usize,
+) -> Result<Option<Vec<Frame>>> {
     let grouped = plan.grouped.as_ref().unwrap();
     let mut frames = Vec::new();
     for task in range {
@@ -110,8 +150,14 @@ fn encode(
             },
             schema: grouped.schema.clone(),
         };
-        level.write(name, chunks, max_rows, |stream, rows, columns| {
+        let mut overflow = false;
+        let result = level.write(name, chunks, max_rows, |stream, rows, columns| {
             let (lo, hi, data) = Transaction::encode_block(rows, columns);
+            let Some(left) = remaining.checked_sub(data.len()) else {
+                overflow = true;
+                return Err("rollup staging limit".into());
+            };
+            remaining = left;
             frames.push(Frame {
                 key: stream.into(),
                 lo,
@@ -119,10 +165,14 @@ fn encode(
                 data,
             });
             Ok(())
-        })?;
+        });
+        if overflow {
+            return Ok(None);
+        }
+        result?;
     }
 
-    Ok(frames)
+    Ok(Some(frames))
 }
 
 #[test]
@@ -174,10 +224,22 @@ fn raw_blocks_and_grouped_levels_are_byte_identical_across_task_boundaries() {
             })
             .unwrap();
         let tasks = chunks.len() + 2;
+        let level =
+            |i: usize, budget| encode("ports", "", plan, &chunks, 1024, i..i + 1, budget).unwrap();
+        let actual: Vec<_> = (chunks.len()..tasks)
+            .flat_map(|i| level(i, 2 << 20).unwrap())
+            .map(|frame| (frame.key, frame.lo, frame.hi, frame.data))
+            .collect();
+        assert_eq!(actual, expected[chunks.len()..]);
+        assert!(level(tasks - 1, 1).is_none());
         for split in 1..tasks {
             let actual: Vec<_> = [0..split, split..tasks]
                 .into_iter()
-                .flat_map(|range| encode("ports", "ports/0", plan, &chunks, 1024, range).unwrap())
+                .flat_map(|range| {
+                    encode("ports", "ports/0", plan, &chunks, 1024, range, usize::MAX)
+                        .unwrap()
+                        .unwrap()
+                })
                 .map(|frame| (frame.key, frame.lo, frame.hi, frame.data))
                 .collect();
             assert_eq!(actual, expected);

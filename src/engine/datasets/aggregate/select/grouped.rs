@@ -284,12 +284,24 @@ impl Grouped<'_> {
         let (start, end, plan) = (q.start, q.end, q.plan);
         let mut ranges = vec![(start, end)];
         let mut decoder = project::Decoder::new().map_err(storage)?;
-        if use_rollups && let Some(choice) = q.choose(Some(&self.project)) {
+        if use_rollups && let Some(mut choice) = q.choose(Some(&self.project)) {
             let index = snapshot
                 .index
                 .as_ref()
                 .ok_or("503 missing grouped catalog")?;
 
+            // The deferred suffix is durable raw data. Preserve completed
+            // buckets before it, then scan from the first affected bucket in
+            // raw order. A late write can move that boundary arbitrarily far
+            // back. The snapshot pins both the roots and this watermark.
+            if let Some(d) = &index.deferred
+                && d.table == table
+                && d.lo < choice.hi
+                && d.hi >= choice.lo
+            {
+                let phase = q.origin.rem_euclid(choice.width);
+                choice.hi = (d.lo - (d.lo - phase).rem_euclid(choice.width)).max(choice.lo);
+            }
             let mut replay = BTreeSet::new();
             let scanning = self.profile.as_ref().map(|_| Instant::now());
             index.blocks(

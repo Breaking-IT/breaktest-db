@@ -479,3 +479,20 @@ impl Levels {
         schema
     }
 }
+
+/// A suffix of committed raw blocks whose grouped summaries can be built
+/// together. Only the watermark and bounds go on disk. Live writers share
+/// the immutable chunks until publication, readers always use committed data.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Deferred {
+    pub table: String,
+    pub period: u32,
+    pub first: (usize, u64),
+    pub lo: i64,
+    pub hi: i64,
+    pub rows: usize,
+    pub bytes: usize,
+    pub blocks: usize,
+    #[serde(skip)]
+    pub chunks: Vec<Arc<Chunk>>,
+}

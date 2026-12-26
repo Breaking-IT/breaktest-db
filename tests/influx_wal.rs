@@ -1,4 +1,6 @@
 #![cfg(feature = "server")]
+#[path = "influx_wal/consolidation.rs"]
+mod consolidation;
 #[path = "influx_wal/modes.rs"]
 mod modes;
 
