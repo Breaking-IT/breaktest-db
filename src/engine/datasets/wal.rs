@@ -354,6 +354,7 @@ impl Dataset {
         // Recovery stages the previous writer's WAL prefix before admitting
         // new appends. Its records already protect that prefix until flush.
         if self.direct_commit && recovery.is_none() {
+            self.direct_arrival(&mut state, seq, count);
             drop(state);
             self.group_commit(seq)?;
         } else if recovery.is_none() {

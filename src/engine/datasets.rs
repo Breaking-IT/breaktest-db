@@ -363,6 +363,7 @@ impl Buffer {
 
 #[derive(Default)]
 struct State {
+    coalescer: group_commit::Coalescer,
     committing: bool,
     waiting_for_space: usize,
     preparing: usize,
