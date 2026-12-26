@@ -17,10 +17,12 @@ from bench_run_tags import SIZE, fixture, payload
 from roundtrip import PRODUCER, RUN, serve
 
 
-def run(binary, case, templates, seconds):
+def run(binary, case, templates, seconds, compact=False):
     tagged = case in ("static", "dynamic", "rollups")
     with tempfile.TemporaryDirectory() as root, serve(binary, root) as post:
         config = dict(run_id="demo", source_tokens=[PRODUCER], origin_us=0)
+        if compact:
+            config.update(compact_request_columns=True)
         if case == "rollups":
             config.update(tag_rollups=True, tag_rollup_by=["service"])
         post("/runs/create", config)

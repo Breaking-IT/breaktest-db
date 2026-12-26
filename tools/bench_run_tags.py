@@ -30,7 +30,7 @@ def text(s):
     return struct.pack("<I", len(data)) + data
 
 
-def fixture(case, seed):
+def fixture(case, seed, rotation=0, bank=0):
     """Same timings, sampler IDs and payloads across all cases, with random interleaving."""
     tagged = case in ("static", "dynamic", "rollups")
     n = 1000 if case in ("dynamic", "rollups") else 100
@@ -40,7 +40,7 @@ def fixture(case, seed):
     for i in range(n):
         plain.extend(text("demo") + text("local") + text(f"api{i%10}") + text(f"step{i%100}"))
         plain.extend(b"\x01" + text("200"))
-        pairs = {"cohort": str(i//100), "device": ["mobile", "desktop"][i%2],
+        pairs = {"cohort": str((i//100 + rotation) % 10 + 10*bank), "device": ["mobile", "desktop"][i%2],
                  "env": "stage", "service": f"api{i%10}", "step": f"step{i%100}"}
         sets.append(len(pairs))
         for k, v in sorted(pairs.items()):
@@ -107,13 +107,13 @@ def check_groups(data, groups):
             assert math.isclose(got, expect), (name, p, got, expect)
 
 
-def benchmark(binary, case, seconds, repeats):
+def benchmark(binary, case, seconds, repeats, rotate=False, compact=False):
     # Vary samples across blocks while keeping the generator and oracle bounded
     # at 16s even for long benchmarks.
     templates = []
     groups = {}
     for i in range(min(seconds, 16)):
-        plain, starts, samples = fixture(case, 555+i)
+        plain, starts, samples = fixture(case, 555+i, i if rotate else 0)
         templates.append((plain, starts))
         copies = 1 + (seconds-i-1)//16
         for key, values in samples.items():
@@ -124,6 +124,9 @@ def benchmark(binary, case, seconds, repeats):
     with tempfile.TemporaryDirectory() as root:
         with serve(binary, root) as post:
             config = {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0}
+            if compact and case != "baseline":
+                config.update(compact_request_columns=True)
+                result.update(compact=True)
             if case == "rollups":
                 config.update(tag_rollups=True, tag_rollup_by=["service"])
             post("/runs/create", config)
@@ -177,6 +180,8 @@ def main():
                         default=["untagged", "static", "dynamic"])
     parser.add_argument("--seconds", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--rotate", action="store_true", help="permute cohort IDs across batches")
+    parser.add_argument("--compact", action="store_true", help="enable compact request columns on candidate")
     args = parser.parse_args()
     if min(args.seconds, args.repeats) < 1:
         parser.error("seconds and repeats must be positive")
@@ -185,7 +190,7 @@ def main():
     if args.baseline and args.baseline_last:
         cases.append(cases.pop(0))
     for case, binary in cases:
-        print(json.dumps(benchmark(binary, case, args.seconds, args.repeats)), flush=True)
+        print(json.dumps(benchmark(binary, case, args.seconds, args.repeats, args.rotate, args.compact)), flush=True)
 
 
 if __name__ == "__main__":
