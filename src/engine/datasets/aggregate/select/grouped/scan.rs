@@ -2,6 +2,55 @@
 //! per dictionary code, scoped to a single frame and its deletion mask.
 use super::*;
 
+/// A short dictionary is local to one block. Accumulate by code before
+/// touching the (potentially large) per-query state arrays.
+#[derive(Default)]
+struct Codes {
+    ids: Vec<u8>,
+    groups: Vec<(usize, usize, u64)>,
+}
+
+impl Codes {
+    fn accumulate(&self, q: &mut Query<'_>, col: usize, n: usize, data: &[u8]) -> bool {
+        if self.ids.is_empty()
+            || !q.plan.required[col]
+            || !q.fields[col]
+                .iter()
+                .all(|&id| matches!(q.metrics[id].op, Count | Sum | Avg))
+            || !project::dense_i32(data, n, &q.plan.columns[col].1, &mut q.integers)
+        {
+            return false;
+        }
+        // At most 8192 signed i32 values contribute to any subtotal.
+        let mut sums = [0i64; 128];
+        for (&code, &x) in self.ids.iter().zip(&q.integers) {
+            sums[code as usize] += i64::from(x);
+        }
+        for &idx in &q.fields[col] {
+            let m = &mut q.metrics[idx];
+            for &(code, slot, count) in &self.groups {
+                let state = &mut m.states[slot];
+                state.count += count;
+                if m.op != Count {
+                    state.integer += i128::from(sums[code]);
+                }
+            }
+        }
+        true
+    }
+
+    fn expand(&self, slots: &mut Vec<usize>) {
+        if !slots.is_empty() || self.ids.is_empty() {
+            return;
+        }
+        let mut by_code = [usize::MAX; 128];
+        for &(code, slot, _) in &self.groups {
+            by_code[code] = slot;
+        }
+        slots.extend(self.ids.iter().map(|&id| by_code[id as usize]));
+    }
+}
+
 impl Grouped<'_> {
     pub(super) fn numeric_scan(&self) -> bool {
         let q = &self.query;
@@ -87,7 +136,8 @@ impl Grouped<'_> {
         let mut keep = Vec::new();
         let mut slots = Vec::new();
         let mut cache = Vec::new();
-        index.blocks(root, table, 0, a, b, |bytes, deleted, _| {
+        let mut codes = Codes::default();
+        index.aggregate_blocks(root, table, a..b, 0..1, 1, |bytes, deleted, lo, hi| {
             memory::admit("/query")?;
             report.raw_blocks += 1;
             let block = || project::Block::VerifiedContainer(bytes);
@@ -112,7 +162,17 @@ impl Grouped<'_> {
             let mut times = vec![];
             slots.clear();
             cache.clear();
-            let keys = self.dims.first().map_or(1, |&c| 1 | (1 << c));
+            codes.ids.clear();
+            codes.groups.clear();
+            let covered = !self.dims.is_empty()
+                && deleted.is_empty()
+                && lo >= a
+                && hi < b
+                && self.query.lower(lo)? == self.query.lower(hi)?;
+            let keys = self
+                .dims
+                .first()
+                .map_or(1, |&c| u64::from(!covered) | (1 << c));
             decoder.scan(block(), width, keys, |c, n, data| {
                 if c == 0 {
                     times = project::times(data, n);
@@ -131,10 +191,25 @@ impl Grouped<'_> {
                     }
                     return Ok(());
                 }
+                if covered {
+                    if mask == 0
+                        && let Some(ids) =
+                            project::short_dictionary(data, n, |code, key, count| {
+                                let (_, slot) = self.slot(lo, vec![key.map(<[u8]>::to_vec)])?;
+                                codes.groups.push((code, slot, count));
+                                Ok(())
+                            })?
+                    {
+                        codes.ids.extend_from_slice(ids);
+                        return Ok(());
+                    }
+                    slots.resize(n, usize::MAX);
+                    keep.resize(n, true);
+                }
                 cache.resize(n + 1, (0i64, usize::MAX));
                 project::visit_keys(data, n, |i, code, key| {
                     if keep[i] {
-                        let t = times[i];
+                        let t = if covered { lo } else { times[i] };
                         let (lower, slot) = cache[code];
                         if slot == usize::MAX
                             || t < lower
@@ -147,12 +222,15 @@ impl Grouped<'_> {
                     Ok(())
                 })
             })?;
-            if !keep.contains(&true) {
+            if codes.ids.is_empty() && !keep.contains(&true) {
                 report.pruned_blocks += 1;
                 return Ok(());
             }
             let q = &mut self.query;
             if !q.fields[0].is_empty() {
+                for &(_, slot, count) in &codes.groups {
+                    q.row_count(slot, count);
+                }
                 for &slot in &slots {
                     if slot != usize::MAX {
                         q.row_count(slot, 1);
@@ -163,6 +241,10 @@ impl Grouped<'_> {
                 return Ok(());
             }
             decoder.scan(block(), width, q.mask & !1, |c, n, data| {
+                if codes.accumulate(q, c, n, data) {
+                    return Ok(());
+                }
+                codes.expand(&mut slots);
                 let kind = &q.plan.columns[c].1;
                 if kind != "double precision" {
                     if q.batch_sum(c, n, data, Some(&slots)) {

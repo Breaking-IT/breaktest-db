@@ -269,29 +269,12 @@ pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut 
         out.extend(src.iter().map(|&id| dict[id as usize]));
         return true;
     }
-    if data[0] != numbers::PACKED {
+    let Some(packed) = packed_i32(data, n, kind) else {
         return false;
-    }
-    assert_eq!(take(&mut src, 1)[0] as usize, size);
-    let valid = take(&mut src, n.div_ceil(8));
-    if valid.iter().map(|b| b.count_ones() as usize).sum::<usize>() != n
-        || (n % 8 != 0 && valid.last().unwrap() >> (n % 8) != 0)
-    {
-        return false;
-    }
-    let width = take(&mut src, 1)[0] as usize;
-    if width > 32 {
-        return false;
-    }
-    let base = signed(get(&mut src));
-    let mask = (1u64 << width) - 1;
-    if base < i32::MIN as i64 || base > i32::MAX as i64 - mask as i64 {
-        return false;
-    }
-    let base = base as i32;
-    assert_eq!(src.len(), (width * n).div_ceil(8));
-    let used = width * n % 8;
-    assert!(used == 0 || src.last().unwrap() >> used == 0);
+    };
+    let Packed {
+        width, base, src, ..
+    } = packed;
     match width {
         0 => out.resize(n, base),
         8 => out.extend(src.iter().map(|&v| base + v as i32)),
@@ -301,25 +284,143 @@ pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut 
                 .iter()
                 .map(|&v| base + u16::from_le_bytes(v) as i32),
         ),
-        _ => {
-            // A 32-bit delta and a bit offset of at most seven fit one word.
-            // Decode independently so there is no inter-row shift dependency.
-            out.reserve(n);
-            for i in 0..n {
-                let bit = i * width;
-                let bytes = &src[bit / 8..];
-                let word = if let Some(word) = bytes.first_chunk::<8>() {
-                    u64::from_le_bytes(*word)
-                } else {
-                    let mut tail = [0; 8];
-                    tail[..bytes.len()].copy_from_slice(bytes);
-                    u64::from_le_bytes(tail)
-                };
-                out.push(base.wrapping_add(((word >> (bit % 8)) & mask) as i32));
-            }
+        _ => out.extend(packed.values()),
+    }
+    true
+}
+
+struct Packed<'a> {
+    src: &'a [u8],
+    n: usize,
+    base: i32,
+    width: usize,
+    mask: u64,
+}
+
+impl Packed<'_> {
+    fn values(&self) -> impl Iterator<Item = i32> + '_ {
+        // A 32-bit delta and a bit offset of at most seven fit one word.
+        (0..self.n).map(|i| {
+            let bit = i * self.width;
+            let bytes = &self.src[bit / 8..];
+            let word = if let Some(word) = bytes.first_chunk::<8>() {
+                u64::from_le_bytes(*word)
+            } else {
+                let mut tail = [0; 8];
+                tail[..bytes.len()].copy_from_slice(bytes);
+                u64::from_le_bytes(tail)
+            };
+            self.base
+                .wrapping_add(((word >> (bit % 8)) & self.mask) as i32)
+        })
+    }
+}
+
+fn packed_i32<'a>(data: &'a [u8], n: usize, kind: &str) -> Option<Packed<'a>> {
+    if data[0] != numbers::PACKED {
+        return None;
+    }
+    let size = match kind {
+        "bigint" => 8,
+        "integer" => 4,
+        _ => return None,
+    };
+    let mut src = &data[1..];
+    assert_eq!(take(&mut src, 1)[0] as usize, size);
+    let valid = take(&mut src, n.div_ceil(8));
+    if valid.iter().map(|b| b.count_ones() as usize).sum::<usize>() != n
+        || (n % 8 != 0 && valid.last().unwrap() >> (n % 8) != 0)
+    {
+        return None;
+    }
+    let width = take(&mut src, 1)[0] as usize;
+    if width > 32 {
+        return None;
+    }
+    let bits = get(&mut src);
+    let base = if size == 8 {
+        bits as i64
+    } else {
+        bits as i32 as i64
+    };
+    let mask = (1u64 << width) - 1;
+    if base < i32::MIN as i64 || base > i32::MAX as i64 - mask as i64 {
+        return None;
+    }
+    let base = base as i32;
+    assert_eq!(src.len(), (width * n).div_ceil(8));
+    let used = width * n % 8;
+    assert!(used == 0 || src.last().unwrap() >> used == 0);
+    Some(Packed {
+        src,
+        n,
+        base,
+        width,
+        mask,
+    })
+}
+
+/// A validated dense, nonnegative packed frame needs no row scratch buffer.
+pub(in crate::engine) fn packed_histogram(
+    data: &[u8],
+    n: usize,
+    kind: &str,
+    counts: &mut Vec<u64>,
+) -> bool {
+    let Some(packed) = packed_i32(data, n, kind) else {
+        return false;
+    };
+    if packed.base < 0 || packed.base as u64 + packed.mask >= 65536 {
+        return false;
+    }
+    let len = packed.base as usize + packed.mask as usize + 1;
+    if counts.len() < len {
+        counts.resize(len.next_power_of_two(), 0);
+    }
+    if packed.width == 0 {
+        counts[packed.base as usize] += n as u64;
+    } else {
+        for x in packed.values() {
+            counts[x as usize] += 1;
         }
     }
     true
+}
+
+/// Resolve only dictionary entries occurring in this frame, including ID 0
+/// for NULL. Longer varints and runs stay on the general key visitor.
+pub(in crate::engine) fn short_dictionary<'a>(
+    data: &'a [u8],
+    n: usize,
+    mut key: impl FnMut(usize, Option<&[u8]>, u64) -> Result<(), String>,
+) -> Result<Option<&'a [u8]>, String> {
+    if data[0] != 0 {
+        return Ok(None);
+    }
+    let mut src = &data[1..];
+    let len = get(&mut src) as usize;
+    if len > 127 {
+        return Ok(None);
+    }
+    let mut keys = [None; 128];
+    for entry in &mut keys[1..=len] {
+        let bytes = get(&mut src) as usize;
+        *entry = Some(take(&mut src, bytes));
+    }
+    if src.len() != n {
+        return Ok(None);
+    }
+    let mut counts = [0u64; 128];
+    for &id in src {
+        counts[id as usize] += 1;
+    }
+    for (id, count) in counts.into_iter().enumerate() {
+        if count != 0 {
+            assert!(id <= len);
+            key(id, keys[id], count)?;
+        }
+    }
+    Ok(Some(src))
 }
 
 /// Decode straight into the accumulator's signed, widened representation.

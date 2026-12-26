@@ -1423,3 +1423,121 @@ fn raw_total_widens_before_merging_and_preserves_null_only_buckets() {
     append(&db, Value::Array(vec![json!([9, i64::MAX, null]); 3]));
     assert!(call(&db, "aggregate", &q).unwrap_err().contains("overflow"));
 }
+
+#[test]
+fn dictionary_groups_and_histograms_match_row_scans_across_block_boundaries() {
+    let dir = Temp::new("group-codes");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(128);
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false],
+        ["x", "int64", false],
+        ["label", "text", true],
+        ["y", "int32", true],
+        ["z", "float64", false],
+        ["w", "int32", false]
+    ]);
+    call(&db, "create", &spec).unwrap();
+    // Alternate dictionary order, nullable keys and overlapping time ranges.
+    let rows: Vec<_> = (0..16384_i64)
+        .map(|i| {
+            let key =
+                [None, Some("north"), Some("west"), Some("east")][((i + i / 128) % 4) as usize];
+            let x = if i % 1024 == 0 { 1i64 << 40 } else { i % 113 };
+            json!([
+                i % 8192,
+                x,
+                key,
+                (i % 7 != 0).then_some(i - 230),
+                ([1e20, -1e20, 0.5][(i % 3) as usize]),
+                i % 91 - 40
+            ])
+        })
+        .collect();
+    append(&db, Value::Array(rows));
+    let grouped = json!({"table":"points","start":0,"end":8192,"interval":1024,
+      "group_by":["label"],"use_rollups":false,
+      "aggregates":[["count","*"],["count","x"],["sum","x"],["avg","x"],
+        ["sum","y"],["count","y"],["sum","z"],["sum","w"],["count","w"]]});
+    let mut filtered = grouped.clone();
+    filtered["filters"] = json!([["x", "gt", 37]]);
+    let mut clipped = grouped.clone();
+    clipped["start"] = json!(27);
+    clipped["end"] = json!(8171);
+    clipped["origin"] = json!(13);
+    let mut queries = vec![grouped, filtered, clipped];
+    for key in ["x", "y", "w"] {
+        for measure in ["*", key] {
+            for (a, b) in [(0, 8192), (17, 8171)] {
+                queries.push(json!({"table":"points","start":a,"end":b,"interval":8192,
+                    "group_by":[key],"use_rollups":false,"aggregates":[["count",measure]]}));
+            }
+        }
+    }
+    let scan = || {
+        queries
+            .iter()
+            .map(|q| call(&db, "aggregate", q).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = scan();
+    call(&db, "flush", &json!({})).unwrap();
+    for ((q, expected), actual) in queries.iter().zip(before).zip(scan()) {
+        assert_eq!(expected, actual, "{q}");
+    }
+    let preview = call(
+        &db,
+        "delete",
+        &json!({"tables":["points"],"dry_run":true,"start":33,"end":39}),
+    )
+    .unwrap();
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":preview["confirmation"]}),
+    )
+    .unwrap();
+    append(&db, json!([[37, 9, null, 7, 0.125, -3]]));
+    let mut count = queries[3].clone();
+    count["explain"] = json!(true);
+    let h = call(&db, "aggregate", &count).unwrap();
+    assert_eq!(h["plan"]["raw_blocks"], 128);
+    for q in [&queries[0], &queries[3]] {
+        let got = call(&db, "aggregate", q).unwrap();
+        let mut reference = q.clone();
+        reference["aggregates"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["first", "label"]));
+        let mut generic = call(&db, "aggregate", &reference).unwrap();
+        for row in generic["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().pop();
+        }
+        assert_eq!(got["rows"], generic["rows"]);
+    }
+}
+
+#[test]
+fn sparse_histogram_merges_repeated_outliers_across_workers() {
+    let dir = Temp::new("sparse-histogram");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(512);
+    call(&db, "create", &spec).unwrap();
+    for _ in 0..2 {
+        let rows = (0..20000_i64)
+            .map(|i| json!([0, 70000 + i, null]))
+            .collect();
+        append(&db, Value::Array(rows));
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    let q = json!({"table":"points","start":0,"end":1,"interval":1,
+        "group_by":["watts"],"aggregates":[["count","*"]],"use_rollups":false});
+    let got = call(&db, "aggregate", &q).unwrap();
+    let rows = got["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 20000);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row, &json!([0, 70000 + i, 2]));
+    }
+}
