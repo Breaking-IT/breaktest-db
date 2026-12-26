@@ -7,7 +7,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-type Range = (i64, i64);
+// One shared LRU and byte budget. Studio excludes failed durations,
+// while Platform includes them. Counts and failure totals use all rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Requests { successful_only: bool },
+    Transactions { successful_only: bool },
+}
+type Range = (Source, i64, i64);
 type Label = (Option<String>, Option<String>);
 type Frozen = Vec<(Label, i64, i64, Vec<(i64, u64)>)>;
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -100,6 +107,7 @@ impl Cache {
 
     fn reduce(
         &self,
+        source: Source,
         start: i64,
         end: i64,
         budget: usize,
@@ -112,7 +120,7 @@ impl Cache {
             return scan(start, end, 0, 1).pop().unwrap();
         }
         let mut result = Groups::new();
-        if let Some(tile) = self.lookup((start, end)) {
+        if let Some(tile) = self.lookup((source, start, end)) {
             tile.add_to(&mut result);
             return result;
         }
@@ -130,7 +138,7 @@ impl Cache {
             let mut left = start;
             while left < end {
                 let mut right = left.saturating_add(width).min(end);
-                if let Some(tile) = self.lookup((left, right)) {
+                if let Some(tile) = self.lookup((source, left, right)) {
                     tile.add_to(&mut result);
                     left = right;
                     continue;
@@ -138,7 +146,7 @@ impl Cache {
                 let mut count = 1;
                 while right < end {
                     let next = right.saturating_add(width).min(end);
-                    if self.lookup((right, next)).is_some() {
+                    if self.lookup((source, right, next)).is_some() {
                         break;
                     }
                     right = next;
@@ -148,7 +156,7 @@ impl Cache {
                 assert_eq!(parts.len(), count);
                 for part in parts {
                     let next = left.saturating_add(width).min(end);
-                    self.save((left, next), &part, budget);
+                    self.save((source, left, next), &part, budget);
                     for (label, g) in part {
                         result.entry(label).or_default().merge(g);
                     }
@@ -156,7 +164,7 @@ impl Cache {
                 }
             }
         }
-        self.save((start, end), &result, budget);
+        self.save((source, start, end), &result, budget);
         result
     }
 }
@@ -176,6 +184,7 @@ impl Tile {
 
 pub(super) fn query(
     s: &State,
+    source: Source,
     start: i64,
     end: i64,
     mut scan: impl FnMut(i64, i64, i64, usize) -> Vec<Groups>,
@@ -183,7 +192,7 @@ pub(super) fn query(
     if !s.sealed || start < 0 || end <= start || end > MAX_SECONDS * 1_000_000 {
         return scan(start, end, 0, 1).pop().unwrap();
     }
-    s.windows.reduce(start, end, budget(), scan)
+    s.windows.reduce(source, start, end, budget(), scan)
 }
 
 #[test]
@@ -213,7 +222,15 @@ fn shifted_windows_reuse_tiles_without_rounding_or_losing_errors() {
     };
     for (shift, expected) in [(0, 1), (0, 1), (8, 2)] {
         let a = start + shift * 1_000_000;
-        let result = cache.reduce(a, a + 64_000_000, budget, read);
+        let result = cache.reduce(
+            Source::Requests {
+                successful_only: false,
+            },
+            a,
+            a + 64_000_000,
+            budget,
+            read,
+        );
         assert_eq!(calls.get(), expected);
         let g = result.values().next().unwrap();
         assert_eq!((g.count, g.failed), (64, 32));
@@ -222,7 +239,15 @@ fn shifted_windows_reuse_tiles_without_rounding_or_losing_errors() {
             (shift..shift + 64).map(|i| (i - 1, 1)).collect::<Vec<_>>()
         );
     }
-    cache.reduce(start, start + 64_000_000, 0, read);
+    cache.reduce(
+        Source::Requests {
+            successful_only: false,
+        },
+        start,
+        start + 64_000_000,
+        0,
+        read,
+    );
     assert_eq!(calls.get(), 3);
     assert!(cache.0.lock().unwrap().is_empty());
 }
@@ -252,12 +277,72 @@ impl Group {
 fn partial_final_tile_and_interior_hit_split_the_scan() {
     let cache = Cache::default();
     let budget = 4 << 20;
-    cache.save((1_000_000, 2_000_000), &Groups::new(), budget);
+    cache.save(
+        (
+            Source::Requests {
+                successful_only: false,
+            },
+            1_000_000,
+            2_000_000,
+        ),
+        &Groups::new(),
+        budget,
+    );
     let mut scans = vec![];
-    cache.reduce(0, 3_000_001, budget, |a, b, _, count| {
-        scans.push((a, b, count));
-        (0..count).map(|_| Groups::new()).collect()
-    });
+    cache.reduce(
+        Source::Requests {
+            successful_only: false,
+        },
+        0,
+        3_000_001,
+        budget,
+        |a, b, _, count| {
+            scans.push((a, b, count));
+            (0..count).map(|_| Groups::new()).collect()
+        },
+    );
     assert_eq!(scans, [(0, 1_000_000, 1), (2_000_000, 3_000_001, 2)]);
-    assert!(cache.lookup((3_000_000, 3_000_001)).is_some());
+    assert!(
+        cache
+            .lookup((
+                Source::Requests {
+                    successful_only: false
+                },
+                3_000_000,
+                3_000_001
+            ))
+            .is_some()
+    );
+}
+
+#[test]
+fn same_window_keeps_source_and_failed_duration_policy_separate() {
+    let cache = Cache::default();
+    let budget = 4 << 20;
+    for successful_only in [false, true] {
+        for source in [
+            Source::Requests { successful_only },
+            Source::Transactions { successful_only },
+        ] {
+            let time = if matches!(source, Source::Requests { .. }) {
+                17
+            } else {
+                23
+            };
+            let first = cache.reduce(source, 1, 2, budget, |_, _, _, _| {
+                let mut g = Group::default();
+                g.add(Some(false), Some(42), successful_only);
+                g.add(Some(true), Some(time), successful_only);
+                vec![Groups::from([((None, None), g)])]
+            });
+            let again = cache.reduce(source, 1, 2, budget, |_, _, _, _| panic!("cache miss"));
+            for groups in [first, again] {
+                let g = groups.into_values().next().unwrap();
+                assert_eq!((g.count, g.failed), (2, 1));
+                let bins = g.bins();
+                assert_eq!(bins.get(&time), Some(&1));
+                assert_eq!(bins.contains_key(&42), !successful_only);
+            }
+        }
+    }
 }

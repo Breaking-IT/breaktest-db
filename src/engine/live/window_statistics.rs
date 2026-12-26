@@ -75,9 +75,13 @@ impl Group {
 type Groups = BTreeMap<(Option<String>, Option<String>), Group>;
 
 pub(super) fn requests(state: &State, start: i64, end: i64, successful_only: bool) -> Groups {
-    request_tiles(state, start, end, successful_only, 0, 1)
-        .pop()
-        .unwrap()
+    hierarchy::query(
+        state,
+        hierarchy::Source::Requests { successful_only },
+        start,
+        end,
+        |a, b, width, count| request_tiles(state, a, b, successful_only, width, count),
+    )
 }
 
 fn request_tiles(
@@ -204,11 +208,24 @@ pub(super) fn transactions(state: &State, start: i64, end: i64, successful_only:
     let engine = state.engine.as_ref().unwrap();
     let mut groups = Groups::new();
     if state.sealed {
-        let mut index = TransactionGroups::default();
-        engine.scan_transaction_timings(start, end, |_, name, success, duration| {
-            index.add(name, success, duration.map(i64::from), successful_only);
-        });
-        groups = index.finish();
+        return hierarchy::query(
+            state,
+            hierarchy::Source::Transactions { successful_only },
+            start,
+            end,
+            |a, b, width, count| {
+                let mut tiles: Vec<_> = (0..count).map(|_| TransactionGroups::default()).collect();
+                engine.scan_transaction_timings(a, b, |time, name, success, duration| {
+                    let i = if count == 1 {
+                        0
+                    } else {
+                        ((time - a) / width) as usize
+                    };
+                    tiles[i].add(name, success, duration.map(i64::from), successful_only);
+                });
+                tiles.into_iter().map(TransactionGroups::finish).collect()
+            },
+        );
     } else {
         engine.scan_projected("transactions", start, end, &[0, 3, 4, 7], |r| {
             groups.entry((text(&r[3]), None)).or_default().add(
@@ -226,9 +243,7 @@ pub(super) fn query(s: &State, q: &Value) -> Result<Value> {
     let start = q["start_us"].as_i64().ok_or("400 start_us")?;
     let end = q["end_us"].as_i64().ok_or("400 end_us")?;
     let groups = match q["source"].as_str() {
-        Some("requests") => hierarchy::query(s, start, end, |a, b, width, count| {
-            request_tiles(s, a, b, false, width, count)
-        }),
+        Some("requests") => requests(s, start, end, false),
         Some("transactions") => transactions(s, start, end, false),
         _ => return Err("400 source".into()),
     };
