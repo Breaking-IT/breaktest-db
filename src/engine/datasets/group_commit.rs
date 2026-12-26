@@ -6,7 +6,14 @@ use std::{sync::MutexGuard, time::Duration};
 // Bound extra memory and CPU spent on speculative work before admission.
 // Excess callers retain the ordinary in-buffer path and its backlog checks.
 pub(super) const PREPARE_LIMIT: usize = 8;
-const GATHER_BUDGET: Duration = Duration::from_micros(250);
+static GATHER_BUDGET: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    let micros = std::env::var("BREAKTEST_DB_DIRECT_GATHER_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(250)
+        .min(2000);
+    Duration::from_micros(micros)
+});
 const SPACE_BUDGET: Duration = Duration::from_millis(16);
 
 impl State {

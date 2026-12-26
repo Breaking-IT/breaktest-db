@@ -111,6 +111,10 @@ impl Index {
         .publish(root)
     }
     fn publish(&self, root: &Path) -> Result<()> {
+        self.stage(root)?;
+        publish(root.join(PENDING), root.join(CATALOG)).map_err(storage)
+    }
+    fn stage(&self, root: &Path) -> Result<()> {
         let data = serde_json::to_vec(self).map_err(storage)?;
         let (magic, data) = if self.audit.is_empty() {
             (MAGIC, data)
@@ -131,9 +135,7 @@ impl Index {
             .and_then(|_| f.write_all(&Sha256::digest(&data)))
             .and_then(|_| f.write_all(&data))
             .and_then(|_| f.sync_all())
-            .map_err(storage)?;
-        drop(f);
-        publish(tmp, root.join(CATALOG)).map_err(storage)
+            .map_err(storage)
     }
     fn read_catalog(root: &Path, schema: &str) -> Result<Self> {
         let bytes = fs::read(root.join(CATALOG)).map_err(storage)?;
@@ -559,7 +561,8 @@ struct Transaction<'a> {
     root: &'a Path,
     limit: u64,
     next: Index,
-    active: Option<(PathBuf, BufWriter<File>)>,
+    active: Option<pipeline::Writer>,
+    parked: Option<Vec<pipeline::Writer>>,
     new_shard: bool,
 }
 impl Transaction<'_> {
@@ -648,7 +651,9 @@ impl Transaction<'_> {
             .root
             .join(parts.last().unwrap().name(period, parts.len() - 1));
         if self.active.as_ref().is_none_or(|(p, _)| p != &path) {
-            self.close()?;
+            self.switch(&path)?;
+        }
+        if self.active.is_none() {
             let part = self
                 .next
                 .partitions
@@ -733,6 +738,7 @@ fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
     data
 }
 
+mod pipeline;
 mod prepare;
 pub(super) use prepare::prepare_blocks;
 
@@ -829,6 +835,7 @@ pub(super) fn commit_repaired(
         limit: s.max_file_bytes,
         next: index,
         active: None,
+        parked: (dataset.direct_commit && pipeline::enabled()).then(Vec::new),
         new_shard: false,
     };
     for frame in repairs {
@@ -898,10 +905,6 @@ pub(super) fn commit_repaired(
             }
         }
     }
-    tx.close()?;
-    if tx.new_shard {
-        sync_directory(&dataset.root).map_err(storage)?;
-    }
     tx.next.tails = tails;
     tx.next.commits = tx
         .next
@@ -911,8 +914,7 @@ pub(super) fn commit_repaired(
     if let Some(mark) = &buffer.checkpoint {
         tx.next.checkpoint = Some(mark.clone());
     }
-    tx.next.publish(&dataset.root)?;
-    Ok(tx.next)
+    tx.finish()
 }
 
 #[cfg(test)]
@@ -1062,6 +1064,7 @@ impl Dataset {
                         ..Default::default()
                     },
                     active: Some((path.clone(), BufWriter::with_capacity(256 << 10, f))),
+                    parked: None,
                     new_shard: false,
                 };
                 let mut shard_saved = 0;

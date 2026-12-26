@@ -36,6 +36,7 @@ fn interrupted_rotation_reclaims_only_unpublished_files_after_validation() {
         limit: HEADER + 4,
         next: Index::open(root, &profile, false).unwrap(),
         active: None,
+        parked: None,
         new_shard: false,
     };
     tx.append_block(202500, "check/0", 0, 1, b"one").unwrap();
@@ -92,7 +93,7 @@ fn retry_after_rename_reuses_published_checkpoint() {
     )
     .unwrap();
     Index::init(root, &profile).unwrap();
-    let dataset = Dataset::open(root.clone(), false, super::super::Policy::default()).unwrap();
+    let dataset = Dataset::open_with_direct(root.clone(), false, true).unwrap();
     let old = Index::open(root, &profile, true).unwrap();
     let mut rows = Buffer::default();
     let plan = &dataset.plans["check"];
@@ -130,6 +131,7 @@ fn buffered_offsets_match_legacy_frames_across_publications() {
             limit: 1 << 30,
             next: index,
             active: None,
+            parked: None,
             new_shard: false,
         };
         for time in range {
@@ -176,4 +178,123 @@ fn buffered_offsets_match_legacy_frames_across_publications() {
         })
         .unwrap();
     assert_eq!(seen, 257);
+}
+
+#[test]
+fn parallel_and_serial_interleaved_shards_are_byte_identical() {
+    fn publication(root: &Path, parallel: bool) -> BTreeMap<String, Vec<u8>> {
+        let profile = profile();
+        Index::init(root, &profile).unwrap();
+        for round in 0..2 {
+            let mut tx = Transaction {
+                root,
+                limit: HEADER + 32,
+                next: Index::open(root, &profile, false).unwrap(),
+                active: None,
+                parked: parallel.then(Vec::new),
+                new_shard: false,
+            };
+            // Both revisit still-buffered writers and evict older ones. A
+            // rotation in one period must leave all other offsets intact.
+            let periods = [1, 2, 1, 3, 4, 1, 5, 6, 2, 4, 1];
+            for i in 0..44 {
+                let t = round * 44 + i;
+                let period = 202500 + periods[(i % 11) as usize];
+                tx.append_block(period, "check/0", t, t, &[t as u8; 3])
+                    .unwrap();
+            }
+            tx.finish().unwrap();
+            sync_directory(root).unwrap();
+        }
+        let index = Index::open(root, &profile, false).unwrap();
+        let mut values = Vec::new();
+        index
+            .blocks(root, "check", 0, 0, 100, |block, _, _| {
+                values.push(block[0]);
+                Ok(())
+            })
+            .unwrap();
+        values.sort_unstable();
+        assert_eq!(values, (0..88u8).collect::<Vec<_>>());
+        fs::read_dir(root)
+            .unwrap()
+            .map(|item| {
+                let item = item.unwrap();
+                (
+                    item.file_name().into_string().unwrap(),
+                    fs::read(item.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+    let serial = Temp::new("serial");
+    let parallel = Temp::new("parallel");
+    assert_eq!(
+        publication(&serial.0, false),
+        publication(&parallel.0, true)
+    );
+}
+
+#[test]
+fn failed_staging_keeps_previous_catalog_and_retries_once() {
+    let dir = Temp::new("stage-retry");
+    let root = &dir.0;
+    let profile = profile();
+    Index::init(root, &profile).unwrap();
+    let append = || {
+        let mut tx = Transaction {
+            root,
+            limit: 1 << 20,
+            next: Index::open(root, &profile, true).unwrap(),
+            active: None,
+            parked: Some(Vec::new()),
+            new_shard: false,
+        };
+        for period in [202501, 202502, 202501] {
+            tx.append_block(period, "check/0", 0, 0, b"immutable")
+                .unwrap();
+        }
+        tx.finish()?;
+        sync_directory(root).map_err(storage)
+    };
+    fs::create_dir(root.join(PENDING)).unwrap();
+    assert!(append().is_err());
+    assert_eq!(Index::open(root, &profile, true).unwrap().bytes(), 0);
+    fs::remove_dir(root.join(PENDING)).unwrap();
+    append().unwrap();
+    let index = Index::open(root, &profile, false).unwrap();
+    assert_eq!(index.bytes(), 2 * HEADER + 3 * 9);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_shard_sync_never_publishes_staged_catalog() {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let dir = Temp::new("sync-error");
+    let root = &dir.0;
+    let profile = profile();
+    Index::init(root, &profile).unwrap();
+    let mut tx = Transaction {
+        root,
+        limit: 1 << 20,
+        next: Index::open(root, &profile, false).unwrap(),
+        active: None,
+        parked: Some(Vec::new()),
+        new_shard: false,
+    };
+    tx.append_block(202501, "check/0", 0, 0, b"immutable")
+        .unwrap();
+    // A socket accepts writes but cannot complete a file sync. Force one
+    // failure alongside a real shard sync and a writable staging path.
+    let (a, _b) = UnixStream::pair().unwrap();
+    let invalid = File::from(OwnedFd::from(a));
+    tx.parked
+        .as_mut()
+        .unwrap()
+        .push((root.join("socket"), BufWriter::new(invalid)));
+    assert!(tx.finish().is_err());
+    let index = Index::open(root, &profile, false).unwrap();
+    assert_eq!(index.bytes(), 0);
+    assert!(!root.join(PENDING).exists());
+    assert!(!root.join(file_name(202501, 0)).exists());
 }
