@@ -115,8 +115,14 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<Index> {
+    pub(super) fn finish(mut self, small: bool) -> Result<Index> {
         if let Some(writers) = self.parked.take() {
+            // For short direct batches, make the pending catalog ready for
+            // writeback before starting either sync. Both files still need
+            // their own successful sync before the atomic catalog rename.
+            let pending = small
+                .then(|| self.next.write_pending(self.root))
+                .transpose()?;
             let mut barrier = Barrier::new();
             for (_, mut writer) in writers.into_iter().chain(self.active.take()) {
                 writer.flush().map_err(storage)?;
@@ -124,7 +130,11 @@ impl Transaction<'_> {
             }
             // Staging is private. A failure at either barrier leaves the
             // old catalog as the only published prefix.
-            self.next.stage(self.root)?;
+            if let Some(file) = pending {
+                file.sync_all().map_err(storage)?;
+            } else {
+                self.next.stage(self.root)?;
+            }
             barrier.wait()?;
             if self.new_shard {
                 sync_directory(self.root).map_err(storage)?;

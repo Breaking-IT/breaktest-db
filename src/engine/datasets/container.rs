@@ -115,6 +115,9 @@ impl Index {
         publish(root.join(PENDING), root.join(CATALOG)).map_err(storage)
     }
     fn stage(&self, root: &Path) -> Result<()> {
+        self.write_pending(root)?.sync_all().map_err(storage)
+    }
+    fn write_pending(&self, root: &Path) -> Result<File> {
         let data = serde_json::to_vec(self).map_err(storage)?;
         let (magic, data) = if self.audit.is_empty() {
             (MAGIC, data)
@@ -134,8 +137,8 @@ impl Index {
         f.write_all(magic)
             .and_then(|_| f.write_all(&Sha256::digest(&data)))
             .and_then(|_| f.write_all(&data))
-            .and_then(|_| f.sync_all())
-            .map_err(storage)
+            .map_err(storage)?;
+        Ok(f)
     }
     fn read_catalog(root: &Path, schema: &str) -> Result<Self> {
         let bytes = fs::read(root.join(CATALOG)).map_err(storage)?;
@@ -740,6 +743,7 @@ fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
 
 mod pipeline;
 mod prepare;
+mod small;
 pub(super) use prepare::prepare_blocks;
 
 // Each helper owns a stripe of blocks. A rendezvous channel limits it to
@@ -830,6 +834,7 @@ pub(super) fn commit_repaired(
     repairs: &[super::repair::Frame],
 ) -> Result<Index> {
     let s = &dataset.profile.settings;
+    let small = dataset.direct_commit && repairs.is_empty() && small::enabled(buffer);
     let mut tx = Transaction {
         root: &dataset.root,
         limit: s.max_file_bytes,
@@ -847,6 +852,9 @@ pub(super) fn commit_repaired(
         let key = format!("{name}/0");
         for section in chunks.chunk_by(|a, b| a.period == b.period) {
             let period = section[0].period;
+            if small && tx.append_small(name, &key, plan, section, s.max_block_rows)? {
+                continue;
+            }
             let workers =
                 if section.len() > 1 && section.iter().map(|c| c.len()).sum::<usize>() >= 8192 {
                     compression_workers()
@@ -914,7 +922,7 @@ pub(super) fn commit_repaired(
     if let Some(mark) = &buffer.checkpoint {
         tx.next.checkpoint = Some(mark.clone());
     }
-    tx.finish()
+    tx.finish(small)
 }
 
 #[cfg(test)]

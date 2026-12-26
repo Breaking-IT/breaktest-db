@@ -203,7 +203,7 @@ fn parallel_and_serial_interleaved_shards_are_byte_identical() {
                 tx.append_block(period, "check/0", t, t, &[t as u8; 3])
                     .unwrap();
             }
-            tx.finish().unwrap();
+            tx.finish(round == 1).unwrap();
             sync_directory(root).unwrap();
         }
         let index = Index::open(root, &profile, false).unwrap();
@@ -241,7 +241,7 @@ fn failed_staging_keeps_previous_catalog_and_retries_once() {
     let root = &dir.0;
     let profile = profile();
     Index::init(root, &profile).unwrap();
-    let append = || {
+    let append = |early| {
         let mut tx = Transaction {
             root,
             limit: 1 << 20,
@@ -254,14 +254,15 @@ fn failed_staging_keeps_previous_catalog_and_retries_once() {
             tx.append_block(period, "check/0", 0, 0, b"immutable")
                 .unwrap();
         }
-        tx.finish()?;
+        tx.finish(early)?;
         sync_directory(root).map_err(storage)
     };
     fs::create_dir(root.join(PENDING)).unwrap();
-    assert!(append().is_err());
+    assert!(append(false).is_err());
+    assert!(append(true).is_err());
     assert_eq!(Index::open(root, &profile, true).unwrap().bytes(), 0);
     fs::remove_dir(root.join(PENDING)).unwrap();
-    append().unwrap();
+    append(true).unwrap();
     let index = Index::open(root, &profile, false).unwrap();
     assert_eq!(index.bytes(), 2 * HEADER + 3 * 9);
 }
@@ -269,6 +270,12 @@ fn failed_staging_keeps_previous_catalog_and_retries_once() {
 #[cfg(unix)]
 #[test]
 fn failed_shard_sync_never_publishes_staged_catalog() {
+    fail_shard_sync(false);
+    fail_shard_sync(true);
+}
+
+#[cfg(unix)]
+fn fail_shard_sync(early: bool) {
     use std::os::{fd::OwnedFd, unix::net::UnixStream};
     let dir = Temp::new("sync-error");
     let root = &dir.0;
@@ -292,7 +299,7 @@ fn failed_shard_sync_never_publishes_staged_catalog() {
         .as_mut()
         .unwrap()
         .push((root.join("socket"), BufWriter::new(invalid)));
-    assert!(tx.finish().is_err());
+    assert!(tx.finish(early).is_err());
     let index = Index::open(root, &profile, false).unwrap();
     assert_eq!(index.bytes(), 0);
     assert!(!root.join(PENDING).exists());
