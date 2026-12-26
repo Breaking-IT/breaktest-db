@@ -428,9 +428,12 @@ pub(crate) struct EncodedBlock {
 }
 /// Encode `rows` in `order` (at most `codec::MAX_ROWS`). Needs no run state.
 pub(crate) fn encode_packed(level: i32, rows: &(impl std::ops::Index<usize, Output = PackedRaw> + Sync + ?Sized), order: Vec<u32>) -> EncodedBlock {
+    encode_packed_mode(level, rows, order, false)
+}
+fn encode_packed_mode(level: i32, rows: &(impl std::ops::Index<usize, Output = PackedRaw> + Sync + ?Sized), order: Vec<u32>, compact: bool) -> EncodedBlock {
     let _profile = crate::engine::profile::span("encode_block");
     let c = raw_columns();
-    let bytes = codec::encode_numeric(order.len(), &c, level, |r, col| rows[order[r] as usize].value(col));
+    let bytes = codec::encode_numeric(order.len(), &c, level, compact, |r, col| rows[order[r] as usize].value(col));
     EncodedBlock {
         bytes, rows: order.len(),
         min_time: order.iter().map(|&i| rows[i as usize].time).min(),
@@ -439,7 +442,7 @@ pub(crate) fn encode_packed(level: i32, rows: &(impl std::ops::Index<usize, Outp
     }
 }
 /// Sort and encode a whole raw buffer into decoder-bounded blocks.
-fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>) -> Vec<EncodedBlock> {
+fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>, compact: bool) -> Vec<EncodedBlock> {
     // Subdivide only large mixed buffers (>80k rows, keeping 75k-row pinned
     // benchmark payloads byte-identical). When subdividing, co-locate all
     // series of each sampler via `ranks` so sampler-filtered queries prune
@@ -451,13 +454,13 @@ fn encode_buffer(level: i32, rows: &PackedRows, ranks: Option<&[u32]>) -> Vec<En
     let mixed = split_candidate
         && rows[order[0] as usize].series != rows[*order.last().unwrap() as usize].series;
     let size = if mixed { PART } else { codec::MAX_ROWS };
-    if order.len() <= size { return vec![encode_packed(level, rows, order)]; }
+    if order.len() <= size { return vec![encode_packed_mode(level, rows, order, compact)]; }
     let lanes = if mixed { 6 } else { 1 };
     let mut blocks = Vec::new();
     for batch in order.chunks(size * lanes) {
         std::thread::scope(|scope| {
             let tasks: Vec<_> = batch.chunks(size)
-                .map(|part| scope.spawn(move || encode_packed(level, rows, part.to_vec())))
+                .map(|part| scope.spawn(move || encode_packed_mode(level, rows, part.to_vec(), compact)))
                 .collect();
             for task in tasks { blocks.push(task.join().unwrap()); }
         });
@@ -594,6 +597,7 @@ pub(crate) struct LiveFiles {
     pub series: Dict<SeriesRows>,
     pub(crate) tag_sets: HashMap<Vec<u8>,u32>,
     pub(crate) tag_values: BTreeMap<String,std::collections::HashSet<String>>,
+    compact_request_columns: bool,
     pub(crate) tag_bytes: usize,
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
@@ -813,6 +817,7 @@ impl LiveFiles {
             packed: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             series: Dict::default(),
+            compact_request_columns: false,
             tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),
             label_ids: HashMap::default(),
@@ -997,6 +1002,7 @@ impl LiveFiles {
             // A full flush encodes every buffer in parallel, then waits below.
             if !synchronous && !self.asynchronous {while self.inflight.len()>=MAX_INFLIGHT {self.publish_oldest();}}
             let rows=self.packed.remove(&key).unwrap();let charge=rows.len()*PACKED_CHARGE;
+            let compact = self.compact_request_columns && key.1=="requests_raw";
             let ranks = (rows.len() > 80_000 && key.1 == "requests_raw")
                 .then(|| sampler_ranks(&self.series.rows))
                 .flatten();
@@ -1004,7 +1010,7 @@ impl LiveFiles {
             self.inflight_bytes+=job.rows.len()*PACKED_CHARGE;
             let (worker,level)=(job.clone(),self.files.level);
             encode_later(move || {
-                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffer(level,&worker.rows,ranks.as_deref())));
+                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode_buffer(level,&worker.rows,ranks.as_deref(), compact)));
                 *worker.blocks.lock().unwrap()=Some(result);
                 worker.done.notify_all();
             });
@@ -1576,6 +1582,7 @@ impl LiveFiles {
     /// and insertion is batched while retaining the existing pressure-flush bound.
     pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, mut rows:Vec<PackedRaw>, config:&Value) {
         self.publish_encoded(false);
+        self.compact_request_columns = config["compact_request_columns"] == true;
         let source_cell=Some(source.to_string().into_bytes());
         // Producers repeat the same series every batch: find them by the hash
         // computed while decoding, comparing cells without building a key.

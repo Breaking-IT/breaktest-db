@@ -1,11 +1,15 @@
 //! Numeric projection for raw request timings and trends. Keep the three or
 //! four input slices in the scan loop and dispatch on encoding once per block.
-use super::{ColumnCursor, get, skip_varint, take, unzig};
+use super::{ColumnCursor, DENSE_I32, get, skip_varint, take, unzig};
 
 #[inline]
 pub(super) fn number(input: &mut &[u8], tag: u8, base: i64, previous: &mut i64) -> Option<i64> {
-    assert!(matches!(tag, 4 | 8 | 9));
-    let present = take(input, 1)[0];
+    assert!(matches!(tag, 4 | 8 | 9 | DENSE_I32));
+    let present = if tag == DENSE_I32 {
+        1
+    } else {
+        take(input, 1)[0]
+    };
     assert!(present <= 1);
     if present == 0 {
         return None;
@@ -13,7 +17,7 @@ pub(super) fn number(input: &mut &[u8], tag: u8, base: i64, previous: &mut i64) 
     let v = get(input);
     let x = if tag == 8 {
         previous.wrapping_add(unzig(v))
-    } else if tag == 4 {
+    } else if matches!(tag, 4 | DENSE_I32) {
         let x = base.checked_add(i64::try_from(v).unwrap()).unwrap();
         i32::try_from(x).unwrap();
         x
@@ -42,11 +46,7 @@ pub(super) fn scan_filtered_3(
     allowed: &[bool],
     out: &mut Vec<Option<i64>>,
 ) -> bool {
-    if columns.len() != 3
-        || columns[0].tag != 8
-        || columns[1].tag != 4
-        || columns[2].tag != 4
-    {
+    if columns.len() != 3 || columns[0].tag != 8 || columns[1].tag != 4 || columns[2].tag != 4 {
         return false;
     }
     let mut t_in = &columns[0].data[columns[0].pos..];

@@ -4,6 +4,9 @@ pub(super) mod cache;
 pub(super) mod jvm;
 pub(super) mod adaptive;
 mod requests;
+// Same frame of reference as tag 4. Every integer is present so there
+// are no presence flags. Only opt-in native request payloads emit it.
+const DENSE_I32: u8 = 0x84;
 pub(super) const MAX_ROWS: usize = 1_000_000;
 #[inline]
 fn put(mut x: u64, b: &mut Vec<u8>) {
@@ -140,11 +143,11 @@ fn encode_cells<'a>(
 #[cfg(test)]
 fn decode(mut b: &[u8], rows: &mut [Row]) {
     let tag = take(&mut b, 1)[0];
-    if tag == 4 || tag == 8 || tag == 9 {
+    if matches!(tag, 4 | 8 | 9 | DENSE_I32) {
         let base = if tag == 8 { 0 } else { i64v(take(&mut b, 8)) };
         let mut previous = 0i64;
         for row in rows {
-            let present = take(&mut b, 1)[0];
+            let present = if tag == DENSE_I32 { 1 } else { take(&mut b, 1)[0] };
             assert!(present <= 1);
             row.push(if present == 0 {
                 None
@@ -156,7 +159,7 @@ fn decode(mut b: &[u8], rows: &mut [Row]) {
                     i64::try_from(base as i128 + v as i128).unwrap()
                 };
                 previous = x;
-                Some(if tag == 4 {
+                Some(if matches!(tag, 4 | DENSE_I32) {
                     i32::try_from(x).unwrap().to_be_bytes().to_vec()
                 } else {
                     x.to_be_bytes().to_vec()
@@ -197,7 +200,7 @@ impl ColumnCursor {
         let tag = take(&mut b, 1)[0];
         let mut base = 0;
         let mut dictionary = Vec::new();
-        if matches!(tag, 4 | 8 | 9) {
+        if matches!(tag, 4 | 8 | 9 | DENSE_I32) {
             if tag != 8 {
                 base = i64v(take(&mut b, 8));
             }
@@ -238,7 +241,7 @@ impl ColumnCursor {
         let value = if self.tag == 0 {
             self.dictionary[get(&mut b) as usize].map(|(a, e)| self.data[a..e].to_vec())
         } else {
-            let present = take(&mut b, 1)[0];
+            let present = if self.tag == DENSE_I32 { 1 } else { take(&mut b, 1)[0] };
             assert!(present <= 1);
             if present == 0 {
                 None
@@ -250,7 +253,7 @@ impl ColumnCursor {
                     i64::try_from(self.base as i128 + v as i128).unwrap()
                 };
                 self.previous = x;
-                Some(if self.tag == 4 {
+                Some(if matches!(self.tag, 4 | DENSE_I32) {
                     i32::try_from(x).unwrap().to_be_bytes().to_vec()
                 } else {
                     x.to_be_bytes().to_vec()
@@ -294,20 +297,74 @@ impl ColumnCursor {
 // Same BTC3 numeric encoding, directly from the packed canonical fields.
 #[cfg(test)]
 pub(super) fn write_numeric(f:&mut File,n:usize,columns:&[(String,String)],level:i32,value:impl Fn(usize,usize)->Option<i64> + Sync) {
-    f.write_all(&encode_numeric(n,columns,level,value)).unwrap();
+    f.write_all(&encode_numeric(n,columns,level,false,value)).unwrap();
 }
 /// One BTC3 numeric block as bytes, so it can be encoded without holding the
 /// run lock and appended to its segment afterwards.
-pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:impl Fn(usize,usize)->Option<i64> + Sync)->Vec<u8> {
+pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,compact:bool,value:impl Fn(usize,usize)->Option<i64> + Sync)->Vec<u8> {
     assert!(n>0 && n<=MAX_ROWS);let mut out=Vec::new();out.extend(b"BTC3");out.extend(u32b(n));out.extend(u32b(columns.len()));
     let encode=|col:usize| {
         let kind=&columns[col].1;
         assert!(matches!(kind.as_str(),"integer"|"bigint"|"timestamp with time zone"));
         let delta=kind=="timestamp with time zone";
-        let mut b=vec![if kind=="integer" {4} else if delta {8} else {9}];
-        let base=if delta {0} else {(0..n).filter_map(|r|value(r,col)).min().unwrap_or(0)};
-        if !delta {b.extend(base.to_be_bytes());}let mut previous=0i64;
-        for r in 0..n {match value(r,col) {None=>b.push(0),Some(x)=>{b.push(1);put(if delta {zig(x.wrapping_sub(previous))} else {(x as i128-base as i128) as u64},&mut b);previous=x;}}}
+        // Preserve the timestamp, series and elapsed encodings used by
+        // specialized query paths. Compact only fully present payloads.
+        let dense_candidate = compact && matches!(col, 2 | 3 | 5) && kind == "integer";
+        let (base, dense) = if dense_candidate {
+            let mut min = i64::MAX;
+            let mut dense = true;
+            for r in 0..n {
+                match value(r, col) {
+                    Some(x) => min = min.min(x),
+                    None => dense = false,
+                }
+            }
+            (if min == i64::MAX { 0 } else { min }, dense)
+        } else if delta {
+            (0, false)
+        } else {
+            (
+                (0..n).filter_map(|r| value(r, col)).min().unwrap_or(0),
+                false,
+            )
+        };
+        let mut b = Vec::with_capacity(n * 3 + 9);
+        b.push(if dense {
+            DENSE_I32
+        } else if kind == "integer" {
+            4
+        } else if delta {
+            8
+        } else {
+            9
+        });
+        if !delta {
+            b.extend(base.to_be_bytes());
+        }
+        let mut previous = 0i64;
+        if dense {
+            for r in 0..n {
+                put((value(r, col).unwrap() - base) as u64, &mut b);
+            }
+        } else {
+            for r in 0..n {
+                match value(r, col) {
+                    None => b.push(0),
+                    Some(x) => {
+                        b.push(1);
+                        put(
+                            if delta {
+                                zig(x.wrapping_sub(previous))
+                            } else {
+                                (x as i128 - base as i128) as u64
+                            },
+                            &mut b,
+                        );
+                        previous = x;
+                    }
+                }
+            }
+        }
         let z=zstd::encode_all(b.as_slice(),level).unwrap();
         (b.len(),Sha256::digest(&b),z)
     };
@@ -1809,6 +1866,67 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
     #[test]
+    fn compact_request_payloads_preserve_dense_and_nullable_numeric_projections() {
+        let path = std::env::temp_dir().join(format!("bt-dense-{}.btc", std::process::id()));
+        let cols = raw_columns();
+        let data = [
+            [
+                Some(0),
+                Some(17),
+                Some(i32::MIN as i64),
+                Some(8000),
+                None,
+                Some(8),
+                Some(10),
+            ],
+            [
+                Some(1),
+                Some(19),
+                Some(i32::MAX as i64),
+                Some(1),
+                None,
+                None,
+                Some(12),
+            ],
+            [
+                Some(2),
+                Some(21),
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(9),
+                Some(9),
+            ],
+        ];
+        let bytes = encode_numeric(data.len(), &cols, 3, true, |r, c| data[r][c]);
+        let mut frame = &bytes[12..];
+        for expected in [8, 4, DENSE_I32, DENSE_I32, 4, 4, 4] {
+            assert_eq!(read_column(&mut frame)[0], expected);
+        }
+        let mut rows = vec![];
+        read_stream(bytes.as_slice(), |row| rows.push(row));
+        let legacy = encode_numeric(data.len(), &cols, 3, false, |r, c| data[r][c]);
+        let mut reference = vec![];
+        read_stream(legacy.as_slice(), |row| reference.push(row));
+        assert_eq!(rows, reference);
+        let mut mixed = legacy;
+        mixed.extend(bytes);
+        fs::write(&path, &mixed).unwrap();
+        let mut projected = vec![];
+        read_numeric_range(&path, 0, mixed.len() as u64, &[0, 1, 2, 3, 5], |row| {
+            projected.push(row.to_vec())
+        });
+        assert_eq!(
+            projected,
+            data.iter()
+                .cycle()
+                .take(6)
+                .map(|r| vec![r[0], r[1], r[2], r[3], r[5]])
+                .collect::<Vec<_>>()
+        );
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn direct_numeric_writer_preserves_btc3_bytes() {
         let columns=vec![("time".into(),"timestamp with time zone".into()),("value".into(),"integer".into()),("big".into(),"bigint".into())];
         let values=[[Some(i64::MAX),Some(i32::MIN as i64),Some(i64::MIN)],[Some(i64::MIN),None,Some(i64::MAX)],[Some(0),Some(i32::MAX as i64),None],[None,Some(0),Some(0)]];
@@ -1841,11 +1959,10 @@ pub fn numeric_block(f: &mut File, selected: &[usize]) -> (Vec<Vec<Option<i64>>>
         if !selected.contains(&i) {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
         crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();bytes+=len as u64;
         let decoded=decompress_exact(&z,raw);assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
-        let mut b=decoded.as_slice();let tag=take(&mut b,1)[0];assert!([4,8,9].contains(&tag));
-        let base=if tag==8 {0}else{i64v(take(&mut b,8))};let mut previous=0i64;
+        let mut cursor=ColumnCursor::new(decoded,n);
         column.reserve(n);
-        for _ in 0..n {let present=take(&mut b,1)[0];assert!(present<=1);column.push(if present==0 {None}else{let v=get(&mut b);let x=if tag==8 {previous.wrapping_add(unzig(v))}else{i64::try_from(base as i128+v as i128).unwrap()};previous=x;Some(x)});}
-        assert!(b.is_empty());
+        for _ in 0..n {column.push(cursor.next_number());}
+        cursor.finished();
     }
     (columns,bytes)
 }
