@@ -8,6 +8,7 @@ timer. Measurements include local HTTP and DB service overhead. Each case uses
 a disposable directory. No external servers are contacted.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import math
@@ -29,7 +30,7 @@ def text(s):
     return struct.pack("<I", len(data)) + data
 
 
-def fixture(case):
+def fixture(case, seed):
     """Same timings, sampler IDs and payloads across all cases, with random interleaving."""
     tagged = case in ("static", "dynamic", "rollups")
     n = 1000 if case in ("dynamic", "rollups") else 100
@@ -46,7 +47,7 @@ def fixture(case):
             sets.extend(text(k) + text(v))
 
     starts = []
-    rng = random.Random(555)
+    rng = random.Random(seed)
     groups = {}
     for start in range(0, SIZE, 512):
         count = min(512, SIZE-start)
@@ -82,24 +83,41 @@ def measure(post, query, repeats):
                           max_ms=round(max(times[1:]), 3))
 
 
-def check_groups(data, groups, seconds):
+def check_groups(data, groups):
     rows = {r[1]: r for r in data["rows"]}
     assert len(rows) == len(data["rows"]) == len(groups), data
-    for name, samples in groups.items():
+    for name, histogram in groups.items():
         row = rows[name]
-        assert row[2:4] == [len(samples)*seconds, 0], row
-        assert abs(row[4]-statistics.mean(samples)) < 0.001, row
-        ordered = sorted(samples)
+        count = sum(histogram.values())
+        assert row[2:4] == [count, 0], row
+        assert abs(row[4]-sum(k*v for k,v in histogram.items())/count) < 0.001, row
+
+        def at(index):
+            for value, n in sorted(histogram.items()):
+                if index < n:
+                    return value
+                index -= n
+            raise AssertionError("out-of-range quantile rank")
+
         for p, got in [(95, row[5]), (99, row[6])]:
-            rank = (len(samples)*seconds-1) * (p/100)
-            lo = ordered[math.floor(rank)//seconds]
-            hi = ordered[math.ceil(rank)//seconds]
+            rank = (count-1) * (p/100)
+            lo = at(math.floor(rank))
+            hi = at(math.ceil(rank))
             expect = lo + (hi-lo) * (rank-math.floor(rank))
             assert math.isclose(got, expect), (name, p, got, expect)
 
 
 def benchmark(binary, case, seconds, repeats):
-    plain, starts, groups = fixture(case)
+    # Vary samples across blocks while keeping the generator and oracle bounded
+    # at 16s even for long benchmarks.
+    templates = []
+    groups = {}
+    for i in range(min(seconds, 16)):
+        plain, starts, samples = fixture(case, 555+i)
+        templates.append((plain, starts))
+        copies = 1 + (seconds-i-1)//16
+        for key, values in samples.items():
+            groups.setdefault(key, Counter()).update({v: n*copies for v,n in Counter(values).items()})
     tagged = case in ("static", "dynamic", "rollups")
     result = dict(case=case, requests=seconds*SIZE, wire_bytes_per_batch=len(plain)+32)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -116,7 +134,7 @@ def benchmark(binary, case, seconds, repeats):
                 headers = {"X-Incarnation": hello["incarnation"], "X-Sequence": str(sec+1)}
                 opts = {"Content-Type": f"application/x-breaktest-binary-v{2 if tagged else 1}",
                         "X-Watermark-Us": str((sec+1)*1_000_000)}
-                frame = payload(plain, starts, sec)
+                frame = payload(*templates[sec % len(templates)], sec)
                 start = time.perf_counter()
                 post(RUN + "/ingest/batch", frame, PRODUCER, **headers, **opts)
                 took += time.perf_counter()-start
@@ -128,7 +146,7 @@ def benchmark(binary, case, seconds, repeats):
             tag_query = dict(table="requests_by_tag", group_by=["service"], **window)
             if tagged:
                 answer, result["tag_live_ms"] = measure(post, tag_query, repeats)
-                check_groups(answer, groups, seconds)
+                check_groups(answer, groups)
             start = time.perf_counter()
             post(RUN + "/finish", b"", PRODUCER, **headers)
             post(RUN + "/prepare-finalize")
@@ -140,10 +158,10 @@ def benchmark(binary, case, seconds, repeats):
             result["p95"] = pooled["requests"]["percentiles"][3]
             if tagged:
                 answer, result["tag_sealed_ms"] = measure(post, tag_query, repeats)
-                check_groups(answer, groups, seconds)
+                check_groups(answer, groups)
                 answer, result["tag_filtered_ms"] = measure(
                     post, dict(tag_query, tag_filters={"service": "api0"}), repeats)
-                check_groups(answer, {"api0": groups["api0"]}, seconds)
+                check_groups(answer, {"api0": groups["api0"]})
         result["store_bytes"] = sum(f.stat().st_size for f in Path(root).rglob("*") if f.is_file())
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     result["server_cpu_s"] = round(after.ru_utime+after.ru_stime-usage.ru_utime-usage.ru_stime, 3)
