@@ -1,6 +1,8 @@
 """Measure the real bt-writer-db checkpoint_replay example against disposable DBs.
 
 Run with SERVER WRITER [--baseline OLD_SERVER OLD_WRITER] [--runtime docker].
+Use --baseline-replay for an earlier pair that already supports replay.
+--finish-crashes additionally requires a candidate with deferred lane finishes.
 The producer always runs locally. Only crash trials use a loopback proxy. For
 old writers omit the example's totals.replay*, totals.reconciliations and
 totals.verified_request_rows fields before building both versions with
@@ -30,9 +32,10 @@ def check(ok, detail):
         raise AssertionError(detail)
 
 
-def prepare(post, writer, port, lanes, count, budget, *, crash=False):
+def prepare(post, writer, port, lanes, count, budget, *, crash=False, start=None):
     tokens = [secrets.token_hex(24) for _ in range(lanes)]
-    start = int(time.time()) - count // 200_000 - 2
+    if start is None:
+        start = int(time.time()) - count // 200_000 - 2
     if crash:
         # Keep the fixed final watermark safely away from a ten-second
         # aligned checkpoint. A live clock could publish the tail mid-kill.
@@ -100,6 +103,7 @@ def verify(post, origin, count, *, crash=False, legacy=False):
         elapsed_ms_sum=duration,
         ordinal_sum=sent,
         checkpoints=seq,
+        checkpoint_generation=state["checkpoint_generation"],
         complete=sealed["run_complete"],
         gaps=len(sealed["gaps"]),
     )
@@ -142,9 +146,10 @@ def measure(post, cmd, env, lanes, budget):
     return end - start, producer
 
 
-def timed(server, store, db, writer, lanes, count, budget):
+def timed(server, store, db, writer, lanes, count, budget, *, start=None):
     with store() as root, server(db, root, timeout=60) as post:
-        origin, cmd, env = prepare(post, writer, post.port, lanes, count, budget)
+        origin, cmd, env = prepare(post, writer, post.port, lanes, count, budget, start=start)
+        initial = post(RUN + "/snapshot")["checkpoint_generation"]
         before = snapshot(post)
         seconds, producer = measure(post, cmd, env, lanes, budget)
         usage = delta(before, snapshot(post))
@@ -155,6 +160,8 @@ def timed(server, store, db, writer, lanes, count, budget):
         return dict(
             seconds=seconds,
             rows_per_s=round(count / seconds),
+            origin_us=origin,
+            publications=result["checkpoint_generation"] - initial,
             producer=producer,
             server=usage,
             stored_bytes=stored_bytes(post, root=root),
@@ -173,11 +180,13 @@ class Forward(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         ingest = self.path == RUN + "/ingest/batch"
         finish = self.path == RUN + "/finish"
-        if finish and proxy.stage == 0:
+        if finish and proxy.stage == 0 and proxy.fault == "before-finish":
             # The live producer has observed every batch ACK. Lose the finish
             # request and kill the DB before it can persist the tail.
             proxy.kill_now = True
             return
+        if finish and not proxy.crashes:
+            before = proxy.post(RUN + "/snapshot")["checkpoint_generation"]
         with closing(http.client.HTTPConnection("127.0.0.1", proxy.post.port, timeout=30)) as conn:
             conn.request("POST", self.path, body, dict(self.headers))
             response = conn.getresponse()
@@ -186,16 +195,31 @@ class Forward(BaseHTTPRequestHandler):
             ack = json.loads(data)
             if ack.get("duplicate"):
                 proxy.duplicates += 1
-            if not proxy.prefix:
+            if proxy.crashes and not proxy.prefix:
                 proxy.prefix = proxy.post(RUN + "/checkpoint", {"compact": True})["checkpoint_seq"]
                 # Lose an accepted ACK and require an idempotent retry.
                 return
             if 0 < proxy.stage < proxy.crashes:
                 # Interrupt recovery after the first replayed frame.
                 proxy.kill_now = True
-        if response.status == 200 and finish and not proxy.dropped_finish:
-            proxy.dropped_finish = True
-            return
+        if response.status == 200 and finish:
+            deferred = json.loads(data).get("finish_deferred", False)
+            if not proxy.crashes:
+                after = proxy.post(RUN + "/snapshot")["checkpoint_generation"]
+                proxy.finishes.append(dict(deferred=deferred, before=before, after=after))
+            elif proxy.stage == 0 and proxy.fault == "after-defer" and deferred:
+                # Forward this acknowledgement. The next request waits on
+                # this single-threaded proxy until the DB has restarted.
+                proxy.kill_now = True
+            elif proxy.stage == 0 and proxy.fault == "after-publish" and not deferred:
+                # The synchronous finish was published but its reply never
+                # reached the producer. Older deferred lanes must also survive.
+                proxy.kill_now = True
+                proxy.dropped_finish = True
+                return
+            elif proxy.stage > 0 and not proxy.dropped_finish:
+                proxy.dropped_finish = True
+                return
         self.send_response(response.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -223,13 +247,28 @@ def replacement_trial(post, cmd, env, origin, count, cuts):
     return dict(cuts=cuts, rejected=True, rows=len(raw), missing=count - len(raw), complete=False)
 
 
-def crash_trial(server, store, db, writer, lanes, count, budget, crashes, *, lose_writer=False):
+def crash_trial(
+    server,
+    store,
+    db,
+    writer,
+    lanes,
+    count,
+    budget,
+    crashes,
+    *,
+    lose_writer=False,
+    fault="before-finish",
+):
+    published = not crashes or fault == "after-publish"
     with store() as root, HTTPServer(("127.0.0.1", 0), Forward) as proxy:
         proxy.timeout = 0.1
         proxy.prefix = None
         proxy.duplicates = 0
         proxy.dropped_finish = False
         proxy.crashes = crashes
+        proxy.fault = fault
+        proxy.finishes = []
         process = None
         cuts = []
         try:
@@ -246,12 +285,13 @@ def crash_trial(server, store, db, writer, lanes, count, budget, crashes, *, los
                     else:
                         recovered = post(RUN + "/snapshot")
                         # A publication may finish between snapshot and SIGKILL.
-                        # Reject a test that failed to roll back any accepted data.
+                        # The publication test requires all rows to survive.
+                        # Earlier kill points must roll back a real suffix.
                         cut = cuts[-1]
                         restored = recovered["checkpoint_seq"]
                         check(
                             recovered["recovered"]
-                            and sum(restored) < sum(cut["accepted"])
+                            and (restored == cut["accepted"]) == published
                             and all(
                                 lo <= n <= hi
                                 for lo, n, hi in zip(
@@ -261,6 +301,8 @@ def crash_trial(server, store, db, writer, lanes, count, budget, crashes, *, los
                             (cut, restored),
                         )
                         cut["restored"] = restored
+                        cut["restored_finished"] = [s["finished"] for s in recovered["sources"]]
+                        check(all(cut["restored_finished"]) == published, cut)
                         if lose_writer:
                             return replacement_trial(post, cmd, env, origin, count, cuts)
                     while not proxy.kill_now and process.poll() is None:
@@ -270,8 +312,18 @@ def crash_trial(server, store, db, writer, lanes, count, budget, crashes, *, los
                         check(proxy.kill_now, ("producer exited before kill", process.poll()))
                         state = post(RUN + "/snapshot")
                         seq = [s["seq"] for s in state["sources"]]
-                        check(sum(seq) > sum(state["checkpoint_seq"]), "no uncheckpointed tail")
-                        cuts.append(dict(accepted=seq, saved=state["checkpoint_seq"]))
+                        finished = [s["finished"] for s in state["sources"]]
+                        check(
+                            (seq == state["checkpoint_seq"]) == published,
+                            (seq, state["checkpoint_seq"]),
+                        )
+                        if fault == "after-defer":
+                            check(sum(finished) == 1, finished)
+                        if published:
+                            check(all(finished), finished)
+                        cuts.append(
+                            dict(accepted=seq, saved=state["checkpoint_seq"], finished=finished)
+                        )
                         if lose_writer:
                             process.kill()
                             process.communicate(timeout=10)
@@ -282,11 +334,32 @@ def crash_trial(server, store, db, writer, lanes, count, budget, crashes, *, los
                     else:
                         check(process.returncode == 0, ("producer failed", process.returncode))
                         producer = json.loads(process.communicate()[0])
-                        check(proxy.duplicates == 1 and proxy.dropped_finish, "retry not exercised")
+                        if crashes:
+                            check(
+                                proxy.duplicates == 1 and proxy.dropped_finish,
+                                "retry not exercised",
+                            )
+                        else:
+                            # This fixed fixture has no exposure or aligned cuts.
+                            # Only the synchronous finish should advance the generation.
+                            staged = lanes - 1 if fault == "coalesced" else 0
+                            expected = [0] * staged + [1] * (lanes - staged) + [0] * staged
+                            check(
+                                [f["after"] - f["before"] for f in proxy.finishes] == expected,
+                                proxy.finishes,
+                            )
+                            check(
+                                [f["deferred"] for f in proxy.finishes]
+                                == [True] * staged + [False] * lanes,
+                                proxy.finishes,
+                            )
+
                         checkpoint(post, budget)
-                        result = verify(post, origin, count, crash=True, legacy=not budget)
+                        result = verify(post, origin, count, crash=not published, legacy=not budget)
+                        if not crashes:
+                            result["finishes"] = proxy.finishes
                         if budget:
-                            check(producer["replayed_batches"] > 0, producer)
+                            check((producer["replayed_batches"] == 0) == published, producer)
                             check(producer["verified_request_rows"] == count, producer)
         finally:
             if process and process.poll() is None:
@@ -312,7 +385,9 @@ def crash_trial(server, store, db, writer, lanes, count, budget, crashes, *, los
             check(len(seen) == result["rows"], len(seen))
             check(sum(i + 1 for i in seen) == result["ordinal_sum"], result)
             check(sum(i % 101 + 1 for i in seen) == result["elapsed_ms_sum"], result)
-            check(not post(RUN + "/snapshot")["run_complete"], "unknown gap lost on reopen")
+            check(
+                post(RUN + "/snapshot")["run_complete"] == published, "coverage changed on reopen"
+            )
         return dict(cuts=cuts, duplicate_acks=proxy.duplicates, producer=producer, **result)
 
 
@@ -321,6 +396,17 @@ def main():
     parser.add_argument("server")
     parser.add_argument("writer")
     parser.add_argument("--baseline", nargs=2, metavar=("OLD_SERVER", "OLD_WRITER"))
+    parser.add_argument(
+        "--baseline-replay",
+        action="store_true",
+        help="include matching replay budgets on the baseline pair",
+    )
+    parser.add_argument("--replay-only", action="store_true", help="omit replay-off timings")
+    parser.add_argument(
+        "--finish-crashes",
+        action="store_true",
+        help="probe four-lane publication counts and interrupt deferred and published finishes",
+    )
     parser.add_argument("--runtime", choices=["native", "docker"], default="native")
     parser.add_argument("--lanes", nargs="+", type=int, choices=range(1, 5), default=[1, 4])
     parser.add_argument("--rows", type=int, default=2_000_000)
@@ -336,6 +422,10 @@ def main():
     args = parser.parse_args()
     if args.replay_bytes <= 0 or args.rows <= 0 or args.rounds < 0 or args.pressure_bytes < 0:
         parser.error("positive rows and replay bytes required, rounds must be non-negative")
+    if args.baseline_replay and not args.baseline:
+        parser.error("--baseline-replay requires --baseline")
+    if args.finish_crashes and (args.skip_crashes or 4 not in args.lanes):
+        parser.error("--finish-crashes needs crash tests and four lanes")
     server, store = (
         (docker_serve, docker_volume)
         if args.runtime == "docker"
@@ -347,13 +437,23 @@ def main():
     ]
     if args.baseline:
         cases.insert(0, ("current", *args.baseline, 0))
+    if args.baseline_replay:
+        cases.insert(-1, ("current-replay", *args.baseline, args.replay_bytes))
     if args.pressure_bytes:
+        if args.baseline_replay:
+            cases.append(("current-pressure", *args.baseline, args.pressure_bytes))
         cases.append(("pressure", args.server, args.writer, args.pressure_bytes))
+    timing = [case for case in cases if case[3] or not args.replay_only]
     for lanes in args.lanes:
         for iteration in range(args.rounds):
-            for name, db, writer, budget in cases:
-                result = timed(server, store, db, writer, lanes, args.rows, budget)
-                if name == "pressure":
+            # Identical sample timestamps across each paired round keep block
+            # boundaries and the fixture's compressibility comparable.
+            start = int(time.time()) - args.rows // 200_000 - 2
+            # Keep each old/new replay pair adjacent and alternate its order.
+            order = reversed(timing) if args.baseline_replay and iteration % 2 else timing
+            for name, db, writer, budget in order:
+                result = timed(server, store, db, writer, lanes, args.rows, budget, start=start)
+                if name.endswith("pressure"):
                     check(
                         result["producer"]["replay_checkpoints"] > 0,
                         "pressure budget too large for row count",
@@ -371,38 +471,41 @@ def main():
                     ),
                     flush=True,
                 )
-            cases.append(cases.pop(0))
+            if not args.baseline_replay:
+                timing.append(timing.pop(0))
         if not args.skip_crashes:
+            faults = [
+                (*case, "before-finish") for case in cases if not case[0].endswith("pressure")
+            ]
             if lanes == 1:
+                faults.append(
+                    ("producer-lost", args.server, args.writer, args.replay_bytes, "before-finish")
+                )
+            if lanes == 4 and args.finish_crashes:
+                # Also run each writer without faults through the proxy to
+                # isolate per-finish publications from the overall timed counts.
+                if args.baseline_replay:
+                    faults.append(("current-probe", *args.baseline, args.replay_bytes, "serial"))
+                faults.append(("probe", args.server, args.writer, args.replay_bytes, "coalesced"))
+                for fault in ("after-defer", "after-publish"):
+                    faults.append((fault, args.server, args.writer, args.replay_bytes, fault))
+            for name, db, writer, budget, fault in faults:
+                lose_writer = name == "producer-lost"
+                crashes = 2 if lanes == 1 and budget and not lose_writer else 1
+                if name.endswith("probe"):
+                    crashes = 0
                 result = crash_trial(
                     server,
                     store,
-                    args.server,
-                    args.writer,
+                    db,
+                    writer,
                     lanes,
                     327_680,
-                    args.replay_bytes,
-                    1,
-                    lose_writer=True,
+                    budget,
+                    crashes,
+                    lose_writer=lose_writer,
+                    fault=fault,
                 )
-                print(
-                    json.dumps(
-                        dict(
-                            runtime=args.runtime,
-                            lanes=lanes,
-                            mode="producer-lost",
-                            crashes=1,
-                            budget=args.replay_bytes,
-                            **result,
-                        )
-                    ),
-                    flush=True,
-                )
-            for name, db, writer, budget in cases:
-                if name == "pressure":
-                    continue
-                crashes = 2 if lanes == 1 and budget else 1
-                result = crash_trial(server, store, db, writer, lanes, 327_680, budget, crashes)
                 print(
                     json.dumps(
                         dict(

@@ -12,6 +12,25 @@ pub(super) struct ReplayReceipt {
     pub request_rows: u64,
 }
 
+/// Older producers send an empty body or {}. Only an authenticated replay
+/// producer may opt out of synchronous publication for this particular ACK.
+pub(super) fn defer_finish(body: &[u8], replay: bool) -> Result<bool> {
+    if body.is_empty() {
+        return Ok(false);
+    }
+    let value = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        // The legacy protocol did not interpret the finish body.
+        _ if !replay => return Ok(false),
+        _ => return Err("400 invalid replay finish body".into()),
+    };
+    match value.get("defer_checkpoint") {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if replay => Ok(true),
+        Some(_) => Err("400 defer_checkpoint requires a replay finish and boolean flag".into()),
+    }
+}
+
 impl State {
     fn replay_prefix(&self, source: usize) -> Result<&str> {
         let seq = self.sources[source].seq;
@@ -100,6 +119,10 @@ impl State {
         self.replay_supported(source)?;
         self.replay_ack(source, reply)?;
         reply["checkpoint_replay"] = json!(true);
+        reply["deferred_finish"] = json!(true);
+        if self.sources[source].finish_needs_sync {
+            reply["finish_deferred"] = json!(true);
+        }
         reply["run_generation"] = self.config["run_generation"].clone();
         reply["watermark_us"] = json!(self.sources[source].watermark);
         reply["finished"] = json!(self.sources[source].finished);

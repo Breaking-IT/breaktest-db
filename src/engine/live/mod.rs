@@ -152,6 +152,9 @@ struct Source {
     expired: bool,
     last_contact: Option<Instant>,
     finished: bool,
+    // A finish does not advance seq. Even an empty lane needs a checkpoint
+    // after its finish. Never persist this bit: restored finishes are durable.
+    finish_needs_sync: bool,
     last_time: i64,
 }
 #[derive(Clone)]
@@ -319,6 +322,7 @@ impl State {
                 expired: false,
                 last_contact: None,
                 finished: false,
+                finish_needs_sync: false,
                 last_time: origin,
             })
             .collect::<Vec<_>>();

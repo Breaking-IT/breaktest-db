@@ -922,15 +922,26 @@ impl Service {
                         if seq != s.sources[i].seq {
                             return Err("409 unaccepted final barrier".into());
                         }
-                        s.touch(i);
-                        s.sources[i].finished = true;
-                        s.sources[i].watermark =
-                            (s.sources[i].last_time / 1_000_000 + 1) * 1_000_000;
-                        s.advance()?;
+                        let defer = super::replay::defer_finish(body, replay)?;
+                        if !s.sources[i].finished {
+                            s.touch(i);
+                            s.sources[i].finished = true;
+                            s.sources[i].finish_needs_sync = true;
+                            s.sources[i].watermark =
+                                (s.sources[i].last_time / 1_000_000 + 1) * 1_000_000;
+                            s.checkpoint_dirty = true;
+                            s.advance()?;
+                        }
                         let mut reply = json!({"accepted_sequence":seq,"finished":true});
                         if replay {
-                            // The producer drops its retained frames after this barrier.
-                            s.checkpoint()?;
+                            if defer {
+                                // A staged ACK is never a durable finish proof.
+                                reply["finish_deferred"] = json!(true);
+                            } else if s.sources[i].finish_needs_sync {
+                                // Covers every staged lane in this run. Subsequent
+                                // confirmations still verify each source separately.
+                                s.checkpoint()?;
+                            }
                             s.replay_ack(i, &mut reply)?;
                         } else {
                             s.checkpoint_soon()?;
@@ -1826,6 +1837,65 @@ mod tests {
             .unwrap();
         assert_eq!(result["run_complete"], false);
         assert_eq!(result["gaps"][0]["source"], 1);
+        drop(run);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replay_finish_must_be_newer_than_an_inflight_checkpoint_of_the_same_sequence() {
+        let root = std::env::temp_dir().join(format!("bt-finish-cut-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let service = Service {
+            datasets: Default::default(),
+            readers: None,
+            root: root.clone(),
+            admin: "a".repeat(48),
+            readonly: false,
+            runs: Default::default(),
+            open_gates: Default::default(),
+            sealed_answers: Default::default(),
+        };
+        let admin = HashMap::from([("authorization".into(), format!("Bearer {}", service.admin))]);
+        let config = json!({"run_id":"cuts","source_tokens":["b".repeat(48),"c".repeat(48)],"origin_us":0});
+        let created = service.dispatch("/runs/create", &admin, &serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut h = HashMap::from([
+            ("authorization".into(), format!("Bearer {}", "b".repeat(48))),
+            ("x-incarnation".into(), created["incarnation"].as_str().unwrap().into()),
+            ("x-sequence".into(), "0".into()),
+            ("x-checkpoint-replay".into(), "1".into()),
+        ]);
+        let run = service.load("cuts").unwrap();
+        let path = "/runs/cuts/finish";
+        let stage = br#"{"defer_checkpoint":true}"#;
+        {
+            let mut s = run.state.write().unwrap();
+            s.request_checkpoint().unwrap();
+            assert!(s.checkpoint_cut.is_some());
+        }
+        service.dispatch(path, &h, stage).unwrap();
+        let cut = {
+            let mut s = run.state.write().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while s.checkpoint_cut.is_some() {
+                assert!(Instant::now() < deadline);
+                s.poll_checkpoint();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(s.checkpoint_seq[0], s.sources[0].seq);
+            assert!(s.sources[0].finish_needs_sync);
+            s.generation
+        };
+        service.dispatch(path, &h, b"").unwrap();
+        assert_eq!(run.state.read().unwrap().generation, cut + 1);
+
+        // A separate synchronous publication after staging covers that
+        // finish too. Its confirmation must not trigger another sync.
+        h.insert("authorization".into(), format!("Bearer {}", "c".repeat(48)));
+        service.dispatch(path, &h, stage).unwrap();
+        service.dispatch("/runs/cuts/checkpoint", &admin, b"{}").unwrap();
+        service.dispatch(path, &h, b"").unwrap();
+        assert_eq!(run.state.read().unwrap().generation, cut + 2);
         drop(run);
         drop(service);
         fs::remove_dir_all(root).unwrap();

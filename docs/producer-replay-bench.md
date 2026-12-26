@@ -1,5 +1,7 @@
 # Checkpoint replay for bounded test runs
 
+This report measures the original replay implementation with a separate synchronous checkpoint per lane. For the current implementation, see [shared finish checkpoints](finish-checkpoints.md).
+
 A surviving producer restored all **327,680 request rows** on both platforms after the server lost its acknowledged tail. Killing the producer too left only **8,192** rows. The journal lives in the producer's memory. Keep an independent source when a full reconstruction must survive both processes failing.
 
 ## Forced crashes

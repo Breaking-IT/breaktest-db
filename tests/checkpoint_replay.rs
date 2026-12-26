@@ -3,6 +3,7 @@ use bt_ingest::{Batch, Request, Series};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PATH: &str = "/runs/demo/ingest/batch";
 const HELLO: &str = "/runs/demo/hello";
@@ -12,8 +13,12 @@ struct Store(std::path::PathBuf);
 
 impl Store {
     fn new() -> Self {
+        // Parallel tests can read the same system clock tick on macOS.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("bt-replay-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("bt-replay-{}-{nanos}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         Self(dir)
     }
@@ -226,4 +231,183 @@ fn crash_rolls_back_receipt_count_and_watermark_together() {
         db.dispatch("/runs/demo/finish", &h, b"{}").unwrap()["checkpoint_sequence"],
         2
     );
+}
+
+const FINISH: &str = "/runs/demo/finish";
+const DEFER: &[u8] = br#"{"defer_checkpoint":true}"#;
+const TOKENS: [&str; 3] = ["b", "c", "d"];
+type Headers = HashMap<String, String>;
+
+fn create_lanes(db: &Embedded) {
+    let tokens = TOKENS.map(|s| s.repeat(48));
+    db.admin(
+        "/runs/create",
+        &json!({"run_id":"demo", "source_tokens":tokens, "origin_us":0}),
+    )
+    .unwrap();
+}
+
+fn lanes(db: &Embedded) -> [(Headers, Value); 3] {
+    let request = br#"{"checkpoint_replay":true,"clock_contract":"sample-end-monotonic-v1","source_clock_us":12000000}"#;
+    TOKENS.map(|s| {
+        let mut h = Headers::from([
+            ("authorization".into(), format!("Bearer {}", s.repeat(48))),
+            ("x-checkpoint-replay".into(), "1".into()),
+            ("content-type".into(), "application/json".into()),
+        ]);
+        let hello = db.dispatch(HELLO, &h, request).unwrap();
+        assert_eq!(hello["deferred_finish"], true);
+        h.insert(
+            "x-incarnation".into(),
+            hello["incarnation"].as_str().unwrap().into(),
+        );
+        h.insert(
+            "x-sequence".into(),
+            hello["accepted_sequence"].as_u64().unwrap().to_string(),
+        );
+        (h, hello)
+    })
+}
+
+fn generation(db: &Embedded) -> u64 {
+    db.admin("/runs/demo/snapshot", &json!({})).unwrap()["checkpoint_next_generation"]
+        .as_u64()
+        .unwrap()
+}
+
+fn send_one(db: &Embedded, h: &mut Headers) {
+    h.insert("x-sequence".into(), "1".into());
+    h.insert("content-type".into(), bt_ingest::CONTENT_TYPE_V2.into());
+    let ack = db
+        .dispatch(PATH, h, &bt_ingest::encode(&batch(1)).unwrap())
+        .unwrap();
+    assert_eq!(ack["accepted"], 1);
+    assert_eq!(ack["duplicate"], false);
+    h.insert("content-type".into(), "application/json".into());
+}
+
+fn confirm_all(db: &Embedded, lanes: &[(Headers, Value); 3]) {
+    let before = generation(db);
+    // Retrying either the synchronous publish or the confirmations after
+    // lost ACKs must report the original coverage without publishing again.
+    for body in [b"{}".as_slice(), b""] {
+        for (i, (h, _)) in lanes.iter().enumerate() {
+            let ack = db.dispatch(FINISH, h, body).unwrap();
+            let seq = u64::from(i == 0);
+            assert_eq!(ack["finished"], true);
+            assert_ne!(ack["finish_deferred"], true);
+            assert_eq!(ack["accepted_sequence"], seq);
+            assert_eq!(ack["checkpoint_sequence"], seq);
+            assert_eq!(ack["replay_request_rows"], seq);
+        }
+    }
+    assert_eq!(generation(db), before);
+}
+
+#[test]
+fn deferred_finish_rolls_back_or_publishes_all_lanes_in_one_checkpoint() {
+    const CHILD: &str = "BT_TEST_DEFERRED_FINISH_CHILD";
+    const PUBLISH: &str = "BT_TEST_DEFERRED_FINISH_PUBLISH";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let db = Embedded::open(std::path::Path::new(&root), "a".repeat(48), false).unwrap();
+        create_lanes(&db);
+        db.admin("/runs/demo/fault", &json!({"pause_checkpoint":true}))
+            .unwrap();
+        let mut writers = lanes(&db);
+        send_one(&db, &mut writers[0].0);
+        let before = generation(&db);
+        for (i, (h, _)) in writers[..2].iter().enumerate() {
+            for _ in 0..2 {
+                let ack = db.dispatch(FINISH, h, DEFER).unwrap();
+                assert_eq!(ack["finished"], true);
+                assert_eq!(ack["finish_deferred"], true);
+                assert_eq!(ack["accepted_sequence"], u64::from(i == 0));
+                assert_eq!(ack["checkpoint_sequence"], 0);
+            }
+        }
+        assert_eq!(generation(&db), before);
+        // The empty staged lane also has a covered data sequence. A
+        // reconnect must distinguish its tentative finish from a durable one.
+        for (_, hello) in &lanes(&db)[..2] {
+            assert_eq!(hello["finished"], true);
+            assert_eq!(hello["finish_deferred"], true);
+        }
+        if std::env::var(PUBLISH).unwrap() == "true" {
+            // The final lane never sent a batch. Its sequence was already
+            // covered at creation, but none of the finish flags were.
+            let ack = db.dispatch(FINISH, &writers[2].0, b"{}").unwrap();
+            assert_eq!(ack["finished"], true);
+            assert_ne!(ack["finish_deferred"], true);
+            assert_eq!(ack["checkpoint_sequence"], 0);
+            assert_eq!(generation(&db), before + 1);
+        }
+        // No destructor checkpoint and no producer confirmations before exit.
+        std::process::exit(86);
+    }
+    for published in [false, true] {
+        let root = Store::new();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "deferred_finish_rolls_back_or_publishes_all_lanes_in_one_checkpoint",
+            ])
+            .env(CHILD, &root.0)
+            .env(PUBLISH, published.to_string())
+            .env("BT_LIVE_FAULTS", "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let db = Embedded::open(&root.0, "a".repeat(48), false).unwrap();
+        let mut writers = lanes(&db);
+        for (i, (_, hello)) in writers.iter().enumerate() {
+            let expected = u64::from(i == 0 && published);
+            assert_eq!(hello["finished"], published);
+            assert_ne!(hello["finish_deferred"], true);
+            assert_eq!(hello["accepted_sequence"], expected);
+            assert_eq!(hello["checkpoint_sequence"], expected);
+            assert_eq!(hello["replay_request_rows"], expected);
+        }
+        if !published {
+            // Restore the lost suffix and checkpoint its data independently.
+            // A covered data sequence is still not a durable finish.
+            send_one(&db, &mut writers[0].0);
+            let saved = db.dispatch(CHECKPOINT, &writers[0].0, b"{}").unwrap();
+            assert_eq!(saved["checkpoint_sequence"], 1);
+            let before = generation(&db);
+            for (h, _) in &writers[1..] {
+                assert_eq!(
+                    db.dispatch(FINISH, h, DEFER).unwrap()["finish_deferred"],
+                    true
+                );
+            }
+            assert_eq!(generation(&db), before);
+            let ack = db.dispatch(FINISH, &writers[0].0, b"").unwrap();
+            assert_eq!(ack["finished"], true);
+            assert_eq!(ack["checkpoint_sequence"], 1);
+            assert_eq!(generation(&db), before + 1);
+        }
+        confirm_all(&db, &writers);
+    }
+}
+
+#[test]
+fn invalid_deferred_finishes_leave_the_source_open() {
+    let root = Store::new();
+    let db = Embedded::open(&root.0, "a".repeat(48), false).unwrap();
+    create_lanes(&db);
+    let [(mut h, _), ..] = lanes(&db);
+    let before = generation(&db);
+    let mut plain = h.clone();
+    plain.remove("x-checkpoint-replay");
+    for (headers, body) in [
+        (&h, br#"{"defer_checkpoint":"true"}"#.as_slice()),
+        (&h, b"{"),
+        (&plain, DEFER),
+    ] {
+        let error = db.dispatch(FINISH, headers, body).unwrap_err();
+        assert!(error.starts_with("400 "), "{error}");
+    }
+    assert_eq!(generation(&db), before);
+    assert_eq!(lanes(&db)[0].1["finished"], false);
+    send_one(&db, &mut h);
 }
