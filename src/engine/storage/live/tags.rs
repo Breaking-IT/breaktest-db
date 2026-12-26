@@ -3,6 +3,79 @@
 //! This keeps snapshots and checkpoint deltas self-contained and append-only.
 use super::*;
 
+/// Keep only one copy of the encoded series cells in the paged store.
+/// Hashes locate candidate IDs. Full comparisons decide identity, even after
+/// recovering aliases or when different series have the same fingerprint.
+#[derive(Default)]
+pub(crate) struct SeriesDict {
+    pub(crate) rows: SeriesRows,
+    pub(crate) tagged: usize,
+    heads: HashMap<(usize, u64), u32, FxBuild>,
+    previous: HashMap<u32, u32, FxBuild>,
+}
+impl SeriesDict {
+    fn fingerprint(&self, row: &Row) -> (usize, u64) {
+        if row.len() < 7 {
+            // Scalar adapter layout has a different source position.
+            return (usize::MAX, key_hash(row.iter().map(Option::as_deref)));
+        }
+        let source = row[5]
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(usize::MAX);
+        // Native decoding hashes the full tag dictionary bytes before
+        // replacing shared cells by a four-byte reference.
+        let cells = row
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 5)
+            .map(|(i, v)| {
+                if i == 7 {
+                    self.rows.tag_bytes(row)
+                } else {
+                    v.as_deref()
+                }
+            });
+        (source, key_hash(cells))
+    }
+    pub(super) fn find(&self, key: (usize, u64), matches: impl Fn(&Row) -> bool) -> Option<u32> {
+        let mut id = *self.heads.get(&key)?;
+        loop {
+            if matches(&self.rows[id as usize]) {
+                return Some(id);
+            }
+            id = *self.previous.get(&id)?;
+        }
+    }
+    /// Admission uses the decoded key, before source insertion and aliasing.
+    pub(crate) fn contains_tagged(&self, source: usize, key: &Row) -> bool {
+        let hash = key_hash(key.iter().map(Option::as_deref));
+        self.find((source, hash), |stored| {
+            stored.len() == 8
+                && stored[..5] == key[..5]
+                && stored[6] == key[5]
+                && self.rows.tag_bytes(stored) == key[6].as_deref()
+        })
+        .is_some()
+    }
+    pub(super) fn insert(&mut self, key: (usize, u64), row: Row) -> u32 {
+        assert!(self.rows.len() < i32::MAX as usize);
+        let id = self.rows.len() as u32;
+        if let Some(old) = self.heads.insert(key, id) {
+            self.previous.insert(id, old);
+        }
+        self.tagged += usize::from(row.len() > 7);
+        self.rows.extend([row]);
+        id
+    }
+    pub(super) fn intern(&mut self, row: Row) -> u32 {
+        let key = self.fingerprint(&row);
+        self.find(key, |stored| stored == &row)
+            .unwrap_or_else(|| self.insert(key, row))
+    }
+}
+
 impl SeriesRows {
     pub(crate) fn tag_bytes<'a>(&'a self, row: &'a Row) -> Option<&'a [u8]> {
         let b = row.get(7)?.as_deref()?;
@@ -43,7 +116,9 @@ impl LiveFiles {
     /// Optional exact, additive time-bucket summaries. A later batch may
     /// contribute another histogram to the same bucket.
     pub(super) fn tag_rollups(&mut self, rows: &[PackedRaw], config: &Value) {
-        let reps = self.tag_projection.representatives(&self.series.rows, config);
+        let reps = self
+            .tag_projection
+            .representatives(&self.series.rows, config);
         let width = config["tag_rollup_us"].as_i64().unwrap_or(1_000_000);
         let rows = reduce(rows, reps, width, self.series.rows.len());
         self.auxiliary(
@@ -188,4 +263,41 @@ fn projected_counts_match_sorted_exact_pairs_across_page_and_bucket_boundaries()
             assert_eq!(row[3], Some(crate::engine::stats::hist_encode(&h)));
         }
     }
+}
+
+#[test]
+fn dictionary_collision_chains_compare_cells_and_aliases_on_reopen() {
+    let mut keys = SeriesDict::default();
+    let mut owner = vec![None; 8];
+    owner[5] = Some(b"2".to_vec());
+    owner[7] = Some(br#"[["svc","checkout"]]"#.to_vec());
+    assert_eq!(keys.intern(owner.clone()), 0);
+    let mut alias = owner.clone();
+    alias[0] = Some(b"get".to_vec());
+    alias[7] = i32cell(0);
+    assert_eq!(keys.intern(alias.clone()), 1);
+    let canonical_hash = key_hash(
+        alias
+            .iter()
+            .take(5)
+            .chain([&alias[6], &owner[7]])
+            .map(Option::as_deref),
+    );
+    assert_eq!(keys.find((2, canonical_hash), |row| row == &alias), Some(1));
+    let mut decoded = alias.clone();
+    decoded.remove(5);
+    decoded[6] = owner[7].clone();
+    assert!(keys.contains_tagged(2, &decoded));
+    assert!(!keys.contains_tagged(1, &decoded));
+    assert_eq!(keys.tagged, 2);
+    let mut collision = alias.clone();
+    collision[0] = Some(b"other".to_vec());
+    assert_eq!(keys.insert((2, canonical_hash), collision.clone()), 2);
+    assert_eq!(keys.find((2, canonical_hash), |row| row == &alias), Some(1));
+    assert_eq!(
+        keys.find((2, canonical_hash), |row| row == &collision),
+        Some(2)
+    );
+    assert_eq!(keys.find((2, canonical_hash), |row| row == &owner), None);
+    assert_eq!(keys.intern(alias), 1);
 }

@@ -246,6 +246,7 @@ pub(crate) fn key_hash<'a>(cells: impl Iterator<Item = Option<&'a [u8]>>) -> u64
     for c in cells {c.hash(&mut h);}
     h.finish()
 }
+pub(crate) use tags::SeriesDict;
 // A live snapshot can outlast the arrival of new series. Share completed
 // dictionary pages and copy at most the partial page on the next insertion.
 const PAGE_ROWS: usize = 128;
@@ -607,7 +608,7 @@ pub(crate) struct LiveFiles {
     raw_bytes: BTreeMap<(i64, String), usize>,
     packed: BTreeMap<(i64,String),PackedRows>,
     aggregates: BTreeMap<(i64, u32), Stats>,
-    pub series: Dict<SeriesRows>,
+    pub series: SeriesDict,
     pub(crate) tag_sets: HashMap<Vec<u8>,u32>,
     pub(crate) tag_values: BTreeMap<String,std::collections::HashSet<String>>,
     tag_projection: crate::engine::live::tags::Projection,
@@ -615,8 +616,6 @@ pub(crate) struct LiveFiles {
     pub(crate) tag_bytes: usize,
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
-    // (source, decode-side key hash) -> series ids; a cache over `series`.
-    series_by_hash: HashMap<(usize, u64), Vec<u32>, FxBuild>,
     published_labels: std::collections::BTreeSet<u32>,
     aux_schemas: BTreeMap<String, Vec<(String, String)>>,
     published_series: usize,
@@ -829,13 +828,12 @@ impl LiveFiles {
             raw_bytes: BTreeMap::new(),
             packed: BTreeMap::new(),
             aggregates: BTreeMap::new(),
-            series: Dict::default(),
+            series: SeriesDict::default(),
             tag_projection: Default::default(),
             compact_request_columns: false,
             tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),
             label_ids: HashMap::default(),
-            series_by_hash: HashMap::default(),
             published_labels: Default::default(),
             aux_schemas: BTreeMap::new(),
             published_series: 0,
@@ -1607,15 +1605,13 @@ impl LiveFiles {
         let mut ids = Vec::with_capacity(keys.len());
         for (mut key,hash) in keys.into_iter().zip(hashes) {
             if key.len()==7 { self.intern_tags(&mut key,&source_cell); }
-            let bucket=self.series_by_hash.entry((source,hash)).or_default();
-            let srows=&self.series.rows;
-            let found=bucket.iter().copied().find(|&id| {
-                let row=&srows[id as usize];
+            let source_key = (source,hash);
+            let found = self.series.find(source_key, |row| {
                 row.len()==key.len()+1 && row[..5]==key[..5] && row[5]==source_cell && row[6..]==key[5..]
             });
             ids.push(found.unwrap_or_else(|| {
                 key.insert(5,source_cell.clone());
-                let id=self.series.intern(key);bucket.push(id);id
+                self.series.insert(source_key,key)
             }) as i32);
         }
         if rows.is_empty() { return; }

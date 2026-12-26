@@ -109,9 +109,6 @@ pub(super) fn admit(
         let mut bytes = e.tag_bytes;
         // Borrow the usual unescaped strings, allocating only for a new
         // distinct key/value or a JSON escape that needs decoding.
-        use std::borrow::Cow;
-        #[derive(serde::Deserialize)]
-        struct Pair<'a>(#[serde(borrow)] Cow<'a, str>, #[serde(borrow)] Cow<'a, str>);
         let mut insert = |k: &str, v: &str| {
             if !e.tag_values.get(k).is_some_and(|vs| vs.contains(v))
                 && !added.get(k).is_some_and(|vs| vs.contains(v))
@@ -147,33 +144,53 @@ pub(super) fn admit(
         }
     }
     let limit = s.setting("max_tagged_series", 250_000) as usize;
-    if e.series.rows.len() + keys.len() > limit {
-        let src = Some(source.to_string().into_bytes());
-        let mut n = e.series.rows.iter().filter(|r| r.len() > 7).count();
+    if e.series.tagged.saturating_add(keys.len()) > limit {
+        // At the limit compare canonical keys and count only distinct additions.
+        // Equal wire sets are allowed to have different dictionary indices.
+        let mut distinct = HashSet::new();
         for key in keys.iter().filter(|r| r.len() > 6) {
-            let mut k = key.clone();
-            k.insert(5, src.clone());
-            if !e.series.ids.contains_key(&k) {
-                if let Some(owner) = e.tag_sets.get(k[7].as_ref().unwrap()) {
-                    k[7] = i32cell(*owner as i32);
-                }
-                if !e.series.ids.contains_key(&k) {
-                    n += 1;
-                }
+            if !e.series.contains_tagged(source, key)
+                && distinct.insert(key)
+                && e.series.tagged + distinct.len() > limit
+            {
+                return Err("413 tagged series limit".into());
             }
-        }
-        if n > limit {
-            return Err("413 tagged series limit".into());
         }
     }
     Ok(added)
 }
+use std::borrow::Cow;
+#[derive(serde::Deserialize)]
+struct Pair<'a>(#[serde(borrow)] Cow<'a, str>, #[serde(borrow)] Cow<'a, str>);
+
+/// Postings keep a single shared pair for every distinct dimension value.
+/// The per-series forward index stores only references to these pairs.
+struct Posting {
+    pair: Arc<(String, String)>,
+    owners: Vec<usize>,
+}
+impl std::ops::Deref for Posting {
+    type Target = [usize];
+    fn deref(&self) -> &Self::Target {
+        &self.owners
+    }
+}
+struct TagRefs(Vec<Arc<(String, String)>>);
+impl TagRefs {
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|p| &p.0)
+    }
+    fn get(&self, k: &str) -> Option<&String> {
+        // Canonical pairs are strictly sorted by the wire validator.
+        let i = self.0.binary_search_by(|p| p.0.as_str().cmp(k)).ok()?;
+        Some(&self.0[i].1)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Index {
-    // One set per dictionary owner. Postings index owners, not individual samples.
-    sets: HashMap<usize, Tags>,
+    sets: HashMap<usize, TagRefs>,
     owners: Vec<usize>,
-    postings: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
+    postings: BTreeMap<String, BTreeMap<String, Posting>>,
 }
 /// The run configuration and series IDs are immutable. Resolve only the
 /// appended suffix, even if a concurrent reader still pins an older index.
@@ -233,16 +250,24 @@ impl Index {
             None => usize::MAX,
             Some(b) if b.len() == 4 => i32v(b) as usize,
             Some(b) => {
-                let pairs: bt_ingest::TagSet = serde_json::from_slice(b).unwrap();
-                for (k, v) in &pairs {
-                    self.postings
-                        .entry(k.clone())
-                        .or_default()
-                        .entry(v.clone())
-                        .or_default()
-                        .push(id);
+                let pairs: Vec<Pair<'_>> = serde_json::from_slice(b).unwrap();
+                let mut refs = Vec::with_capacity(pairs.len());
+                for Pair(k, v) in pairs {
+                    let values = match self.postings.get_mut(k.as_ref()) {
+                        Some(values) => values,
+                        None => self.postings.entry(k.to_string()).or_default(),
+                    };
+                    let posting = match values.get_mut(v.as_ref()) {
+                        Some(posting) => posting,
+                        None => values.entry(v.to_string()).or_insert_with(|| Posting {
+                            pair: Arc::new((k.into_owned(), v.into_owned())),
+                            owners: Vec::new(),
+                        }),
+                    };
+                    posting.owners.push(id);
+                    refs.push(posting.pair.clone());
                 }
-                self.sets.insert(id, pairs.into_iter().collect());
+                self.sets.insert(id, TagRefs(refs));
                 id
             }
         };
@@ -285,18 +310,35 @@ impl Group {
         self.h.add(x, n);
     }
 }
+mod query;
 pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
     let e = s.engine.as_ref().ok_or("409 full run required")?;
     let series = e.series.rows.clone();
     let defaults = defaults(&s.config)?;
     let coverage = s.stream_coverage();
+    let filters = query::predicates(q)?;
+    let rank = query::Rank::parse(q)?;
+    if q.get("filters").is_some() {
+        return Err("400 use tag_filters".into());
+    }
     if q["table"] == "tags" {
+        if rank.is_some() {
+            return Err("400 ranking requires grouped metrics".into());
+        }
         let bytes = e.tag_bytes;
         return Ok(Box::new(move |_| {
             let idx = series.tag_index.get_or_init(|| Index::build(&series));
             let mut tags = BTreeMap::<&str, BTreeSet<&str>>::new();
             let mut size = 0;
+            let mut matching_series = 0usize;
             for (id, row) in series.iter().enumerate() {
+                if !filters
+                    .iter()
+                    .all(|(k, f)| f.matches(idx.value(id, row, k, &defaults)))
+                {
+                    continue;
+                }
+                matching_series += 1;
                 for k in BUILTIN
                     .into_iter()
                     .chain(defaults.keys().map(String::as_str))
@@ -317,8 +359,25 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
                     return Err("413 tag discovery budget".into());
                 }
             }
+            let cardinality: BTreeMap<_, _> = tags.iter().map(|(&k, v)| (k, v.len())).collect();
+            // Conservative Cartesian upper bound with a separate missing bucket.
+            let mut choices: Vec<_> = cardinality
+                .iter()
+                .filter(|(k, n)| !BUILTIN.contains(k) && **n > 1 && **n <= 64)
+                .map(|(&k, &n)| (n, k))
+                .collect();
+            choices.sort_unstable();
+            let mut groups = 1;
+            let mut recommended = Vec::new();
+            for (n, k) in choices {
+                if groups * (n + 1) > 256 || recommended.len() == 3 {
+                    break;
+                }
+                recommended.push(k);
+                groups *= n + 1;
+            }
             Ok(
-                json!({"tags":tags,"series":series.len(),"tag_sets":idx.sets.len(),"tag_bytes":bytes,"coverage":coverage}),
+                json!({"tags":tags,"cardinality":cardinality,"matching_series":matching_series,"recommended_tag_rollup_by":recommended,"series":series.len(),"tag_sets":idx.sets.len(),"tag_bytes":bytes,"coverage":coverage}),
             )
         }));
     }
@@ -328,6 +387,9 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
         return Err("400 tag range".into());
     }
     if q["table"] == METADATA {
+        if !filters.is_empty() || rank.is_some() {
+            return Err("400 metadata does not support tag filters or ranking".into());
+        }
         let limit = q
             .get("limit")
             .map_or(Some(100), Value::as_u64)
@@ -365,8 +427,6 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
         .ok_or("400 bucket_us")?;
     let keys: Vec<String> = serde_json::from_value(q.get("group_by").cloned().unwrap_or(json!([])))
         .map_err(|_| "400 group_by")?;
-    let filters: Tags = serde_json::from_value(q.get("tag_filters").cloned().unwrap_or(json!({})))
-        .map_err(|_| "400 tag_filters")?;
     if keys.len() > 16
         || filters.len() > 64
         || keys.iter().collect::<HashSet<_>>().len() != keys.len()
@@ -415,11 +475,14 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
                     }
                     labels.insert("success".into(), (!failed).to_string());
                     let value = |k: &String| labels.get(k).or_else(|| defaults.get(k));
-                    let id = filters.iter().all(|(k, v)| value(k) == Some(v)).then(|| {
-                        let tuple = keys.iter().map(|k| value(k).cloned()).collect();
-                        let next = names.len();
-                        *names.entry(tuple).or_insert(next)
-                    });
+                    let id = filters
+                        .iter()
+                        .all(|(k, v)| v.matches(value(k).map(String::as_str)))
+                        .then(|| {
+                            let tuple = keys.iter().map(|k| value(k).cloned()).collect();
+                            let next = names.len();
+                            *names.entry(tuple).or_insert(next)
+                        });
                     ids.insert(row, id);
                     id
                 };
@@ -443,7 +506,7 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
             for (tuple, id) in names {
                 tuples[id] = tuple;
             }
-            render(totals, tuples, keys, coverage, false)
+            render(totals, tuples, keys, coverage, false, rank)
         }));
     }
     let interval = s.config["tag_rollup_us"].as_i64().unwrap_or(1_000_000);
@@ -467,14 +530,17 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
         let mut mask = Vec::with_capacity(series.len());
         for (id, r) in series.iter().enumerate() {
             let matches = filters.iter().all(|(k, v)| {
-                if !defaults.contains_key(k) && !BUILTIN.contains(&k.as_str()) {
+                if let query::Predicate::Eq(v) = v
+                    && !defaults.contains_key(k)
+                    && !BUILTIN.contains(&k.as_str())
+                {
                     index
                         .postings
                         .get(k)
                         .and_then(|m| m.get(v))
                         .is_some_and(|ids| ids.binary_search(&index.owners[id]).is_ok())
                 } else {
-                    index.value(id, r, k, &defaults) == Some(v.as_str())
+                    v.matches(index.value(id, r, k, &defaults))
                 }
             });
             mask.push(matches);
@@ -600,7 +666,7 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
         for (tuple, id) in names {
             tuples[id] = tuple;
         }
-        render(totals, tuples, keys, coverage, roll)
+        render(totals, tuples, keys, coverage, roll, rank)
     }))
 }
 
@@ -611,6 +677,7 @@ fn render<T: AsRef<str> + Ord + serde::Serialize>(
     keys: Vec<String>,
     coverage: Value,
     roll: bool,
+    rank: Option<query::Rank>,
 ) -> Result<Value> {
     let mut rows = Vec::new();
     let mut sorted: Vec<_> = totals.into_iter().collect();
@@ -634,6 +701,9 @@ fn render<T: AsRef<str> + Ord + serde::Serialize>(
             ps[4].clone(),
         ]);
         rows.push(row);
+    }
+    if let Some(rank) = rank {
+        rank.apply(&mut rows, keys.len());
     }
     let columns = std::iter::once("time")
         .chain(keys.iter().map(String::as_str))
@@ -687,6 +757,6 @@ fn appending_series_preserves_projection_and_pinned_postings() {
     assert_eq!(old.owners.len(), 3);
     assert!(!old.postings["service"].contains_key("shop"));
     let current = rows.tag_index.get().unwrap();
-    assert_eq!(current.postings["service"]["shop"], [3]);
+    assert_eq!(current.postings["service"]["shop"].owners, [3]);
     assert_eq!(current.owners, Index::build(&rows).owners);
 }
