@@ -24,7 +24,10 @@ impl ChartInterest {
         if let Some((at, request)) = &self.tail
             && recent(*at)
         {
-            let width = request.end - request.start;
+            // While a polling client catches up, cover both its previous
+            // interval and the shifted one within the same snapshot budget.
+            let lag = i64::from(request.end + 1 == frontier);
+            let width = (request.end - request.start + lag).min(MAX_SECONDS_PER_VIEW);
             tail = (frontier - width).max(cache_start)..frontier;
         }
         let mut fixed = 0..0;
@@ -98,7 +101,14 @@ impl Dashboard {
             return;
         }
         let mut charts = self.charts.lock().unwrap();
-        if request.end >= frontier * 1_000_000 {
+        // A repeat of the last live window just after a watermark advance
+        // is still a live read. Leave the historical reader's slot intact.
+        let repeating_tail = seconds.end + 1 == frontier
+            && charts
+                .tail
+                .as_ref()
+                .is_some_and(|(at, old)| recent(*at) && *old == seconds);
+        if request.end >= frontier * 1_000_000 || repeating_tail {
             charts.tail = Some((Instant::now(), seconds));
         } else {
             // A fixed query can initially coincide with the live edge.
@@ -352,8 +362,13 @@ fn first_read_after_a_shift_uses_the_new_snapshot_alongside_history() {
         // No read of the new interval has happened since the watermark moved.
         assert_eq!(d.read(&current, None), Some(s.read(&current).unwrap()));
         assert_eq!(d.read(&history, None), Some(s.read(&history).unwrap()));
-        if seq > 3 {
-            assert!(d.read(&query(0, seq as i64), None).is_none());
+        let entire = query(0, seq as i64);
+        if seq == 4 {
+            // History and the extra second for lagging readers are adjacent.
+            assert_eq!(d.read(&entire, None), Some(s.read(&entire).unwrap()));
+            d.observe(&current, s.frontier);
+        } else if seq > 4 {
+            assert!(d.read(&entire, None).is_none());
         }
     }
     drop(s);
@@ -375,4 +390,63 @@ fn tail_and_history_share_a_bounded_cache() {
     assert_eq!(interest.ranges(105, 80), [0..0, 101..105]);
     interest.tail = Some((now - Duration::from_secs(6), 98..100));
     assert_eq!(interest.ranges(105, 80), [101..104, 0..0]);
+}
+
+#[test]
+fn lagging_tail_keeps_history_and_the_next_live_interval() {
+    let d = Dashboard::default();
+    let observe = |start: i64, end: i64, frontier| {
+        d.observe(
+            &json!({"table":"requests_aggregated_1s",
+            "start_us":start*1_000_000, "end_us":end*1_000_000}),
+            frontier,
+        );
+    };
+    observe(0, 1, 5);
+    observe(3, 5, 5);
+    observe(3, 5, 6);
+    assert_eq!(d.charts.lock().unwrap().ranges(6, 0), [0..1, 3..6]);
+    observe(4, 6, 6);
+    assert_eq!(d.charts.lock().unwrap().ranges(7, 0), [0..1, 4..7]);
+    // A genuinely stationary request eventually becomes historical.
+    observe(4, 6, 8);
+    assert_eq!(d.charts.lock().unwrap().ranges(9, 0), [4..6, 0..0]);
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn dispatch_registers_live_reads_but_verify_still_requires_a_seal() {
+    let root = std::env::temp_dir().join(format!("bt-dashboard-verify-{}", now_inc()));
+    let admin = "a".repeat(48);
+    let service = Service {
+        readers: None,
+        db: Database::open(&root, admin.clone(), false).unwrap(),
+        runs: Default::default(),
+        open_gates: Default::default(),
+        sealed_answers: Default::default(),
+    };
+    let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+    let call = |path: &str, body: &Value| {
+        service.dispatch(path, &headers, &serde_json::to_vec(body).unwrap())
+    };
+    call(
+        "/runs/create",
+        &json!({"run_id":"chart","source_tokens":["b".repeat(48)],"origin_us":0}),
+    )
+    .unwrap();
+    let run = service.load("chart").unwrap();
+    run.write().commit_watermark(0, 1, 0, 2_000_000).unwrap();
+    let q = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":2_000_000});
+    let expected = call("/runs/chart/query", &q).unwrap();
+    let publication = run.dashboard.publish(&run.state.read().unwrap()).unwrap();
+    assert_eq!(run.dashboard.read(&q, None), Some(expected));
+    assert!(
+        call("/runs/chart/verify", &q)
+            .unwrap_err()
+            .starts_with("409")
+    );
+    drop(publication);
+    drop(run);
+    drop(service);
+    fs::remove_dir_all(root).unwrap();
 }

@@ -23,11 +23,11 @@ The Compose tutorial below uses a different volume and a scoped writer. Stop the
 
 Use Docker Compose v2.24 or newer, curl and OpenSSL. Run commands in the same shell from a checkout containing the [Compose file](../examples/compose.yaml) and [TOML settings](../examples/breaktest-db.toml).
 
-Compose defaults to `breakingit/breaktest-db-standalone:latest`. For reproducible deployments set `BT_DB_IMAGE` to a published tag. After 0.4.0 ships, use `breakingit/breaktest-db-standalone:0.4.0` or `ghcr.io/breaking-it/breaktest-db:0.4.0`. To test a [local development build](install.md#build-a-development-image), set `BT_DB_IMAGE=breaktest-db:dev` and export it.
+Compose defaults to `breakingit/breaktest-db-standalone:latest`. For reproducible deployments set `BT_DB_IMAGE` to a published tag. For 0.5.0, use `breakingit/breaktest-db-standalone:0.5.0` or `ghcr.io/breaking-it/breaktest-db:0.5.0`. To test a [local development build](install.md#build-a-development-image), set `BT_DB_IMAGE=breaktest-db:dev` and export it.
 
 ## Start the server
 
-The 0.4.0 image runs `btdb` in the foreground. With no arguments it uses `/data` and listens on `0.0.0.0:8099` inside the container. Publish only the interfaces you need on the host. The Compose example supplies `serve --config` explicitly. Let Docker manage the container lifecycle.
+The 0.5.0 image runs `btdb` in the foreground. With no arguments it uses `/data` and listens on `0.0.0.0:8099` inside the container. Publish only the interfaces you need on the host. The Compose example supplies `serve --config` explicitly. Let Docker manage the container lifecycle.
 
 Generate two independent credentials for this example. Save them in a secret manager and reuse them when restarting. The admin token controls the database. Give only the writer token to producers.
 
