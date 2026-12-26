@@ -331,3 +331,67 @@ fn permuted_wire_ids_retain_tags_and_dense_payloads_after_reopen() {
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn shared_wire_keys_stay_source_local_when_dictionary_slots_collide() {
+    let root = std::env::temp_dir().join(format!("bt-source-tags-{}", std::process::id()));
+    let db = Embedded::open(&root, "a".repeat(48), false).unwrap();
+    let tokens: Vec<_> = (0..5)
+        .map(|id| format!("producer-{id}").repeat(5))
+        .collect();
+    let cfg = db
+        .admin(
+            "/runs/create",
+            &json!({
+                "run_id":"demo","source_tokens":tokens,"origin_us":0,
+                "tag_rollups":true,"tag_rollup_by":["service","source"]
+            }),
+        )
+        .unwrap();
+    // Sources 0 and 4 share a cache slot. All five send the same series
+    // bytes, but observe different durations and rotate tags independently.
+    for seq in 1..=12 {
+        for (src, token) in tokens.iter().enumerate() {
+            let h = HashMap::from([
+                ("authorization".into(), format!("Bearer {token}")),
+                (
+                    "x-incarnation".into(),
+                    cfg["incarnation"].as_str().unwrap().into(),
+                ),
+                ("x-sequence".into(), seq.to_string()),
+                ("content-type".into(), bt_ingest::CONTENT_TYPE_V2.into()),
+            ]);
+            let mut b = sample();
+            b.tables.clear();
+            b.metadata.clear();
+            for r in &mut b.requests {
+                r.elapsed += 1000 * src as i32;
+                r.time += seq * 10;
+            }
+            if (src + seq as usize) % 2 == 0 {
+                b.tag_sets.reverse();
+                for s in &mut b.series {
+                    s.tag_set = 3 - s.tag_set;
+                }
+            }
+            db.dispatch(PATH, &h, &bt_ingest::encode(&b).unwrap())
+                .unwrap();
+        }
+    }
+    for end in [999999, 1000000] {
+        let q = query(
+            &db,
+            json!({"table":"requests_by_tag","tag_filters":{"service":"store"},
+            "group_by":["source"],"start_us":0,"end_us":end}),
+        );
+        assert_eq!(q["rollup"], end == 1000000);
+        let rows = q["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for (id, row) in rows.iter().enumerate() {
+            let ms = (300 + 1000 * id) as f64;
+            assert_eq!(row, &json!([0, id.to_string(), 12, 0, ms, ms, ms]));
+        }
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
