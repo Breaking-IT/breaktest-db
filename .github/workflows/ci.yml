@@ -128,7 +128,7 @@ jobs:
           path: candidate
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.14'
       - run: command -v zstd || (sudo apt-get update && sudo apt-get install -y zstd)
       - name: Check compiler parity before comparing on one runner
         run: |
@@ -139,6 +139,19 @@ jobs:
           chmod +x {pin,candidate}/{server,embedded}
           sha256sum {pin,candidate}/{server,embedded} > results/binaries.txt
           python tools/benchmark_profile.py > results/profile.json
+      - name: Check out the v0.4.0 dataset writer
+        if: matrix.check == 'compatibility'
+        uses: actions/checkout@v7
+        with:
+          ref: f5695a0902a8827572cacb7b0a007043b48c3c6d
+          path: legacy-dataset
+          persist-credentials: false
+      - name: Check WAL recovery and rollback after flush
+        if: matrix.check == 'compatibility'
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path legacy-dataset/Cargo.toml --locked --bin breaktest-db
+          python tools/check_column_compatibility.py legacy-dataset/target/debug/breaktest-db candidate/server > results/wal-recovery.jsonl
       - name: Service compatibility and dataset benchmarks
         if: matrix.check == 'compatibility'
         run: |
