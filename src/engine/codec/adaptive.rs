@@ -210,6 +210,28 @@ pub(in crate::engine) fn write_projected<'a>(
     columns: &[(String, String)],
     level: i32,
     container: bool,
+    project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>),
+) {
+    encode_projected_block(f, count, columns, level, container, false, project)
+}
+
+pub(in crate::engine) fn write_accumulated(
+    f: &mut impl Write,
+    rows: &[Row],
+    columns: &[(String, String)],
+) {
+    encode_projected_block(f, rows.len(), columns, 3, true, true, |i, cells| {
+        cells.extend(rows.iter().map(|row| row[i].as_deref()));
+    });
+}
+
+fn encode_projected_block<'a>(
+    f: &mut impl Write,
+    count: usize,
+    columns: &[(String, String)],
+    level: i32,
+    container: bool,
+    accumulated: bool,
     mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>),
 ) {
     assert!((1..=8192).contains(&count));
@@ -223,7 +245,15 @@ pub(in crate::engine) fn write_projected<'a>(
         cells.clear();
         project(i, &mut cells);
         assert_eq!(cells.len(), count);
-        let (b, z) = if let Some(b) = dense::encode(&cells, kind, container) {
+        // Accumulated binary states contain fixed-layout counts, sums and
+        // extrema. Compress their existing BTC4 plain representation once,
+        // avoiding multiple dictionary and run trials on the flush path.
+        let dense = if accumulated && kind == "binary" && count >= 512 {
+            Some(plain(&cells, false))
+        } else {
+            dense::encode(&cells, kind, container)
+        };
+        let (b, z) = if let Some(b) = dense {
             let codec =
                 compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap());
             let frame = codec.compress(&b).unwrap();
@@ -403,6 +433,13 @@ mod tests {
             assert_eq!(&data[..4], b"BTC4");
             let mut input = &data[4..];
             let mut actual = vec![];
+            read(&mut input, &mut decoder, &mut |row| actual.push(row));
+            assert_eq!(rows, actual);
+            assert!(input.is_empty());
+            data.clear();
+            write_accumulated(&mut data, &rows, &schema);
+            let mut input = &data[4..];
+            actual.clear();
             read(&mut input, &mut decoder, &mut |row| actual.push(row));
             assert_eq!(rows, actual);
             assert!(input.is_empty());

@@ -1,7 +1,7 @@
 //! Small direct commits publish immutable raw frames immediately. A bounded,
 //! contiguous suffix can share one grouped reduction across many publications.
 //! A writer lost before the reduction can recover it from the same raw frames.
-use super::super::rollup::Deferred;
+use super::super::rollup::{Accumulator, Deferred};
 use super::*;
 
 const ROWS: usize = 65_536;
@@ -98,7 +98,7 @@ impl Transaction<'_> {
         if self.next.deferred.as_ref().is_some_and(|d| {
             d.table != *name
                 || d.period != period
-                || d.chunks.is_empty()
+                || (d.chunks.is_empty() && d.accumulator.is_none())
                 || d.rows + buffer.count > ROWS
                 || d.bytes + bytes > BYTES
                 || d.blocks + chunks.len() > BLOCKS
@@ -108,7 +108,7 @@ impl Transaction<'_> {
         if bytes > BYTES {
             return Ok(false);
         }
-        let d = self.next.deferred.get_or_insert_with(|| Deferred {
+        let mut d = self.next.deferred.take().unwrap_or_else(|| Deferred {
             table: name.clone(),
             period,
             first: self
@@ -123,7 +123,51 @@ impl Transaction<'_> {
             bytes: 0,
             blocks: 0,
             chunks: vec![],
+            accumulator: None,
         });
+        if dataset.direct_accumulate && d.chunks.is_empty() {
+            let plan = &dataset.plans[name];
+            let grouped = plan.grouped.as_ref().unwrap();
+            let update = || {
+                let mut acc = if d.rows == 0 {
+                    Accumulator::new(grouped)
+                } else {
+                    d.take_accumulator()?
+                };
+                acc.push(grouped, chunks, dataset.profile.settings.max_block_rows)
+                    .then_some(acc)
+            };
+            // Keep both raw blocks parallel when a large publication fills
+            // two chunks. If permits run out the caller does the remaining work.
+            let lanes = if buffer.count >= 512 && chunks.len() <= 2 {
+                compression_workers().min(1 + chunks.len())
+            } else {
+                1
+            };
+            let updated = if lanes > 1 {
+                codec::parallel_chunks(lanes, 1, |begin, end| {
+                    let result = if begin == 0 { update() } else { None };
+                    for lane in begin.max(1)..end {
+                        for chunk in chunks.iter().skip(lane - 1).step_by(lanes - 1) {
+                            chunk.encoded.get_or_init(|| compress(chunk, &plan.columns));
+                        }
+                    }
+                    result
+                })
+                .remove(0)
+            } else {
+                update()
+            };
+            d.accumulator = updated.map(|acc| Arc::new(std::sync::Mutex::new(Some(acc))));
+            if d.accumulator.is_none() && d.rows > 0 {
+                // A failed publish or budget overflow invalidates the entire
+                // reduction. Restore only the already committed prefix once.
+                d.chunks = self.next.recover_chunks(dataset, &d)?;
+            }
+        }
+        if d.accumulator.is_none() {
+            d.chunks.extend_from_slice(chunks);
+        }
         d.bytes += bytes;
         d.blocks += chunks.len();
         for c in chunks {
@@ -131,7 +175,7 @@ impl Transaction<'_> {
             d.lo = d.lo.min(c.min);
             d.hi = d.hi.max(c.max);
         }
-        d.chunks.extend_from_slice(chunks);
+        self.next.deferred = Some(d);
         Ok(true)
     }
 
@@ -139,13 +183,23 @@ impl Transaction<'_> {
         let Some(mut d) = self.next.deferred.take() else {
             return Ok(());
         };
-        if d.chunks.is_empty() {
-            d.chunks = self.next.recover_chunks(dataset, &d)?;
-        }
         let grouped = dataset.plans[&d.table]
             .grouped
             .as_ref()
             .ok_or("503 missing deferred rollup profile")?;
+        if let Some(acc) = d.take_accumulator() {
+            return acc.finish(grouped, &d.table, |stream, rows, columns| {
+                let mut data = Vec::new();
+                codec::adaptive::write_accumulated(&mut data, rows, columns);
+                // Accumulated groups are sorted by tick and dimension tuple.
+                let lo = crate::i64v(rows[0][0].as_ref().unwrap());
+                let hi = crate::i64v(rows.last().unwrap()[0].as_ref().unwrap());
+                self.append_block(d.period, stream, lo, hi, &data)
+            });
+        }
+        if d.chunks.is_empty() {
+            d.chunks = self.next.recover_chunks(dataset, &d)?;
+        }
         if self.append_consolidated(
             &d,
             &dataset.plans[&d.table],
@@ -180,7 +234,14 @@ pub(in crate::engine::datasets) fn consolidate(dataset: &Dataset, index: &Index)
 
 #[test]
 fn pending_suffix_preserves_mixed_prefixes_and_restarts_across_periods() {
-    let dir = std::env::temp_dir().join(format!("bt-rollup-{}", std::process::id()));
+    for accumulate in [false, true] {
+        check_pending_suffix(accumulate);
+    }
+}
+
+#[cfg(test)]
+fn check_pending_suffix(accumulate: bool) {
+    let dir = std::env::temp_dir().join(format!("bt-rollup-{}-{accumulate}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let mut profile: super::super::Profile = serde_json::from_value(json!({
         "version":1,"lifecycle":"continuous",
@@ -203,6 +264,7 @@ fn pending_suffix_preserves_mixed_prefixes_and_restarts_across_periods() {
     let open = |readonly| Dataset::open_with_direct(dir.clone(), readonly, true).unwrap();
     let mut db = open(false);
     db.direct_rollups = true;
+    db.direct_accumulate = accumulate;
     db.direct_delta = true;
     let insert = |t: i64, v: f64| {
         let rows = vec![
@@ -248,6 +310,8 @@ fn pending_suffix_preserves_mixed_prefixes_and_restarts_across_periods() {
     let snapshot = db.snapshot("ports").index.unwrap();
     let deferred = snapshot.deferred.as_ref().unwrap();
     assert_eq!(deferred.rows, 4);
+    assert_eq!(deferred.chunks.is_empty(), accumulate);
+    assert_eq!(deferred.accumulator.is_some(), accumulate);
     let disk = Index::open(&dir, &profile, true).unwrap();
     let pending = disk.deferred.as_ref().unwrap();
     let restored = disk.recover_chunks(&db, pending).unwrap();

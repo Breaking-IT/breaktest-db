@@ -455,6 +455,7 @@ struct Dataset {
     direct_commit: bool,
     direct_delta: bool,
     direct_rollups: bool,
+    direct_accumulate: bool,
     recovered_seq: u64,
     effective: Effective,
     root: PathBuf,
@@ -552,6 +553,8 @@ impl Dataset {
             direct_delta: std::env::var_os("BREAKTEST_DB_DIRECT_DELTA").as_deref()
                 == Some("1".as_ref()),
             direct_rollups: std::env::var_os("BREAKTEST_DB_DIRECT_ROLLUPS").as_deref()
+                == Some("1".as_ref()),
+            direct_accumulate: std::env::var_os("BREAKTEST_DB_DIRECT_ACCUMULATE").as_deref()
                 == Some("1".as_ref()),
             recovered_seq: 0,
             committed: std::sync::Condvar::new(),
