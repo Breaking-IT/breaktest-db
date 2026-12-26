@@ -15,6 +15,7 @@ mod maintenance;
 mod raw;
 mod repair;
 mod rollup;
+mod tags;
 mod time;
 mod wal;
 use container::Index;
@@ -42,6 +43,8 @@ struct Profile {
     version: u32,
     lifecycle: String,
     tables: Tables,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tags: BTreeMap<String, Vec<String>>,
     settings: Settings,
     #[serde(default)]
     rollups: BTreeMap<String, Rollup>,
@@ -187,6 +190,7 @@ impl Profile {
                 .aggregate_rollups
                 .keys()
                 .chain(self.grouped_rollups.keys())
+                .chain(self.tags.keys())
                 .any(|k| !self.tables.contains_key(k))
             || self.rollups.keys().any(|k| !self.tables.contains_key(k))
         {
@@ -222,6 +226,9 @@ impl Profile {
                 };
                 columns.push((field.clone(), kind.into()));
                 required.push(!nullable);
+            }
+            if let Some(tags) = self.tags.get(name) {
+                rollup::dimensions(tags, &columns)?;
             }
             let rollup = if let Some(spec) = self.rollups.get(name) {
                 let dim = fields
@@ -1114,7 +1121,7 @@ impl Store {
         if !valid(id) {
             return Err("400 dataset id".into());
         }
-        if readonly && !matches!(op, "query" | "aggregate" | "status") {
+        if readonly && !matches!(op, "query" | "aggregate" | "status" | "tags") {
             return Err("403 read-only".into());
         }
         let parent = root.join(".datasets");
@@ -1233,11 +1240,15 @@ impl Store {
             }
             return dataset.maintenance(op, bytes);
         }
-        let body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
+        let mut body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
         if !body.is_object() {
             return Err("400 expected object".into());
         }
+        if matches!(op, "query" | "aggregate" | "tags") {
+            dataset.resolve_tag_names(&mut body)?;
+        }
         match op {
+            "tags" => dataset.discover_tags(body),
             "aggregate" => dataset.aggregate(&body, wire),
             "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
             "flush" | "seal" => {
