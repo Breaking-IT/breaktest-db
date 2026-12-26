@@ -15,7 +15,7 @@ import (
 // Operation and Fields are retained for 0.1.0 dashboard targets.
 type query struct {
 	Run                                             string
-	TagFilters                                      map[string]string
+	TagFilters                                      selections
 	Dataset, Table, Mode, Operation, Separator      string
 	Fields, GroupBy, Legends                        []string
 	Filters, Calculate                              []json.RawMessage
@@ -107,6 +107,9 @@ func (d *source) execute(ctx context.Context, b backend.DataQuery) (*data.Frame,
 	}
 	params := map[string]any{"table": q.Table, "start": lo, "end": hi, "format": "columnar"}
 	if len(q.Filters) > 0 && q.Mode != "rollup" {
+		if err := restoreLists(q.Filters, fields); err != nil {
+			return nil, err
+		}
 		params["filters"] = q.Filters
 	}
 	if q.Mode == "raw" || q.Mode == "rollup" {

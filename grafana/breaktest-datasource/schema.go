@@ -67,15 +67,22 @@ func (d *source) schema(ctx context.Context, id string, refresh bool) (*schema, 
 
 func (d *source) CallResource(ctx context.Context, r *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
 	path := strings.TrimPrefix(r.Path, "/")
-	if id, ok := strings.CutPrefix(path, "run-tags/"); ok && r.Method == http.MethodGet {
-		tags, err := d.runTags(ctx, id)
+	var filters selections
+	tagRoute := strings.HasPrefix(path, "run-tags/") || strings.HasPrefix(path, "tag-values/")
+	if tagRoute && r.Method == http.MethodPost {
+		if len(r.Body) > 1<<20 || json.Unmarshal(r.Body, &filters) != nil || len(filters) == 0 || len(filters) > 64 {
+			return sender.Send(&backend.CallResourceResponse{Status: http.StatusBadRequest, Body: []byte("invalid parent tag selections")})
+		}
+	}
+	if id, ok := strings.CutPrefix(path, "run-tags/"); ok && (r.Method == http.MethodGet || len(filters) > 0) {
+		tags, err := d.filteredRunTags(ctx, id, filters)
 		if err != nil {
 			return sender.Send(&backend.CallResourceResponse{Status: http.StatusBadRequest, Body: []byte(err.Error())})
 		}
 		return resource.SendJSON(sender, tags)
 	}
-	if r.Method == http.MethodGet && strings.HasPrefix(path, "tag-values/") {
-		values, err := d.tagValues(ctx, strings.Split(path, "/"))
+	if (r.Method == http.MethodGet || len(filters) > 0) && strings.HasPrefix(path, "tag-values/") {
+		values, err := d.filteredTagValues(ctx, strings.Split(path, "/"), filters)
 		if err != nil {
 			return sender.Send(&backend.CallResourceResponse{Status: http.StatusBadRequest, Body: []byte(err.Error())})
 		}
@@ -95,6 +102,10 @@ func (d *source) CallResource(ctx context.Context, r *backend.CallResourceReques
 // Resolve the dashboard range using the table clock on the backend, preserving
 // nanosecond precision and integer labels above Number.MAX_SAFE_INTEGER.
 func (d *source) tagValues(ctx context.Context, parts []string) ([]string, error) {
+	return d.filteredTagValues(ctx, parts, nil)
+}
+
+func (d *source) filteredTagValues(ctx context.Context, parts []string, filters selections) ([]string, error) {
 	if len(parts) != 6 || !identifier.MatchString(parts[1]) || !identifier.MatchString(parts[2]) || !identifier.MatchString(parts[3]) {
 		return nil, fmt.Errorf("expected tag-values/dataset/table/tag/fromMs/toMs")
 	}
@@ -121,6 +132,13 @@ func (d *source) tagValues(ctx context.Context, parts []string) ([]string, error
 	}
 	var data struct{ Values []any }
 	body := map[string]any{"table": table, "tag": tag, "start": lo, "end": hi}
+	if len(filters) > 0 {
+		where, err := filters.datasetFilters(cols)
+		if err != nil {
+			return nil, err
+		}
+		body["filters"] = where
+	}
 	if _, err := d.post(ctx, id, "tags", body, false, &data); err != nil {
 		return nil, err
 	}

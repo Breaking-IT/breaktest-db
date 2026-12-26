@@ -38,6 +38,35 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
     return schema?.tags?.[table] || [...new Set(legacy ? [...grouped, legacy] : grouped)];
   }
 
+  // Capture the actual selection before Grafana flattens it. In particular,
+  // a tag containing a comma must remain a single value.
+  function selection(value: string, scoped: any): string[] {
+    const template = runtime.getTemplateSrv();
+    if (!/^\$(?:\w+|\{\w+\})$/.test(value)) return [template.replace(value, scoped, 'raw')];
+    let values: string[] | undefined;
+    const rendered = template.replace(value, scoped, (v: any) => {
+      values = (Array.isArray(v) ? v : [v]).map(String);
+      return '';
+    });
+    return values ?? [rendered];
+  }
+
+  function expandChoices(value: string | string[], scoped: any): string | string[] {
+    const values = [...new Set((Array.isArray(value) ? value : [value]).flatMap(v => selection(v, scoped)))];
+    if (!values.length) throw new Error('Choose at least one tag value');
+    return values.length === 1 ? values[0] : values;
+  }
+
+  function parentTags(expressions: string[], scoped: any) {
+    const result: Record<string, string | string[]> = Object.create(null);
+    for (const expression of expressions) {
+      const match = /^([a-zA-Z_][\w.-]*)\s*=\s*(.+)$/.exec(expression);
+      if (!match || match[1] in result) throw new Error('Expected distinct parent tags like service=$service');
+      result[match[1]] = expandChoices(match[2], scoped);
+    }
+    return result;
+  }
+
   class DataSource extends runtime.DataSourceWithBackend {
     datasets: string[];
     runs: string[];
@@ -57,21 +86,26 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
     async metricFindQuery(query: string | { query: string }, options?: any) {
       const text = typeof query === 'string' ? query : query.query;
       if (!text?.trim()) return [];
-      const run = /^run_tag_values\(\s*([a-zA-Z0-9_-]+)\s*,\s*([^,)]+)\s*\)$/.exec(text.trim());
-      if (run) {
-        const tags = await this.getResource('run-tags/' + run[1]);
-        const values: string[] = Object.prototype.hasOwnProperty.call(tags, run[2].trim()) ? tags[run[2].trim()] : [];
+      const match = /^(run_tag_values|tag_values|tag_keys)\(([^()]*)\)$/.exec(text.trim());
+      const [id, table, ...args] = match?.[2].split(',').map((x: string) => x.trim()) ?? [];
+      const scoped = options?.scopedVars;
+      const lookup = (path: string) => args.length
+        ? this.postResource(path, parentTags(args, scoped))
+        : this.getResource(path);
+      if (match?.[1] === 'run_tag_values' && /^[a-zA-Z0-9_-]+$/.test(id) && table && /^[a-zA-Z_][\w.-]*$/.test(table)) {
+        const tags = await lookup('run-tags/' + id);
+        const values: string[] = Object.prototype.hasOwnProperty.call(tags, table) ? tags[table] : [];
         return values.map((value) => ({ text: value, value }));
       }
-      const match = /^(tag_keys|tag_values)\(\s*([a-z0-9_]+)\s*,\s*([a-z0-9_]+)\s*(?:,\s*([a-z0-9_]+)\s*)?\)$/.exec(text.trim());
-      if (!match || (match[1] === 'tag_values') !== Boolean(match[4])) {
-        throw new Error('Use tag_keys(dataset, table) or tag_values(dataset, table, tag)');
+      const tag = match?.[1] === 'tag_values' ? args.shift() : undefined;
+      const valid = (name?: string) => !!name && /^[a-z0-9_]+$/.test(name);
+      if (!valid(id) || !valid(table) || !(match?.[1] === 'tag_keys' ? !args.length : match?.[1] === 'tag_values' && valid(tag))) {
+        throw new Error('Use tag_keys(dataset, table), tag_values(dataset, table, tag) or run_tag_values(run, tag)');
       }
-      const [, , dataset, table, tag] = match;
       const range = tag && (options?.range ?? runtime.getTimeSrv().timeRange());
       const names: string[] = tag
-        ? await this.getResource(['tag-values', dataset, table, tag, +range.from, +range.to].join('/'))
-        : tagKeys(await this.getResource('schema/' + dataset), table);
+        ? await lookup(['tag-values', id, table, tag, +range.from, +range.to].join('/'))
+        : tagKeys(await this.getResource('schema/' + id), table);
       return names.map((value) => ({ text: value, value }));
     }
     applyTemplateVariables(q: any, scopedVars: any) {
@@ -79,12 +113,20 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
       return {
         ...q,
         tagFilters: q.tagFilters && Object.fromEntries(
-          Object.entries(q.tagFilters as Record<string, string>).map(([k, v]) => [k, expand(v)]),
+          Object.entries(q.tagFilters as Record<string, string | string[]>).map(([k, v]) => [k, expandChoices(v, scopedVars)]),
         ),
         legends: q.legends?.map(expand),
-        filters: q.filters?.map(([name, op, value]: Filter) =>
-          value === undefined ? [name, op] : [name, op, typeof value === 'string' ? expand(value) : value],
-        ),
+        filters: q.filters?.map(([name, op, value]: Filter) => {
+          if (value === undefined) return [name, op];
+          if (typeof value === 'string' && (op === 'eq' || op === 'ne')) {
+            const values = expandChoices(value, scopedVars);
+            return [name, Array.isArray(values) ? (op === 'eq' ? 'in' : 'not_in') : op, values];
+          }
+          if (Array.isArray(value) && (op === 'in' || op === 'not_in')) {
+            return [name, op, value.flatMap(v => typeof v === 'string' ? selection(v, scopedVars) : [v])];
+          }
+          return [name, op, typeof value === 'string' ? expand(value) : value];
+        }),
       };
     }
   }
@@ -280,9 +322,14 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
             selected(xs).map((k) => [k, filters[k] ?? tags[k]?.[0] ?? '']),
           ) }),
         })),
-        ...Object.keys(filters).map((key) => field(key, h(ui.Select, {
-          value: filters[key], options: options(tags[key] || []), allowCustomValue: true,
-          onChange: (v: any) => patch({ tagFilters: { ...filters, [key]: v.value } }),
+        ...Object.keys(filters).map((key) => field(key, h(ui.MultiSelect, {
+          value: [filters[key]].flat(), options: options(tags[key] || []), allowCustomValue: true,
+          onChange: (xs: any[]) => {
+            const next = { ...filters };
+            if (xs.length) next[key] = selected(xs);
+            else delete next[key];
+            patch({ tagFilters: next });
+          },
         }))),
       ),
       h(ui.Button, { type: 'button', size: 'sm', onClick: run, disabled: !q.run || !!error }, 'Run query'),

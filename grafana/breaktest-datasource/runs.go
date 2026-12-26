@@ -28,8 +28,16 @@ func (d *source) runQuery(ctx context.Context, id string, body any, dest any) (s
 }
 
 func (d *source) runTags(ctx context.Context, id string) (map[string][]string, error) {
+	return d.filteredRunTags(ctx, id, nil)
+}
+
+func (d *source) filteredRunTags(ctx context.Context, id string, filters selections) (map[string][]string, error) {
+	body := map[string]any{"table": "tags"}
+	if len(filters) > 0 {
+		body["tag_filters"] = filters
+	}
 	var response struct{ Tags map[string][]string }
-	_, err := d.runQuery(ctx, id, map[string]string{"table": "tags"}, &response)
+	_, err := d.runQuery(ctx, id, body, &response)
 	return response.Tags, err
 }
 
