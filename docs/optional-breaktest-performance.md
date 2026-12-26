@@ -1,5 +1,84 @@
 # Optional BreakTest workload performance
 
+## Sliding windows and the shared request limit
+
+The review fixes in `b375586` were compared separately with main (`0d94d8a`) and the preceding PR head (`014b3d3`). The earlier results below describe earlier commits. All tables in this section report median within-pair changes. Higher throughput and query counts are better. Lower times and memory are better.
+
+The dashboard tracks a moving interval and a fixed interval independently. A regression test compares the first query after each of four watermark advances with a normal read while a historical reader is also active. Snapshots still expire after five seconds of inactivity and share a 16-second, 512-row budget. The maximum encoded request size remains 8 MiB.
+
+### Release comparison
+
+Both 48-pair comparisons passed the repository's 20-metric gate. Embedded and server ingestion retained their throughput and CPU gains against main. Server sealing took longer in 29 of 48 pairs against the previous head, with a paired median increase of 9.02%. Against main the change was −0.95%.
+
+| Workload | Metric | vs main | vs prior PR head |
+| --- | --- | ---: | ---: |
+| embedded | rows_per_s | +6.43% | -0.49% |
+| embedded | peak_rows_s | +7.01% | +0.54% |
+| embedded | ingest_cpu_ms | -7.04% | -0.07% |
+| embedded | cpu_ms | -0.91% | -0.57% |
+| embedded | live_p95_us | +4.27% | +2.26% |
+| embedded | query_p95_us | +2.88% | +1.13% |
+| embedded | seal_ms | +0.64% | +0.65% |
+| embedded | live_rss_mib | -0.46% | -0.35% |
+| embedded | peak_mib | +0.32% | +0.11% |
+| embedded | bundle_bytes | -0.00% | -0.00% |
+| server | rows_per_s | +7.57% | +0.59% |
+| server | peak_rows_s | +7.83% | +1.40% |
+| server | ingest_cpu_ms | -7.56% | -0.33% |
+| server | cpu_ms | -4.42% | -0.24% |
+| server | live_p95_us | -1.93% | +1.63% |
+| server | query_p95_us | +0.61% | +0.30% |
+| server | seal_ms | -0.95% | +9.02% |
+| server | live_rss_mib | +0.38% | +0.38% |
+| server | peak_mib | +0.96% | -0.25% |
+| server | bundle_bytes | -0.00% | +0.00% |
+
+### Four producers
+
+The workload includes concurrent reads of a fixed two-second interval. Each baseline ran twice with 40 pairs per comparison. The first and second sets used opposite baseline order. Against the previous head, throughput fell in 43 of 80 pairs and live p95 fell in 44. There is no statistical gate for this benchmark.
+
+| Workload | Metric | vs main | vs prior PR head |
+| --- | --- | ---: | ---: |
+| Four producers | rows_s | +2.94% | -1.27% |
+| Four producers | live_p95_ms | -1.40% | -4.11% |
+| Four producers | live_queries | +2.79% | +0.23% |
+| Four producers | cpu_ms | -5.55% | -0.57% |
+| Four producers | sealed_ms | +1.35% | -3.52% |
+| Four producers | live_mib | -1.72% | -0.72% |
+
+### Sliding windows under paced ingestion
+
+The concurrent diagnostic described below used 12 rounds with main, the previous PR head and the review fixes. Each build ingested 1.2 million rows over ten seconds with matching chart digests. The snapshot test confirms that a shifted interval can be served during a commit. End-to-end live p95 did not measurably improve in this sample. The benchmark includes HTTP, scheduling and queries outside commits.
+
+| Workload | Metric | vs main | vs prior PR head |
+| --- | --- | ---: | ---: |
+| Paced | batch_p95_ms | -4.01% | -1.20% |
+| Paced | live_p95_ms | +2.63% | +1.14% |
+| Paced | first_saved_p95_ms | -4.24% | -11.53% |
+| Paced | saved_p95_ms | -24.28% | -13.64% |
+| Paced | seal_ms | +1.25% | +2.89% |
+| Paced | ingest_cpu_ms | -6.88% | -0.16% |
+
+The sequential checks against main used the same commands as the original comparison. The following small samples are descriptive.
+
+| Workload | Pairs | Metric | Paired change |
+| --- | ---: | --- | ---: |
+| Paced | 2 | batch_p95_ms | -15.02% |
+| Paced | 2 | live_p95_ms | -6.41% |
+| Paced | 2 | saved_p95_ms | +11.40% |
+| Paced | 2 | seal_ms | -19.59% |
+| Paced | 2 | ingest_cpu_ms | +17.98% |
+| Cardinality | 4 | rows_s | +28.20% |
+| Cardinality | 4 | live_p95_ms | -12.48% |
+| Cardinality | 4 | saved_p95_ms | -8.62% |
+| Cardinality | 4 | cpu_ms | -8.99% |
+| Errors | 4 | rows_s | -0.45% |
+| Errors | 4 | live_p95_ms | +14.05% |
+| Errors | 4 | saved_p95_ms | +9.73% |
+| Errors | 4 | cpu_ms | -1.64% |
+
+To reproduce, use the commands under [Reproduction](#reproduction) with the review build as `NEW` and each baseline in turn as `BASE`. Use 48 rounds for the release comparison and two runs of 40 pairs for the parallel comparison. The other sequential checks use main as the baseline.
+
 ## Four-producer follow-up
 
 The original four-producer comparison later in this report raised a question about live-query latency. The follow-up build `79d7113` restricts dashboard snapshots to the requested cached interval, moves pending chart keys directly into their destination maps and sends in-memory HTTP headers and bodies in one vectored write when possible. The reader admission policy and streamed responses are unchanged.
