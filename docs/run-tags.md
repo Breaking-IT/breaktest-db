@@ -58,12 +58,10 @@ After repeated misses the decoder skips the next five probes. Embedded
 typed batches, metadata, transactions and mixed locations use the ordinary
 decoder. No client option is required.
 
-New runs use compact request columns by default. Fully populated sent-byte,
-received-byte and latency columns omit presence flags. A column with any
-missing cells keeps the normal encoding. On a mixed-version installation
-set `"compact_request_columns": false` on `/runs/create` or
-`/profiles/create` until all readers, backup tools and editors are upgraded.
-Existing runs retain their settings. See [migration and rollback](operations.md#changing-request-column-formats).
+New runs write canonical BTC3 request columns. Existing compact runs remain
+readable. The deprecated `compact_request_columns` boolean on `/runs/create`
+and `/profiles/create` no longer changes the encoding. See
+[migration and rollback](operations.md#changing-request-column-formats).
 
 ## Query a run
 

@@ -3,50 +3,152 @@ use super::*;
 pub(super) type Groups=BTreeMap<(i64,Row),(i64,i64)>;
 // Optional bounded accelerator. Raw data remains canonical, including after
 // recovery or cache eviction; never infer completeness from this cache.
+// Neighbouring seconds usually have the same labels. Share the key across
+// 32 slots so a faster producer doesn't evict all prepared chart data while
+// waiting for the slowest watermark. Keep one-off keys sparse.
+const SLOTS: usize = u32::BITS as usize;
+const MAX_PENDING: usize = 8 << 20;
+type Total = (i64, i64);
+type Slots = [Total; SLOTS];
+
+enum Values {
+    One(Total),
+    Many(Box<Slots>),
+}
+struct Series {
+    present: u32,
+    values: Values,
+}
+type Window = BTreeMap<Row, Series>;
+type Entries = Vec<((i64, Row), Total)>;
+
 #[derive(Default)]
-pub(super) struct Pending { floor:i64, bytes:usize, seconds:BTreeMap<i64,(Groups,Groups)> }
+pub(super) struct Pending {
+    floor: i64,
+    newest: i64,
+    bytes: usize,
+    windows: BTreeMap<i64, [Window; 2]>,
+}
+
+fn key_charge(key: &Row) -> usize {
+    128 + key.len() * 24 + key.iter().flatten().map(Vec::len).sum::<usize>()
+}
+
 impl Pending {
-    pub(super) fn reset_through(&mut self,time:i64) {self.seconds.clear();self.bytes=0;self.floor=time.div_euclid(1_000_000)*1_000_000+1_000_000;}
-    fn take(&mut self,time:i64)->Option<(Groups,Groups)> {
-        if time<self.floor {return None;}
-        let groups=self.seconds.remove(&time).unwrap_or_default();
-        self.bytes=self.bytes.saturating_sub(charge(&groups.0)+charge(&groups.1));Some(groups)
+    pub(super) fn reset_through(&mut self, time: i64) {
+        // A later pending second may belong to another producer. Never
+        // treat an evicted second as an empty but complete chart.
+        self.windows.clear();
+        self.bytes = 0;
+        self.floor = self.floor.max(time.max(self.newest).div_euclid(1_000_000) * 1_000_000 + 1_000_000);
+    }
+
+    fn add(&mut self, time: i64, which: usize, key: Row, value: Total) {
+        if time < self.floor { return; }
+        let sec = time / 1_000_000;
+        let slot = sec as usize % SLOTS;
+        self.newest = self.newest.max(time);
+        let window = self.windows.entry(sec / SLOTS as i64).or_default();
+        let series = window[which].entry(key).or_insert_with_key(|k| {
+            self.bytes += key_charge(k);
+            Series { present: 0, values: Values::One((0, 0)) }
+        });
+        let bit = 1u32 << slot;
+        if series.present != 0 && series.present != bit
+            && let Values::One(old) = series.values
+        {
+            let mut slots = Box::new([(0, 0); SLOTS]);
+            slots[series.present.trailing_zeros() as usize] = old;
+            series.values = Values::Many(slots);
+            self.bytes += std::mem::size_of::<Slots>();
+        }
+        // A group containing only nulls is distinct from an absent group.
+        series.present |= bit;
+        let total = match &mut series.values {
+            Values::One(v) => v,
+            Values::Many(slots) => &mut slots[slot],
+        };
+        total.0 += value.0;
+        total.1 += value.1;
+        if self.bytes > MAX_PENDING {
+            self.reset_through(time);
+        }
+    }
+
+    fn take(&mut self, time: i64) -> Option<(Entries, Entries)> {
+        if time < self.floor { return None; }
+        let sec = time / 1_000_000;
+        let slot = sec as usize % SLOTS;
+        let id = sec / SLOTS as i64;
+        let mut out = (Entries::new(), Entries::new());
+        if let Some(pair) = self.windows.get_mut(&id) {
+            for (window, groups) in pair.iter_mut().zip([&mut out.0, &mut out.1]) {
+                groups.reserve(window.len());
+                window.retain(|key, series| {
+                    let bit = 1u32 << slot;
+                    if series.present & bit == 0 { return true; }
+                    series.present &= !bit;
+                    let value = match &series.values {
+                        Values::One(v) => *v,
+                        Values::Many(slots) => slots[slot],
+                    };
+                    groups.push(((time, key.clone()), value));
+                    if series.present != 0 { return true; }
+                    self.bytes -= key_charge(key);
+                    if matches!(series.values, Values::Many(_)) {
+                        self.bytes -= std::mem::size_of::<Slots>();
+                    }
+                    false
+                });
+            }
+            if pair.iter().all(Window::is_empty) { self.windows.remove(&id); }
+        }
+        Some(out)
     }
 }
-fn charge(g:&Groups)->usize {g.keys().map(|(_,k)|128+k.len()*24+k.iter().flatten().map(Vec::len).sum::<usize>()).sum()}
 fn add(groups:&mut Groups,t:i64,key:Row,value:Option<i32>) {
     let g=groups.entry((t.div_euclid(1_000_000)*1_000_000,key)).or_default();
     if let Some(v)=value {g.0+=v as i64;g.1+=1;}
 }
-fn rows(groups:Groups)->Vec<Row> {
-    groups.into_iter().map(|((t,key),(sum,n))| {let mut r=vec![i64cell(t)];r.extend(key);r.extend([i64cell(sum),i64cell(n)]);r}).collect()
+fn rows(groups:impl IntoIterator<Item=((i64, Row), Total)>)->Vec<Row> {
+    groups.into_iter().map(|((t,key),(sum,n))| {let mut r=Vec::with_capacity(key.len()+3);r.push(i64cell(t));r.extend(key);r.extend([i64cell(sum),i64cell(n)]);r}).collect()
 }
 fn columns(location:bool)->Vec<(String,String)> {
     let names=if location {vec!["time","sampler_name","transaction_name","location","sum","count"]} else {vec!["time","transaction_name","sum","count"]};
     let last=names.len()-2;
     names.into_iter().enumerate().map(|(i,n)|(n.into(),if i==0 || i>=last {"bigint"}else{"text"}.into())).collect()
 }
-fn write(s:&mut State,loc:Groups,tx:Groups) {
-    let engine=s.engine.as_mut().unwrap();
+fn write(s: &mut State, loc: impl IntoIterator<Item=((i64, Row), Total)>, tx: impl IntoIterator<Item=((i64, Row), Total)>) {
+    let engine = s.engine.as_mut().unwrap();
+    let mut totals = BTreeMap::new();
+    let loc = rows(loc.into_iter().inspect(|((time, key), (sum, n))| {
+        let g = totals.entry((*time, key[2].clone())).or_insert((0, 0));
+        g.0 += sum;
+        g.1 += n;
+    }));
     if !loc.is_empty() {
-        let mut totals=Groups::new();
-        for ((t,key),(sum,n)) in &loc {let g=totals.entry((*t,vec![key[2].clone()])).or_default();g.0+=sum;g.1+=n;}
-        let mut cols=columns(false);cols[1].0="location".into();
-        engine.auxiliary("location_totals_1s",rows(totals),cols);
-        engine.auxiliary("request_locations_1s",rows(loc),columns(true));
+        let mut cols = columns(false);
+        cols[1].0 = "location".into();
+        let totals = totals.into_iter().map(|((t, location), v)| ((t, vec![location]), v));
+        engine.auxiliary("location_totals_1s", rows(totals), cols);
+        engine.auxiliary("request_locations_1s", loc, columns(true));
     }
-    if !tx.is_empty() {engine.auxiliary("transaction_charts_1s",rows(tx),columns(false));}
+    let tx = rows(tx);
+    if !tx.is_empty() {
+        engine.auxiliary("transaction_charts_1s", tx, columns(false));
+    }
 }
 pub(super) fn close(s:&mut State,second:i64) {
-        let _profile=crate::engine::profile::span("chart_close");
+    let _profile=crate::engine::profile::span("chart_close");
     if !s.chart_aggregates {return;}
     let start=second*1_000_000;let end=start+1_000_000;
     if let Some((loc,tx))=s.prepared_charts.take(start) {write(s,loc,tx);return;}
+    let _fallback = crate::engine::profile::span("chart_raw_fallback");
     let engine=s.engine.as_ref().unwrap();
     let mut by_series=BTreeMap::<usize,(i64,i64)>::new();
-    engine.scan_projected("requests_raw",start,end,&[0,1,6],|r| {
-        let g=by_series.entry(i32v(r[1].as_ref().unwrap()) as usize).or_default();
-        if let Some(v)=&r[6] {g.0+=i32v(v) as i64;g.1+=1;}
+    engine.scan_numeric("requests_raw",start,end,&[0,1,6],|r| {
+        let g=by_series.entry(r[1].unwrap() as usize).or_default();
+        if let Some(v)=r[2] {g.0+=v;g.1+=1;}
     });
     let mut loc=Groups::new();
     for (id,(sum,n)) in by_series {
@@ -76,9 +178,8 @@ pub(super) fn late_prepared(s:&mut State,mut loc:Groups,mut tx:Groups) {
     let _profile=crate::engine::profile::span("chart_late_commit");
     if !s.chart_aggregates {return;}
     let end=s.frontier*1_000_000;
-    let mut newest = end;
     // Keep corrections for write() and move pending keys directly into the
-    // per-second maps. An empty row sorts before any key at the frontier.
+    // pending windows. An empty row sorts before any key at the frontier.
     for (which, groups) in [&mut loc, &mut tx].into_iter().enumerate() {
         let pending = if groups.first_key_value().is_some_and(|((t, _), _)| *t < end) {
             groups.split_off(&(end, Vec::new()))
@@ -86,20 +187,9 @@ pub(super) fn late_prepared(s:&mut State,mut loc:Groups,mut tx:Groups) {
             std::mem::take(groups)
         };
         for ((t, k), v) in pending {
-            newest = newest.max(t);
-            if t < s.prepared_charts.floor { continue; }
-            let pair = s.prepared_charts.seconds.entry(t).or_default();
-            let g = if which == 0 { &mut pair.0 } else { &mut pair.1 };
-            let a = g.entry((t, k)).or_insert_with_key(|(_, key)| {
-                s.prepared_charts.bytes += 128 + key.len() * 24
-                    + key.iter().flatten().map(Vec::len).sum::<usize>();
-                (0, 0)
-            });
-            a.0 += v.0;
-            a.1 += v.1;
+            s.prepared_charts.add(t, which, k, v);
         }
     }
-    if s.prepared_charts.bytes>8*1024*1024 {s.prepared_charts.reset_through(newest);}
 
     write(s,loc,tx);
 }
@@ -204,14 +294,65 @@ fn mixed_corrections_merge_pending_keys_and_charge_each_once() {
     for _ in 0..2 {
         late_prepared(&mut s, groups(&loc), groups(&tx));
         let p = &s.prepared_charts;
-        assert_eq!(p.seconds.len(), 1);
-        let (locations, transactions) = &p.seconds[&1_000_000];
-        assert_eq!(p.bytes, charge(locations) + charge(transactions));
+        assert_eq!(p.windows.len(), 1);
+        assert_eq!(p.bytes, key_charge(&loc) + key_charge(&tx));
     }
     let (locations, transactions) = s.prepared_charts.take(1_000_000).unwrap();
-    assert_eq!(locations[&(1_000_000, loc)], (14, 2));
-    assert_eq!(transactions[&(1_000_000, tx)], (14, 2));
+    assert_eq!(locations, [((1_000_000, loc), (14, 2))]);
+    assert_eq!(transactions, [((1_000_000, tx), (14, 2))]);
     assert_eq!(s.prepared_charts.bytes, 0);
     drop(s);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn staggered_producers_keep_prepared_seconds_within_budget() {
+    let mut pending = Pending::default();
+    let keys: Vec<Row> = (0..160).map(|id| vec![
+        Some(format!("get /catalog/items/{id}").into_bytes()),
+        Some(b"browse".to_vec()),
+        Some(b"east".to_vec()),
+    ]).collect();
+    // Two sources advance far beyond the closing watermark. The second
+    // sends out of order, with some groups having no non-null observations.
+    for sec in 0..750 {
+        for key in &keys {
+            pending.add(sec * 1_000_000, 0, key.clone(), (11, 1));
+        }
+    }
+    for sec in (0..750).rev() {
+        for key in &keys {
+            pending.add(sec * 1_000_000, 0, key.clone(), (13, 1));
+        }
+        if sec % 2 == 1 {
+            pending.add(sec * 1_000_000, 1, vec![None], (0, 0));
+        }
+    }
+    assert!(pending.bytes <= MAX_PENDING);
+    for sec in 0..750 {
+        let t = sec * 1_000_000;
+        let (loc, tx) = pending.take(t).expect("no raw fallback for repeated labels");
+        assert_eq!(loc.len(), keys.len());
+        assert!(loc.iter().all(|((time, _), v)| *time == t && *v == (24, 2)));
+        if sec % 2 == 1 {
+            assert_eq!(tx, [((t, vec![None]), (0, 0))]);
+        } else {
+            assert!(tx.is_empty());
+        }
+    }
+    assert!(pending.windows.is_empty());
+    assert_eq!(pending.bytes, 0);
+}
+
+#[test]
+fn overflow_invalidates_later_seconds_from_other_producers() {
+    let mut pending = Pending::default();
+    pending.add(42_000_000, 0, vec![None], (2, 1));
+    for id in 0..9000 {
+        pending.add(1_000_000, 1, vec![i64cell(id), Some(vec![0; 1024])], (1, 1));
+    }
+    pending.add(42_000_000, 0, vec![None], (5, 1));
+    assert!(pending.take(42_000_000).is_none());
+    pending.add(43_000_000, 0, vec![None], (7, 1));
+    assert_eq!(pending.take(43_000_000).unwrap().0, [((43_000_000, vec![None]), (7, 1))]);
 }

@@ -8,7 +8,7 @@ This guide covers ingestion, query, storage and recovery tuning in the metric-ta
 
 | Workload | Start with | Main cost or limitation |
 | --- | --- | --- |
-| Native BreakTest requests, errors and timings | Native binary ingestion, asynchronous checkpoints, compact request columns, raw timings retained | A crash can leave unknown coverage. Keep the producer data needed to reconcile it. |
+| Native BreakTest requests, errors and timings | Native binary ingestion, asynchronous checkpoints, canonical BTC3 request columns, raw timings retained | A crash can leave unknown coverage. Keep the producer data needed to reconcile it. |
 | Replayable generic performance samples | Buffered, four persistent senders, batches of 4,096 rows as a starting point | Acknowledgement precedes persistence. Give samples stable identities and retain originals. |
 | Generic data with no replay copy | Sync and ordinary WAL | More write traffic, especially on large batches. Single senders did well here. |
 | Concurrent durable ingestion with a tight I/O budget | Compare direct serial commits with WAL at the intended batch size | Direct waits for final data and catalog sync. Small isolated writes can be slow. |
@@ -49,7 +49,7 @@ These tag settings belong at the top level of the create request. See [run tags]
 
 | Setting | Default | When to change |
 | --- | --- | --- |
-| `compact_request_columns` | true | Keep for storage efficiency. Use false only for compatibility with older readers. |
+| `compact_request_columns` | omitted | Deprecated. Both boolean values write canonical BTC3 columns. See [migration and rollback](operations.md#changing-request-column-formats). |
 | `run_tags` | empty | Put constant metadata here. Keep dynamic values such as scenario and endpoint on the request series. Avoid unique request IDs as indexed tags. |
 | `tag_rollups` | false | Enable for repeated aligned histogram and percentile queries. Adds histogram construction and storage for occupied groups. |
 | `tag_rollup_by` | full series when enabled | Select 1–16 frequently queried keys. Prefer a small set such as service and scenario. An uncovered filter or grouping requires raw timings. |

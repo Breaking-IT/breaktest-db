@@ -297,41 +297,19 @@ impl ColumnCursor {
 // Same BTC3 numeric encoding, directly from the packed canonical fields.
 #[cfg(test)]
 pub(super) fn write_numeric(f:&mut File,n:usize,columns:&[(String,String)],level:i32,value:impl Fn(usize,usize)->Option<i64> + Sync) {
-    f.write_all(&encode_numeric(n,columns,level,false,value)).unwrap();
+    f.write_all(&encode_numeric(n,columns,level,value)).unwrap();
 }
 /// One BTC3 numeric block as bytes, so it can be encoded without holding the
 /// run lock and appended to its segment afterwards.
-pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,compact:bool,value:impl Fn(usize,usize)->Option<i64> + Sync)->Vec<u8> {
+pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:impl Fn(usize,usize)->Option<i64> + Sync)->Vec<u8> {
     assert!(n>0 && n<=MAX_ROWS);let mut out=Vec::new();out.extend(b"BTC3");out.extend(u32b(n));out.extend(u32b(columns.len()));
     let encode=|col:usize| {
         let kind=&columns[col].1;
         assert!(matches!(kind.as_str(),"integer"|"bigint"|"timestamp with time zone"));
         let delta=kind=="timestamp with time zone";
-        // Preserve the timestamp, series and elapsed encodings used by
-        // specialized query paths. Compact only fully present payloads.
-        let dense_candidate = compact && matches!(col, 2 | 3 | 5) && kind == "integer";
-        let (base, dense) = if dense_candidate {
-            let mut min = i64::MAX;
-            let mut dense = true;
-            for r in 0..n {
-                match value(r, col) {
-                    Some(x) => min = min.min(x),
-                    None => dense = false,
-                }
-            }
-            (if min == i64::MAX { 0 } else { min }, dense)
-        } else if delta {
-            (0, false)
-        } else {
-            (
-                (0..n).filter_map(|r| value(r, col)).min().unwrap_or(0),
-                false,
-            )
-        };
+        let base=if delta {0} else {(0..n).filter_map(|r| value(r,col)).min().unwrap_or(0)};
         let mut b = Vec::with_capacity(n * 3 + 9);
-        b.push(if dense {
-            DENSE_I32
-        } else if kind == "integer" {
+        b.push(if kind == "integer" {
             4
         } else if delta {
             8
@@ -342,26 +320,20 @@ pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,compac
             b.extend(base.to_be_bytes());
         }
         let mut previous = 0i64;
-        if dense {
-            for r in 0..n {
-                put((value(r, col).unwrap() - base) as u64, &mut b);
-            }
-        } else {
-            for r in 0..n {
-                match value(r, col) {
-                    None => b.push(0),
-                    Some(x) => {
-                        b.push(1);
-                        put(
-                            if delta {
-                                zig(x.wrapping_sub(previous))
-                            } else {
-                                (x as i128 - base as i128) as u64
-                            },
-                            &mut b,
-                        );
-                        previous = x;
-                    }
+        for r in 0..n {
+            match value(r, col) {
+                None => b.push(0),
+                Some(x) => {
+                    b.push(1);
+                    put(
+                        if delta {
+                            zig(x.wrapping_sub(previous))
+                        } else {
+                            (x as i128 - base as i128) as u64
+                        },
+                        &mut b,
+                    );
+                    previous = x;
                 }
             }
         }
@@ -1497,9 +1469,9 @@ pub(super) fn run_scoped<'a>(bg: usize, worker: &(dyn Fn(usize) + Sync + 'a), lo
     }
 }
 
-// Each additional lane holds a decoder and projected blocks in flight.
-// Scale the permits to the compressed work even on a many-core host.
-const BYTES_PER_LOADER: u64 = 512 << 10;
+// Each additional lane holds a scan-local decoder and projected blocks in flight.
+// Scale the permits to the compressed work while keeping tiny (<128 KiB) bundles single-threaded.
+const BYTES_PER_LOADER: u64 = 128 << 10;
 
 fn parallel_lanes(ranges: &[(&Path, u64, u64)], max_want: usize) -> Loaders {
     if ranges.len() < 6 || max_want == 0 {
@@ -1900,14 +1872,43 @@ mod tests {
                 Some(9),
             ],
         ];
-        let bytes = encode_numeric(data.len(), &cols, 3, true, |r, c| data[r][c]);
+        // Synthesize a legacy v0.5.0 DENSE_I32 block to verify read backwards compatibility.
+        let mut bytes = Vec::new();
+        bytes.extend(b"BTC3");
+        bytes.extend(u32b(data.len()));
+        bytes.extend(u32b(cols.len()));
+        for (col, (_, kind)) in cols.iter().enumerate() {
+            let delta = kind == "timestamp with time zone";
+            let dense = matches!(col, 2 | 3 | 5) && data.iter().all(|r| r[col].is_some());
+            let base = if delta { 0 } else { data.iter().filter_map(|r| r[col]).min().unwrap_or(0) };
+            let mut b = Vec::new();
+            b.push(if dense { DENSE_I32 } else if kind == "integer" { 4 } else if delta { 8 } else { 9 });
+            if !delta { b.extend(base.to_be_bytes()); }
+            let mut prev = 0i64;
+            for r in &data {
+                if dense {
+                    put((r[col].unwrap() - base) as u64, &mut b);
+                } else if let Some(x) = r[col] {
+                    b.push(1);
+                    put(if delta { zig(x.wrapping_sub(prev)) } else { (x as i128 - base as i128) as u64 }, &mut b);
+                    prev = x;
+                } else {
+                    b.push(0);
+                }
+            }
+            let z = zstd::encode_all(b.as_slice(), 3).unwrap();
+            bytes.extend(u32b(b.len()));
+            bytes.extend(u32b(z.len()));
+            bytes.extend(Sha256::digest(&b));
+            bytes.extend(z);
+        }
         let mut frame = &bytes[12..];
         for expected in [8, 4, DENSE_I32, DENSE_I32, 4, 4, 4] {
             assert_eq!(read_column(&mut frame, &mut None)[0], expected);
         }
         let mut rows = vec![];
         read_stream(bytes.as_slice(), |row| rows.push(row));
-        let legacy = encode_numeric(data.len(), &cols, 3, false, |r, c| data[r][c]);
+        let legacy = encode_numeric(data.len(), &cols, 3, |r, c| data[r][c]);
         let mut reference = vec![];
         read_stream(legacy.as_slice(), |row| reference.push(row));
         assert_eq!(rows, reference);

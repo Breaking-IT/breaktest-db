@@ -177,6 +177,11 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
         bad["profile"]["settings"][key] = json!(1);
         assert!(db.admin("/profiles/create", &bad).is_err());
     }
+    for invalid in [Value::Null, json!(1), json!("false")] {
+        v["compact_request_columns"] = invalid;
+        assert!(db.admin("/profiles/create", &v).unwrap_err().starts_with("400"));
+    }
+    v["compact_request_columns"] = json!(true);
     assert!(!t.0.join("example").exists());
     db.admin("/profiles/create", &v).unwrap();
     v.as_object_mut().unwrap().remove("profile");
@@ -191,8 +196,8 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
             serde_json::from_slice(&std::fs::read(t.0.join(id).join("config.json")).unwrap())
                 .unwrap();
         assert!(c.get("breaktest_db_version").is_none());
-        assert_eq!(c["storage_format_version"], 2);
-        assert_eq!(c["compact_request_columns"], true);
+        assert_eq!(c["storage_format_version"], 1);
+        assert!(c.get("compact_request_columns").is_none());
         c.as_object_mut().unwrap().remove("run_id");
         let generation = c.as_object_mut().unwrap().remove("run_generation").unwrap();
         assert!(generation.as_str().is_some_and(|s| !s.is_empty() && s != "spoof"));

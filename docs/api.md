@@ -26,6 +26,13 @@ Check [time units and origins](queries.md#use-the-right-clock) before reusing a 
 
 ## Performance runs
 
+New runs use canonical BTC3 columns. The optional deprecated field
+`compact_request_columns` must be a boolean on `/runs/create`,
+`/profiles/create` and `/runs/{id}/trim`. Both values produce canonical
+columns. A trim with this field must specify a different `target_run_id`.
+See [request column formats](operations.md#changing-request-column-formats)
+for recovery and migration of v0.5.0 runs.
+
 For optional recovery of acknowledged batches after a database crash, see [producer checkpoint replay](producer-replay.md).
 
 For a local BreakTest project, [connect with `--db-url`](install.md#connect-the-breaktest-cli). The steps below describe how a controller provisions a run for separate producers.
