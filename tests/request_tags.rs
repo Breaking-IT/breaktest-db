@@ -527,8 +527,9 @@ fn discovery_predicates_ranked_buckets_and_source_preserving_format_copy() {
     let result = db.admin("/runs/demo/trim", &copy).unwrap();
     assert_eq!(result["bundle"]["storage_format_version"], 2);
     assert!(db.admin("/runs/demo/trim", &copy).is_err());
-    let upgraded=db.admin("/runs/legacy/trim",&json!({"target_run_id":"dense","start_us":0,"end_us":2000000,"compact_request_columns":true})).unwrap();
-    assert_eq!(upgraded["bundle"]["storage_format_version"], 4);
+    // Deprecated compact_request_columns=true is accepted as a no-op and writes canonical v2.
+    let copy2 = db.admin("/runs/legacy/trim", &json!({"target_run_id":"dense","start_us":0,"end_us":2000000,"compact_request_columns":true})).unwrap();
+    assert_eq!(copy2["bundle"]["storage_format_version"], 2);
     drop(db);
     let db = Embedded::open(&root, admin, false).unwrap();
     for table in ["requests_by_tag", "transactions_by_tag", "request_metadata"] {

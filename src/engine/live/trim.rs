@@ -80,17 +80,13 @@ fn rows(src: &State, stream: &str, left: i64, right: i64, run: &[u8], mut consum
 /// Builds the trimmed copy of the sealed run at `source` in the new directory
 /// `dest`. `start_us`/`end_us` are storage times (microseconds since
 /// 2000-01-01); rows with `start_us <= time < end_us` are kept.
-pub(super) fn trim(source:&Path,dest:&Path,source_id:&str,target_id:&str,start_us:i64,end_us:i64)->Result<Value>{
-    replay(source,dest,source_id,target_id,start_us,end_us,None)
-}
-pub(super) fn replay(
+pub(super) fn trim(
     source: &Path,
     dest: &Path,
     source_id: &str,
     target_id: &str,
     start_us: i64,
     end_us: i64,
-    compact: Option<bool>,
 ) -> Result<Value> {
     if end_us <= start_us {
         return Err("400 end_us must be after start_us".into());
@@ -113,8 +109,9 @@ pub(super) fn replay(
         let mut target = config.clone();
         target["run_id"] = json!(target_id);
         // Preserve the source dimension on copies. No producer may write
-        // to internal replay epochs. The target gets a fresh receipt history.
-        if let Some(compact) = compact { target["compact_request_columns"]=json!(compact); }
+        // to internal replay epochs. The target gets a fresh receipt history
+        // and canonical BTC3 request columns.
+        target.as_object_mut().unwrap().remove("compact_request_columns");
         target["epochs"] = json!(vec![1;src.sources.len()]);
         target["source_token_hashes"] = json!([]);
         target["origin_us"] = json!(start.div_euclid(1_000_000) * 1_000_000);

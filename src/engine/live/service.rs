@@ -404,7 +404,7 @@ impl Service {
                 return Err("403 admin required".into());
             }
             return Ok(
-                json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v4","readable_bundle_versions":[1,2,3,4,5],"readable_live_versions":[1,2],"compact_request_columns":true,"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
+                json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v2","readable_bundle_versions":[1,2,3,4,5],"readable_live_versions":[1,2],"compact_request_columns":false,"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
             );
         }
         if path == "/runs/list" {
@@ -444,10 +444,10 @@ impl Service {
             if !valid_id(&id) {
                 return Err("400 run_id".into());
             }
-            if config.get("compact_request_columns").is_none() {
-                config["compact_request_columns"] = json!(true);
-            }
             super::tags::validate(&config)?;
+            // Deprecated no-op: new runs always write canonical BTC3 request columns
+            // (legacy v0.5.0 DENSE_I32 blocks remain readable).
+            config.as_object_mut().unwrap().remove("compact_request_columns");
             let tokens = config["source_tokens"]
                 .as_array()
                 .ok_or("400 source_tokens")?;
@@ -496,7 +496,7 @@ impl Service {
             config["grace_ms"] = json!(settings.grace_ms);
             State::empty(&self.root, config.clone())?;
             config.as_object_mut().unwrap().remove("breaktest_db_version");
-            config["storage_format_version"] = json!(if config["compact_request_columns"]==true {LIVE_FORMAT} else {1});
+            config["storage_format_version"] = json!(1);
             let root = self.root.join(&id);
             // Cooperate with directory publishers; never race a handoff for this ID.
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{id}.lock")))
@@ -694,8 +694,9 @@ impl Service {
                 Value::Null => id.to_string(),
                 t => t.as_str().filter(|t| valid_id(t)).ok_or("400 target_run_id")?.to_string(),
             };
-            let compact=v.get("compact_request_columns").map(|v|v.as_bool().ok_or("400 compact_request_columns")).transpose()?;
-            if compact.is_some() && target==id {return Err("400 format migration needs a new target_run_id".into());}
+            if v.get("compact_request_columns").is_some_and(|x| !x.is_boolean()) {
+                return Err("400 compact_request_columns".into());
+            }
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{target}.lock")))
                 .map_err(|_| "503 publication lock")?;
             if publication_lock.try_lock().is_err() {
@@ -726,7 +727,7 @@ impl Service {
                 super::trim::snapshot(&state.root, &snapshot.0)?;
             }
             let staging = super::trim::Temporary(self.root.join(format!(".trim-{id}-{}", now_inc())));
-            let result = super::trim::replay(&snapshot.0, &staging.0, id, &target, start, end, compact)?;
+            let result = super::trim::trim(&snapshot.0, &staging.0, id, &target, start, end)?;
             if let Some(operation) = operation {
                 let mut marker = result["bundle"].clone();
                 marker["trim_operation_id"] = json!(operation);

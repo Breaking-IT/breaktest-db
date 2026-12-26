@@ -6,8 +6,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-fn compact_default() -> bool { true }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
@@ -19,8 +17,10 @@ struct Create {
     run_tags: BTreeMap<String, String>,
     #[serde(default)]
     tag_rollups: bool,
-    #[serde(default = "compact_default")]
-    compact_request_columns: bool,
+    // Accepted as a deprecated backwards-compatible no-op for existing clients.
+    #[serde(default)]
+    #[allow(dead_code)]
+    compact_request_columns: Option<bool>,
     tag_rollup_by: Option<Vec<String>>,
     tag_rollup_us: Option<i64>,
 }
@@ -108,7 +108,6 @@ pub(super) fn compile(bytes: &[u8]) -> Result<(Value, Settings), String> {
     if !request.run_tags.is_empty() {
         config["run_tags"] = json!(request.run_tags);
     }
-    config["compact_request_columns"] = json!(request.compact_request_columns);
     if request.tag_rollups {
         config["tag_rollups"] = json!(true);
     }

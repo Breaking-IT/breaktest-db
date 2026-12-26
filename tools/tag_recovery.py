@@ -85,30 +85,24 @@ def check(binary, previous):
                 **{"X-Incarnation": inc, "X-Sequence": "2"},
             )
             assert post(RUN + "/finalize")["gaps"]
-            migrate(post, "demo", "legacy", False)
-            migrate(post, "legacy", "upgraded")
+            migrate(post, "demo", "copy")
         restored = Path(work) / "restored"
         backup(binary, root, restored)
         with serve(binary, restored) as post:
-            for name in ["demo", "legacy", "upgraded"]:
+            for name in ["demo", "copy"]:
                 assert post(f"/runs/{name}/query", q)["rows"] == expected
                 assert post(f"/runs/{name}/snapshot")["gaps"]
         if previous:
             with serve(previous, restored) as post:
-                assert post("/runs/legacy/query", q)["rows"] == expected
-                try:
-                    post(RUN + "/query", q)
-                except RuntimeError as err:
-                    assert err.args[0][1] == 409
-                else:
-                    raise AssertionError("old server accepted the new format")
+                assert post("/runs/copy/query", q)["rows"] == expected
+                assert post(RUN + "/query", q)["rows"] == expected
         print(
             json.dumps(
                 dict(
                     rows=SIZE * 2,
                     sets=2000,
                     recovery_including_start_ms=round(recovery_ms, 2),
-                    verified_copies=3,
+                    verified_copies=2,
                 )
             )
         )

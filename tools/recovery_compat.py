@@ -192,7 +192,7 @@ def interrupted(writer, reader, profile, *, rollback=False):
             else:
                 created = post("/runs/create", params)
             before = config.read_bytes()
-            assert json.loads(before)["storage_format_version"] == (2 if writer == reader else 1)
+            assert json.loads(before)["storage_format_version"] == 1
             old = created["incarnation"]
             assert send(post, old, 1, batches[0])["accepted"] == 1
             assert post(RUN + "/checkpoint", {"compact": True})["checkpoint_seq"] == [1]
@@ -241,7 +241,7 @@ def interrupted(writer, reader, profile, *, rollback=False):
                 json.loads((root / "demo/data/bundle.json").read_bytes())[
                     "storage_format_version"
                 ]
-                == (4 if writer == reader else 2)
+                == 2
             )
             verified = post(RUN + "/verify")
             chart = dict(table="requests_aggregated_1s", start_us=0, end_us=2_000_000)

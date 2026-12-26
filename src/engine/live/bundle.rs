@@ -118,7 +118,7 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         files.insert(name.clone(),json!({"name":name,"bytes":bytes,"sha256":storage::live::range_hash(&path,0,bytes),"metadata":true}));
     }
     let retained=s.root.join(retained::NAME).exists();
-    let version = if s.config["compact_request_columns"]==true {4} else {2} + i32::from(retained);
+    let version = 2 + i32::from(retained);
     let marker = json!({"format":format!("breaktest-run-bundle-v{version}"),"storage_format_version":version,"run_id":id,"origin_us":s.config["origin_us"],"frontier_us":s.frontier*1_000_000,"sealed":true,"gaps":s.gaps,"unknown":s.unknown,"generation":s.generation,"files":files.into_values().collect::<Vec<_>>()});
     let tmp = s.root.join("bundle.json.tmp");
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_| "503 stale publication staging")?;}
