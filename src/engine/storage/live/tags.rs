@@ -43,7 +43,7 @@ impl LiveFiles {
     /// Optional exact, additive time-bucket summaries. A later batch may
     /// contribute another histogram to the same bucket.
     pub(super) fn tag_rollups(&mut self, rows: &[PackedRaw], config: &Value) {
-        let reps = crate::engine::live::tags::representatives(&self.series.rows, config);
+        let reps = self.tag_projection.representatives(&self.series.rows, config);
         let width = config["tag_rollup_us"].as_i64().unwrap_or(1_000_000);
         let rows = reduce(rows, reps, width, self.series.rows.len());
         self.auxiliary(

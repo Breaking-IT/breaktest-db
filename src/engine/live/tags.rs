@@ -170,60 +170,83 @@ pub(super) fn admit(
 }
 #[derive(Default)]
 pub(crate) struct Index {
-    representatives: std::sync::OnceLock<Vec<i32>>,
     // One set per dictionary owner. Postings index owners, not individual samples.
     sets: HashMap<usize, Tags>,
     owners: Vec<usize>,
     postings: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
 }
-// Group by a stable representative series for the chosen projection. Keep
-// success even if it wasn't requested, so errors remain exact when merging.
-// The series dictionary only appends, so the first representative never moves.
-pub(crate) fn representatives<'a>(rows: &'a SeriesRows, config: &Value) -> Option<&'a [i32]> {
-    let keys = config["tag_rollup_by"].as_array()?;
-    let index = rows.tag_index.get_or_init(|| Index::build(rows));
-    Some(index.representatives.get_or_init(|| {
+/// The run configuration and series IDs are immutable. Resolve only the
+/// appended suffix, even if a concurrent reader still pins an older index.
+/// Store IDs instead of cloning potentially large dimension strings.
+#[derive(Default)]
+pub(crate) struct Projection {
+    groups: HashMap<u64, Vec<i32>>,
+    ids: Vec<i32>,
+}
+impl Projection {
+    pub(crate) fn representatives(&mut self, rows: &SeriesRows, config: &Value) -> Option<&[i32]> {
+        use std::hash::BuildHasher;
+        let keys = config["tag_rollup_by"].as_array()?;
+        if self.ids.len() == rows.len() {
+            return Some(&self.ids);
+        }
+        let index = rows.tag_index.get_or_init(|| Index::build(rows));
         let defaults = defaults(config).unwrap();
-        let mut groups = HashMap::<Vec<Option<&str>>, i32>::new();
-        rows.iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let tuple = keys
-                    .iter()
-                    .map(|k| k.as_str().unwrap())
-                    .chain(["success"])
-                    .map(|k| index.value(i, r, k, &defaults))
-                    .collect();
-                *groups.entry(tuple).or_insert(i as i32)
-            })
-            .collect()
-    }))
+        let defaults = &defaults;
+        let tuple = |i: usize| {
+            let row = &rows[i];
+            keys.iter()
+                .map(|k| k.as_str().unwrap())
+                .chain(["success"])
+                .map(move |k| index.value(i, row, k, defaults))
+        };
+        let mut values = Vec::with_capacity(keys.len() + 1);
+        for id in self.ids.len()..rows.len() {
+            values.clear();
+            values.extend(tuple(id));
+            let hash = self.groups.hasher().hash_one(&values);
+            let candidates = self.groups.entry(hash).or_default();
+            let rep = candidates
+                .iter()
+                .copied()
+                .find(|&prev| tuple(prev as usize).eq(values.iter().copied()))
+                .unwrap_or_else(|| {
+                    candidates.push(id as i32);
+                    id as i32
+                });
+            self.ids.push(rep);
+        }
+        Some(&self.ids)
+    }
 }
 impl Index {
     fn build(rows: &SeriesRows) -> Self {
         let mut index = Self::default();
-        for (id, r) in rows.iter().enumerate() {
-            let owner = match r.get(7).and_then(Option::as_deref) {
-                None => usize::MAX,
-                Some(b) if b.len() == 4 => i32v(b) as usize,
-                Some(b) => {
-                    let pairs: bt_ingest::TagSet = serde_json::from_slice(b).unwrap();
-                    for (k, v) in &pairs {
-                        index
-                            .postings
-                            .entry(k.clone())
-                            .or_default()
-                            .entry(v.clone())
-                            .or_default()
-                            .push(id);
-                    }
-                    index.sets.insert(id, pairs.into_iter().collect());
-                    id
-                }
-            };
-            index.owners.push(owner);
+        for r in rows.iter() {
+            index.append(r);
         }
         index
+    }
+    pub(crate) fn append(&mut self, r: &Row) {
+        let id = self.owners.len();
+        let owner = match r.get(7).and_then(Option::as_deref) {
+            None => usize::MAX,
+            Some(b) if b.len() == 4 => i32v(b) as usize,
+            Some(b) => {
+                let pairs: bt_ingest::TagSet = serde_json::from_slice(b).unwrap();
+                for (k, v) in &pairs {
+                    self.postings
+                        .entry(k.clone())
+                        .or_default()
+                        .entry(v.clone())
+                        .or_default()
+                        .push(id);
+                }
+                self.sets.insert(id, pairs.into_iter().collect());
+                id
+            }
+        };
+        self.owners.push(owner);
     }
     fn value<'a>(
         &'a self,
@@ -596,4 +619,39 @@ pub(super) fn tx_columns() -> Vec<(String, String)> {
     ]
     .map(|(k, v)| (k.into(), v.into()))
     .to_vec()
+}
+
+#[test]
+fn appending_series_preserves_projection_and_pinned_postings() {
+    let mut rows = SeriesRows::default();
+    let mut projection = Projection::default();
+    let config = json!({"tag_rollup_by":["service"],"run_tags":{"service":"api"}});
+    let row = |success: bool, tag: Option<Vec<u8>>| {
+        let mut r = vec![None; 8];
+        r[2] = Some(vec![u8::from(success)]);
+        r[7] = tag;
+        r
+    };
+    rows.extend([row(true, Some(br#"[["service","api"]]"#.to_vec()))]);
+    assert_eq!(projection.representatives(&rows, &config).unwrap(), [0]);
+    rows.extend([row(false, i32cell(0)), row(true, None)]);
+    assert_eq!(
+        projection.representatives(&rows, &config).unwrap(),
+        [0, 1, 0]
+    );
+    let pinned = rows.clone();
+    rows.extend([
+        row(true, Some(br#"[["service","shop"]]"#.to_vec())),
+        row(false, None),
+    ]);
+    assert_eq!(
+        projection.representatives(&rows, &config).unwrap(),
+        [0, 1, 0, 3, 1]
+    );
+    let old = pinned.tag_index.get().unwrap();
+    assert_eq!(old.owners.len(), 3);
+    assert!(!old.postings["service"].contains_key("shop"));
+    let current = rows.tag_index.get().unwrap();
+    assert_eq!(current.postings["service"]["shop"], [3]);
+    assert_eq!(current.owners, Index::build(&rows).owners);
 }

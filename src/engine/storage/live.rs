@@ -273,8 +273,14 @@ impl std::ops::Index<usize> for SeriesRows {
 }
 impl Extend<Row> for SeriesRows {
     fn extend<T: IntoIterator<Item = Row>>(&mut self, input: T) {
-        if self.tag_index.get().is_some() || std::sync::Arc::strong_count(&self.tag_index)>1 {self.tag_index=Default::default();}
+        // Append to an uncontended index. A reader pinning the previous
+        // series pages must retain exactly its original postings and owners.
+        if std::sync::Arc::get_mut(&mut self.tag_index).is_none() {
+            self.tag_index = Default::default();
+        }
+        let mut index = std::sync::Arc::get_mut(&mut self.tag_index).unwrap().get_mut();
         for row in input {
+            if let Some(idx) = index.as_mut() { idx.append(&row); }
             if self.len % PAGE_ROWS == 0 { self.pages.push(Default::default()); }
             std::sync::Arc::make_mut(self.pages.last_mut().unwrap()).push(row);
             self.len += 1;
@@ -604,6 +610,7 @@ pub(crate) struct LiveFiles {
     pub series: Dict<SeriesRows>,
     pub(crate) tag_sets: HashMap<Vec<u8>,u32>,
     pub(crate) tag_values: BTreeMap<String,std::collections::HashSet<String>>,
+    tag_projection: crate::engine::live::tags::Projection,
     compact_request_columns: bool,
     pub(crate) tag_bytes: usize,
     pub labels: BTreeMap<u32, Row>,
@@ -823,6 +830,7 @@ impl LiveFiles {
             packed: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             series: Dict::default(),
+            tag_projection: Default::default(),
             compact_request_columns: false,
             tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),

@@ -20,12 +20,15 @@ def main():
     if args.fresh:
         # Keep the 40,000 new tag sets within the default run admission limits.
         templates = [fixture("dynamic", 555+i, bank=i+10)[:2] for i in range(40)]
-        builds = ["original", "previous", "candidate"]
+        builds = [("original", "untagged")] + [
+            (build, case) for case in ("dynamic", "rollups")
+            for build in ("previous", "candidate")
+        ]
         plain = [fixture("untagged", 555+i)[:2] for i in range(40)]
         for i in range(args.rounds):
-            for build in builds:
+            for build, case in builds:
                 tagged = build != "original"
-                result = run(getattr(args, build), "dynamic" if tagged else "untagged",
+                result = run(getattr(args, build), case,
                              templates if tagged else plain, 40)
                 print(json.dumps(dict(round=i+1, build=build, shape="fresh" if tagged else "plain",
                                       compact=False, **result)), flush=True)
