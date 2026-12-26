@@ -51,3 +51,52 @@ Use the existing bearer token, incarnation, sequence and optional watermark on `
 The decoder feeds the existing run store. The on-disk files, finalization and query APIs stay unchanged. Telegraf uses a [separate continuous dataset](../docs/telegraf-live.md). Producers that do not negotiate this format, including existing Java listeners, continue using their existing transports.
 
 For local builds the Rust client checkout and DB checkout are siblings named `breaktest` and `breaktest-db`. A registry release requires publishing the shared crate first, publishing the DB with that dependency, then replacing the client's local paths with the released versions. Upgrade Cloud's DB and the Rust CLI used by the generators to enable the binary path.
+
+## Tagged binary ingress v2
+
+A server advertising `native_v2: true` accepts
+`application/x-breaktest-binary-v2` (plain with receipt checksum or Zstd).
+Keep untagged traffic on v1. Use `batch.content_type()` to select the media
+type. A producer with tags or metadata must negotiate v2 before sending them.
+
+The canonical v2 batch starts with `BTI2`, uses the complete v1 layout after
+the magic, then appends the following trailer, also covered by the receipt.
+
+1. Number of tag sets and number of request annotations (two u32 counts).
+2. One u32 tag set reference per series. Zero is untagged. Positive IDs start
+   at one, local to this batch.
+3. Tag sets in dictionary order. A set is a u8 count (1–64), followed by
+   that many non-null UTF-8 string key/value pairs using the v1 length format.
+   Keys must be in strictly ascending byte order. A key matches
+   `[A-Za-z_][A-Za-z0-9_.-]{0,63}`. Values can use up to 1,024 bytes.
+   The tags `sampler`, `transaction`, `location`, `success`, `status`, `source`,
+   `run_id` and `time` are reserved.
+4. Annotations in strictly ascending request order. Each is a zero-based u32
+   request index followed by a set of metadata pairs, using the same rules
+   except that metadata has no reserved names.
+
+At least one trailer count must be nonzero. There can be at most one dictionary
+entry per series and one annotation per request, and at most 262,144 pairs
+across both sections. The v1 wire and uncompressed limits still apply. The
+request columns remain 32 bytes per sample before compression (one i64 plus
+six 32-bit cells). V2 adds no per-request ID or validity bitmap.
+
+### Codec benchmark
+
+Run `cargo run --release --example benchmark_tags` here. Each case encodes
+the same generated 50,000-request batch 2,000 times with a reused Zstd encoder.
+The distinct dictionary entries represent five tags per tagged series. The
+first three cases have identical series and request columns. The larger cases
+also vary the series IDs. Each case verifies one round trip outside the timer.
+
+One local Apple Silicon run produced the following results. This measures
+encoder throughput, excluding the cost of constructing dictionaries, network,
+storage, and queries. Small differences between runs are subject to noise.
+
+| Tag sets | Series | Plain bytes per batch with receipt | Compressed bytes per batch | Million requests/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 100 | 1,605,238 | 425,071 | 20.26 |
+| 1 | 100 | 1,605,748 | 425,169 | 20.84 |
+| 100 | 100 | 1,615,986 | 425,676 | 20.69 |
+| 1,000 | 1,000 | 1,759,356 | 455,841 | 19.83 |
+| 10,000 | 10,000 | 3,202,056 | 501,677 | 14.65 |
