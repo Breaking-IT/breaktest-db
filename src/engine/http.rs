@@ -158,7 +158,11 @@ pub(super) fn connection<B: Backend>(
             .read_line(&mut line)
             .map_err(|_| "400 request")?;
         let words: Vec<_> = line.split_whitespace().collect();
-        if words.len() != 3 || words[0] != "POST" || !["HTTP/1.1", "HTTP/1.0"].contains(&words[2]) {
+        let ping = words.len() == 3 && words[0] == "GET" && influx_http::ping(words[1]);
+        if words.len() != 3
+            || (!ping && words[0] != "POST")
+            || !["HTTP/1.1", "HTTP/1.0"].contains(&words[2])
+        {
             return Err("400 POST required".into());
         }
         let path = words[1].to_string();
@@ -197,6 +201,24 @@ pub(super) fn connection<B: Backend>(
         let chunked = headers.contains_key("transfer-encoding");
         if chunked && headers.contains_key("content-length") {
             return Err("400 ambiguous body framing".into());
+        }
+        if ping {
+            // A liveness response only. Do not serve data or reuse this connection.
+            if headers
+                .get("content-length")
+                .is_some_and(|n: &String| n != "0")
+            {
+                return Err("400 unexpected ping body".into());
+            }
+            let db = service.database();
+            if db.readonly || !db.datasets.get_or_init(Default::default).influx_enabled() {
+                return Err("404 write endpoint disabled".into());
+            }
+            if operations::STOP.load(Ordering::SeqCst) {
+                return Err("503 draining".into());
+            }
+            influx = true;
+            return Ok(Body::Bytes(Vec::new()));
         }
         let len = if chunked {
             0
@@ -243,10 +265,11 @@ pub(super) fn connection<B: Backend>(
                 return Err("403 read-only".into());
             }
             let auth = headers.get("authorization").ok_or("401 token required")?;
-            let supplied = auth
-                .strip_prefix("Token ")
-                .or_else(|| auth.strip_prefix("Bearer "))
-                .ok_or("401 token required")?;
+            let supplied = influx_http::token(auth, path.starts_with("/write?"))?;
+            // The managed daemon can load its admin token from a private file.
+            if equal(&service.database().admin, &supplied) {
+                return Err("403 write token required".into());
+            }
             let encoding = headers
                 .get("content-encoding")
                 .map(String::as_str)
@@ -261,8 +284,8 @@ pub(super) fn connection<B: Backend>(
                     encoding,
                     &body,
                     |token| match token {
-                        Some(key) => key.len() >= 32 && equal(key, supplied),
-                        None => scoped_token("BREAKTEST_DB_INFLUX_TOKEN", supplied),
+                        Some(key) => key.len() >= 32 && equal(key, &supplied),
+                        None => scoped_token("BREAKTEST_DB_INFLUX_TOKEN", &supplied),
                     },
                 )?;
             return Ok(Body::Bytes(Vec::new()));
@@ -322,7 +345,9 @@ pub(super) fn connection<B: Backend>(
     );
     let sent = match bytes {
         Body::Bytes(body) => write_response(socket, header.as_bytes(), &body),
-        stream => socket.write_all(header.as_bytes()).and_then(|_| stream.send(socket)),
+        stream => socket
+            .write_all(header.as_bytes())
+            .and_then(|_| stream.send(socket)),
     };
     if code == 413 && sent.is_ok() {
         // Send FIN before closing. On Linux, closing with queued request bytes

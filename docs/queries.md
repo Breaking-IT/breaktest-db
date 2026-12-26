@@ -56,6 +56,23 @@ The [same typed filters](selective-delete.md) apply to raw rows, aggregate input
 - Offset skips matching rows after sorting. Use a positive limit with offset plus limit at most 100,000. Without an explicit limit the existing 100,000 matching row guard applies. For a limited time sort the reader skips blocks whose time bounds cannot improve the page. Overlapping ranges and equal timestamps remain eligible. Sorting by another field can still require a full scan. Each page takes a new snapshot, so page through a stationary range for consistent results.
 - These options cannot be combined with a stored rollup interval on query. Use aggregate for filtered buckets.
 
+### Find the latest non-null observation
+
+On builds with the Influx routing update, `"order":"desc"` is shorthand for `"order_by":["time","desc"]`. For example, find the most recent recorded payment duration at or before tick 1500.
+
+```sh
+dataset query '{
+  "table":"checkout","start":0,"end":1501,
+  "columns":["time","duration_ms"],
+  "filters":[["route","eq","/pay"],["duration_ms","is_not_null"]],
+  "order":"desc","limit":1
+}'
+```
+
+This returns `"rows":[[1000,300]]`. The duration at tick 1500 is null. A range without a match returns an empty row list. For a strict cutoff at tick 1500 use `"end":1500`. To include a cutoff, add one **table tick** to it when representable. For example, add one microsecond for a `timestamp_us` column. Use the table's native units in `start` and `end`.
+
+Use either `order` or `order_by`, never both. Time order defaults to `asc`. For a bounded descending query the database reads pending data first, then scans stored blocks in reverse. Once enough matching observations are found it skips blocks whose maximum timestamp is strictly older than the page boundary. Late data and timestamp ties can require reading more blocks. Use the longer `order_by` form with 0.5.0, which ignores the shorthand.
+
 ## Compare routes by second
 
 ```sh

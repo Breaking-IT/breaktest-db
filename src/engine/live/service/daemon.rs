@@ -20,7 +20,7 @@ const CONTROL: &str = "control.sock";
 const LOG: &str = "btdb.log";
 const TOKEN: &str = "admin.token";
 const HELP: &str = "BreakTest DB
-Usage: btdb [start|stop|restart|status|logs|version] [options]
+Usage: btdb [start|stop|restart|status|logs|version|influx] [options]
 
   btdb          Run in the foreground
   start         Start a background server
@@ -28,6 +28,7 @@ Usage: btdb [start|stop|restart|status|logs|version] [options]
   restart       Restart on the current address unless overridden
   status        Show readiness, PID, uptime, memory and free disk
   logs          Print the daemon log
+  influx        Inspect or import a line protocol file (btdb influx --help)
 
   --data-dir PATH       Data directory (BTDB_DATA_DIR or ~/.local/share/btdb)
   --listen IP[:PORT]    Bind address (default 127.0.0.1:8099)
@@ -359,6 +360,9 @@ fn serve_managed(root: PathBuf, address: SocketAddr, daemon: bool) -> io::Result
         .map_err(|e| io::Error::other(format!("cannot listen on {address}: {e}")))?;
     let address = listener.local_addr()?;
     let admin = token()?;
+    if env::var("BREAKTEST_DB_DATASET_READ_TOKEN").as_ref() == Ok(&admin) {
+        return Err(io::Error::other("reader token must differ from administrator token"));
+    }
     match fs::remove_file(CONTROL) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
