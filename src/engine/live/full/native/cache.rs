@@ -1,9 +1,9 @@
 //! Request-only tag dictionaries repeat in different orders across worker
-//! batches. One bounded plan per run. Never share resolved IDs across sources.
+//! batches. Four bounded slots per run. Never share resolved IDs across sources.
 use super::*;
 use std::sync::OnceLock;
 #[derive(Default)]
-pub(in crate::engine::live) struct Cache(Mutex<Option<Arc<Plan>>>);
+pub(in crate::engine::live) struct Cache([Mutex<Option<Arc<Plan>>>; 4]);
 struct Plan {
     source: usize,
     dictionary: bt_ingest::Dictionary,
@@ -18,9 +18,9 @@ impl Cache {
         source: usize,
         frame: &bt_ingest::Frame<'_>,
         d: &mut Decoded,
-        ids: &[Option<i32>],
+        ids: &[Option<Resolved>],
     ) {
-        if d.labels.len() > 256 || ids.len() > 8192 || ids.contains(&None) {
+        if d.labels.len() > 256 || ids.len() > 8192 || ids.iter().any(Option::is_none) {
             return;
         }
         let Some(first) = d.series.first() else {
@@ -32,23 +32,14 @@ impl Cache {
         let Some(dictionary) = frame.dictionary() else {
             return;
         };
-        let by_name: HashMap<_, _> = d
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (&r[..], i))
-            .collect();
         let slots = ids
             .iter()
-            .map(|id| {
-                let i = id.unwrap() as usize;
-                let row = &d.series[i];
-                (i, by_name[&row[..2]], row[2].as_deref() == Some(&[1]))
-            })
+            .flatten()
+            .map(|r| (r.id as usize, r.label as usize, r.success))
             .collect();
         let mapping = Arc::new(OnceLock::new());
         d.binding = Some(mapping.clone());
-        *self.0.lock().unwrap() = Some(Arc::new(Plan {
+        *self.0[source % self.0.len()].lock().unwrap() = Some(Arc::new(Plan {
             source,
             dictionary,
             slots,
@@ -63,7 +54,7 @@ impl Cache {
         source: usize,
         frame: &bt_ingest::Frame<'_>,
     ) -> Option<Decoded> {
-        let plan = self.0.lock().unwrap().clone()?;
+        let plan = self.0[source % self.0.len()].lock().unwrap().clone()?;
         if plan.source != source {
             return None;
         }

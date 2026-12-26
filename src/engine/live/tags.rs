@@ -58,6 +58,11 @@ pub(super) fn validate(v: &Value) -> Result<()> {
             return Err(format!("400 invalid {key}"));
         }
     }
+    if v.get("compact_request_columns")
+        .is_some_and(|x| !x.is_boolean())
+    {
+        return Err("400 compact_request_columns must be boolean".into());
+    }
     if v.get("tag_rollups").is_some_and(|x| !x.is_boolean()) {
         return Err("400 tag_rollups must be boolean".into());
     }

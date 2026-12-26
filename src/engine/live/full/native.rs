@@ -54,6 +54,14 @@ fn auxiliary(run: &str, name: &str, rows: &[Row]) -> Result<(Option<(i64, i64)>,
     Ok(((first <= last).then_some((first, last)), bytes))
 }
 
+#[derive(Clone, Copy)]
+struct Resolved {
+    id: i32,
+    label: u32,
+    chart_id: i32,
+    success: bool,
+}
+
 pub(in crate::engine::live) fn decode_native(
     run: &str,
     wire: &[u8],
@@ -215,13 +223,6 @@ pub(in crate::engine::live) fn decode_native(
         // each distinct index once, in request order just like COPY.
         // The hot request loop reads only this compact resolution, not
         // five String descriptors and a second dependent lookup per point.
-        #[derive(Clone, Copy)]
-        struct Resolved {
-            id: i32,
-            label: u32,
-            chart_id: i32,
-            success: bool,
-        }
         let mut by_key = HashMap::<&Series, Resolved, crate::engine::FxBuild>::default();
         by_key.reserve(series.len().min(requests.len()).min(4096));
         let mut labels =
@@ -427,8 +428,8 @@ mod tests {
             }
         }
         let wire = bt_ingest::encode(&batch).unwrap();
-        let (receipt, decoded) = decode_native("r", &wire, None).unwrap();
-        let (embedded, local) = decode_native("r", &[], Some(&batch)).unwrap();
+        let (receipt, decoded) = decode_native("r", &wire, None, None).unwrap();
+        let (embedded, local) = decode_native("r", &[], Some(&batch), None).unwrap();
         assert_eq!(receipt, embedded);
         assert_eq!(decoded.series, local.series);
         assert_eq!(decoded.series.len(), 4);

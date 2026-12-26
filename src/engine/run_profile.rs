@@ -17,6 +17,8 @@ struct Create {
     run_tags: BTreeMap<String, String>,
     #[serde(default)]
     tag_rollups: bool,
+    #[serde(default)]
+    compact_request_columns: bool,
     tag_rollup_by: Option<Vec<String>>,
     tag_rollup_us: Option<i64>,
 }
@@ -103,6 +105,9 @@ pub(super) fn compile(bytes: &[u8]) -> Result<(Value, Settings), String> {
                       "origin_us":request.origin_us,"block_seconds":settings.block_seconds});
     if !request.run_tags.is_empty() {
         config["run_tags"] = json!(request.run_tags);
+    }
+    if request.compact_request_columns {
+        config["compact_request_columns"] = json!(true);
     }
     if request.tag_rollups {
         config["tag_rollups"] = json!(true);

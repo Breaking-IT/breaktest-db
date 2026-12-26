@@ -90,7 +90,12 @@ impl<'a> Frame<'a> {
         let p = self.parts()?;
         let mut ids =
             std::collections::HashMap::<Vec<u8>, std::collections::HashMap<Vec<u8>, usize>>::new();
+        let mut expanded = 0;
         for (i, key) in p.series.iter().enumerate() {
+            expanded += p.tag(i)?.len();
+            if expanded > 512 << 10 {
+                return None;
+            }
             ids.entry(key.to_vec())
                 .or_default()
                 .insert(p.tag(i)?.to_vec(), i);
