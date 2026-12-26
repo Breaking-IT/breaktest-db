@@ -641,7 +641,7 @@ impl Dataset {
 
     fn append(&self, table: &str, mut rows: Vec<Row>, bytes: usize) -> Result<Value> {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
-        if rows.is_empty() || rows.len() > 65536 || bytes > 8 << 20 {
+        if rows.is_empty() || rows.len() > 65536 || bytes > super::MAX_REQUEST_BYTES {
             return Err("400 invalid batch size".into());
         }
         if self.effective.durable_writes {
@@ -1366,7 +1366,7 @@ impl Store {
                 table: String,
                 rows: Vec<Row>,
             }
-            if bytes.len() > 8 << 20 {
+            if bytes.len() > super::MAX_REQUEST_BYTES {
                 return Err("400 invalid batch size".into());
             }
             if bytes.starts_with(b"BTC") {

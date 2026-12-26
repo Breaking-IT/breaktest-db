@@ -1356,6 +1356,32 @@ mod tests {
     }
 
     #[test]
+    fn exact_wire_limit_reaches_the_handler() {
+        let root = std::env::temp_dir().join(format!("bt-body-limit-{}", now_inc()));
+        let admin = "a".repeat(48);
+        let service = Service {
+            readers: None, db: Database::open(&root, admin.clone(), false).unwrap(),
+            runs: Default::default(), open_gates: Default::default(), sealed_answers: Default::default(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            write!(socket, "POST /health HTTP/1.1\r\nAuthorization: Bearer {admin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", full::FULL_WIRE).unwrap();
+            socket.write_all(&vec![b' '; full::FULL_WIRE]).unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        });
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        assert!(!connection(&mut reader, &service, 100));
+        drop(reader);
+        assert!(client.join().unwrap().starts_with("HTTP/1.1 200"));
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn oversized_bodies_are_refused_before_allocation_or_authorization() {
         let service=Service{readers:None, db: Database::open(&std::env::temp_dir().join(format!("bt-body-{}",now_inc())),"a".repeat(48),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
