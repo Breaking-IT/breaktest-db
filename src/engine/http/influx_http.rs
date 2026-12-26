@@ -53,3 +53,33 @@ fn chunk_boundaries_and_budget() {
         assert!(chunks(&mut bad, 8 << 20).is_err());
     }
 }
+
+/// Only Influx writes accept a v1 Basic password. Native routes remain Bearer-only.
+pub(super) fn token(auth: &str, v1: bool) -> Result<std::borrow::Cow<'_, str>, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if let Some(t) = auth
+        .strip_prefix("Token ")
+        .or_else(|| auth.strip_prefix("Bearer "))
+    {
+        return Ok(t.into());
+    }
+    if v1
+        && let Some(encoded) = auth.strip_prefix("Basic ")
+        && let Ok(pair) = STANDARD.decode(encoded)
+        && let Ok(pair) = String::from_utf8(pair)
+        && let Some((user, password)) = pair.split_once(':')
+        && !user.is_empty()
+        && !password.is_empty()
+    {
+        return Ok(password.to_owned().into());
+    }
+    Err("401 token required".into())
+}
+
+pub(super) fn ping(path: &str) -> bool {
+    path == "/ping"
+        || path
+            .strip_prefix("/ping?wait_for_leader=")
+            .and_then(|v| v.strip_suffix('s'))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}

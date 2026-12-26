@@ -45,4 +45,21 @@ With TOML enabled, `POST /datasets/ID/status` returns the active thresholds and 
 - Optional `shutdown_timeout_seconds` accepts 1 through 300 and overrides `BT_SHUTDOWN_TIMEOUT_SECONDS`.
 - Without `[ingestion.influxdb]`, existing environment-based [InfluxDB routing](influx-write.md) remains active. Adding the section replaces environment-based write routing. Set `enabled = false` to disable writes through these endpoints. The optional `max_request_size` applies before and after gzip decoding and cannot exceed 8 MiB.
 - Enable both the global endpoint and each database writer. Supply a unique bucket name (defaults to the dataset ID) and a `token_env` variable name. A writer can write to the dataset's tables. Reader and administrator credentials remain separate.
-- TOML writers deduplicate retries of the same ordered batch with explicit timestamps. They do not deduplicate individual points across different batches. For per-point deduplication, field aliases, column allowlists or projections, omit the TOML ingestion sections and use [JSON routes](influx-write.md#route-multiple-buckets-into-one-dataset). Other TOML settings still apply.
+- A TOML writer without a table map remembers ordered batches with explicit timestamps. A writer with a table map supports the same [mapping, routing and recent-point deduplication](influx-routes.md) as JSON.
+
+
+## Dataset readers
+
+For read-only HTTP clients, add one top-level array entry per independent Bearer token in the standalone server TOML. Each variable must contain a distinct random secret of at least 32 characters. Keep administrator and writer tokens separate.
+
+```toml
+[[readers]]
+token_env = "DASHBOARD_READ_TOKEN"
+datasets = ["unifi", "ha"]
+
+[[readers]]
+token_env = "POWER_READ_TOKEN"
+datasets = ["ha"]
+```
+
+These tokens grant only `status`, `query`, `aggregate` and `tags` under the listed dataset IDs. They work with JSON write routes as well as TOML writers. The list replaces the legacy reader grant. Use `readers = []` at the top of the file to disable all non-admin readers. When omitted, `BREAKTEST_DB_DATASET_READ_TOKEN` still grants reads of the single dataset named by `BREAKTEST_DB_INFLUX_BUCKET`. Restart after changing credentials.

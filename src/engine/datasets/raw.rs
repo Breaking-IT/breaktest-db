@@ -44,6 +44,19 @@ struct PageOrder {
     cap: usize,
 }
 
+fn scan_order<T>(
+    mut items: impl DoubleEndedIterator<Item = T>,
+    reverse: bool,
+) -> impl Iterator<Item = T> {
+    std::iter::from_fn(move || {
+        if reverse {
+            items.next_back()
+        } else {
+            items.next()
+        }
+    })
+}
+
 impl Dataset {
     fn projected(
         &self,
@@ -64,6 +77,73 @@ impl Dataset {
         for (pos, test) in &tests {
             by_col[projection[*pos]].push(test);
         }
+        // A table uses either columnar chunks or row buffers. For descending
+        // time pages, visit the active buffer before frozen and persisted data
+        // so a hit there can avoid decoding older blocks entirely. Reverse the
+        // scan ordinal too, keeping ties consistent with a full forward scan.
+        let pending = |emit: &mut dyn FnMut(bool, Row) -> Result<()>| -> Result<()> {
+            let chunks = snapshot
+                .frozen
+                .iter()
+                .filter_map(|b| b.chunks.get(table))
+                .flatten()
+                .chain(&snapshot.chunks);
+            for chunk in scan_order(chunks, page.reverse) {
+                if chunk.min >= range.end
+                    || chunk.max < range.start
+                    || !page.accepts(chunk.min, chunk.max)
+                {
+                    continue;
+                }
+                for (i, &t) in scan_order(chunk.times().iter().enumerate(), page.reverse) {
+                    if range.contains(&t)
+                        && page.accepts(t, t)
+                        && tests
+                            .iter()
+                            .all(|(p, test)| test.matches(chunk.cell(projection[*p], i)))
+                    {
+                        emit(
+                            page.reverse,
+                            cols.iter()
+                                .map(|&c| {
+                                    if c == 0 {
+                                        json!(t)
+                                    } else {
+                                        segments::value(
+                                            chunk.cell(c, i).map(<[u8]>::to_vec),
+                                            &plan.columns[c].1,
+                                        )
+                                    }
+                                })
+                                .collect(),
+                        )?;
+                    }
+                }
+            }
+            let pending = snapshot
+                .frozen
+                .iter()
+                .filter_map(|b| b.rows.get(table))
+                .flatten()
+                .chain(&snapshot.active);
+            'row: for row in scan_order(pending, page.reverse) {
+                let t = row[0].as_i64().unwrap();
+                if !range.contains(&t) || !page.accepts(t, t) {
+                    continue;
+                }
+                for (p, test) in &tests {
+                    let c = projection[*p];
+                    if !test.matches(segments::cell(&row[c], &plan.columns[c].1)?.as_deref()) {
+                        continue 'row;
+                    }
+                }
+                emit(page.reverse, cols.iter().map(|&c| row[c].clone()).collect())?;
+            }
+            Ok(())
+        };
+        if page.reverse {
+            pending(&mut emit)?;
+        }
         let mut decoder = project::Decoder::new().map_err(storage)?;
         let mut block = |source: project::Block<'_>, deleted: container::Deleted| {
             memory::admit("/query")?;
@@ -76,7 +156,7 @@ impl Dataset {
                     keep = times
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| range.contains(t) && !deleted.has(i))
+                        .map(|(i, t)| range.contains(t) && page.accepts(*t, *t) && !deleted.has(i))
                         .collect();
                 } else if cols.contains(&c) {
                     fields[c].resize(n, Value::Null);
@@ -96,12 +176,7 @@ impl Dataset {
                 }
                 Ok(())
             })?;
-            for step in 0..keep.len() {
-                let i = if page.reverse {
-                    keep.len() - 1 - step
-                } else {
-                    step
-                };
+            for i in scan_order(0..keep.len(), page.reverse) {
                 if keep[i] && page.accepts(times[i], times[i]) {
                     emit(
                         page.reverse,
@@ -161,62 +236,8 @@ impl Dataset {
                 break;
             }
         }
-        for chunk in snapshot
-            .frozen
-            .iter()
-            .filter_map(|b| b.chunks.get(table))
-            .flatten()
-            .chain(&snapshot.chunks)
-        {
-            if chunk.min >= range.end
-                || chunk.max < range.start
-                || !page.accepts(chunk.min, chunk.max)
-            {
-                continue;
-            }
-            for (i, &t) in chunk.times().iter().enumerate() {
-                if range.contains(&t)
-                    && page.accepts(t, t)
-                    && tests
-                        .iter()
-                        .all(|(p, test)| test.matches(chunk.cell(projection[*p], i)))
-                {
-                    emit(
-                        false,
-                        cols.iter()
-                            .map(|&c| {
-                                if c == 0 {
-                                    json!(t)
-                                } else {
-                                    segments::value(
-                                        chunk.cell(c, i).map(<[u8]>::to_vec),
-                                        &plan.columns[c].1,
-                                    )
-                                }
-                            })
-                            .collect(),
-                    )?;
-                }
-            }
-        }
-        for rows in snapshot
-            .frozen
-            .iter()
-            .filter_map(|b| b.rows.get(table))
-            .chain([&snapshot.active])
-        {
-            'row: for row in rows {
-                if !range.contains(&row[0].as_i64().unwrap()) {
-                    continue;
-                }
-                for (p, test) in &tests {
-                    let c = projection[*p];
-                    if !test.matches(segments::cell(&row[c], &plan.columns[c].1)?.as_deref()) {
-                        continue 'row;
-                    }
-                }
-                emit(false, cols.iter().map(|&c| row[c].clone()).collect())?;
-            }
+        if !page.reverse {
+            pending(&mut emit)?;
         }
         Ok(())
     }
@@ -250,22 +271,22 @@ impl Dataset {
             return Err("400 duplicate column".into());
         }
         let names: Vec<_> = cols.iter().map(|&i| &plan.columns[i].0).collect();
-        let (key, desc) = match q.get("order_by") {
-            None => (0, false),
-            Some(v) => {
+        let descending = |value: &Value| match value.as_str() {
+            Some("asc") => Ok(false),
+            Some("desc") => Ok(true),
+            _ => Err("400 invalid direction"),
+        };
+        let (key, desc) = match (q.get("order"), q.get("order_by")) {
+            (None, None) => (0, false),
+            (Some(direction), None) => (0, descending(direction)?),
+            (None, Some(v)) => {
                 let a = v
                     .as_array()
                     .filter(|a| a.len() == 2)
                     .ok_or("400 expected [column, direction]")?;
-                (
-                    find(&a[0])?,
-                    match a[1].as_str() {
-                        Some("asc") => false,
-                        Some("desc") => true,
-                        _ => return Err("400 invalid direction".into()),
-                    },
-                )
+                (find(&a[0])?, descending(&a[1])?)
             }
+            (Some(_), Some(_)) => return Err("400 specify either order or order_by".into()),
         };
         let kind = plan.columns[key].1.as_str();
         if matches!(kind, "json" | "binary") {
@@ -389,6 +410,14 @@ impl Dataset {
                 // The pivot remains in place between reductions. Reject rows
                 // behind it without repartitioning a large offset repeatedly.
                 if bounded && rows.len() >= cap && cmp(&entry, &rows[cap - 1]).is_gt() {
+                    return Ok(());
+                }
+                if bounded && by_time && cap == 1 {
+                    // Tighten on every improvement, including late arrivals.
+                    // Older timestamps can now skip the whole subtree.
+                    page.cutoff.set(entry.1[pos].as_i64());
+                    rows.clear();
+                    rows.push(entry);
                     return Ok(());
                 }
                 rows.push(entry);

@@ -30,7 +30,7 @@ impl Server {
         self.child = launch(&self.root, &self.addr, cmd);
     }
 
-    fn call(&self, op: &str, data: Value) -> Value {
+    pub(super) fn call(&self, op: &str, data: Value) -> Value {
         self.post(
             &format!("/datasets/demo/{op}"),
             "a",
