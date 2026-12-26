@@ -668,8 +668,15 @@ impl State {
                     .last_key_value()
                     .map_or(self.frontier, |(&sec, _)| sec + 1),
             );
-        for second in self.frontier..ahead {
-            self.opened.entry(second).or_insert_with(Instant::now);
+        // Producers may be hundreds of seconds apart. A complete interval
+        // already has all its grace timers, including seconds with no rows.
+        if self.opened.len() as i64 != ahead - self.frontier
+            || self.opened.first_key_value().is_some_and(|(&t, _)| t < self.frontier)
+            || self.opened.last_key_value().is_some_and(|(&t, _)| t >= ahead)
+        {
+            for second in self.frontier..ahead {
+                self.opened.entry(second).or_insert_with(Instant::now);
+            }
         }
         loop {
             if self.frontier >= MAX_SECONDS || self.frontier >= ahead {

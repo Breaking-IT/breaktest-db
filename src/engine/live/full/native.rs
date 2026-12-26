@@ -245,7 +245,7 @@ pub(in crate::engine::live) fn decode_native(
         let single_location = series
             .first()
             .filter(|first| {
-                !tag_sets.is_empty() && series.iter().all(|s| s.location == first.location)
+                series.iter().all(|s| s.location == first.location)
             })
             .map(|first| Some(first.location.as_bytes().to_vec()));
         let mut chart_ids = HashMap::<(u32, &str), i32, crate::engine::FxBuild>::default();
@@ -473,6 +473,31 @@ mod tests {
             chart_aggregates::prepare(&decoded.packed, &decoded.series, &[])
         );
         assert_eq!(decoded.groups[&0][&0].errors, 2);
+    }
+
+    #[test]
+    fn untagged_single_location_charts_merge_success_and_failure() {
+        let mut batch = Batch::default();
+        for success in [true, false] {
+            batch.series.push(Series {
+                run_id: "r".into(),
+                location: "east".into(),
+                sampler: "checkout".into(),
+                success,
+                ..Series::default()
+            });
+        }
+        for time in [2_000_000, 900_000, 2_500_000] {
+            for series in 0..2 {
+                batch.requests.push(Request {
+                    time, series, elapsed: 10 + series as i32, ..Request::default()
+                });
+            }
+        }
+        let wire = bt_ingest::encode(&batch).unwrap();
+        let (_, d) = decode_native("r", &wire, None, None).unwrap();
+        assert_eq!(d.charts, chart_aggregates::prepare(&d.packed, &d.series, &[]));
+        assert_eq!(d.charts.0.values().copied().collect::<Vec<_>>(), [(21, 2), (42, 4)]);
     }
 
     #[test]

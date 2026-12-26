@@ -65,6 +65,34 @@ impl Hist {
             *self = other.clone();
             return;
         }
+        // A producer usually contributes a sorted batch of sparse values.
+        // Merge it once under the run lock instead of shifting the tail for
+        // every insertion. Keep the existing dense promotion threshold.
+        let len = self.sparse.len() + other.sparse.len();
+        if self.dense.is_empty() && other.dense.is_empty()
+            && other.sparse.len() >= 4 && len <= SPARSE_LIMIT
+        {
+            let (mut i, mut j, mut end) = (self.sparse.len(), other.sparse.len(), len);
+            self.sparse.resize(len, (0, 0));
+            while i > 0 && j > 0 {
+                let a = self.sparse[i - 1];
+                let b = other.sparse[j - 1];
+                end -= 1;
+                self.sparse[end] = match a.0.cmp(&b.0) {
+                    std::cmp::Ordering::Greater => { i -= 1; a }
+                    std::cmp::Ordering::Less => { j -= 1; b }
+                    std::cmp::Ordering::Equal => { i -= 1; j -= 1; (a.0, a.1 + b.1) }
+                };
+            }
+            // Unconsumed left entries are already in place. Each equal key
+            // leaves one unused slot between the prefix and merged suffix.
+            self.sparse[..j].copy_from_slice(&other.sparse[..j]);
+            if end > i + j {
+                self.sparse.copy_within(end.., i + j);
+                self.sparse.truncate(len - end + i + j);
+            }
+            return;
+        }
         for &(k, n) in &other.sparse {
             self.add(k, n);
         }
@@ -194,6 +222,26 @@ impl From<BTreeMap<i32, u64>> for Hist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_merge_matches_individual_adds() {
+        for left in [0, 1, 4, 17, 64, 124] {
+            for right in [4, 13, 64, 128] {
+                for offset in [-130, -3, 0, 5, 130] {
+                    let mut a = Hist::default();
+                    let mut b = Hist::default();
+                    for i in 0..left { a.add(i, 2); }
+                    let mut expected = a.clone();
+                    for i in 0..right {
+                        b.add(i + offset, 3);
+                        expected.add(i + offset, 3);
+                    }
+                    a.merge(&b);
+                    assert_eq!(a, expected, "left={left} right={right} offset={offset}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn matches_btreemap_for_spread_outliers_and_extremes() {
         let mut seed = 7u64;
