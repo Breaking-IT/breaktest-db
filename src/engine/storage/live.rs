@@ -2,6 +2,7 @@
 //! A checkpoint syncs appended extents and publishes an immutable compressed delta.
 //! A bounded stream/time index avoids re-reading checkpoint metadata per query.
 mod reduce;
+mod tags;
 use super::*;
 use std::io::{Seek, SeekFrom};
 
@@ -243,6 +244,7 @@ pub(crate) fn key_hash<'a>(cells: impl Iterator<Item = Option<&'a [u8]>>) -> u64
 const PAGE_ROWS: usize = 128;
 #[derive(Clone, Default)]
 pub(crate) struct SeriesRows {
+    pub(crate) tag_index:std::sync::Arc<std::sync::OnceLock<crate::engine::live::tags::Index>>,
     pages: Vec<std::sync::Arc<Vec<Row>>>,
     len: usize,
 }
@@ -264,6 +266,7 @@ impl std::ops::Index<usize> for SeriesRows {
 }
 impl Extend<Row> for SeriesRows {
     fn extend<T: IntoIterator<Item = Row>>(&mut self, input: T) {
+        if self.tag_index.get().is_some() || std::sync::Arc::strong_count(&self.tag_index)>1 {self.tag_index=Default::default();}
         for row in input {
             if self.len % PAGE_ROWS == 0 { self.pages.push(Default::default()); }
             std::sync::Arc::make_mut(self.pages.last_mut().unwrap()).push(row);
@@ -589,6 +592,9 @@ pub(crate) struct LiveFiles {
     packed: BTreeMap<(i64,String),PackedRows>,
     aggregates: BTreeMap<(i64, u32), Stats>,
     pub series: Dict<SeriesRows>,
+    pub(crate) tag_sets: HashMap<Vec<u8>,u32>,
+    pub(crate) tag_values: BTreeMap<String,std::collections::HashSet<String>>,
+    pub(crate) tag_bytes: usize,
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
     // (source, decode-side key hash) -> series ids; a cache over `series`.
@@ -806,6 +812,7 @@ impl LiveFiles {
             packed: BTreeMap::new(),
             aggregates: BTreeMap::new(),
             series: Dict::default(),
+            tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),
             label_ids: HashMap::default(),
             series_by_hash: HashMap::default(),
@@ -1278,6 +1285,9 @@ impl LiveFiles {
                 self.series.rows.len()
             );
             for row in decoded_series(&d) {
+                if let Some(Some(set))=row.get(7) {
+                    if set.len()!=4 {self.record_tag_set(set);}
+                }
                 self.series.intern(row);
             }
             for f in d["files"].as_array().unwrap() {
@@ -1562,13 +1572,14 @@ impl LiveFiles {
     }
     /// Prepared outside the run lock. Dictionary remapping is per distinct series,
     /// and insertion is batched while retaining the existing pressure-flush bound.
-    pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, mut rows:Vec<PackedRaw>) {
+    pub(crate) fn prepared_raw(&mut self, keys:Vec<Row>, hashes:&[u64], source:usize, mut rows:Vec<PackedRaw>, config:&Value) {
         self.publish_encoded(false);
         let source_cell=Some(source.to_string().into_bytes());
         // Producers repeat the same series every batch: find them by the hash
         // computed while decoding, comparing cells without building a key.
         let mut ids=Vec::with_capacity(keys.len());
         for (mut key,&hash) in keys.into_iter().zip(hashes) {
+            if key.len()==7 { self.intern_tags(&mut key,&source_cell); }
             let bucket=self.series_by_hash.entry((source,hash)).or_default();
             let srows=&self.series.rows;
             let found=bucket.iter().copied().find(|&id| {
@@ -1590,6 +1601,7 @@ impl LiveFiles {
                 single_block = false;
             }
         }
+        if config["tag_rollups"]==true {self.tag_rollups(&rows,config);}
         if single_block {
             for chunk in rows.chunks(CHUNK_ROWS) {
                 let dst = self.packed.entry((first_block, "requests_raw".into())).or_default();
@@ -2159,6 +2171,13 @@ impl ScanPlan {
         if series.len() > 4096 { return; }
         // The request dictionary stores sampler first and parent transaction second.
         self.samplers = series.iter().map(|row| row[0].as_deref() == Some(name.as_bytes())).collect();
+        self.prune();
+    }
+    pub(crate) fn restrict_tags(&mut self, matched:Vec<bool>) {
+        self.samplers=matched;
+        self.prune();
+    }
+    fn prune(&mut self) {
         if self.disk.is_empty() { return; }
         let ids: Vec<_> = self.samplers.iter().enumerate()
             .filter_map(|(i, yes)| yes.then_some(i as u32)).collect();

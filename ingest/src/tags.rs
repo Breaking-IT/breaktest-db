@@ -61,7 +61,12 @@ impl Batch {
     }
 
     pub(crate) fn has_annotations(&self) -> bool {
-        !self.tag_sets.is_empty() || !self.metadata.is_empty()
+        !self.tag_sets.is_empty()
+            || !self.metadata.is_empty()
+            || self
+                .tables
+                .iter()
+                .any(|(name, _)| name == "tagged_transactions")
     }
 
     // References are checked by the existing series pass.
@@ -143,7 +148,7 @@ impl Cursor<'_> {
         let sparse = self.count()?;
         bounded(sets, batch.series.len())?;
         bounded(sparse, batch.requests.len())?;
-        if (sets == 0 && sparse == 0)
+        if (sets == 0 && sparse == 0 && !batch.has_annotations())
             || self.0.len() < 4 * batch.series.len() + 10 * sets + 14 * sparse
         {
             return Err(BAD.into());

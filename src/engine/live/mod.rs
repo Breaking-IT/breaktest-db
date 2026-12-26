@@ -818,7 +818,7 @@ impl State {
         let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups,_))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
         let raw_span=crate::engine::profile::span("apply_raw");
         let file = if let Some(engine) = &mut self.engine {
-            if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed);} else {for r in &rows {
+            if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed,&self.config);} else {for r in &rows {
                 if let Some(full) = &r.full {
                     engine.raw_full(r.group(), r.source, full);
                 } else {
@@ -1825,6 +1825,7 @@ mod history_metrics;
 mod full;
 mod persistence;
 mod read;
+pub(crate) mod tags;
 mod sealed_summary;
 mod retained;
 mod transaction_summary;

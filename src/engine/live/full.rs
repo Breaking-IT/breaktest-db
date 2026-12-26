@@ -123,12 +123,14 @@ impl Decoded {
         for r in &raw {
             assert_eq!(r[1].as_deref(),Some(run_id.as_bytes()),"run identity");
             let series_key=[4,3,5,8,2,1].map(|i|r[i].as_deref());
-            let id=*series_map.entry(series_key).or_insert_with(|| {
+            let id=*series_map.entry((series_key,r.get(12))).or_insert_with(|| {
                 let label_key=[series_key[0],series_key[1]];
                 let label=*label_map.entry(label_key).or_insert_with(|| {let id=labels.len() as u32;labels.push(vec![r[4].clone(),r[3].clone()]);id});
                 series_labels.push(label);
                 let id=series.len() as i32;
-                series.push([4,3,5,8,2,1].map(|i|r[i].clone()).to_vec());
+                let mut key=[4,3,5,8,2,1].map(|i|r[i].clone()).to_vec();
+                if let Some(tags)=r.get(12){key.push(tags.clone());}
+                series.push(key);
                 id
             });
             let label=series_labels[id as usize];
@@ -249,6 +251,9 @@ impl State {
             self.request_checkpoint()?;
         }
         self.poll_checkpoint();
+        if prepared.series.iter().any(|r| r.len()>6) {
+            tags::admit(self, source, &prepared.series)?;
+        }
         let label_span=crate::engine::profile::span("full_label");
         // One global dictionary lookup per distinct label, not per sample.
         let ids:Vec<_>=prepared.labels.into_iter().map(|key|self.engine.as_mut().unwrap().label(key)).collect::<Result<_>>()?;
@@ -262,6 +267,21 @@ impl State {
         if result["duplicate"] != true {
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
+                if name==tags::TX {
+                    self.engine.as_mut().unwrap().auxiliary(&name,rows,tags::tx_columns());
+                    continue;
+                }
+                if name==tags::METADATA {
+                    let mut rows=rows;
+                    for row in &mut rows {
+                        if row[6].is_none() {
+                            row[6]=i64cell(source as i64);
+                            row[7]=i64cell(seq as i64);
+                        }
+                    }
+                    self.engine.as_mut().unwrap().auxiliary(&name,rows,tags::metadata_columns());
+                    continue;
+                }
                 let range = facts.ranges.get(&name).copied();
                 let tbytes = facts.table_bytes.get(&name).copied().unwrap_or(0);
                 if name=="transactions" {transaction_summary::apply_prepared(self,&tx_prepared);}

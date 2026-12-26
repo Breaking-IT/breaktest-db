@@ -1,0 +1,234 @@
+use breaktest_db::Embedded;
+use bt_ingest::{Batch, Request, Series};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+fn sample() -> Batch {
+    Batch {
+        tag_sets: vec![
+            vec![("service".into(), "api".into())],
+            vec![("service".into(), "store".into())],
+        ],
+        series: [(true, 1), (false, 1), (true, 2)]
+            .into_iter()
+            .map(|(success, tag_set)| Series {
+                run_id: "demo".into(),
+                location: "west".into(),
+                transaction: Some("shop".into()),
+                sampler: "POST".into(),
+                success,
+                code: if success { "200" } else { "503" }.into(),
+                tag_set,
+            })
+            .collect(),
+        requests: [100, 200, 300]
+            .into_iter()
+            .enumerate()
+            .map(|(id, elapsed)| Request {
+                time: id as i64 + 1,
+                series: id as u32,
+                elapsed,
+                ..Default::default()
+            })
+            .collect(),
+        tables: vec![(
+            "tagged_transactions".into(),
+            vec![vec![
+                Some(2i64.to_be_bytes().to_vec()),
+                Some(b"demo".to_vec()),
+                Some(b"west".to_vec()),
+                Some(b"shop".to_vec()),
+                Some(vec![1]),
+                Some(vec![0; 4]),
+                Some(vec![0; 4]),
+                Some(50i32.to_be_bytes().to_vec()),
+                Some(br#"[["tier","premium"]]"#.to_vec()),
+            ]],
+        )],
+        metadata: vec![(1, vec![("trace".into(), "secret".into())])],
+        ..Default::default()
+    }
+}
+const PATH: &str = "/runs/demo/ingest/batch";
+fn query(db: &Embedded, q: Value) -> Value {
+    db.admin("/runs/demo/query", &q).unwrap()
+}
+#[test]
+fn shared_sets_survive_retries_mixed_status_seal_and_reopen() {
+    let root = std::env::temp_dir().join(format!("bt-request-tags-{}", std::process::id()));
+    let admin = "a".repeat(48);
+    let db = Embedded::open(&root, admin.clone(), false).unwrap();
+    let token = "b".repeat(48);
+    let cfg=db.admin("/runs/create",&json!({"run_id":"demo","source_tokens":[token],"origin_us":0,"max_tag_sets":2,"max_tagged_series":3,"tag_rollups":true,"run_tags":{"env":"dev","service":"default"}})).unwrap();
+    let mut h = HashMap::from([
+        ("authorization".into(), format!("Bearer {token}")),
+        (
+            "x-incarnation".into(),
+            cfg["incarnation"].as_str().unwrap().into(),
+        ),
+        ("x-sequence".into(), "1".into()),
+        ("content-type".into(), bt_ingest::CONTENT_TYPE_V2.into()),
+    ]);
+    let b = sample();
+    db.ingest_typed(PATH, &h, &b).unwrap();
+    let tx = Batch {
+        tables: b.tables.clone(),
+        ..Batch::default()
+    };
+    assert_eq!(tx.content_type(), bt_ingest::CONTENT_TYPE_V2);
+    assert_eq!(
+        bt_ingest::decode(&bt_ingest::encode(&tx).unwrap()).unwrap(),
+        tx
+    );
+    let wire = bt_ingest::encode(&b).unwrap();
+    assert_eq!(db.dispatch(PATH, &h, &wire).unwrap()["duplicate"], true);
+    let mut changed = b.clone();
+    changed.tag_sets[0][0].1 = "new".into();
+    assert!(
+        db.ingest_typed(PATH, &h, &changed)
+            .unwrap_err()
+            .starts_with("409")
+    );
+    h.insert("x-sequence".into(), "2".into());
+    assert!(
+        db.ingest_typed(PATH, &h, &changed)
+            .unwrap_err()
+            .starts_with("413")
+    );
+    changed = b.clone();
+    changed.series[0].sampler = "other".into();
+    assert!(
+        db.ingest_typed(PATH, &h, &changed)
+            .unwrap_err()
+            .starts_with("413")
+    );
+    h.insert("x-watermark-us".into(), "1000000".into());
+    db.dispatch(PATH, &h, &wire).unwrap();
+    let check = |db: &Embedded| {
+        let tags = query(db, json!({"table":"tags"}));
+        assert_eq!(tags["series"], 3);
+        assert_eq!(tags["tag_sets"], 2);
+        assert_eq!(tags["tags"]["service"], json!(["api", "store"]));
+        assert!(!tags.to_string().contains("secret"));
+        let mut q = json!({"table":"requests_by_tag","start_us":0,"end_us":1000000,"tag_filters":{"env":"dev","location":"west"},"group_by":["service"]});
+        let rolled = query(db, q.clone());
+        assert_eq!(rolled["rollup"], true);
+        assert_eq!(
+            rolled["rows"],
+            json!([
+                [0, "api", 4, 2, 150.0, 200.0, 200.0],
+                [0, "store", 2, 0, 300.0, 300.0, 300.0]
+            ])
+        );
+        q["end_us"] = json!(999999);
+        let raw = query(db, q.clone());
+        assert_eq!(raw["rollup"], false);
+        assert_eq!(raw["rows"], rolled["rows"]);
+        q["tag_filters"] = json!({"success":"false"});
+        assert_eq!(query(db, q)["rows"][0][2], 2);
+        let tx = query(
+            db,
+            json!({"table":"transactions_by_tag","start_us":0,"end_us":1000000,"tag_filters":{"tier":"premium"},"group_by":["transaction"]}),
+        );
+        assert_eq!(tx["rows"], json!([[0, "shop", 2, 0, 50.0, 50.0, 50.0]]));
+        let meta = query(
+            db,
+            json!({"table":"request_metadata","start_us":0,"end_us":1000000}),
+        );
+        assert_eq!(meta["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(meta["rows"][0][4]["trace"], "secret");
+    };
+    check(&db);
+    db.dispatch("/runs/demo/finish", &h, b"").unwrap();
+    db.admin("/runs/demo/prepare-finalize", &json!({})).unwrap();
+    db.admin("/runs/demo/finalize", &json!({})).unwrap();
+    drop(db);
+    let db = Embedded::open(&root, admin, false).unwrap();
+    check(&db);
+    db.admin(
+        "/runs/demo/trim",
+        &json!({"target_run_id":"trimmed","start_us":0,"end_us":3}),
+    )
+    .unwrap();
+    for (table, n) in [("requests_by_tag", 4), ("transactions_by_tag", 2)] {
+        let r = db
+            .admin(
+                "/runs/trimmed/query",
+                &json!({"table":table,"start_us":0,"end_us":3,"group_by":["run_id"]}),
+            )
+            .unwrap();
+        assert_eq!(r["rows"][0][1], "trimmed");
+        assert_eq!(r["rows"][0][2], n);
+    }
+    let r = db
+        .admin("/runs/trimmed/query", &json!({"table":"tags"}))
+        .unwrap();
+    assert_eq!(r["tags"]["service"], json!(["api"]));
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn projected_rollups_merge_series_and_fall_back_for_other_dimensions() {
+    let root = std::env::temp_dir().join(format!("bt-rollup-tags-{}", std::process::id()));
+    let db = Embedded::open(&root, "a".repeat(48), false).unwrap();
+    let token = "b".repeat(48);
+    let mut config = json!({"run_id":"demo","source_tokens":[token],"origin_us":0,"tag_rollups":true,"tag_rollup_by":["service"],"tag_rollup_us":0,"max_tag_values":2});
+    assert!(db.admin("/runs/create", &config).is_err());
+    config["tag_rollup_us"] = json!(5_000_000);
+    let cfg = db.admin("/runs/create", &config).unwrap();
+    let mut h = HashMap::from([
+        ("authorization".into(), format!("Bearer {token}")),
+        (
+            "x-incarnation".into(),
+            cfg["incarnation"].as_str().unwrap().into(),
+        ),
+        ("x-sequence".into(), "1".into()),
+    ]);
+    let mut b = sample();
+    b.tag_sets[1][0].1 = "api".into();
+    for (i, pairs) in b.tag_sets.iter_mut().enumerate() {
+        pairs.push(("variant".into(), i.to_string()));
+    }
+    db.ingest_typed(PATH, &h, &b).unwrap();
+    let mut q =
+        json!({"table":"requests_by_tag","start_us":0,"end_us":5000000,"group_by":["service"]});
+    let r = query(&db, q.clone());
+    assert_eq!(r["rollup"], true);
+    assert_eq!(r["rows"], json!([[0, "api", 3, 1, 200.0, 290.0, 298.0]]));
+    q["tag_filters"] = json!({"variant":"1"});
+    let r = query(&db, q);
+    assert_eq!(r["rollup"], false);
+    assert_eq!(r["rows"][0][2], 1);
+    h.insert("x-sequence".into(), "2".into());
+    b.tag_sets[1][1].1 = "new".into();
+    assert!(
+        db.ingest_typed(PATH, &h, &b)
+            .unwrap_err()
+            .starts_with("413 tag value")
+    );
+    let plain = Batch {
+        series: vec![Series {
+            run_id: "demo".into(),
+            sampler: "POST".into(),
+            success: true,
+            ..Default::default()
+        }],
+        requests: vec![Request {
+            time: 4,
+            elapsed: 100,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.ingest_typed(PATH, &h, &plain).unwrap();
+    let mixed = query(
+        &db,
+        json!({"table":"requests_by_tag","start_us":0,"end_us":5000000,"group_by":["service"]}),
+    );
+    assert_eq!(mixed["rows"][0][1], Value::Null);
+    assert_eq!(mixed["rows"][0][2], 1);
+    assert_eq!(mixed["rows"][1][2], 3);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}

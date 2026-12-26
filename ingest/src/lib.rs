@@ -396,6 +396,8 @@ fn parse(bytes: &[u8]) -> Result<Batch, String> {
     };
     if magic == MAGIC_V2 {
         c.annotations(&mut batch)?;
+    } else if batch.has_annotations() {
+        return Err(BAD.into());
     }
     if !c.0.is_empty() {
         return Err(BAD.into());

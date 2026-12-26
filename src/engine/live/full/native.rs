@@ -1,5 +1,5 @@
-//! Translate a native writer batch to the exact same dictionaries, packed
-//! records and live statistics as COPY. Nothing here changes the run format.
+//! Translate native batches into shared packed request records and statistics.
+//! V2 extends series keys and adds sparse streams for metadata and transactions.
 use super::*;
 use bt_ingest::{Batch, Series};
 
@@ -100,15 +100,53 @@ pub(in crate::engine::live) fn decode_native(
         };
         d.admission.run = run.to_owned();
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for (name, rows) in tables {
+        for (mut name, mut rows) in tables {
+            if name == "tagged_transactions" {
+                let tagged = d.tables.entry(tags::TX.into()).or_default();
+                let mut known = std::collections::HashSet::new();
+                for row in &mut rows {
+                    if row.len() != 9 {
+                        return Err("400 tagged transaction width".into());
+                    }
+                    let bytes = row.pop().flatten().ok_or("400 missing transaction tags")?;
+                    if !known.contains(&bytes) {
+                        let pairs: bt_ingest::TagSet =
+                            serde_json::from_slice(&bytes).map_err(|_| "400 transaction tags")?;
+                        if pairs.is_empty()
+                            || pairs.len() > 64
+                            || pairs.windows(2).any(|p| p[0].0 >= p[1].0)
+                            || pairs
+                                .iter()
+                                .any(|(k, v)| !bt_ingest::valid_tag_key(k) || v.len() > 1024)
+                        {
+                            return Err("400 invalid transaction tags".into());
+                        }
+                        known.insert(bytes.clone());
+                    }
+                    let mut extra = [0, 1, 2, 3, 4, 7].map(|i| row[i].clone()).to_vec();
+                    extra.push(Some(bytes));
+                    d.admission.aux_charge +=
+                        216 + extra.iter().flatten().map(Vec::len).sum::<usize>();
+                    if d.admission.aux_charge > FULL_DECODED {
+                        return Err("413 transaction tag budget".into());
+                    }
+                    tagged.push(extra);
+                }
+                name = "transactions".into();
+            }
             let (range, tbytes) = auxiliary(run, &name, &rows)?;
             d.admission.aux_charge += tbytes;
             *d.admission.table_bytes.entry(name.clone()).or_default() += tbytes;
             if let Some((a, b)) = range {
                 lo = lo.min(a);
                 hi = hi.max(b);
-                d.admission.ranges.entry(name.clone())
-                    .and_modify(|(x, y)| { *x = (*x).min(a); *y = (*y).max(b); })
+                d.admission
+                    .ranges
+                    .entry(name.clone())
+                    .and_modify(|(x, y)| {
+                        *x = (*x).min(a);
+                        *y = (*y).max(b);
+                    })
                     .or_insert((a, b));
             }
             match d.tables.entry(name) {
@@ -121,10 +159,57 @@ pub(in crate::engine::live) fn decode_native(
             }
         }
 
+        let tag_sets: Vec<_> = batch
+            .tag_sets
+            .iter()
+            .map(|tags| serde_json::to_vec(tags).unwrap())
+            .collect();
+        // One large tag set may be referenced by many series. Bound the
+        // expansion before copying it into the temporary series keys.
+        let mut expanded = 0usize;
+        for s in &batch.series {
+            if s.tag_set != 0 {
+                expanded += tag_sets[s.tag_set as usize - 1].len();
+                if expanded > 16 << 20 {
+                    return Err("413 expanded tag budget".into());
+                }
+            }
+        }
+        if !batch.metadata.is_empty() {
+            let rows = d.tables.entry(tags::METADATA.into()).or_default();
+            for (index, fields) in &batch.metadata {
+                let r = &batch.requests[*index as usize];
+                let s = &batch.series[r.series as usize];
+                let data = serde_json::to_vec(
+                    &fields
+                        .iter()
+                        .map(|(k, v)| (k, v))
+                        .collect::<BTreeMap<_, _>>(),
+                )
+                .unwrap();
+                d.admission.aux_charge +=
+                    240 + run.len() + s.sampler.len() + s.location.len() + data.len();
+                if d.admission.aux_charge > FULL_DECODED {
+                    return Err("413 metadata budget".into());
+                }
+                rows.push(vec![
+                    i64cell(r.time),
+                    Some(run.as_bytes().to_vec()),
+                    Some(s.sampler.as_bytes().to_vec()),
+                    Some(s.location.as_bytes().to_vec()),
+                    i32cell(r.elapsed),
+                    Some(data),
+                    None,
+                    None,
+                    i32cell(*index as i32),
+                ]);
+            }
+        }
         // Separate worker dictionaries may contain the same series. Resolve
         // each distinct index once, in request order just like COPY.
         let mut by_key = HashMap::<&Series, i32, crate::engine::FxBuild>::default();
-        let mut labels = HashMap::<(&String, &Option<String>), u32, crate::engine::FxBuild>::default();
+        let mut labels =
+            HashMap::<(&String, &Option<String>), u32, crate::engine::FxBuild>::default();
         let mut series_labels = Vec::new();
         let mut ids = vec![None; batch.series.len()];
         // Keep only the most recent second per hot key. A late row goes
@@ -158,7 +243,7 @@ pub(in crate::engine::live) fn decode_native(
                             d.labels.push(vec![sampler.clone(), transaction.clone()]);
                             label
                         });
-                    let key = vec![
+                    let mut key = vec![
                         sampler,
                         transaction,
                         Some(vec![u8::from(s.success)]),
@@ -166,11 +251,16 @@ pub(in crate::engine::live) fn decode_native(
                         Some(s.location.as_bytes().to_vec()),
                         Some(run.as_bytes().to_vec()),
                     ];
+                    if s.tag_set != 0 {
+                        key.push(Some(tag_sets[s.tag_set as usize - 1].clone()));
+                    }
                     let id = d.series.len() as i32;
                     d.series_hash
                         .push(storage::live::key_hash(key.iter().map(Option::as_deref)));
                     d.series.push(key);
-                    if locations.len() < HOT {
+                    // Custom tags can split one sampler into many series. Keep the
+                    // compact 24-byte location counters hot up to 96 KiB.
+                    if locations.len() < 4096 {
                         locations.push((start, (0, 0)));
                     }
                     series_labels.push(label);
@@ -367,6 +457,7 @@ mod tests {
                 sampler: "sampler_name".into(),
                 success: true,
                 code: "response_code".into(),
+                tag_set: 0,
             }],
             requests: vec![Request {
                 time: 17,
@@ -378,6 +469,7 @@ mod tests {
                 elapsed: 17,
             }],
             tables: vec![],
+            ..Batch::default()
         };
         // Feed identical auxiliary rows, including nullable columns and UUIDs.
         crate::wire::visit(

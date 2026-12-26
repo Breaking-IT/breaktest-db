@@ -411,6 +411,7 @@ impl Service {
             if !valid_id(&id) {
                 return Err("400 run_id".into());
             }
+            super::tags::validate(&config)?;
             let tokens = config["source_tokens"]
                 .as_array()
                 .ok_or("400 source_tokens")?;
@@ -490,8 +491,14 @@ impl Service {
             if !admin {return Err("403 admin required".into());}
             return self.compare_runs(id,body);
         }
+        #[cfg(feature="server")]
+        let tag_reader = !admin && parts[3..]==["query"] && scoped_token("BREAKTEST_DB_RUN_TAGS_READ_TOKEN",token)
+            && std::env::var("BREAKTEST_DB_RUN_TAGS_READ_IDS").is_ok_and(|ids|ids.split(',').any(|allowed|allowed.trim()==id))
+            && matches!(json()?["table"].as_str(),Some("tags"|"transactions_by_tag"|"requests_by_tag"));
+        #[cfg(not(feature="server"))]
+        let tag_reader=false;
         // Reject foreign credentials before opening the writer or recording recovery gaps.
-        if !admin {
+        if !admin && !tag_reader {
             if self.readonly {
                 return Err("403 main storage accepts application readers only".into());
             }
@@ -511,7 +518,7 @@ impl Service {
             if !authorized { return Err("403 token outside run scope".into()); }
         }
 
-        let query = (admin && parts[3..] == ["query"]).then(json).transpose()?;
+        let query = ((admin || tag_reader) && parts[3..] == ["query"]).then(json).transpose()?;
         let sealed_key = query.as_ref().filter(|v| immutable_reduction(v))
             .map(Value::to_string).filter(|k| k.len() <= 4096);
         if let Some(key) = &sealed_key {
@@ -552,7 +559,7 @@ impl Service {
         }
         // Independent application reads share the state; mutations still require
         // exclusive access. The existing 32-connection admission bound still applies.
-        if admin && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
+        if (admin || tag_reader) && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
             if let Some(view) = query.as_ref().and_then(|q| run.dashboard.read(q,wire.as_deref_mut())) {
                 return Ok(view);
             }
@@ -702,7 +709,7 @@ impl Service {
         // Decode producer batches before the exclusive lock: queries and other
         // sources proceed meanwhile. The token was checked against this run above.
         let native = typed.is_some() || h.get("content-type").is_some_and(|t|
-            t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(bt_ingest::CONTENT_TYPE));
+            [bt_ingest::CONTENT_TYPE,bt_ingest::CONTENT_TYPE_V2].iter().any(|kind|t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(kind)));
         let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];
         let permit = (producer_batch && native)
             .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
@@ -810,7 +817,7 @@ impl Service {
                     }
                     if !s.sealed { s.touch(i); }
                     return Ok(
-                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v1":true,"native_v1_plain":true}),
+                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v2":true,"native_v1":true,"native_v1_plain":true}),
                     );
                 }
                 if op == "/ingest/batch" || op == "/finish" || (op == "/watermark" && !admin) {
@@ -1033,7 +1040,7 @@ fn scoped_token(key:&str,token:&str)->bool{
 #[cfg(feature="server")]
 fn dataset_reader(path:&str,token:&str)->bool{
     let Ok(id)=std::env::var("BREAKTEST_DB_INFLUX_BUCKET") else{return false};
-    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"))
+    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"|"tags"))
         && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN",token)
 }
 
@@ -1141,7 +1148,7 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             return Ok(readers::Body::Bytes(Vec::new()));
         }
         dataset_read = path.starts_with("/datasets/") &&
-            (path.ends_with("/query") || path.ends_with("/aggregate"));
+            (path.ends_with("/query") || path.ends_with("/aggregate") || path.ends_with("/tags"));
         gzip = dataset_read && headers.get("accept-encoding").is_some_and(|v| accepts_gzip(v));
         service.response_body(&path, &headers, &body)
     })();

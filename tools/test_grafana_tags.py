@@ -21,6 +21,19 @@ def main():
                                         "rows": [[0, "device1", 1, None, 1.0, 1, 2]]})
         post("/runs/create", {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0,
                               "tag_rollups": True})
+        # The Grafana credential is scoped to the named run's tag queries.
+        reader = os.environ["BREAKTEST_DB_RUN_TAGS_READ_TOKEN"]
+        for path, body in [(RUN + "/query", {"table": "request_metadata"}),
+                           (RUN + "/query", {"table": "requests_raw"}),
+                           (RUN + "/verify", {"table": "tags"}),
+                           ("/runs/other/query", {"table": "tags"}),
+                           ("/datasets/ports/tags", {})]:
+            try:
+                post(path, body, reader)
+            except RuntimeError as err:
+                assert err.args[0][1] == 403, err
+            else:
+                raise AssertionError(f"reader gained access to {path} {body}")
         hello = post(RUN + "/hello", {}, PRODUCER)
         headers = {"X-Incarnation": hello["incarnation"], "X-Sequence": "1"}
         plain, starts, _ = fixture("static", 555)

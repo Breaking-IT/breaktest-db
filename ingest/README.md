@@ -75,7 +75,12 @@ the magic, then appends the following trailer, also covered by the receipt.
    request index followed by a set of metadata pairs, using the same rules
    except that metadata has no reserved names.
 
-At least one trailer count must be nonzero. There can be at most one dictionary
+For a transaction with custom tags, send a `tagged_transactions` auxiliary
+section instead of `transactions`. Append a ninth UTF-8 cell containing the
+sorted tag pairs as a JSON array, for example `[["service","payment"]]`.
+The server validates the pairs and stores the original transaction plus
+an auxiliary stream for tag queries. A transaction-only v2 batch can have
+two zero trailer counts. Otherwise at least one count must be nonzero. There can be at most one dictionary
 entry per series and one annotation per request, and at most 262,144 pairs
 across both sections. The v1 wire and uncompressed limits still apply. The
 request columns remain 32 bytes per sample before compression (one i64 plus

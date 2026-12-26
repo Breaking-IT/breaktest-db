@@ -42,7 +42,7 @@ fn admission_path(path: &str) -> &str {
         "/ingest/batch"
     } else if path.starts_with("/datasets/") {
         match path.rsplit('/').next() {
-            Some("aggregate" | "query") => "/query",
+            Some("aggregate" | "query" | "tags") => "/query",
             Some("append") => "/ingest/batch",
             _ => path,
         }

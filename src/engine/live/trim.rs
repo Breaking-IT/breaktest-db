@@ -9,7 +9,7 @@
 use super::*;
 
 /// Streams that carry test results; every one has `time` at 0 and `run_id` at 1.
-const REPLAYED: [&str; 6] = ["requests_raw", "requests_error", "transactions", "virtual_users", "runtime_metrics", "browser_screenshots"];
+const REPLAYED: [&str; 8] = [tags::TX,tags::METADATA,"requests_raw", "requests_error", "transactions", "virtual_users", "runtime_metrics", "browser_screenshots"];
 const MONITORING: &str = "load_generator_metrics";
 /// Replay granularity. Each window becomes one ingest batch and then closes,
 /// so only one window of rows is held in memory at a time.
@@ -40,7 +40,7 @@ fn rows(src: &State, stream: &str, left: i64, right: i64, run: &[u8], mut consum
             // Same reconstruction as full verification: packed values plus the
             // series dictionary give the original 12 wire columns.
             let series = &engine.series.rows[i32v(r[1].as_ref().unwrap()) as usize];
-            vec![
+            let mut raw=vec![
                 r[0].clone(),
                 series[6].clone(),
                 series[4].clone(),
@@ -53,7 +53,9 @@ fn rows(src: &State, stream: &str, left: i64, right: i64, run: &[u8], mut consum
                 r[4].clone(),
                 r[5].clone(),
                 r[6].clone(),
-            ]
+            ];
+            if let Some(set)=engine.series.rows.tag_bytes(series){raw.push(Some(set.to_vec()));}
+            raw
         } else {
             r
         };

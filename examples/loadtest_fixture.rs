@@ -194,6 +194,7 @@ fn main() {
                 };
                 let received = if ok { 800 + rng.below(48_000) as i32 } else { 120 + rng.below(400) as i32 };
                 let key = Series {
+                    tag_set: 0,
                     run_id: RUN.into(),
                     location: location.into(),
                     transaction: Some(tname.clone()),
