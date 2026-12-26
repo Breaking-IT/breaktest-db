@@ -187,7 +187,22 @@ struct Span {
     slot: usize,
 }
 
+// Independent widening lanes keep the dependency chain short and allow
+// SIMD addition without overflowing on i32::MIN or large positive latencies.
+#[inline]
+fn widened_sum(values: &[i32]) -> i64 {
+    let (blocks, tail) = values.as_chunks::<8>();
+    let mut lanes = [0i64; 8];
+    for block in blocks {
+        for lane in 0..8 {
+            lanes[lane] += i64::from(block[lane]);
+        }
+    }
+    lanes.into_iter().sum::<i64>() + tail.iter().map(|&x| i64::from(x)).sum::<i64>()
+}
+
 struct Query<'a> {
+    budget: Option<Arc<select::parallel::Budget>>,
     retained: Vec<(i64, i64)>,
     plan: &'a Plan,
     start: i64,
@@ -202,6 +217,7 @@ struct Query<'a> {
     buckets: BTreeMap<i64, usize>,
     spans: Vec<Span>,
     floats: Vec<f64>,
+    integers: Vec<i32>,
     bytes: usize,
 }
 
@@ -332,6 +348,7 @@ impl<'a> Query<'a> {
         }
         Ok(Self {
             retained: vec![],
+            budget: None,
             plan,
             start,
             end,
@@ -345,6 +362,7 @@ impl<'a> Query<'a> {
             buckets: BTreeMap::new(),
             spans: vec![],
             floats: vec![],
+            integers: vec![],
             bytes: 0,
         })
     }
@@ -387,6 +405,9 @@ impl<'a> Query<'a> {
         let next = self.buckets.len();
         let slot = *self.buckets.entry(lower).or_insert(next);
         if slot == next {
+            if let Some(budget) = &self.budget {
+                budget.reserve(0, self.metrics.len())?;
+            }
             if next >= 100_000 || (next + 1) * self.metrics.len() > MAX_CELLS {
                 return Err(LIMIT.into());
             }
@@ -475,6 +496,58 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
+    // Decode once per block. Every 8192-row block of i32 values fits in
+    // an i64 partial sum. Widen it before merging across blocks.
+    fn batch_sum(&mut self, col: usize, n: usize, data: &[u8], slots: Option<&[usize]>) -> bool {
+        if !self.plan.required[col]
+            || !self.fields[col]
+                .iter()
+                .all(|&id| matches!(self.metrics[id].op, Sum | Avg))
+            || !project::dense_i32(data, n, &self.plan.columns[col].1, &mut self.integers)
+        {
+            return false;
+        }
+        for &idx in &self.fields[col] {
+            let states = &mut self.metrics[idx].states;
+            if let Some(slots) = slots {
+                for (&slot, &x) in slots.iter().zip(&self.integers) {
+                    if slot != usize::MAX {
+                        let state = &mut states[slot];
+                        state.integer += i128::from(x);
+                        state.count += 1;
+                    }
+                }
+            } else {
+                for span in &self.spans {
+                    let xs = &self.integers[span.lo..span.hi];
+                    let partial = widened_sum(xs);
+                    let state = &mut states[span.slot];
+                    state.integer += i128::from(partial);
+                    state.count += xs.len() as u64;
+                }
+            }
+        }
+        true
+    }
+
+    fn integer_measures(&self, col: usize) -> bool {
+        matches!(
+            self.plan.columns[col].1.as_str(),
+            "bigint" | "integer" | "smallint" | "uint32" | "uint64"
+        ) && self.fields[col]
+            .iter()
+            .all(|&id| !matches!(self.metrics[id].op, First | Last | Sample))
+    }
+
+    fn integer(&mut self, col: usize, slot: usize, value: i128) {
+        for &idx in &self.fields[col] {
+            let m = &mut self.metrics[idx];
+            let state = &mut m.states[slot];
+            State::number(m.op, state.count, &mut state.integer, value);
+            state.count += 1;
+        }
+    }
+
     fn block(
         &mut self,
         decoder: &mut project::Decoder,
@@ -502,39 +575,20 @@ impl<'a> Query<'a> {
                 return self.numbers(col, &times);
             }
             let mut run = 0;
-            // Keep the common integer reduction entirely in the storage type.
-            // First and last still need the original JSON representation.
-            let fields = &self.fields[col];
-            if matches!(
-                kind.as_str(),
-                "smallint" | "integer" | "bigint" | "uint32" | "uint64"
-            ) && fields
-                .iter()
-                .all(|&id| !matches!(self.metrics[id].op, First | Last | Sample))
-            {
-                let unsigned = kind.starts_with("uint");
-                return project::visit_bytes(data, n, |i, cell| {
+            if self.integer_measures(col) {
+                if self.batch_sum(col, n, data, None) {
+                    return Ok(());
+                }
+                return project::visit_integers(data, n, kind, |i, x| {
                     let Some(s) = self.spans.get(run).filter(|s| i >= s.lo) else {
-                        return Ok(());
+                        return;
                     };
                     if i + 1 == s.hi {
                         run += 1;
                     }
-                    if let Some(bytes) = cell {
-                        let x = if unsigned {
-                            filters::Numeric::unsigned(bytes).map(i128::from)
-                        } else {
-                            filters::Numeric::signed(bytes)
-                        }
-                        .ok_or("503 invalid integer")?;
-                        for &id in fields {
-                            let m = &mut self.metrics[id];
-                            let state = &mut m.states[s.slot];
-                            State::number(m.op, state.count, &mut state.integer, x);
-                            state.count += 1;
-                        }
+                    if let Some(x) = x {
+                        self.integer(col, s.slot, x);
                     }
-                    Ok(())
                 });
             }
             project::cells(data, n, |i, cell| {

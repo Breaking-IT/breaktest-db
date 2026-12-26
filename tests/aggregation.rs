@@ -1235,3 +1235,149 @@ fn limited_time_page_skips_irrelevant_blocks_but_filters_before_pruning() {
     q["filters"] = json!([["state", "eq", "a"]]);
     assert!(call(&db, "query", &q).unwrap_err().starts_with("503"));
 }
+
+#[test]
+fn integer_scans_match_pending_rows_across_dictionary_and_bucket_changes() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(&format!("int-scan-{mode}"));
+        let db = dir.db(false);
+        let mut spec = profile(mode);
+        spec["settings"]["max_block_rows"] = json!(1024);
+        spec["tables"]["points"] = json!([
+            ["time", "timestamp_ms", false],
+            ["route", "text", true],
+            ["a", "int16", true],
+            ["b", "int32", false],
+            ["c", "int64", false],
+            ["d", "uint32", false],
+            ["e", "uint64", true],
+            ["flag", "int64", false],
+            ["latency", "int64", false]
+        ]);
+        call(&db, "create", &spec).unwrap();
+        let rows: Vec<_> = (0..4000i64)
+            .map(|i| {
+                json!([
+                    (i * 193) % 4000,
+                    ([None, Some(""), Some("a"), Some("b")][(i % 4) as usize]),
+                    (i % 7 != 0).then_some((i % 17) - 8),
+                    i32::MIN as i64 + i,
+                    if i % 2 == 0 {
+                        i64::MAX - i
+                    } else {
+                        i64::MIN + i
+                    },
+                    u32::MAX as i64 - i,
+                    (i % 5 != 0).then_some(u64::MAX - i as u64),
+                    i % 2,
+                    (i * 17037) % 49157 - 12000
+                ])
+            })
+            .collect();
+        append(&db, Value::Array(rows));
+        let mut q = json!({"table":"points","start":17,"end":3901,"origin":89,"interval":277,"use_rollups":false,
+          "aggregates":[["count","*"],["count","b"],["count","a"],["avg","a"],["sum","b"],["min","c"],["max","c"],["max","d"],["min","e"],["max","e"],["sum","flag"],["sum","latency"],["avg","latency"]]});
+        let plain = call(&db, "aggregate", &q).unwrap();
+        q["group_by"] = json!(["route"]);
+        let grouped = call(&db, "aggregate", &q).unwrap();
+        call(&db, "flush", &json!({})).unwrap();
+        assert_eq!(call(&db, "aggregate", &q).unwrap(), grouped);
+        q.as_object_mut().unwrap().remove("group_by");
+        assert_eq!(call(&db, "aggregate", &q).unwrap(), plain);
+    }
+}
+
+#[test]
+fn integer_histogram_matches_pending_counts_across_snapshot_and_partial_edges() {
+    let dir = Temp::new("integer-histogram");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("year");
+    call(&db, "create", &spec).unwrap();
+    let q = json!({
+        "table":"points","start":2,"end":10,"interval":20,"group_by":["watts"],
+        "aggregates":[["count","*"]],"use_rollups":false
+    });
+    let rows = json!([
+        [1, 5, null],
+        [2, null, null],
+        [3, -1, null],
+        [4, 65535, null],
+        [5, 65536, null],
+        [6, i64::MIN, null],
+        [7, i64::MAX, null],
+        [8, 65535, null],
+        [9, 0, null],
+        [10, -1, null]
+    ]);
+    append(&db, rows.clone());
+    let expected = call(&db, "aggregate", &q).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    append(&db, rows);
+    let mut doubled = expected;
+    for row in doubled["rows"].as_array_mut().unwrap() {
+        row[2] = json!(2 * row[2].as_u64().unwrap());
+    }
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), doubled);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), doubled);
+}
+
+#[test]
+fn integer_histogram_merges_dense_blocks_without_losing_unsigned_keys() {
+    let dir = Temp::new("unsigned-histogram");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("year");
+    spec["tables"]["points"][1] = json!(["watts", "uint64", false]);
+    call(&db, "create", &spec).unwrap();
+    let q = json!({
+        "table":"points","start":0,"end":128,"interval":128,"group_by":["watts"],
+        "aggregates":[["count","watts"]],"use_rollups":false
+    });
+    let rows: Vec<_> = (0..128)
+        .map(|t| json!([t, ([u64::MAX, 0, 65535, 65536][t % 4]), null]))
+        .collect();
+    append(&db, Value::Array(rows));
+    let expected = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(expected["rows"][3], json!([0, u64::MAX, 32]));
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+}
+
+#[test]
+fn parallel_integer_partials_match_pending_rows_with_gaps_and_empty_measures() {
+    let dir = Temp::new("parallel-int");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(64);
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false],
+        ["route", "text", true],
+        ["ticks", "int32", false],
+        ["reading", "int64", true]
+    ]);
+    call(&db, "create", &spec).unwrap();
+    let rows = (0..4096i64)
+        .map(|i| {
+            json!([
+                i * 7 % 83,
+                ([None, Some("a"), Some("b")][(i % 3) as usize]),
+                if i % 2 == 0 { i32::MIN } else { i32::MAX },
+                (i % 3 == 1).then_some((1i64 << 54) + i)
+            ])
+        })
+        .collect();
+    append(&db, Value::Array(rows));
+    let mut q = json!({"table":"points","start":0,"end":84,"origin":2,"interval":9,"use_rollups":false,
+          "aggregates":[["count","*"],["count","reading"],["sum","ticks"],["avg","ticks"],
+                        ["min","reading"],["max","reading"]]});
+    let plain = call(&db, "aggregate", &q).unwrap();
+    q["group_by"] = json!(["route"]);
+    let grouped = call(&db, "aggregate", &q).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), grouped);
+    q.as_object_mut().unwrap().remove("group_by");
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), plain);
+}

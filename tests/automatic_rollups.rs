@@ -1253,3 +1253,94 @@ fn single_projected_dimension_and_filter_only_rollups_match_raw() {
     q.as_object_mut().unwrap().remove("group_by");
     compare(&db, &q, Some(20));
 }
+
+#[test]
+fn filtered_numeric_partitions_match_generic_scan_and_prune_empty_frames() {
+    let dir = Temp::new("numeric-partitions");
+    let db = dir.db(false);
+    let mut schema = grouped_profile("float64");
+    schema.as_object_mut().unwrap().remove("grouped_rollups");
+    schema.as_object_mut().unwrap().remove("aggregate_rollups");
+    call(&db, "create", &schema).unwrap();
+    for offset in [1, 0] {
+        let rows: Vec<_> = (0..196)
+            .map(|i| {
+                let x = [Some(1e20), Some(-1e20), None, Some(0.125)][i % 4];
+                let zone = [Some("a"), None, Some("b")][i % 3];
+                let meter = if i % 7 == 0 { "drop" } else { "keep" };
+                json!([2 * i + offset, x, null, meter, zone, true, 1])
+            })
+            .collect();
+        append(&db, json!(rows));
+        flush(&db);
+    }
+    append(&db, json!([[21, 0.5, null, "keep", null, true, 1]]));
+    let mut q = json!({"table":"points","group_by":["zone"],"start":1,"end":390,
+        "origin":5,"interval":17,"explain":true,"use_rollups":false,
+        "aggregates":[["avg","watts"],["min","watts"],["count","watts"],["count","*"],
+            ["sum","watts"],["max","watts"]],
+        "filters":[["meter","starts_with","k"],["meter","ne","drop"]]});
+    let fast = call(&db, "aggregate", &q).unwrap();
+    assert!(fast["plan"]["scan_workers"].as_u64().unwrap() >= 1);
+    // Adding a text measure forces the generic row path on the same snapshot.
+    q["aggregates"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["count", "meter"]));
+    let mut reference = call(&db, "aggregate", &q).unwrap();
+    for row in reference["rows"].as_array_mut().unwrap() {
+        row.as_array_mut().unwrap().pop();
+    }
+    assert_eq!(fast["rows"], reference["rows"]);
+    q["aggregates"].as_array_mut().unwrap().pop();
+    q["filters"] = json!([["meter", "eq", "absent"]]);
+    let empty = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(empty["rows"], json!([]));
+    assert_eq!(empty["plan"]["pruned_blocks"], empty["plan"]["raw_blocks"]);
+    assert!(empty["plan"]["pruned_blocks"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn raw_numeric_and_histogram_scans_respect_deletions_and_null_keys() {
+    let dir = Temp::new("masked-projections");
+    let db = dir.db(false);
+    let mut schema = grouped_profile("float64");
+    schema.as_object_mut().unwrap().remove("grouped_rollups");
+    schema.as_object_mut().unwrap().remove("aggregate_rollups");
+    schema["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &schema).unwrap();
+    append(
+        &db,
+        json!([
+            [1, 0.25, null, "stay", "a", true, 1],
+            [2, 0.5, null, "drop", "a", true, 1],
+            [3, 0.75, null, "stay", "b", true, null],
+            [4, 1.0, null, "stay", "b", true, 3],
+            [5, 1.5, null, "drop", "c", true, 4]
+        ]),
+    );
+    flush(&db);
+    let removed = confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"filters":[["meter","eq","drop"]]}),
+    );
+    assert_eq!(removed["total"], 2);
+    let mut q = json!({"table":"points","group_by":["id"],"start":0,"end":10,
+        "interval":10,"use_rollups":false,"aggregates":[["count","id"]]});
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, null, 0], [0, 1, 1], [0, 3, 1]])
+    );
+    q["aggregates"] = json!([["count", "*"]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, null, 1], [0, 1, 1], [0, 3, 1]])
+    );
+    q["aggregates"] = json!([["sum", "watts"], ["sum", "id"], ["count", "*"]]);
+    q["group_by"] = json!(["zone"]);
+    q["filters"] = json!([["watts", "gte", 0.25], ["meter", "regex", "^(drop|stay)$"]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, "a", 0.25, 1, 1], [0, "b", 1.75, 3, 2]])
+    );
+}

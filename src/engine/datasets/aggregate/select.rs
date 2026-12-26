@@ -3,6 +3,7 @@
 use super::super::rollup::{Levels, Partial, Stats};
 use super::*;
 mod grouped;
+pub(super) mod parallel;
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -22,6 +23,8 @@ pub(super) struct Report {
     interval: Option<i64>,
     summary_blocks: usize,
     raw_blocks: usize,
+    scan_workers: usize,
+    pruned_blocks: usize,
     replayed_buckets: usize,
     full_raw_fallback: bool,
 }
@@ -509,6 +512,46 @@ impl Query<'_> {
                 })?;
             }
             if let Some(index) = &snapshot.index {
+                if paths.is_empty()
+                    && let Some(parts) = self.partitions(
+                        index,
+                        table,
+                        a,
+                        b,
+                        |mut q, stats| {
+                            let mut decoder = project::Decoder::new().map_err(storage)?;
+                            index.blocks(
+                                &dataset.root,
+                                table,
+                                0,
+                                q.start,
+                                q.end,
+                                |data, deleted, _| {
+                                    stats.raw_blocks += 1;
+                                    q.block(
+                                        &mut decoder,
+                                        project::Block::VerifiedContainer(data),
+                                        deleted,
+                                    )
+                                },
+                            )?;
+                            Ok(q)
+                        },
+                        &mut report,
+                    )?
+                {
+                    for mut part in parts {
+                        let offset = self.buckets.len();
+                        self.buckets.extend(
+                            std::mem::take(&mut part.buckets)
+                                .into_iter()
+                                .map(|(t, slot)| (t, slot + offset)),
+                        );
+                        self.append_states(part);
+                    }
+                    continue;
+                }
+                report.scan_workers = report.scan_workers.max(1);
                 index.blocks(&dataset.root, table, 0, a, b, |data, deleted, _| {
                     report.raw_blocks += 1;
                     self.block(
