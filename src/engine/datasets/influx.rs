@@ -4,8 +4,6 @@ use super::*;
 use influxdb_line_protocol::{FieldValue, parse_lines};
 use std::io::Read;
 
-const LIMIT: usize = 8 << 20;
-
 fn options(path: &str) -> Result<(&str, i64)> {
     let (route, query) = path.split_once('?').ok_or("400 bucket required")?;
     let mut bucket = None;
@@ -313,7 +311,7 @@ pub(super) struct RouteCache {
 
 impl Store {
     pub(crate) fn write_limit(&self) -> usize {
-        self.runtime.as_ref().map_or(LIMIT, |r| r.limit)
+        self.runtime.as_ref().map_or(crate::engine::MAX_REQUEST_BYTES, |r| r.limit)
     }
 
     fn load_routes(&self, path: &Path) -> Result<Arc<Routes>> {

@@ -254,7 +254,7 @@ impl State {
         let Some(out) = wire else {
             return Self::render_chart(labels, coverage, rows.iter().copied(), None);
         };
-        let columns: Vec<_> = crate::schema::REQUEST_VIEW.iter().map(|c| c.0).collect();
+        let columns: Vec<_> = super::catalog::REQUEST_VIEW.iter().map(|c| c.0).collect();
         // Pre-escape all label strings once so parallel workers can share them read-only.
         let max_dense = labels.keys().next_back().copied().unwrap_or(0).min(4095) as usize + 1;
         let mut dense: Vec<Option<Vec<u8>>> = vec![None; max_dense];
@@ -336,7 +336,7 @@ impl State {
         rows: impl Iterator<Item = (i64, u32, ChartStats)>,
         wire: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
-        let columns: Vec<_> = crate::schema::REQUEST_VIEW.iter().map(|c| c.0).collect();
+        let columns: Vec<_> = super::catalog::REQUEST_VIEW.iter().map(|c| c.0).collect();
         if let Some(out) = wire {
             // Write rows directly: labels are escaped once per label, numbers
             // need no Value tree or serializer state per cell.
@@ -969,7 +969,7 @@ impl State {
             }
             // Sealed reads can run in a fresh worker. Use the same static view
             // as the registry without initializing all input and monitoring schemas.
-            columns = Value::Array(crate::schema::REQUEST_VIEW.iter()
+            columns = Value::Array(super::catalog::REQUEST_VIEW.iter()
                 .map(|&(name, _)| Value::from(name)).collect());
             for ((t, id), s) in groups {
                 let label = engine

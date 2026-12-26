@@ -44,6 +44,8 @@ jobs:
           prefix-key: database-v1
           cache-bin: false
       - if: matrix.suite != 'library'
+        run: cargo +stable test --locked --no-default-features --features generic --test generic --test dense --test datasets
+      - if: matrix.suite != 'library'
         run: cargo +stable test --locked --no-default-features --test embedded --test schema --test request_tags --test checkpoint_replay --test datasets --test aggregation --test automatic_rollups
       - if: runner.os == 'Windows'
         run: cargo +stable test --locked --no-default-features --lib checkpoint_survives_reader_denying_inventory_replacement
@@ -64,6 +66,7 @@ jobs:
           prefix-key: database-v1
           cache-bin: false
       - run: cargo +stable test --manifest-path ingest/Cargo.toml
+      - run: cargo +stable test --locked --no-default-features --features generic,server -- --test-threads=1
       - run: cargo +stable test --locked --release -- --test-threads=1
       # This exercises the server's process-wide admission counters in isolation.
       - run: cargo +stable test --locked --release --lib query_admission_with_32_blocked_writers -- --ignored --test-threads=1

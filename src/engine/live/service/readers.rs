@@ -67,66 +67,7 @@ pub(super) struct Reader {
     last_used: Mutex<Instant>,
 }
 
-pub(super) enum Body {
-    Bytes(Vec<u8>),
-    Stream {
-        socket: UnixStream,
-        length: u64,
-        _reader: Arc<Reader>,
-    },
-}
-
-impl Body {
-    pub(super) fn len(&self) -> u64 {
-        match self {
-            Self::Bytes(bytes) => bytes.len() as u64,
-            Self::Stream { length, .. } => *length,
-        }
-    }
-
-    pub(super) fn send(self, destination: &mut TcpStream) -> io::Result<()> {
-        match self {
-            Self::Bytes(bytes) => destination.write_all(&bytes),
-            Self::Stream {
-                socket,
-                length,
-                _reader,
-            } => {
-                // io::copy moves 8 KiB per syscall pair on macOS. Large
-                // chart answers are megabytes, so relay in bigger chunks
-                // reusing a per-thread buffer to avoid zero-filling 1 MiB per response.
-                thread_local! {
-                    static RELAY_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-                }
-                let mut source = socket.take(length);
-                let want = (256 * 1024).min(RELAY_CHUNK).min(length as usize);
-                let sent = RELAY_BUF.with(|cell| -> io::Result<u64> {
-                    let mut buf = cell.borrow_mut();
-                    if buf.len() < want {
-                        buf.resize(want, 0);
-                    }
-                    let chunk = &mut buf[..want];
-                    let mut sent = 0u64;
-                    loop {
-                        let n = match source.read(chunk) {
-                            Ok(0) => break,
-                            Ok(n) => n,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e),
-                        };
-                        destination.write_all(&chunk[..n])?;
-                        sent += n as u64;
-                    }
-                    Ok(sent)
-                })?;
-                if sent != length {
-                    return Err(io::Error::other("incomplete reader response"));
-                }
-                Ok(())
-            }
-        }
-    }
-}
+pub(super) use crate::engine::http::Body;
 
 impl Reader {
     fn start(root: &Path, id: &str, identity: (u64, u64)) -> io::Result<Self> {
@@ -298,11 +239,8 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
     });
     let listener = UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let service = Arc::new(Service {
-        datasets: Default::default(),
+        db: Database::open(Path::new(root), "internal".into(), true).map_err(io::Error::other)?,
         readers: None,
-        readonly: true,
-        root: root.into(),
-        admin: "internal".into(),
         runs: Default::default(),
         open_gates: Default::default(),
         sealed_answers: Default::default(),

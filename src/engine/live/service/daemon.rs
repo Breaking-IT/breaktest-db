@@ -374,10 +374,8 @@ fn serve_managed(root: PathBuf, address: SocketAddr, daemon: bool) -> io::Result
     };
     let message = format!("btdb running pid={pid} listen={address} token={credentials}");
     run_server(
-        root,
+        crate::Database::open(&root,admin,env::var("BREAKTEST_DB_ROLE").is_ok_and(|r| r == "main")).map_err(io::Error::other)?,
         listener,
-        admin,
-        Default::default(),
         None,
         move |service| {
             control_loop(

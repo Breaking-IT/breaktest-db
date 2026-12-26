@@ -229,7 +229,7 @@ impl Cache {
             d.admission.first_request = Some(lo);
             d.admission.times = Some((lo, hi));
         }
-        single_location_charts(&mut d, &plan.location);
+        d.single_location_charts(&plan.location);
         Some(d)
     }
 }

@@ -825,6 +825,7 @@ pub(super) fn reduce_histograms_ranges<R: Send>(
 
 /// Work-stealing parallel pooled transaction histogram reduction (`[0, 3, 4, 7]`).
 /// Skips `location` (column 2) and avoids UTF-8 validation on every row.
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(super) fn reduce_pooled_transactions(ranges: &[(&Path, u64, u64)]) -> super::hist::Hist {
     let mut total = super::hist::Hist::default();
     parallel_reduce(ranges, &[0, 3, 4, 7], super::hist::Hist::default, |hist, _, block| {
@@ -1866,6 +1867,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
     #[test]
+    #[cfg(any(feature = "breaktest", not(feature = "generic")))]
     fn compact_request_payloads_preserve_dense_and_nullable_numeric_projections() {
         let path = std::env::temp_dir().join(format!("bt-dense-{}.btc", std::process::id()));
         let cols = raw_columns();

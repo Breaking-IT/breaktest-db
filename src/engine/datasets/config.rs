@@ -183,9 +183,9 @@ impl Store {
         let enabled = endpoint.as_ref().is_some_and(|e| e.enabled);
         let limit = endpoint
             .and_then(|e| e.max_request_size)
-            .map(|q| q.bytes("max_request_size", 1, 8 << 20))
+            .map(|q| q.bytes("max_request_size", 1, crate::engine::MAX_REQUEST_BYTES as u64))
             .transpose()?
-            .unwrap_or(8 << 20);
+            .unwrap_or(crate::engine::MAX_REQUEST_BYTES);
         for (id, db) in file.databases {
             if !valid(&id) {
                 return Err(format!("invalid database id {id}"));

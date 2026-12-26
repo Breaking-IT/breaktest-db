@@ -1,7 +1,6 @@
-use breaktest_db::{
-    Embedded,
-    schema::{Kind, builtins},
-};
+use breaktest_db::Embedded;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
+use breaktest_db::schema::{Kind, builtins};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 const H: i64 = 3_600_000_000;
@@ -141,6 +140,7 @@ fn invalid_definitions_and_rows_never_publish() {
 }
 
 #[test]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn native_profiles_fail_closed_and_keep_legacy_config() {
     let t = Temp::new("native");
     let db = t.db(false);
@@ -653,6 +653,7 @@ fn dataset_versions_guard_layout_and_ignore_legacy_release() {
 }
 
 #[test]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn live_versions_guard_recovery_and_legacy_runs_can_still_seal() {
     let dir = Temp::new("run-versions");
     dir.db(false).admin("/runs/create", &json!({"run_id":"old","source_tokens":["token".repeat(8)],"compact_request_columns":false,"block_seconds":10,"origin_us":0})).unwrap();

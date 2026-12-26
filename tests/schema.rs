@@ -1,3 +1,4 @@
+#![cfg(any(feature = "breaktest", not(feature = "generic")))]
 use breaktest_db::schema::{Kind, builtins};
 use sha2::{Digest, Sha256};
 

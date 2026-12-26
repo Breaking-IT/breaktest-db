@@ -1,5 +1,6 @@
 //! Bounded HTTP transport for the live storage probe.
 use super::*;
+use std::os::fd::AsRawFd;
 
 fn reply(socket: &mut TcpStream, code: u16, value: Value) {
     let body = serde_json::to_vec(&value).unwrap();

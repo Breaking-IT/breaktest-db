@@ -3,8 +3,10 @@
 use super::*;
 mod dashboard;
 mod compare;
-#[cfg(feature="server")]
-mod influx_http;
+#[cfg(feature = "server")]
+use crate::engine::{database::{equal,scoped_token}, http::{self, Backend}};
+#[cfg(all(test,feature="server"))]
+use http::{accepts_gzip,gzip_if_smaller,serve,connection,reserved_read_headers};
 use std::sync::RwLock;
 #[cfg(windows)]
 use crate::platform::windows::directory_identity;
@@ -71,12 +73,9 @@ mod daemon;
 pub(crate) use daemon::btdb;
 
 struct Service {
-    datasets: std::sync::OnceLock<crate::engine::datasets::Store>,
+    db: Database,
     #[cfg(feature = "server")]
     readers: Option<readers::Pool>,
-    root: PathBuf,
-    admin: String,
-    readonly: bool,
     runs: Mutex<HashMap<String, Arc<Run>>>,
     open_gates: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     /// Immutable-run answers that outlive resident-run eviction, so sweeps over
@@ -120,11 +119,6 @@ fn immutable_reduction(v: &Value) -> bool {
 fn source_index(config: &Value) -> HashMap<String, usize> {
     config["source_token_hashes"].as_array().into_iter().flatten()
         .enumerate().filter_map(|(i,v)|v.as_str().map(|h|(h.to_owned(),i))).collect()
-}
-fn equal(a: &str, b: &str) -> bool {
-    let a = Sha256::digest(a.as_bytes());
-    let b = Sha256::digest(b.as_bytes());
-    a.iter().zip(b).fold(0u8, |x, (a, b)| x | (*a ^ b)) == 0
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -304,7 +298,25 @@ impl Service {
         }
         Ok(saved)
     }
-    #[cfg(feature = "server")]
+}
+impl std::ops::Deref for Service {
+    type Target = Database;
+    fn deref(&self) -> &Database {
+        &self.db
+    }
+}
+#[cfg(feature = "server")]
+impl Backend for Service {
+    fn database(&self) -> &Database {
+        &self.db
+    }
+
+    fn reserved_read(route: &str) -> bool {
+        route.strip_prefix("/runs/")
+            .and_then(|path| path.strip_suffix("/query"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    }
+
     fn response_body(&self, path: &str, headers: &HashMap<String, String>, body: &[u8]) -> Result<readers::Body> {
         if let Some(pool) = &self.readers
             && let Some((id, op)) = path.strip_prefix("/runs/").and_then(|route| route.split_once('/'))
@@ -340,6 +352,8 @@ impl Service {
         Ok(readers::Body::Bytes(bytes))
     }
 
+}
+impl Service {
     fn dispatch(&self, path: &str, h: &HashMap<String, String>, body: &[u8]) -> Result<Value> {
         self.dispatch_into(path, h, body, None)
     }
@@ -351,20 +365,8 @@ impl Service {
     }
 
     fn dispatch_input(&self, path: &str, h: &HashMap<String, String>, body: &[u8], mut wire: Option<&mut Vec<u8>>, typed: Option<&bt_ingest::Batch>) -> Result<Value> {
-        let token = h
-            .get("authorization")
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .ok_or("401 bearer token required")?;
-        let admin = equal(token, &self.admin);
-        if path.starts_with("/datasets/") {
-            if !admin {
-                #[cfg(feature="server")]
-                if !dataset_reader(path,token){return Err("403 admin required".into());}
-                #[cfg(not(feature="server"))]
-                return Err("403 admin required".into());
-            }
-            return self.datasets.get_or_init(Default::default).dispatch(&self.root,path,body,self.readonly,wire);
-        }
+        let (token,admin)=self.authorize(h)?;
+        if path.starts_with("/datasets/") {return self.dataset(path,body,wire,token,admin);}
         #[cfg(feature = "server")]
         if path.starts_with("/monitoring/") || path == "/ingest/batch" || path.starts_with("/upsert/") {
             return crate::monitoring::dispatch(&self.root, path, h, body, admin, token, self.readonly);
@@ -381,15 +383,8 @@ impl Service {
             return Ok(crate::engine::profile::snapshot());
         }
         if path == "/status" || path == "/ready" {
-            if !admin {return Err("403 admin required".into());}
-            let disk=operations::disk(&self.root);
-            // Last-resort readiness floor so checkpoints and seals can still write;
-            // the backend refuses new runs well before this.
-            let minimum=std::env::var("BT_MIN_FREE_BYTES").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(64*1024*1024);
-            let memory=crate::engine::memory::status();
-            let memory_ready=memory["working_bytes"].as_u64().unwrap_or(u64::MAX)<memory["admission_limit_bytes"].as_u64().unwrap_or(0);
-            let ready=memory_ready && !operations::STOP.load(Ordering::SeqCst) && disk["available_bytes"].as_u64().is_some_and(|n|self.readonly || n>=minimum) && disk["available_inodes"].as_u64().is_none_or(|n|self.readonly || n>0);
-            if path=="/ready" {return if ready {Ok(json!({"ready":true}))}else{Err("503 draining or insufficient memory/disk headroom; inspect /status".into())};}
+            let mut status=self.status(path,admin)?;
+            if path=="/ready" {return Ok(status);}
             let runs=self.runs.try_lock().map(|runs|runs.iter().map(|(id,r)| {
                 let status=r.state.try_read().map(|s|operations::run(&s)).unwrap_or_else(|_|json!({"busy":true}));
                 json!({"run_id":id,"status":status})
@@ -398,7 +393,11 @@ impl Service {
             let sealed_readers=self.readers.as_ref().map(readers::Pool::status);
             #[cfg(not(feature = "server"))]
             let sealed_readers=Value::Null;
-            return Ok(json!({"ready":ready,"draining":operations::STOP.load(Ordering::SeqCst),"role":if self.readonly {"main"}else{"live"},"disk":disk,"minimum_free_bytes":minimum,"memory":crate::engine::memory::status(),"counters":operations::counters(),"resident_runs":runs,"sealed_readers":sealed_readers,"scope":"resident runs only; counters reset on process restart; producer outbox is not included"}));
+            operations::extend_counters(&mut status["counters"]);
+            status["resident_runs"]=json!(runs);
+            status["sealed_readers"]=json!(sealed_readers);
+            status["scope"]=json!("resident runs only; counters reset on process restart; producer outbox is not included");
+            return Ok(status);
         }
         if path == "/health" {
             if !admin {
@@ -613,6 +612,9 @@ impl Service {
             let _read=crate::engine::profile::span("query_read");
             if s.halted { return Err("503 run halted; restart required".into()); }
             let v = match query { Some(q) => q, None => json()? };
+            if !verify && !s.sealed {
+                run.dashboard.observe(&v, s.frontier);
+            }
             let _table=crate::engine::profile::span(match v["table"].as_str().unwrap_or("") {
                 "requests_aggregated_1s"=>"q_requests_aggregated_1s","requests_reduced"=>"q_requests_reduced",
                 "virtual_users"=>"q_virtual_users","virtual_users_totals"=>"q_virtual_users_totals","jvm_chart"=>"q_jvm_chart","hardware_chart"=>"q_hardware_chart","requests_error"=>"q_requests_error","error_groups"=>"q_error_groups",
@@ -1132,386 +1134,19 @@ fn release_allocator_pages() {
     }
 }
 
-#[cfg(feature="server")]
-fn scoped_token(key:&str,token:&str)->bool{
-    std::env::var(key).is_ok_and(|value|value.len()>=32 && equal(&value,token))
-}
-
-#[cfg(feature="server")]
-fn dataset_reader(path:&str,token:&str)->bool{
-    let Ok(id)=std::env::var("BREAKTEST_DB_INFLUX_BUCKET") else{return false};
-    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"|"tags"))
-        && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN",token)
-}
-
-#[cfg(feature = "server")]
-fn accepts_gzip(header: &str) -> bool {
-    header.split(',').any(|entry| {
-        let mut parts = entry.trim().split(';');
-        parts.next().unwrap().trim().eq_ignore_ascii_case("gzip")
-            && parts.all(|parameter| {
-                parameter.trim().split_once('=').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("q")
-                        && v.trim().parse::<f32>().is_ok_and(|q| q > 0. && q <= 1.)
-                })
-            })
-    })
-}
-
-#[cfg(feature = "server")]
-fn gzip_if_smaller(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < 1024 { return None; }
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(bytes).ok()?;
-    let encoded = encoder.finish().ok()?;
-    (encoded.len() < bytes.len()).then_some(encoded)
-}
-
-#[cfg(feature = "server")]
-fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -> bool {
-    let mut keep_alive=false;
-    let mut dataset_read=false;
-    let mut influx=false;
-    let mut gzip=false;
-    let _ = r.get_mut().set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = r.get_mut().set_write_timeout(Some(Duration::from_secs(30)));
-    let result = (|| -> Result<readers::Body> {
-        let mut line = String::new();
-        r.by_ref()
-            .take(8193)
-            .read_line(&mut line)
-            .map_err(|_| "400 request")?;
-        let words: Vec<_> = line.split_whitespace().collect();
-        if words.len() != 3 || words[0] != "POST" || !["HTTP/1.1","HTTP/1.0"].contains(&words[2]) {
-            return Err("400 POST required".into());
-        }
-        let path = words[1].to_string();
-        let http11=words[2]=="HTTP/1.1";
-        influx=path.starts_with("/api/v2/write?") || path.starts_with("/write?");
-        let mut headers = HashMap::new();
-        let mut size = line.len();
-        loop {
-            line.clear();
-            let n = r
-                .by_ref()
-                .take(8193)
-                .read_line(&mut line)
-                .map_err(|_| "400 headers")?;
-            size += n;
-            if size > 8192 || n == 0 {
-                return Err("400 headers budget".into());
-            }
-            if line == "\r\n" {
-                break;
-            }
-            let (k, v) = line.split_once(':').ok_or("400 header")?;
-            let k=k.to_lowercase();
-            if k.trim()!=k || (matches!(k.as_str(),"content-length"|"transfer-encoding"|"authorization"|"content-encoding") && headers.contains_key(&k))
-                || (k=="transfer-encoding" && !(influx && http11 && v.trim().eq_ignore_ascii_case("chunked"))) {
-                return Err("400 ambiguous body framing".into());
-            }
-            headers.insert(k, v.trim().into());
-        }
-        let chunked=headers.contains_key("transfer-encoding");
-        if chunked && headers.contains_key("content-length"){return Err("400 ambiguous body framing".into())}
-        let len = if chunked {0} else {headers
-            .get("content-length")
-            .and_then(|n: &String| n.parse::<usize>().ok())
-            .ok_or("400 content length")?};
-        // Bodies are read before authorization: never size an allocation from
-        // an unchecked client header. Producers split work into many batches.
-        let limit=service.datasets.get().map_or(8<<20,|s|s.write_limit());
-        if influx && len>limit {return Err("413 write budget".into());}
-        if len > full::FULL_WIRE {
-            return Err("413 body budget".into());
-        }
-        if let Err(error)=crate::engine::memory::admit(&path) {
-            let _=r.get_mut().set_read_timeout(Some(Duration::from_millis(100)));
-            let _=std::io::copy(&mut r.by_ref().take(len as u64),&mut std::io::sink());
-            return Err(error);
-        }
-        let body=if chunked{influx_http::chunks(r,limit)?}else{
-            let mut body=vec![0;len];
-            r.read_exact(&mut body).map_err(|_| "400 body")?;
-            body
-        };
-        keep_alive=http11 && remaining>1 && !headers.get("connection").is_some_and(|v:&String|v.split(',').any(|x|x.trim().eq_ignore_ascii_case("close")));
-        if influx {
-            if service.readonly {return Err("403 read-only".into())}
-            let auth=headers.get("authorization").ok_or("401 token required")?;
-            let supplied=auth.strip_prefix("Token ").or_else(||auth.strip_prefix("Bearer ")).ok_or("401 token required")?;
-            let encoding=headers.get("content-encoding").map(String::as_str).unwrap_or("");
-            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,|token| match token {
-                Some(key)=>key.len()>=32 && equal(key,supplied),
-                None=>scoped_token("BREAKTEST_DB_INFLUX_TOKEN",supplied),
-            })?;
-            return Ok(readers::Body::Bytes(Vec::new()));
-        }
-        dataset_read = path.starts_with("/datasets/") &&
-            (path.ends_with("/query") || path.ends_with("/aggregate") || path.ends_with("/tags"));
-        gzip = dataset_read && headers.get("accept-encoding").is_some_and(|v| accepts_gzip(v));
-        service.response_body(&path, &headers, &body)
-    })();
-    let (code, mut bytes) = match result {
-        Ok(v) => (if influx {204} else {200}, v),
-        Err(e) => (
-            e.get(..3).and_then(|c| c.parse().ok()).unwrap_or(503),
-            readers::Body::Bytes(serde_json::to_vec(&if influx{
-                json!({"code":if e.starts_with('5'){"internal error"}else{"invalid"},"message":e})
-            }else{json!({"error":e})}).unwrap()),
-        ),
-    };
-    operations::response(code);
-    // Protocol errors close the connection; a complete application response can be reused.
-    if code==204{
-        return write!(r.get_mut(),"HTTP/1.1 204 No Content\r\nConnection: {}\r\n\r\n",if keep_alive {"keep-alive"}else{"close"}).is_ok() && keep_alive;
-    }
-    keep_alive &= code==200;
-    let mut encoding = "";
-    if code == 200 && gzip
-        && let readers::Body::Bytes(raw) = &bytes
-        && let Some(encoded) = gzip_if_smaller(raw)
-    {
-        bytes = readers::Body::Bytes(encoded);
-        encoding = "Content-Encoding: gzip\r\n";
-    }
-    let vary = if dataset_read { "Vary: Accept-Encoding\r\n" } else { "" };
-    let socket=r.get_mut();
-    // Format once. Writing each format fragment to TCP separately adds syscalls
-    // and can split a small response across several packets.
-    let header=format!("HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"});
-    let sent=socket.write_all(header.as_bytes()).and_then(|_|bytes.send(socket));
-    if code == 413 && sent.is_ok() {
-        // Send FIN before closing. On Linux, closing with queued request bytes
-        // can reset the connection and discard the client's 413 response.
-        // Never block on an absent body or drain an unbounded upload.
-        let _ = socket.shutdown(std::net::Shutdown::Write);
-        if socket.set_nonblocking(true).is_ok() {
-            let _ = std::io::copy(&mut socket.take(64 * 1024), &mut std::io::sink());
-        }
-    }
-    keep_alive && sent.is_ok()
-}
-
-// Only a complete loopback health request may use the reserved worker. It
-// still passes normal authentication. Ingestion cannot consume this worker.
-#[cfg(feature = "server")]
-fn local_health_ready(reader: &BufReader<TcpStream>, loopback: bool) -> bool {
-    if !loopback {return false;}
-    let mut bytes=[0u8;4096];
-    let data=if !reader.buffer().is_empty() {reader.buffer()} else {
-        let n=unsafe {libc::recv(reader.get_ref().as_raw_fd(),bytes.as_mut_ptr() as *mut libc::c_void,bytes.len(),libc::MSG_PEEK|libc::MSG_DONTWAIT)};
-        if n<=0 {return false;} &bytes[..n as usize]
-    };
-    data.starts_with(b"POST /health HTTP/1.1\r\n") && data.windows(4).position(|b|b==b"\r\n\r\n").is_some_and(|p|data.len()>=p+6)
-}
-
-// Producer requests may all be waiting on the same writer gate. Reserve a
-// bounded four workers for authenticated reads so readers can reach Run's lock
-// fairness policy. This is admission only; dispatch still checks authorization.
-fn reserved_read_headers(data: &[u8], admin: &str) -> bool {
-    let Some(end)=data.windows(4).position(|b|b==b"\r\n\r\n") else {return false;};
-    let Ok(text)=std::str::from_utf8(&data[..end]) else {return false;};
-    let mut lines=text.split("\r\n");
-    let parts=lines.next().unwrap_or("").split_whitespace().collect::<Vec<_>>();
-    if parts.len()!=3 || parts[0]!="POST" || !["HTTP/1.1","HTTP/1.0"].contains(&parts[2]) {return false;}
-    let path=parts[1].split('/').collect::<Vec<_>>();
-    if path.len()!=4 || path[1]!="runs" || path[2].is_empty() || path[3]!="query" {return false;}
-    let mut auth=None;
-    for line in lines {
-        let Some((key,value))=line.split_once(':') else {return false;};
-        if key.eq_ignore_ascii_case("authorization") {
-            if auth.is_some() {return false;}
-            auth=Some(value.trim());
-        }
-    }
-    auth.and_then(|v|v.strip_prefix("Bearer "))==Some(admin)
-}
-#[cfg(feature = "server")]
-fn reserved_read_ready(reader: &BufReader<TcpStream>, admin: &str) -> bool {
-    let mut bytes=[0u8;8192];
-    let buffered=reader.buffer().len().min(bytes.len());
-    bytes[..buffered].copy_from_slice(&reader.buffer()[..buffered]);
-    let n=unsafe {libc::recv(reader.get_ref().as_raw_fd(),bytes[buffered..].as_mut_ptr() as *mut libc::c_void,bytes.len()-buffered,libc::MSG_PEEK|libc::MSG_DONTWAIT)};
-    reserved_read_headers(&bytes[..buffered+n.max(0) as usize],admin)
-}
-
-// Keep a small number of hot workers for steady traffic. A zero-capacity
-// handoff can only succeed when a worker is waiting. Never enqueue behind
-// a slow upload, or change the independent read and health admission limits.
-#[cfg(feature = "server")]
-#[derive(Default)]
-struct Workers(Vec<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>);
-
-#[cfg(feature = "server")]
-impl Workers {
-    fn dispatch(&mut self, work: impl FnOnce() + Send + 'static) {
-        let mut job: Box<dyn FnOnce() + Send> = Box::new(work);
-        for worker in &self.0 {
-            match worker.try_send(job) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::TrySendError::Full(work)
-                    | std::sync::mpsc::TrySendError::Disconnected(work)) => job = work,
-            }
-        }
-        if self.0.len() < 4 {
-            let (send, receive) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(0);
-            self.0.push(send);
-            std::thread::spawn(move || {
-                job();
-                for next in receive { next(); }
-            });
-        } else {
-            std::thread::spawn(job);
-        }
-    }
-}
-
-// Idle sockets occupy neither a request slot nor a worker thread. A wake socket
-// makes completed responses immediately eligible for reuse without a polling delay.
-#[cfg(feature = "server")]
-fn serve(listener:TcpListener, service:Arc<Service>, timeout:Duration)->Duration {
-    use std::os::unix::net::UnixStream;
-    let (mut wake_read,wake_write)=UnixStream::pair().unwrap();
-    wake_read.set_nonblocking(true).unwrap();wake_write.set_nonblocking(true).unwrap();
-    let wake_write=Arc::new(wake_write);
-    listener.set_nonblocking(true).unwrap();
-    let (returned_tx,returned_rx)=std::sync::mpsc::channel();
-    let mut idle:std::collections::VecDeque<(BufReader<TcpStream>,Instant,u32,bool)>=Default::default();
-    // Bound connection buffers independently of generator count. Reserve 16 KiB
-    // per connection (8 KiB reader plus bookkeeping); kernel socket buffers are
-    // additional. At capacity leave new connections in the listen backlog rather
-    // than accepting and silently resetting them, or dropping reusable sockets.
-    let connection_budget = std::env::var("BREAKTEST_DB_CONNECTION_BUFFER_BYTES")
-        .ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(64*1024*1024);
-    let connection_slots = service.datasets.get().and_then(|store| store.max_connections())
-        .unwrap_or_else(|| (connection_budget / (16*1024)).max(37));
-    // accept() failing for another reason (EMFILE/ENFILE) leaves the listener
-    // readable; pause it briefly instead of spinning on poll.
-    let mut accept_paused_until:Option<Instant>=None;
-    let active=&operations::ACTIVE;
-    let health_active=Arc::new(AtomicUsize::new(0));
-    let read_active=Arc::new(AtomicUsize::new(0));
-    let normal_active=Arc::new(AtomicUsize::new(0));
-    let mut workers = Workers::default();
-    let mut draining=None;
-    loop {
-        if operations::STOP.load(Ordering::SeqCst) {
-            let since=*draining.get_or_insert_with(Instant::now);idle.clear();
-            if active.load(Ordering::SeqCst)==0 {return timeout.saturating_sub(since.elapsed());}
-            if since.elapsed()>=timeout {eprintln!("storage_shutdown_failed: active requests exceeded deadline");std::process::exit(1);}
-            std::thread::sleep(Duration::from_millis(20));continue;
-        }
-        idle.extend(returned_rx.try_iter());
-        idle.retain(|(reader,since,_,_)| {
-            if since.elapsed()<Duration::from_secs(5) || !reader.buffer().is_empty() {return true;}
-            // A queued request is not an idle keep-alive connection. Inspect
-            // without blocking even while every request worker is occupied.
-            let mut byte=0u8;
-            unsafe {libc::recv(reader.get_ref().as_raw_fd(), &mut byte as *mut u8 as *mut libc::c_void,
-                1,libc::MSG_PEEK|libc::MSG_DONTWAIT)>0}
-        });
-        if accept_paused_until.is_some_and(|t|Instant::now()>=t) {accept_paused_until=None;}
-        // The quantum dispatches existing work between accept batches so a
-        // connection flood cannot starve readers.
-        for _ in 0..256 {
-            if accept_paused_until.is_some() || idle.len()+active.load(Ordering::SeqCst)>=connection_slots {break;}
-            let (socket,peer)=match listener.accept() {
-                Ok(accepted)=>accepted,
-                Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>break,
-                Err(_)=>{accept_paused_until=Some(Instant::now()+Duration::from_millis(100));break;}
-            };
-            {
-                // BSD/macOS can inherit the listener's O_NONBLOCK flag. Request
-                // workers use blocking read_exact/write_all with timeouts.
-                if socket.set_nonblocking(false).is_err() {continue;}
-                let _=socket.set_nodelay(true);
-                idle.push_back((BufReader::new(socket),Instant::now(),0,peer.ip().is_loopback()));
-            }
-        }
-        let accepting=accept_paused_until.is_none() && idle.len()+active.load(Ordering::SeqCst)<connection_slots;
-        let mut polls=vec![libc::pollfd{fd:listener.as_raw_fd(),events:if accepting {libc::POLLIN} else {0},revents:0},libc::pollfd{fd:wake_read.as_raw_fd(),events:libc::POLLIN,revents:0}];
-        let normal_available=|| normal_active.load(Ordering::SeqCst)<32;
-        let eligible=|r:&BufReader<TcpStream>,local:bool| if local_health_ready(r,local) {health_active.load(Ordering::SeqCst)<1} else {normal_available() || (read_active.load(Ordering::SeqCst)<4 && reserved_read_ready(r,&service.admin))};
-        polls.extend(idle.iter().map(|(r,_,_,local)|libc::pollfd{fd:r.get_ref().as_raw_fd(),events:if eligible(r,*local){libc::POLLIN}else{0},revents:0}));
-        let timeout=if idle.iter().any(|(r,_,_,local)|!r.buffer().is_empty() && eligible(r,*local)) {0} else {100};
-        unsafe {libc::poll(polls.as_mut_ptr(),polls.len() as libc::nfds_t,timeout);}
-        let mut drain=[0u8;128];while wake_read.read(&mut drain).is_ok_and(|n|n>0) {}
-        // FIFO: freshly returned producer sockets cannot jump ahead of queued
-        // monitoring/query requests. The poll indexes describe this exact batch.
-        for i in 0..idle.len() {
-            let item=idle.pop_front().unwrap();
-            if (polls[i+2].revents==0 && item.0.buffer().is_empty()) || !eligible(&item.0,item.3) {
-                idle.push_back(item);continue;
-            }
-            let (mut reader,_,count,local)=item;
-            if reader.buffer().is_empty() {
-                let mut byte=[0];
-                if reader.get_ref().peek(&mut byte).is_ok_and(|n|n==0) {continue;}
-            }
-            let health=local_health_ready(&reader,local);
-            let reserved_read=!health && !normal_available();
-            if reserved_read {read_active.fetch_add(1,Ordering::SeqCst);}
-            if !health && !reserved_read {normal_active.fetch_add(1,Ordering::SeqCst);}
-            if health {health_active.fetch_add(1,Ordering::SeqCst);}
-            active.fetch_add(1,Ordering::SeqCst);
-            let health_active=health_active.clone();
-            let read_active=read_active.clone();
-            let normal_active=normal_active.clone();
-            let service=service.clone();let done=returned_tx.clone();let wake=wake_write.clone();
-            workers.dispatch(move || {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| connection(&mut reader,&service,100-count))).unwrap_or(false) {let _=done.send((reader,Instant::now(),count+1,local));}
-                if !health && !reserved_read {normal_active.fetch_sub(1,Ordering::SeqCst);}
-                if reserved_read {read_active.fetch_sub(1,Ordering::SeqCst);}
-                active.fetch_sub(1,Ordering::SeqCst);
-                if health {health_active.fetch_sub(1,Ordering::SeqCst);}
-                let mut notification=&*wake;let _=notification.write(&[1]);
-            });
-        }
-    }
-}
 #[cfg(feature = "server")]
 pub(super) fn main(a: &[String]) {
     if a.first().is_some_and(|op| op == "sealed-reader") {
         readers::serve(a).expect("sealed reader");
         return;
     }
-    let datasets = std::sync::OnceLock::new();
-    let (root, address, shutdown) = match a {
-        [_,flag,path] if flag=="--config" => {
-            let (server,store)=crate::engine::datasets::Store::configured(path).unwrap_or_else(|e|{
-                eprintln!("BreakTest DB configuration error: {e}");
-                std::process::exit(2)
-            });
-            if let Some(bytes)=server.memory_limit {
-                crate::engine::memory::SERVER_BUDGET.set(bytes).expect("one server per process");
-            }
-            datasets.get_or_init(||store);
-            (server.data_dir,server.listen,server.shutdown_timeout_seconds)
-        }
-        [_,root,address] if root!="--config" => (PathBuf::from(root),address.clone(),None),
-        _=>{eprintln!("Usage: breaktest-db serve ROOT ADDRESS | serve --config FILE");std::process::exit(2)}
-    };
-    fs::create_dir_all(&root).unwrap();
-    let token = std::env::var("BREAKTEST_DB_ADMIN_TOKEN").expect("admin token required");
-    assert!(token.len() >= 32);
-    let listener = TcpListener::bind(&address).unwrap();
-    run_server(root, listener, token, datasets, shutdown, |_| {});
+    let (db, listener, shutdown) = http::open(a);
+    run_server(db, listener, shutdown, |_| {});
 }
 
 #[cfg(feature = "server")]
-fn run_server(
-    root: PathBuf,
-    listener: TcpListener,
-    token: String,
-    datasets: std::sync::OnceLock<crate::engine::datasets::Store>,
-    shutdown: Option<u64>,
-    started: impl FnOnce(&Arc<Service>),
-) {
-    let service = Arc::new(Service { datasets, readers: Some(readers::Pool::default()),
-        root,
-        admin: token,
-        readonly: std::env::var("BREAKTEST_DB_ROLE").is_ok_and(|r| r == "main"),
+fn run_server(db: Database, listener: TcpListener, shutdown: Option<u64>, started: impl FnOnce(&Arc<Service>)) {
+    let service = Arc::new(Service { db, readers: Some(readers::Pool::default()),
         runs: Mutex::new(HashMap::new()), open_gates: Default::default(),
         sealed_answers: Mutex::new(SealedAnswers::default()),
     });
@@ -1542,22 +1177,12 @@ fn run_server(
             }
         }
     });
-    let timeout=Duration::from_secs(shutdown.or_else(||std::env::var("BT_SHUTDOWN_TIMEOUT_SECONDS").ok()?.parse().ok()).unwrap_or(30).clamp(1,300));
-    started(&service);
-    let remaining=serve(listener,service.clone(),timeout);
-    let (done,wait)=std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize> {
-            // A tick owns run references and may write to them.
-            ticks.join().map_err(|_|"run timer failed")?;
-            service.close()
-        })).unwrap_or_else(|_|Err("checkpoint failed".into()));
-        let _=done.send(result);
+    http::run(listener, service, shutdown, started, move |service| {
+        // A tick can hold a writer lock. Join it before acknowledging shutdown.
+        ticks.join().map_err(|_| "run timer failed")?;
+        let saved = service.close()?;
+        Ok(format!(": checkpointed_runs={saved}; live runs remain unsealed"))
     });
-    match wait.recv_timeout(remaining) {
-        Ok(Ok(n))=>eprintln!("storage_shutdown_complete: checkpointed_runs={n}; live runs remain unsealed"),
-        other=>{eprintln!("storage_shutdown_failed: {other:?}");std::process::exit(1);}
-    }
 }
 
 #[cfg(all(test, feature = "server"))]
@@ -1582,8 +1207,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin = "a".repeat(48);
         let service = Service {
-            datasets: Default::default(), readers: None, root: root.clone(),
-            admin: admin.clone(), readonly: false, runs: Mutex::new(HashMap::new()),
+            readers:None, db: Database::open(&root,admin.clone(),false).unwrap(), runs: Mutex::new(HashMap::new()),
             open_gates: Default::default(), sealed_answers: Default::default(),
         };
         let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
@@ -1635,11 +1259,7 @@ mod tests {
         let admin = "a".repeat(48);
         let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
         let open = || Service {
-            datasets: Default::default(),
-            readers: None,
-            root: root.clone(),
-            admin: admin.clone(),
-            readonly: false,
+            readers: None, db: Database::open(&root, admin.clone(), false).unwrap(),
             runs: Default::default(),
             open_gates: Default::default(),
             sealed_answers: Default::default(),
@@ -1695,7 +1315,7 @@ mod tests {
     fn query_admission_with_32_blocked_writers() {
         let root=std::env::temp_dir().join(format!("bt-admission-{}",now_inc()));fs::create_dir(&root).unwrap();
         let admin="a".repeat(48);
-        let service=Arc::new(Service{datasets: Default::default(),readers:None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()});
+        let service=Arc::new(Service{readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()});
         let headers=HashMap::from([("authorization".into(),format!("Bearer {admin}"))]);
         service.dispatch("/runs/create",&headers,&serde_json::to_vec(&json!({"run_id":"admission","source_tokens":["b".repeat(48)],"origin_us":0})).unwrap()).unwrap();
         let run=service.load("admission").unwrap();
@@ -1737,13 +1357,16 @@ mod tests {
 
     #[test]
     fn oversized_bodies_are_refused_before_allocation_or_authorization() {
-        let service=Service{datasets: Default::default(),readers:None,root:std::env::temp_dir().join(format!("bt-body-{}",now_inc())),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service{readers:None, db: Database::open(&std::env::temp_dir().join(format!("bt-body-{}",now_inc())),"a".repeat(48),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
         // A tiny reader leaves the sent body queued at the socket on Linux.
         // Also check a header-only rejection without waiting for a body.
-        for body in [&[][..], &[b'x'; 1025][..]] {
+        for (length, body) in [
+            (full::FULL_WIRE + 1, &[][..]),
+            (usize::MAX, &[b'x'; 1025][..]),
+        ] {
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: 1099511627776\r\n\r\n").unwrap();
+            write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: {length}\r\n\r\n").unwrap();
             client.write_all(body).unwrap();
             let mut reader = BufReader::with_capacity(32, listener.accept().unwrap().0);
             assert!(!connection(&mut reader, &service, 100));
@@ -1757,15 +1380,15 @@ mod tests {
     #[test]
     fn reserved_reads_require_complete_unambiguous_admin_headers() {
         let valid=b"POST /runs/a/query HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: 2\r\n\r\n{}";
-        assert!(reserved_read_headers(valid,"secret"));
-        assert!(!reserved_read_headers(valid,"producer"));
-        assert!(!reserved_read_headers(&valid[..valid.len()-4],"secret"));
+        assert!(reserved_read_headers::<Service>(valid,"secret"));
+        assert!(!reserved_read_headers::<Service>(valid,"producer"));
+        assert!(!reserved_read_headers::<Service>(&valid[..valid.len()-4],"secret"));
         for path in ["/runs/a/ingest/batch","/runs/a/finalize","/health","/runs/a/query/extra"] {
             let value=String::from_utf8(valid.to_vec()).unwrap().replace("/runs/a/query",path);
-            assert!(!reserved_read_headers(value.as_bytes(),"secret"));
+            assert!(!reserved_read_headers::<Service>(value.as_bytes(),"secret"));
         }
         let duplicate=String::from_utf8(valid.to_vec()).unwrap().replace("Content-Length", "Authorization: Bearer producer\r\nContent-Length");
-        assert!(!reserved_read_headers(duplicate.as_bytes(),"secret"));
+        assert!(!reserved_read_headers::<Service>(duplicate.as_bytes(),"secret"));
     }
 
     #[test]
@@ -1773,11 +1396,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bt-heartbeat-{}", now_inc()));
         fs::create_dir(&root).unwrap();
         let service = Service {
-            datasets: Default::default(),
-            readers: None,
-            root: root.clone(),
-            admin: "a".repeat(48),
-            readonly: false,
+            readers: None, db: Database::open(&root, "a".repeat(48), false).unwrap(),
             runs: Mutex::new(HashMap::new()),
             open_gates: Default::default(),
             sealed_answers: Default::default(),
@@ -1847,11 +1466,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bt-finish-cut-{}", now_inc()));
         fs::create_dir(&root).unwrap();
         let service = Service {
-            datasets: Default::default(),
-            readers: None,
-            root: root.clone(),
-            admin: "a".repeat(48),
-            readonly: false,
+            readers: None, db: Database::open(&root, "a".repeat(48), false).unwrap(),
             runs: Default::default(),
             open_gates: Default::default(),
             sealed_answers: Default::default(),
@@ -1904,7 +1519,7 @@ mod tests {
     #[test]
     fn finalize_preflight_waits_for_sources_without_sealing() {
         let root=std::env::temp_dir().join(format!("bt-preseal-{}",now_inc()));fs::create_dir(&root).unwrap();
-        let service=Service{datasets: Default::default(),readers:None,root:root.clone(),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service{readers:None, db: Database::open(&root,"a".repeat(48),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let h=HashMap::from([("authorization".into(),format!("Bearer {}",service.admin))]);
         service.dispatch("/runs/create",&h,&serde_json::to_vec(&json!({"run_id":"preseal","source_tokens":["b".repeat(48)],"origin_us":0})).unwrap()).unwrap();
         assert!(service.dispatch("/runs/preseal/prepare-finalize",&h,b"{}").unwrap_err().starts_with("409"));
@@ -1927,8 +1542,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bt-slot-{}", now_inc()));
         fs::create_dir(&root).unwrap();
         let admin = "a".repeat(48);
-        let service = Service { datasets: Default::default(), readers: None, root: root.clone(),
-            admin: admin.clone(), readonly: false, runs: Default::default(),
+        let service = Service { readers: None, db: Database::open(&root, admin.clone(), false).unwrap(), runs: Default::default(),
             open_gates: Default::default(), sealed_answers: Default::default() };
         let auth = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
         let create = |id: &str| {
@@ -1974,7 +1588,7 @@ mod tests {
     fn combined_batch_barrier_is_ordered_validated_and_retry_safe() {
         let root=std::env::temp_dir().join(format!("bt-combined-{}",now_inc()));fs::create_dir(&root).unwrap();
         let admin="a".repeat(48);let token="b".repeat(48);
-        let service=Service{datasets: Default::default(),readers:None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service{readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let ah=HashMap::from([("authorization".into(),format!("Bearer {admin}"))]);
         let cfg=service.dispatch("/runs/create",&ah,&serde_json::to_vec(&json!({"run_id":"batch","source_tokens":[token],"origin_us":0})).unwrap()).unwrap();
         let wire=b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0\xff\xff\r\n--b--\r\n";
@@ -1999,8 +1613,7 @@ mod tests {
     fn eviction_respects_the_open_gate_of_an_unpublished_sealed_run() {
         let root = std::env::temp_dir().join(format!("bt-evict-gate-{}", now_inc()));
         fs::create_dir(&root).unwrap();
-        let service = Service { datasets: Default::default(), readers: None,
-            root: root.clone(), admin: "a".repeat(48), readonly: false,
+        let service = Service { readers:None, db: Database::open(&root,"a".repeat(48),false).unwrap(),
             runs: Default::default(), open_gates: Default::default(), sealed_answers: Default::default(),
         };
         let headers = HashMap::from([("authorization".into(), format!("Bearer {}", service.admin))]);
@@ -2030,8 +1643,7 @@ mod tests {
     fn cold_opens_are_independent_and_same_run_loads_share_state() {
         let root = std::env::temp_dir().join(format!("bt-independent-opens-{}", now_inc()));
         fs::create_dir(&root).unwrap();
-        let service = Service { datasets: Default::default(), readers: None,
-            root: root.clone(), admin: "a".repeat(48), readonly: false,
+        let service = Service { readers:None, db: Database::open(&root,"a".repeat(48),false).unwrap(),
             runs: Default::default(), open_gates: Default::default(), sealed_answers: Default::default(),
         };
         let headers = HashMap::from([("authorization".into(), format!("Bearer {}", service.admin))]);
@@ -2066,7 +1678,7 @@ mod tests {
     #[test]
     fn system_charts_read_while_seal_holds_exclusive_lock() {
         let root=std::env::temp_dir().join(format!("bt-metrics-seal-{}",now_inc()));fs::create_dir(&root).unwrap();
-        let service=Service { datasets: Default::default(), readers: None,root:root.clone(),admin:"a".repeat(48),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service { readers:None, db: Database::open(&root,"a".repeat(48),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         let headers=HashMap::from([("authorization".into(),format!("Bearer {}",service.admin))]);
         service.dispatch("/runs/create",&headers,&serde_json::to_vec(&json!({"run_id":"metrics","source_tokens":["b".repeat(48)],"origin_us":0})).unwrap()).unwrap();
         let run=service.load("metrics").unwrap();
@@ -2133,7 +1745,7 @@ mod tests {
             let root = std::env::temp_dir().join(format!("bt-many-sources-{}", now_inc()));
             fs::create_dir(&root).unwrap();
             let admin = "a".repeat(48);
-            let service = Service { datasets: Default::default(), readers: None, root: root.clone(), admin: admin.clone(), readonly: false,
+            let service = Service { readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),
                 runs: Mutex::new(HashMap::new()), open_gates: Default::default(), sealed_answers: Default::default() };
             let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
             let tokens: Vec<_> = (0..count).map(|i| format!("producer-token-{i:048}")).collect();
@@ -2153,7 +1765,7 @@ mod tests {
             }
             drop(run);
             drop(service);
-            let reopened = Service { datasets: Default::default(), readers: None, root:root.clone(), admin, readonly:false,
+            let reopened = Service { readers:None, db: Database::open(&root,admin,false).unwrap(),
                 runs:Mutex::new(HashMap::new()),open_gates:Default::default(), sealed_answers:Default::default() };
             let run = reopened.load("many").unwrap();
             let state = run.state.read().unwrap();
@@ -2176,10 +1788,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin = "a".repeat(48);
         let producer = "b".repeat(48);
-        let service = Service { datasets: Default::default(), readers: None,
-            root: root.clone(),
-            admin: admin.clone(),
-            readonly: false,
+        let service = Service { readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),
             runs: Mutex::new(HashMap::new()), open_gates: Default::default(),
             sealed_answers: Mutex::new(SealedAnswers::default()),
         };
@@ -2204,10 +1813,7 @@ mod tests {
         );
         drop(service);
         let before = fs::read_dir(root.join("test/data")).unwrap().count();
-        let reopened = Service { datasets: Default::default(), readers: None,
-            root: root.clone(),
-            admin: admin.clone(),
-            readonly: false,
+        let reopened = Service { readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),
             runs: Mutex::new(HashMap::new()), open_gates: Default::default(),
             sealed_answers: Mutex::new(SealedAnswers::default()),
         };
@@ -2236,7 +1842,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin="a".repeat(48); let producer="b".repeat(48);
         let h=HashMap::from([("authorization".into(),format!("Bearer {admin}"))]);
-        let service=Service { datasets: Default::default(), readers: None,root:root.clone(),admin,readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let service=Service { readers:None, db: Database::open(&root,admin,false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         service.dispatch("/runs/create",&h,&serde_json::to_vec(&json!({"run_id":"test","source_tokens":[producer],"origin_us":0})).unwrap()).unwrap();
         assert!(service.dispatch("/runs/test/delete",&h,b"{}").unwrap_err().starts_with("409"));
         let ph=HashMap::from([("authorization".into(),format!("Bearer {producer}"))]);
@@ -2259,7 +1865,7 @@ mod tests {
         bundle::publish(&state).unwrap();drop(state);
         let admin="a".repeat(48);
         let headers=HashMap::from([("authorization".to_string(),format!("Bearer {admin}"))]);
-        let make=||Service { datasets: Default::default(), readers: None,root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
+        let make=||Service { readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default()};
         for copy in [true,false] {
             let service=make();
             let request=if copy {json!({"start_us":0,"end_us":i64::MAX,"target_run_id":"copy","operation_id":"copy-operation"})}
@@ -2296,7 +1902,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let admin = "a".repeat(48);
         let headers = HashMap::from([("authorization".to_string(), format!("Bearer {admin}"))]);
-        let live = Service { datasets: Default::default(), readers: None, root:root.clone(),admin:admin.clone(),readonly:false,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
+        let live = Service { readers:None, db: Database::open(&root,admin.clone(),false).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
         let config = json!({"run_id":"test","source_tokens":["b".repeat(48)],"origin_us":0});
         live.dispatch("/runs/create", &headers, &serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(live.dispatch("/runs/test/finalize", &headers, b"{}").unwrap_err().starts_with("409"));
@@ -2312,7 +1918,7 @@ mod tests {
         assert_eq!(finalized["sealed"],true);
         assert_eq!(finalized["run_complete"],false);
         let before = fs::read_dir(root.join("test/data")).unwrap().count();
-        let main = Service { datasets: Default::default(), readers: None, root:root.clone(),admin,readonly:true,runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
+        let main = Service { readers:None, db: Database::open(&root,admin,true).unwrap(),runs:Mutex::new(HashMap::new()),open_gates:Default::default(),sealed_answers:Default::default() };
         let opened = main.dispatch("/runs/test/snapshot", &headers, b"{}").unwrap();
         let coverage = main.dispatch("/runs/test/snapshot", &headers, br#"{"coverage_only":true}"#).unwrap();
         assert!(coverage.get("rows").is_none());

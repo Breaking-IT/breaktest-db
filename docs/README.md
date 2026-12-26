@@ -44,4 +44,4 @@ A **run** collects requests, errors, transactions and virtual users from one tes
 - [HTTP and embedded API](api.md) · [Field types](datasets.md#field-types) · [Rollup selection](datasets.md#automatic-rollup-selection)
 - [Docker Compose and InfluxDB writes](docker.md#choose-an-image) · [Delete selected data and repair rollups](selective-delete.md)
 - [Operations, backups and compatibility](operations.md) · [Continuous storage](continuous-storage.md)
-- [Architecture and proposed changes](architecture.md) · [Schema benchmarks](schema-benchmark.md) · [Error storage study](error-storage-study.md)
+- [Architecture and proposed changes](architecture.md) · [Schema benchmarks](schema-benchmark.md) · [Optional BreakTest workload performance](optional-breaktest-performance.md) · [Error storage study](error-storage-study.md)
