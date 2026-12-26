@@ -55,6 +55,8 @@ fn rows(src: &State, stream: &str, left: i64, right: i64, run: &[u8], mut consum
                 r[6].clone(),
             ];
             if let Some(set)=engine.series.rows.tag_bytes(series){raw.push(Some(set.to_vec()));}
+            // Temporary trailer, removed before preparing the canonical row.
+            raw.push(series[5].clone());
             raw
         } else {
             r
@@ -78,13 +80,17 @@ fn rows(src: &State, stream: &str, left: i64, right: i64, run: &[u8], mut consum
 /// Builds the trimmed copy of the sealed run at `source` in the new directory
 /// `dest`. `start_us`/`end_us` are storage times (microseconds since
 /// 2000-01-01); rows with `start_us <= time < end_us` are kept.
-pub(super) fn trim(
+pub(super) fn trim(source:&Path,dest:&Path,source_id:&str,target_id:&str,start_us:i64,end_us:i64)->Result<Value>{
+    replay(source,dest,source_id,target_id,start_us,end_us,None)
+}
+pub(super) fn replay(
     source: &Path,
     dest: &Path,
     source_id: &str,
     target_id: &str,
     start_us: i64,
     end_us: i64,
+    compact: Option<bool>,
 ) -> Result<Value> {
     if end_us <= start_us {
         return Err("400 end_us must be after start_us".into());
@@ -106,15 +112,17 @@ pub(super) fn trim(
         }
         let mut target = config.clone();
         target["run_id"] = json!(target_id);
-        // One internal replay source; no producer may write to the copy.
-        target["epochs"] = json!([1]);
+        // Preserve the source dimension on copies. No producer may write
+        // to internal replay epochs. The target gets a fresh receipt history.
+        if let Some(compact) = compact { target["compact_request_columns"]=json!(compact); }
+        target["epochs"] = json!(vec![1;src.sources.len()]);
         target["source_token_hashes"] = json!([]);
         target["origin_us"] = json!(start.div_euclid(1_000_000) * 1_000_000);
         fs::create_dir(dest).map_err(|_| "500 trim staging directory")?;
         let mut dst = State::empty(dest, target.clone())?;
         dst.checkpoint()?;
         let run = target_id.as_bytes().to_vec();
-        let mut seq = 0u64;
+        let mut sequences = vec![0u64;dst.sources.len()];
         let mut retained = serde_json::Map::new();
         let mut left = start;
         while left < end_us {
@@ -122,12 +130,23 @@ pub(super) fn trim(
             crate::engine::memory::admit("/trim/query")?;
             for stream in REPLAYED {
                 let count = rows(&src, stream, left, right, &run, |found| {
-                    let mut tables = BTreeMap::new();
-                    tables.insert(stream.to_string(), found);
-                    seq += 1;
-                    let prepared = full::Decoded::prepare(tables, target_id);
-                    let identity = format!("trim-{source_id}-{seq}");
-                    dst.accept_decoded(0, 1, seq, "trim", identity.as_bytes(), Some(Ok(prepared)))?;
+                    let mut batches=BTreeMap::<usize,Vec<Row>>::new();
+                    for mut row in found {
+                        let source = if stream=="requests_raw" {
+                            let cell=row.pop().flatten().ok_or("409 missing replay source")?;
+                            std::str::from_utf8(&cell).ok().and_then(|v|v.parse::<usize>().ok())
+                                .filter(|&n|n<sequences.len()).ok_or("409 invalid replay source")?
+                        } else {0};
+                        batches.entry(source).or_default().push(row);
+                    }
+                    for (source,rows) in batches {
+                        sequences[source] += 1;
+                        let seq=sequences[source];
+                        let tables=BTreeMap::from([(stream.to_string(),rows)]);
+                        let prepared = full::Decoded::prepare(tables, target_id);
+                        let identity = format!("trim-{source_id}-{source}-{seq}");
+                        dst.accept_decoded(source, 1, seq, "trim", identity.as_bytes(), Some(Ok(prepared)))?;
+                    }
                     Ok(())
                 })?;
                 if count > 0 {
@@ -146,7 +165,9 @@ pub(super) fn trim(
                 retained.insert(MONITORING.to_string(), json!(total));
             }
             // Everything before `right` has been replayed: close it.
-            dst.sources[0].watermark = dst.sources[0].watermark.max(right.div_euclid(1_000_000) * 1_000_000);
+            for source in &mut dst.sources {
+                source.watermark = source.watermark.max(right.div_euclid(1_000_000)*1_000_000);
+            }
             dst.advance()?;
             left = right;
         }
@@ -175,9 +196,11 @@ pub(super) fn trim(
             sealed_summary::snapshot_hardware(&dst, &hardware)?;
         }
         // Same barrier and seal sequence a finishing producer and /finalize use.
-        dst.sources[0].finished = true;
-        let tail = (dst.sources[0].last_time.max(end_us - 1) / 1_000_000 + 1) * 1_000_000;
-        dst.sources[0].watermark = dst.sources[0].watermark.max(tail);
+        for source in &mut dst.sources {
+            source.finished = true;
+            let tail=(source.last_time.max(end_us-1)/1_000_000+1)*1_000_000;
+            source.watermark=source.watermark.max(tail);
+        }
         dst.advance()?;
         if !dst.pending.is_empty() {
             return Err("500 trim replay left pending rows".into());

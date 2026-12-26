@@ -190,7 +190,8 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
             serde_json::from_slice(&std::fs::read(t.0.join(id).join("config.json")).unwrap())
                 .unwrap();
         assert!(c.get("breaktest_db_version").is_none());
-        assert_eq!(c["storage_format_version"], 1);
+        assert_eq!(c["storage_format_version"], 2);
+        assert_eq!(c["compact_request_columns"], true);
         c.as_object_mut().unwrap().remove("run_id");
         c
     };
@@ -648,7 +649,7 @@ fn dataset_versions_guard_layout_and_ignore_legacy_release() {
 #[test]
 fn live_versions_guard_recovery_and_legacy_runs_can_still_seal() {
     let dir = Temp::new("run-versions");
-    dir.db(false).admin("/runs/create", &json!({"run_id":"old","source_tokens":["token".repeat(8)],"block_seconds":10,"origin_us":0})).unwrap();
+    dir.db(false).admin("/runs/create", &json!({"run_id":"old","source_tokens":["token".repeat(8)],"compact_request_columns":false,"block_seconds":10,"origin_us":0})).unwrap();
     let path = dir.0.join("old/config.json");
     let mut disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     disk["storage_format_version"] = json!(999);

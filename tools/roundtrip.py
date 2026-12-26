@@ -107,8 +107,11 @@ def batch(second=0):
     return subprocess.check_output(["zstd", "--zstd=wlog=18", "-q", "-c"], input=wire)
 
 
-def populate(post):
-    post("/runs/create", {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0})
+def populate(post, *, legacy=False):
+    config = {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0}
+    if legacy:
+        config["compact_request_columns"] = False
+    post("/runs/create", config)
     hello = post(RUN + "/hello", {}, PRODUCER)
     headers = {"X-Incarnation": hello["incarnation"], "X-Sequence": "1"}
     data = batch()
@@ -214,7 +217,7 @@ def main():
     for writer in binaries:
         with tempfile.TemporaryDirectory() as root:
             with serve(writer, root) as post:
-                populate(post)
+                populate(post, legacy=bool(args.previous) and writer == args.binary)
                 queue = register_queue(post) if writer == args.binary else None
                 if queue:
                     write_dataset(post)

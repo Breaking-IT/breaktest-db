@@ -446,3 +446,99 @@ fn whole_range_counters_match_bucketed_queries_at_dense_boundaries() {
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn discovery_predicates_ranked_buckets_and_source_preserving_format_copy() {
+    let root = std::env::temp_dir().join(format!("bt-rich-tags-{}", std::process::id()));
+    let admin = "a".repeat(48);
+    let db = Embedded::open(&root, admin.clone(), false).unwrap();
+    let tokens = ["b".repeat(48), "c".repeat(48)];
+    let cfg = db
+        .admin(
+            "/runs/create",
+            &json!({"run_id":"demo","source_tokens":tokens,"origin_us":0,
+        "tag_rollups":true,"tag_rollup_by":["service","source"],"run_tags":{"stage":"test"}}),
+        )
+        .unwrap();
+    for (i, token) in tokens.iter().enumerate() {
+        let mut h = HashMap::from([
+            ("authorization".into(), format!("Bearer {token}")),
+            (
+                "x-incarnation".into(),
+                cfg["incarnation"].as_str().unwrap().into(),
+            ),
+        ]);
+        for sec in 0..2 {
+            let mut b = sample();
+            for r in &mut b.requests {
+                r.time += sec * 1_000_000;
+                r.elapsed += 1000 * i as i32;
+            }
+            b.tables[0].1[0][0] = Some((sec * 1_000_000 + 2).to_be_bytes().to_vec());
+            h.insert("x-sequence".into(), (sec + 1).to_string());
+            db.ingest_typed(PATH, &h, &b).unwrap();
+        }
+        db.dispatch("/runs/demo/finish", &h, b"").unwrap();
+    }
+    db.admin("/runs/demo/prepare-finalize", &json!({})).unwrap();
+    db.admin("/runs/demo/finalize", &json!({})).unwrap();
+    let discovery = query(&db, json!({"table":"tags","tag_filters":{"source":["1"]}}));
+    assert_eq!(discovery["matching_series"], 3);
+    assert_eq!(discovery["cardinality"]["service"], 2);
+    assert_eq!(discovery["recommended_tag_rollup_by"], json!(["service"]));
+    assert_eq!(discovery["tags"]["source"], json!(["1"]));
+    let mut q = json!({"table":"requests_by_tag","group_by":["service"],"top_n":1,"rank_by":"p95_ms",
+        "start_us":0,"end_us":2000000,"bucket_us":1000000,
+        "tag_filters":{"service":{"regex":"^(store|api)$"},"source":{"in":["1","0"]}}});
+    let best = query(&db, q.clone());
+    assert_eq!(best["rollup"], true);
+    assert_eq!(best["rows"].as_array().unwrap().len(), 2);
+    for row in best["rows"].as_array().unwrap() {
+        assert_eq!(row[1], "store");
+    }
+    q.as_object_mut().unwrap().remove("top_n");
+    q["bottom_n"] = json!(1);
+    q["tag_filters"] =
+        json!({"missing":{"exists":false},"stage":{"exists":true},"source":{"not_in":["0"]}});
+    let low = query(&db, q.clone());
+    assert_eq!(low["rollup"], false);
+    assert_eq!(low["rows"][0][1], "api");
+    assert_eq!(low["rows"][0][2], 2);
+    assert_eq!(low["rows"][0][4], 1150.);
+    for invalid in [
+        json!({"regex":"("}),
+        json!([]),
+        json!({"exists":1}),
+        json!({"in":["api"],"regex":"api"}),
+    ] {
+        q["tag_filters"] = json!({"service":invalid});
+        assert!(
+            db.admin("/runs/demo/query", &q)
+                .unwrap_err()
+                .starts_with("400")
+        );
+    }
+    q["table"] = json!("transactions_by_tag");
+    q["group_by"] = json!(["tier"]);
+    q["tag_filters"] = json!({"tier":{"regex":"^prem"}});
+    assert_eq!(query(&db, q)["rows"][0][2], 2);
+    let copy = json!({"target_run_id":"legacy","start_us":0,"end_us":2000000,"compact_request_columns":false});
+    let result = db.admin("/runs/demo/trim", &copy).unwrap();
+    assert_eq!(result["bundle"]["storage_format_version"], 2);
+    assert!(db.admin("/runs/demo/trim", &copy).is_err());
+    let upgraded=db.admin("/runs/legacy/trim",&json!({"target_run_id":"dense","start_us":0,"end_us":2000000,"compact_request_columns":true})).unwrap();
+    assert_eq!(upgraded["bundle"]["storage_format_version"], 4);
+    drop(db);
+    let db = Embedded::open(&root, admin, false).unwrap();
+    for table in ["requests_by_tag", "transactions_by_tag", "request_metadata"] {
+        let q =
+            json!({"table":table,"start_us":0,"end_us":2000000,"group_by":["source","service"]});
+        let expected = query(&db, q.clone());
+        for name in ["legacy", "dense"] {
+            let actual = db.admin(&format!("/runs/{name}/query"), &q).unwrap();
+            assert_eq!(expected["rows"], actual["rows"], "{table}");
+        }
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}

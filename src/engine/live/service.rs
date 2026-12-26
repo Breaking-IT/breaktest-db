@@ -206,6 +206,10 @@ impl Service {
                     if config["run_id"] != id {
                         return Err("409 bundle identity mismatch".into());
                     }
+                    if marker["storage_format_version"].as_u64().unwrap_or(1) >= 4
+                        && config["compact_request_columns"] != true {
+                        return Err("409 bundle column format mismatch".into());
+                    }
                     let state = State::restore_mode(&data, config, false)?;
                     if state.generation
                         != marker["generation"]
@@ -242,7 +246,10 @@ impl Service {
         // Disk-only fields must stay out of checkpoint configuration comparisons.
         let fields = config.as_object_mut().ok_or("503 run config")?;
         fields.remove("breaktest_db_version");
-        if fields.remove("storage_format_version").is_some_and(|v| v != LIVE_FORMAT) {
+        // Legacy version 1 includes earlier opt-in compact runs. Never
+        // change their settings or rewrite their checkpoint metadata on open.
+        if fields.remove("storage_format_version").is_some_and(|v|
+            v != 1 && (v != LIVE_FORMAT || fields.get("compact_request_columns") != Some(&Value::Bool(true)))) {
             return Err("409 unsupported live storage format version".into());
         }
         let lock = crate::platform::private_options()
@@ -372,7 +379,7 @@ impl Service {
                 return Err("403 admin required".into());
             }
             return Ok(
-                json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v2","readable_bundle_versions":[1,2,3],"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
+                json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v4","readable_bundle_versions":[1,2,3,4,5],"readable_live_versions":[1,2],"compact_request_columns":true,"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
             );
         }
         if path == "/runs/list" {
@@ -411,6 +418,9 @@ impl Service {
             let id = config["run_id"].as_str().ok_or("400 run_id")?.to_string();
             if !valid_id(&id) {
                 return Err("400 run_id".into());
+            }
+            if config.get("compact_request_columns").is_none() {
+                config["compact_request_columns"] = json!(true);
             }
             super::tags::validate(&config)?;
             let tokens = config["source_tokens"]
@@ -458,7 +468,7 @@ impl Service {
             config["grace_ms"] = json!(settings.grace_ms);
             State::empty(&self.root, config.clone())?;
             config.as_object_mut().unwrap().remove("breaktest_db_version");
-            config["storage_format_version"] = json!(LIVE_FORMAT);
+            config["storage_format_version"] = json!(if config["compact_request_columns"]==true {LIVE_FORMAT} else {1});
             let root = self.root.join(&id);
             // Cooperate with directory publishers; never race a handoff for this ID.
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{id}.lock")))
@@ -653,6 +663,8 @@ impl Service {
                 Value::Null => id.to_string(),
                 t => t.as_str().filter(|t| valid_id(t)).ok_or("400 target_run_id")?.to_string(),
             };
+            let compact=v.get("compact_request_columns").map(|v|v.as_bool().ok_or("400 compact_request_columns")).transpose()?;
+            if compact.is_some() && target==id {return Err("400 format migration needs a new target_run_id".into());}
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{target}.lock")))
                 .map_err(|_| "503 publication lock")?;
             if publication_lock.try_lock().is_err() {
@@ -683,7 +695,7 @@ impl Service {
                 super::trim::snapshot(&state.root, &snapshot.0)?;
             }
             let staging = super::trim::Temporary(self.root.join(format!(".trim-{id}-{}", now_inc())));
-            let result = super::trim::trim(&snapshot.0, &staging.0, id, &target, start, end)?;
+            let result = super::trim::replay(&snapshot.0, &staging.0, id, &target, start, end, compact)?;
             if let Some(operation) = operation {
                 let mut marker = result["bundle"].clone();
                 marker["trim_operation_id"] = json!(operation);
