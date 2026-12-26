@@ -426,11 +426,15 @@ pub(super) fn compress_metadata(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     }
 }
 
+// A query borrows this across columns and ranges, then releases it. Idle
+// pool workers need not retain one zstd context for the process lifetime.
+type FrameDecoder = Option<zstd::bulk::Decompressor<'static>>;
+
 /// Decompress one column frame whose decoded size is recorded in its header.
-/// One call into a reused per-thread context, straight into an exact-size
+/// One call into a scan-local context, straight into an exact-size
 /// buffer. A frame that decodes to more or fewer bytes than `raw` panics, as
 /// the streaming reader's length check did.
-pub(super) fn decompress_exact(z: &[u8], raw: usize) -> Vec<u8> {
+fn decompress_exact(z: &[u8], raw: usize, context: &mut FrameDecoder) -> Vec<u8> {
     // Columns are small. Do not reserve an implausible header size up
     // front: stream such a frame and let the length check reject it.
     if raw > 64 << 20 {
@@ -440,16 +444,9 @@ pub(super) fn decompress_exact(z: &[u8], raw: usize) -> Vec<u8> {
         assert_eq!(raw, b.len());
         return b;
     }
-    thread_local! {
-        static CONTEXT: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-            const { std::cell::RefCell::new(None) };
-    }
     let mut b = Vec::with_capacity(raw);
-    CONTEXT.with(|context| {
-        let mut context = context.borrow_mut();
-        let d = context.get_or_insert_with(|| zstd::bulk::Decompressor::new().unwrap());
-        d.decompress_to_buffer(z, &mut b).expect("column frame does not match its size");
-    });
+    let decoder = context.get_or_insert_with(|| zstd::bulk::Decompressor::new().unwrap());
+    decoder.decompress_to_buffer(z, &mut b).expect("column frame does not match its size");
     assert_eq!(raw, b.len());
     b
 }
@@ -533,7 +530,7 @@ impl Read for BlockReader<'_> {
     }
 }
 
-fn read_column(f: &mut impl Read) -> Vec<u8> {
+fn read_column(f: &mut impl Read, decoder: &mut FrameDecoder) -> Vec<u8> {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
     let raw = u32::from_be_bytes(h) as usize;
@@ -544,11 +541,12 @@ fn read_column(f: &mut impl Read) -> Vec<u8> {
     crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len));
     let mut z = vec![0; len];
     f.read_exact(&mut z).unwrap();
-    let b = decompress_exact(&z, raw);
+    let b = decompress_exact(&z, raw, decoder);
     assert_eq!(Sha256::digest(&b).as_slice(), hash);
     b
 }
 pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
+    let mut decoder = None;
     loop {
         let mut h = [0; 4];
         match f.read(&mut h).unwrap() {
@@ -557,7 +555,7 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             _ => panic!("short header"),
         };
         if &h == b"BTC4" {
-            adaptive::read(&mut f, &mut consume);
+            adaptive::read(&mut f, &mut decoder, &mut consume);
             continue;
         }
         if &h == jvm::MAGIC {
@@ -573,7 +571,7 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
         assert!(width < 128);
         let mut columns=Vec::with_capacity(width);
         for _ in 0..width {
-            let b = read_column(&mut f);
+            let b = read_column(&mut f, &mut decoder);
             columns.push(ColumnCursor::new(b,n));
         }
         for _ in 0..n {crate::engine::memory::row();consume(columns.iter_mut().map(ColumnCursor::next).collect());}
@@ -1498,20 +1496,19 @@ pub(super) fn run_scoped<'a>(bg: usize, worker: &(dyn Fn(usize) + Sync + 'a), lo
     }
 }
 
-/// Minimum total compressed bytes before engaging background query workers.
-/// Small embedded bundles (<= 5 blocks or < 128 KiB) stay single-threaded to
-/// avoid thread/context overhead.
-const PARALLEL_BYTES: u64 = 128 * 1024;
+// Each additional lane holds a decoder and projected blocks in flight.
+// Scale the permits to the compressed work even on a many-core host.
+const BYTES_PER_LOADER: u64 = 512 << 10;
 
 fn parallel_lanes(ranges: &[(&Path, u64, u64)], max_want: usize) -> Loaders {
     if ranges.len() < 6 || max_want == 0 {
         return Loaders(0);
     }
     let total: u64 = ranges.iter().map(|&(_, a, b)| b.saturating_sub(a)).sum();
-    if total < PARALLEL_BYTES {
+    if total < BYTES_PER_LOADER {
         return Loaders(0);
     }
-    Loaders::acquire((ranges.len() - 1).min(max_want))
+    Loaders::acquire((ranges.len() - 1).min(max_want).min((total / BYTES_PER_LOADER) as usize))
 }
 
 /// Visit the projected blocks of several ranges in order on this thread. When
@@ -1730,35 +1727,38 @@ pub(super) enum Projected {
 
 fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],consume:impl FnMut(Projected)) {
     let file=File::open(path).unwrap();let size=file.metadata().unwrap().len();
-    projected_file_blocks(&file,size,offset,end,selected,consume);
+    projected_file_blocks(&file,size,offset,end,selected,&mut None,consume);
 }
 
 /// Segment files opened once per scan. Blocks of one run share a few
 /// append-only segments; the length is taken when a file is first opened.
 #[derive(Default)]
-pub(in crate::engine) struct OpenSegments(Vec<(std::path::PathBuf, File, u64)>);
+pub(in crate::engine) struct OpenSegments {
+    files: Vec<(std::path::PathBuf, File, u64)>,
+    decoder: FrameDecoder,
+}
 impl OpenSegments {
     /// `read_numeric_range` through this scan's open files.
     pub(in crate::engine) fn numeric(&mut self, path: &Path, offset: u64, end: u64, selected: &[usize], mut consume: impl FnMut(&[Option<i64>])) {
         self.blocks(path, offset, end, selected, |block| numeric_rows(block, &mut consume));
     }
     fn blocks(&mut self, path: &Path, offset: u64, end: u64, selected: &[usize], consume: impl FnMut(Projected)) {
-        let i = match self.0.iter().position(|(p, ..)| p == path) {
+        let i = match self.files.iter().position(|(p, ..)| p == path) {
             Some(i) => i,
             None => {
-                if self.0.len() >= 16 { self.0.remove(0); }
+                if self.files.len() >= 16 { self.files.remove(0); }
                 let file = File::open(path).unwrap();
                 let size = file.metadata().unwrap().len();
-                self.0.push((path.to_path_buf(), file, size));
-                self.0.len() - 1
+                self.files.push((path.to_path_buf(), file, size));
+                self.files.len() - 1
             }
         };
-        let (_, file, size) = &self.0[i];
-        projected_file_blocks(file, *size, offset, end, selected, consume);
+        let (_, file, size) = &self.files[i];
+        projected_file_blocks(file, *size, offset, end, selected, &mut self.decoder, consume);
     }
 }
 
-fn projected_file_blocks(file:&File,size:u64,offset:u64,end:u64,selected:&[usize],mut consume:impl FnMut(Projected)) {
+fn projected_file_blocks(file:&File,size:u64,offset:u64,end:u64,selected:&[usize],decoder:&mut FrameDecoder,mut consume:impl FnMut(Projected)) {
     assert!(selected.windows(2).all(|w| w[0] < w[1]));
     assert!(offset<=end && end<=size);
     let mut f=BlockReader::new(file,offset,end);
@@ -1787,7 +1787,7 @@ fn projected_file_blocks(file:&File,size:u64,offset:u64,end:u64,selected:&[usize
                 }
                 Err(admit) => admit,
             };
-            let b=decompress_exact(&z,raw);
+            let b=decompress_exact(&z,raw,decoder);
             assert_eq!(Sha256::digest(&b).as_slice(),hash);
             let data=std::sync::Arc::new(b);
             if let Some(admit)=admission {admit.save_live(data.clone());}
@@ -1901,7 +1901,7 @@ mod tests {
         let bytes = encode_numeric(data.len(), &cols, 3, true, |r, c| data[r][c]);
         let mut frame = &bytes[12..];
         for expected in [8, 4, DENSE_I32, DENSE_I32, 4, 4, 4] {
-            assert_eq!(read_column(&mut frame)[0], expected);
+            assert_eq!(read_column(&mut frame, &mut None)[0], expected);
         }
         let mut rows = vec![];
         read_stream(bytes.as_slice(), |row| rows.push(row));
@@ -1958,7 +1958,7 @@ pub fn numeric_block(f: &mut File, selected: &[usize]) -> (Vec<Vec<Option<i64>>>
         let mut hash=[0;32];f.read_exact(&mut hash).unwrap();bytes+=40;
         if !selected.contains(&i) {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
         crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();bytes+=len as u64;
-        let decoded=decompress_exact(&z,raw);assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
+        let decoded=decompress_exact(&z,raw,&mut None);assert_eq!(Sha256::digest(&decoded).as_slice(),hash);
         let mut cursor=ColumnCursor::new(decoded,n);
         column.reserve(n);
         for _ in 0..n {column.push(cursor.next_number());}

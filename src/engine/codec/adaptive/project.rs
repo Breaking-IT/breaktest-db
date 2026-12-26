@@ -153,6 +153,29 @@ pub(in crate::engine) fn filter_bytes(
     })
 }
 
+/// Group keys need the code as well as the bytes. A repeated dictionary
+/// value or plain run can reuse its last bucket lookup within this frame.
+pub(in crate::engine) fn visit_keys(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(usize, usize, Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), String> {
+    if !matches!(data[0], 0 | PLAIN | RUNS | DICT_RUNS) {
+        return visit_bytes(data, n, |i, value| visit(i, i, value));
+    }
+    let mut next = 0;
+    visit_encoded(
+        data,
+        n,
+        |value| {
+            let id = next;
+            next += 1;
+            (id, value)
+        },
+        |i, (id, value)| visit(i, id, value),
+    )
+}
+
 fn visit_encoded<'a, T: Copy>(
     data: &'a [u8],
     n: usize,
@@ -195,6 +218,153 @@ fn visit_encoded<'a, T: Copy>(
     Ok(())
 }
 
+/// Decode a dense signed column into narrow lanes when its entire range fits.
+/// This is an optional projection. Sparse, wide or differently encoded blocks
+/// fall back to visit_integers, including validation of the remaining frame.
+pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut Vec<i32>) -> bool {
+    let size = match kind {
+        "bigint" => 8,
+        "integer" => 4,
+        _ => return false,
+    };
+    let signed = |bits: u64| {
+        if size == 8 {
+            bits as i64
+        } else {
+            bits as i32 as i64
+        }
+    };
+    let mut src = &data[1..];
+    out.clear();
+    if data[0] == 0 {
+        // With one-byte dictionary IDs there is no per-row varint decoding.
+        let len = get(&mut src) as usize;
+        if len > 127 {
+            return false;
+        }
+        let mut dict = [0i32; 128];
+        for value in &mut dict[1..=len] {
+            assert_eq!(get(&mut src) as usize, size);
+            let mut word = [0; 8];
+            word[8 - size..].copy_from_slice(take(&mut src, size));
+            let Ok(x) = i32::try_from(signed(u64::from_be_bytes(word))) else {
+                return false;
+            };
+            *value = x;
+        }
+        if src.len() != n || src.iter().any(|&id| id == 0 || id as usize > len) {
+            return false;
+        }
+        out.extend(src.iter().map(|&id| dict[id as usize]));
+        return true;
+    }
+    if data[0] != numbers::PACKED {
+        return false;
+    }
+    assert_eq!(take(&mut src, 1)[0] as usize, size);
+    let valid = take(&mut src, n.div_ceil(8));
+    if valid.iter().map(|b| b.count_ones() as usize).sum::<usize>() != n
+        || (n % 8 != 0 && valid.last().unwrap() >> (n % 8) != 0)
+    {
+        return false;
+    }
+    let width = take(&mut src, 1)[0] as usize;
+    if width > 32 {
+        return false;
+    }
+    let base = signed(get(&mut src));
+    let mask = (1u64 << width) - 1;
+    if base < i32::MIN as i64 || base > i32::MAX as i64 - mask as i64 {
+        return false;
+    }
+    let base = base as i32;
+    assert_eq!(src.len(), (width * n).div_ceil(8));
+    let used = width * n % 8;
+    assert!(used == 0 || src.last().unwrap() >> used == 0);
+    match width {
+        0 => out.resize(n, base),
+        8 => out.extend(src.iter().map(|&v| base + v as i32)),
+        16 => out.extend(
+            src.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&v| base + u16::from_le_bytes(v) as i32),
+        ),
+        _ => {
+            // A 32-bit delta and a bit offset of at most seven fit one word.
+            // Decode independently so there is no inter-row shift dependency.
+            out.reserve(n);
+            for i in 0..n {
+                let bit = i * width;
+                let bytes = &src[bit / 8..];
+                let word = if let Some(word) = bytes.first_chunk::<8>() {
+                    u64::from_le_bytes(*word)
+                } else {
+                    let mut tail = [0; 8];
+                    tail[..bytes.len()].copy_from_slice(bytes);
+                    u64::from_le_bytes(tail)
+                };
+                out.push(base.wrapping_add(((word >> (bit % 8)) & mask) as i32));
+            }
+        }
+    }
+    true
+}
+
+/// Decode straight into the accumulator's signed, widened representation.
+/// Preserve unsigned 64-bit values and sign-extend narrow signed integers.
+pub(in crate::engine) fn visit_integers(
+    data: &[u8],
+    n: usize,
+    kind: &str,
+    mut emit: impl FnMut(usize, Option<i128>),
+) -> Result<(), String> {
+    let (size, signed) = match kind {
+        "smallint" => (2, true),
+        "integer" => (4, true),
+        "bigint" => (8, true),
+        "uint32" => (4, false),
+        "uint64" => (8, false),
+        _ => return Err("503 invalid integer kind".into()),
+    };
+    if matches!(data[0], 4 | 9) && signed && matches!((data[0], size), (4, 4) | (9, 8)) {
+        let mut cursor = ColumnCursor::new(data.to_vec(), n);
+        for i in 0..n {
+            emit(i, cursor.next_number().map(i128::from));
+        }
+        cursor.finished();
+        return Ok(());
+    }
+    let widen = |bits: u64| {
+        if signed {
+            let shift = 64 - size * 8;
+            ((bits << shift) as i64 >> shift) as i128
+        } else {
+            bits as i128
+        }
+    };
+    if matches!(data[0], numbers::DELTA | numbers::PACKED) {
+        assert_eq!(data[1] as usize, size);
+        let mut i = 0;
+        numbers::visit_bits(data, n, |x| {
+            emit(i, x.map(widen));
+            i += 1;
+        });
+        return Ok(());
+    }
+    visit_bytes(data, n, |i, v| {
+        emit(
+            i,
+            v.map(|bytes| {
+                let mut word = [0; 8];
+                word[8 - size..].copy_from_slice(bytes);
+                widen(u64::from_be_bytes(word))
+            }),
+        );
+        Ok(())
+    })
+}
+
 /// A positive constant stride permits exact row offsets at bucket boundaries.
 pub(in crate::engine) fn regular(data: &[u8], n: usize) -> Option<(i64, i64)> {
     if data[0] != timestamps::REGULAR {
@@ -212,6 +382,12 @@ pub(in crate::engine) fn regular(data: &[u8], n: usize) -> Option<(i64, i64)> {
 pub(in crate::engine) fn times(data: &[u8], n: usize) -> Vec<i64> {
     if matches!(data[0], timestamps::REGULAR..=timestamps::EXCEPTIONS) {
         return timestamps::decode(data, n).collect();
+    }
+    if data[0] == 8 {
+        let mut cursor = ColumnCursor::new(data.to_vec(), n);
+        let out = (0..n).map(|_| cursor.next_number().unwrap()).collect();
+        cursor.finished();
+        return out;
     }
     let mut out = Vec::with_capacity(n);
     cells(data, n, |_, cell| {
@@ -312,6 +488,44 @@ pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_signed_projection_handles_all_packed_widths_and_tails() {
+        let mut out = vec![];
+        for width in 0..=32 {
+            let mask = (1i64 << width) - 1;
+            let values: Vec<_> = (0..259i64)
+                .map(|i| i32::MIN as i64 + (i * 123456791 & mask))
+                .chain([i32::MIN as i64, i32::MIN as i64 + mask])
+                .collect();
+            let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+            for (kind, offset) in [("bigint", 0), ("integer", 4)] {
+                let cells: Vec<_> = bytes.iter().map(|v| Some(&v[offset..])).collect();
+                numbers::candidates(&cells, kind, |frame| {
+                    if frame[0] == numbers::PACKED {
+                        assert!(dense_i32(&frame, values.len(), kind, &mut out));
+                        assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn dense_dictionary_projection_rejects_null_and_wide_values() {
+        let mut out = vec![];
+        let a = (-5i64).to_be_bytes();
+        let b = (9i64).to_be_bytes();
+        let wide = i64::MAX.to_be_bytes();
+        for last in [Some(&a[..]), None, Some(&wide[..])] {
+            let cells = [Some(&a[..]), Some(&b[..]), last];
+            let data = dictionaries(&cells).0;
+            assert_eq!(dense_i32(&data, 3, "bigint", &mut out), last == cells[0]);
+            if last == cells[0] {
+                assert_eq!(out, [-5, 9, -5]);
+            }
+        }
+    }
+
     fn samples() -> Vec<Row> {
         (0..259i64)
             .map(|i| {

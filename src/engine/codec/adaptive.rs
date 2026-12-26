@@ -1,6 +1,7 @@
 //! Generic datasets only. Compare complete zstd frames, including dictionary
 //! overhead and run counts. BTC4 keeps BTC3's per-column length and checksum.
 use super::*;
+mod dense;
 mod numbers;
 pub(in crate::engine) mod project;
 mod timestamps;
@@ -203,12 +204,21 @@ pub(in crate::engine) fn write_projected<'a>(
     f.write_all(b"BTC4").unwrap();
     f.write_all(&u32b(count)).unwrap();
     f.write_all(&u32b(columns.len())).unwrap();
+    // Amortize the zstd context over all dense columns in this block.
+    let mut compressor = None;
     let mut cells = Vec::with_capacity(count);
     for (i, (_, kind)) in columns.iter().enumerate() {
         cells.clear();
         project(i, &mut cells);
         assert_eq!(cells.len(), count);
-        let (b, z) = choose(&cells, i, kind, level, container);
+        let (b, z) = if let Some(b) = dense::encode(&cells, kind, container) {
+            let codec =
+                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap());
+            let frame = codec.compress(&b).unwrap();
+            (b, frame)
+        } else {
+            choose(&cells, i, kind, level, container)
+        };
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
@@ -319,14 +329,16 @@ impl Cursor {
         }
     }
 }
-pub(super) fn read(f: &mut impl Read, consume: &mut impl FnMut(Row)) {
+pub(super) fn read(f: &mut impl Read, decoder: &mut FrameDecoder, consume: &mut impl FnMut(Row)) {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
     let n = u32::from_be_bytes(h) as usize;
     f.read_exact(&mut h).unwrap();
     let width = u32::from_be_bytes(h) as usize;
     assert!((1..=8192).contains(&n) && (1..=64).contains(&width));
-    let mut columns: Vec<_> = (0..width).map(|_| Cursor::new(read_column(f), n)).collect();
+    let mut columns: Vec<_> = (0..width)
+        .map(|_| Cursor::new(read_column(f, decoder), n))
+        .collect();
     for _ in 0..n {
         crate::engine::memory::row();
         consume(columns.iter_mut().map(Cursor::next).collect());
