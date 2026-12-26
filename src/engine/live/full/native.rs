@@ -79,7 +79,7 @@ pub(in crate::engine::live) fn decode_native(
         // cannot start a COPY receipt's UTF-8 multipart boundary.
         let remote;
         let mut frame = None;
-        let (series, requests, metadata, hash, tables, tag_sets) = match local {
+        let (series, requests, metadata, hash, tables, mut tag_sets) = match local {
             Some(batch) => (
                 &batch.series,
                 &batch.requests,
@@ -224,7 +224,17 @@ pub(in crate::engine::live) fn decode_native(
         // The hot request loop reads only this compact resolution, not
         // five String descriptors and a second dependent lookup per point.
         let mut by_key = HashMap::<&Series, Resolved, crate::engine::FxBuild>::default();
-        by_key.reserve(series.len().min(requests.len()).min(4096));
+        // A series key includes the dictionary reference. In the common
+        // one-to-one case, distinct indices are distinct keys by construction.
+        let one_to_one = !tag_sets.is_empty()
+            && series.len() == tag_sets.len()
+            && series
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.tag_set as usize == i + 1);
+        if !one_to_one {
+            by_key.reserve(series.len().min(requests.len()).min(4096));
+        }
         let mut labels =
             HashMap::<(&String, &Option<String>), u32, crate::engine::FxBuild>::default();
         // Series vary by all tags, but the location chart uses only the
@@ -255,7 +265,7 @@ pub(in crate::engine::live) fn decode_native(
                 success,
             } = *ids[index].get_or_insert_with(|| {
                 let s = &series[index];
-                *by_key.entry(s).or_insert_with(|| {
+                let mut create = || {
                     let sampler = Some(s.sampler.as_bytes().to_vec());
                     let transaction = s.transaction.as_ref().map(|t| t.as_bytes().to_vec());
                     let label = *labels
@@ -278,7 +288,12 @@ pub(in crate::engine::live) fn decode_native(
                         Some(run.as_bytes().to_vec()),
                     ]);
                     if s.tag_set != 0 {
-                        key.push(Some(tag_sets[s.tag_set as usize - 1].clone()));
+                        let tags = &mut tag_sets[s.tag_set as usize - 1];
+                        key.push(Some(if one_to_one {
+                            std::mem::take(tags)
+                        } else {
+                            tags.clone()
+                        }));
                     }
                     let id = d.series.len() as i32;
                     d.series_hash
@@ -300,7 +315,12 @@ pub(in crate::engine::live) fn decode_native(
                         chart_id,
                         success: s.success,
                     }
-                })
+                };
+                if one_to_one {
+                    create()
+                } else {
+                    *by_key.entry(s).or_insert_with(create)
+                }
             });
             let packed = storage::live::PackedRaw::new(
                 r.time,
