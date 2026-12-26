@@ -57,7 +57,18 @@ Text, decimal, decoded binary and serialized JSON each have a 64 KiB limit per c
 
 ### Block encoding
 
-At flush time the generic writer tries plain values, dictionaries, runs of values and runs of dictionary IDs for every column. It also tries the existing timestamp delta and signed 32/64-bit frame-of-reference codecs where applicable. Each candidate is compressed with Zstandard level 3. The smallest compressed frame wins, with ties favoring the original codec. The comparison includes dictionary and run headers. This uses additional flush CPU and temporary memory. No extra encoding trials run on native performance-test or host telemetry writes.
+For calendar containers, a block with at least 512 rows can encode
+fully populated timestamp, signed 64-bit integer and text columns
+using a single lossless transform per column. Timestamps can use a
+regular stride or second differences. Integer values with a narrow
+range can use packed offsets. Text can use dictionary IDs or plain
+values when most labels are unique. One compression context serves
+these columns across the block. This reduces flush CPU and can
+increase final size slightly.
+
+Other columns use adaptive selection, comparing compressed candidates
+such as plain values, dictionaries, runs, timestamp deltas and packed
+integers. Both paths write existing BTC4 encodings.
 
 New continuous datasets use [calendar containers](continuous-storage.md) with additional time and numeric encodings. Bounded and legacy datasets write `breaktest-dataset-segment-v2` segments with BTC4 blocks. The reader also supports previous BTC3 dataset segments in the same history. Upgrade all readers before writing new segments. Older readers cannot read BTC4. Native run bundles keep their existing format.
 
@@ -71,7 +82,11 @@ Changing this setting leaves the storage profile and format version unchanged. T
 
 ### Ingestion and queries
 
-**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log](influx-write.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
+Calendar datasets also accept [binary columns](dataset-wal.md#optional-columnar-http-append)
+in schema order, either uncompressed or in one Zstandard frame.
+JSON clients can keep sending their existing payloads.
+
+**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log or direct publication](dataset-wal.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
 
 Queries include pending rows. Use `start` inclusive and `end` exclusive for bounds in the declared table ticks, with `interval` for a configured rollup. The aliases `start_us`, `end_us` and `interval_us` always mean microseconds. Conversion must be exact and fit the target unit. Use one pair of bounds. Omit the interval for raw rows. Returned times are always in table ticks. For nanoseconds and other large integers use a lossless JSON client. Each table may summarize one numeric field per required text dimension at up to eight intervals. Each larger interval must be a multiple of the previous one. Buckets align to zero. The query combines count, sum, min and max across flushes, including late arrivals, and computes the average from sum and count. Sums use double precision. Partial buckets read raw data.
 

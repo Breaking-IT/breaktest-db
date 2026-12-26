@@ -37,19 +37,20 @@ def count(post, start, end, expected, raw=False):
         raise ValueError(f"expected {expected} rows, found {actual}")
 
 
-def dashboard(start, end, device):
-    return dict(table=TABLE, start=start, end=end, interval=STEP, group_by=["tag.port_idx"],
-                filters=[["tag.device_name", "eq", device]],
+def dashboard(start, end, device, tagged):
+    prefix = "tag." if tagged else ""
+    return dict(table=TABLE, start=start, end=end, interval=STEP, group_by=[prefix + "port_idx"],
+                filters=[[prefix + "device_name", "eq", device]],
                 aggregates=[["count", "*"], ["avg", "poe_power"],
                             ["sum", "rx_bytes"], ["sum", "tx_bytes"]])
 
 
-def replay(binary, rows, repeats, readers, payloads):
+def replay(binary, rows, repeats, readers, payloads, tagged=True):
     start = min(r[0] for r in rows) // STEP * STEP
     span = (max(r[0] for r in rows) // STEP + 1) * STEP - start
     end = start + span * repeats
     device = min(r[1] for r in rows if r[4] is not None)
-    config = profile(True)
+    config = profile(tagged)
     config["settings"]["durable_writes"] = True
     latencies = []
     sizes = []
@@ -65,7 +66,7 @@ def replay(binary, rows, repeats, readers, payloads):
                 # Query the preceding complete window while the writer appends
                 # the next one. Check each group independently outside its timer.
                 offset = index * span
-                query = dashboard(start + offset, start + offset + span, device)
+                query = dashboard(start + offset, start + offset + span, device, tagged)
                 before = perf_counter()
                 result = post(ROUTE + "aggregate", query)
                 elapsed = 1000 * (perf_counter() - before)
@@ -119,7 +120,7 @@ def replay(binary, rows, repeats, readers, payloads):
                 count(post, start, end + span, repeats * len(rows), raw)
                 for index in (repeats-1, repeats):
                     offset = index * span
-                    query = dashboard(start+offset, start+offset+span, device)
+                    query = dashboard(start+offset, start+offset+span, device, tagged)
                     result = post(ROUTE + "aggregate", dict(query, use_rollups=not raw))
                     check(rows, [[t-offset, *v] for t, *v in result["rows"]], device)
 
@@ -139,6 +140,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--copies", type=int, default=14)
     parser.add_argument("--readers", type=int, default=2)
+    parser.add_argument("--legacy-schema", action="store_true",
+                        help="Omit tag aliases on both servers for v0.4.0 comparisons")
     args = parser.parse_args()
     if args.rounds < 1 or args.copies < 2 or args.readers < 1:
         parser.error("need at least one round, two copies and a reader")
@@ -148,8 +151,8 @@ def main():
     builds = [("baseline", args.baseline), ("candidate", args.candidate)]
     for i in range(args.rounds):
         for name, binary in builds:
-            result = replay(binary, rows, args.copies, args.readers, payloads)
-            print(json.dumps(dict(build=name, round=i+1, **result)), flush=True)
+            result = replay(binary, rows, args.copies, args.readers, payloads, not args.legacy_schema)
+            print(json.dumps(dict(build=name, round=i+1, tagged=not args.legacy_schema, **result)), flush=True)
         builds.reverse()
 
 
