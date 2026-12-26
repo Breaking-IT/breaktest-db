@@ -62,20 +62,6 @@ struct Resolved {
     success: bool,
 }
 
-fn single_location_charts(d: &mut Decoded, location: &Option<Vec<u8>>) {
-    // Every series in this plan shares one location, so its label
-    // histogram already contains the exact chart sum and count.
-    for (&sec, groups) in &d.groups {
-        for (&label, g) in groups {
-            let mut key = d.labels[label as usize].clone();
-            key.push(location.clone());
-            d.charts
-                .0
-                .insert((sec * 1_000_000, key), (g.sum[0], g.n[0]));
-        }
-    }
-}
-
 pub(in crate::engine::live) fn decode_native(
     run: &str,
     wire: &[u8],
@@ -416,7 +402,7 @@ pub(in crate::engine::live) fn decode_native(
             d.tables.get("transactions").map_or(&[], Vec::as_slice),
         );
         if let Some(location) = single_location {
-            single_location_charts(&mut d, &location);
+            d.single_location_charts(&location);
         }
         d.jvm = metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[], Vec::as_slice));
         d.errors =

@@ -34,6 +34,20 @@ struct Admission {
 }
 
 impl Decoded {
+    fn single_location_charts(&mut self, location: &Option<Vec<u8>>) {
+        // Every series in this plan shares one location, so its label
+        // histogram already contains the exact chart sum and count.
+        for (&sec, groups) in &self.groups {
+            for (&label, g) in groups {
+                let mut key = self.labels[label as usize].clone();
+                key.push(location.clone());
+                self.charts
+                    .0
+                    .insert((sec * 1_000_000, key), (g.sum[0], g.n[0]));
+            }
+        }
+    }
+
     fn decode(body:&[u8],boundary:&str,run_id:&str)->Self {
 
         // Hash buckets retain owned keys only once. Always compare actual keys
@@ -74,7 +88,18 @@ impl Decoded {
             d.groups.entry(packed.time.div_euclid(1_000_000)).or_default().entry(label).or_default().add_values(packed.stats_values(),r[5].map(|v|v[0]!=0));
             d.packed.push(packed);
         });
-        d.charts=chart_aggregates::prepare(&d.packed,&d.series,d.tables.get("transactions").map_or(&[],Vec::as_slice));
+        let transactions: &[Row] = d.tables.get("transactions").map_or(&[], Vec::as_slice);
+        // COPY series store location at index 4. Check distinct series once
+        // before falling back to grouping individual samples by location.
+        if let Some(first) = d.series.first()
+            && d.series.iter().all(|key| key[4] == first[4])
+        {
+            let location = first[4].clone();
+            d.charts = chart_aggregates::finish_prepared(BTreeMap::new(), &d.series, transactions);
+            d.single_location_charts(&location);
+        } else {
+            d.charts = chart_aggregates::prepare(&d.packed, &d.series, transactions);
+        }
         d.jvm=metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));
         d.transactions=transaction_summary::prepare(d.tables.get("transactions").map_or(&[],Vec::as_slice));
@@ -600,6 +625,36 @@ mod prepared_tests {
     }
     fn pending_rows(rows:usize,run:&str,second:i64)->Vec<Row> {
         (0..rows).map(|i|vec![i64cell(second*1_000_000+i as i64),Some(run.as_bytes().to_vec()),Some(format!("loc{}",i%2).into_bytes()),Some(format!("tx{}",i%3).into_bytes()),Some(format!("sample{}",i%40).into_bytes()),if i%11==0{None}else{Some(vec![(i%4!=0) as u8])},i32cell((i%900) as i32),i32cell(9),i32cell(3),if i%2==0{i32cell(-1)}else{i32cell(2)},i32cell(7),i32cell((i%500) as i32)]).collect()
+    }
+    #[test]
+    fn copy_location_charts_match_raw_with_shared_labels_and_nulls() {
+        for locations in [1, 2] {
+            let mut wire = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+            for (i, mut row) in pending_rows(12, "charts", 0).into_iter().enumerate() {
+                row[0] = i64cell((i / 6) as i64 * 1_000_000);
+                row[2] = (i % locations != 0).then(|| b"remote".to_vec());
+                row[3] = None;
+                row[4] = Some(b"same".to_vec());
+                row[5] = Some(vec![(i % 3 == 0) as u8]);
+                if i % 4 == 0 {
+                    row[11] = None;
+                }
+                wire.extend((row.len() as i16).to_be_bytes());
+                for cell in row {
+                    if let Some(value) = cell {
+                        wire.extend((value.len() as i32).to_be_bytes());
+                        wire.extend(value);
+                    } else {
+                        wire.extend((-1i32).to_be_bytes());
+                    }
+                }
+            }
+            wire.extend(b"\xff\xff\r\n--b--\r\n");
+            let body = zstd::bulk::compress(&wire, 1).unwrap();
+            let d = decode_full("charts", "b", &body).unwrap();
+            assert_eq!(d.charts.0.len(), 2 * locations);
+            assert_eq!(d.charts, chart_aggregates::prepare(&d.packed, &d.series, &[]));
+        }
     }
     #[test]
     fn packed_admission_checks_unsorted_times_and_keeps_exact_counts() {
