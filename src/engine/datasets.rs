@@ -436,6 +436,7 @@ impl Policy {
 }
 
 struct Dataset {
+    wal_queue: wal::Queue,
     committed: std::sync::Condvar,
     space: std::sync::Condvar,
     prepared: std::sync::Condvar,
@@ -532,6 +533,7 @@ impl Dataset {
             state.sealed = true;
         }
         let mut dataset = Self {
+            wal_queue: wal::Queue::default(),
             direct_commit: effective.durable_writes && profile.lifecycle == "continuous" && direct,
             recovered_seq: 0,
             committed: std::sync::Condvar::new(),
@@ -573,12 +575,16 @@ impl Dataset {
     }
 
     fn check_append(&self, state: &State) -> Result<()> {
+        self.check_append_after(state, 0, 0)
+    }
+
+    fn check_append_after(&self, state: &State, rows: usize, bytes: usize) -> Result<()> {
         if state.sealed || state.sealing {
             return Err("409 sealed or sealing".into());
         }
         if state.error.is_some()
-            || state.active.bytes >= 2 * self.effective.flush_bytes
-            || state.active.count >= self.effective.flush_rows * 2
+            || state.active.bytes + bytes >= 2 * self.effective.flush_bytes
+            || state.active.count + rows >= self.effective.flush_rows * 2
         {
             return Err("429 dataset flush backlog".into());
         }

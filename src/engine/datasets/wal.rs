@@ -1,7 +1,9 @@
 //! Durability via immutable WAL records or direct container commits.
 //! Both checkpoint a complete prefix, including recent timestamped retry keys.
 mod binary;
+mod grouped;
 use super::*;
+pub(super) use grouped::Queue;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
@@ -117,6 +119,9 @@ impl Dataset {
         if recovery.is_none() && !self.effective.durable_writes {
             return Err("409 durable_writes required".into());
         }
+        let _producer = self
+            .wal_queue
+            .producer(!self.direct_commit && recovery.is_none());
         let mut count = 0;
         for (table, batch) in &mut rows {
             count += batch.len();
@@ -184,6 +189,9 @@ impl Dataset {
     // A validated column batch has the binary WAL layout, including nullable
     // cell lengths, so durable writes can reuse its compressed bytes.
     pub(super) fn append_columns(&self, body: &[u8]) -> Result<Value> {
+        let _producer = self
+            .wal_queue
+            .producer(!self.direct_commit && self.effective.durable_writes);
         let settings = &self.profile.settings;
         let partition = settings
             .partition
@@ -231,6 +239,13 @@ impl Dataset {
         recovery: Option<u64>,
         payload: Option<Payload>,
     ) -> Result<Value> {
+        if self.wal_queue.enabled
+            && let Some(payload) = payload
+        {
+            return self
+                .wal_queue
+                .submit(self, prepared, count, logical, key, payload);
+        }
         let retry = key.is_some();
         let mut state = self.state.lock().unwrap();
         // Large direct appends build immutable blocks on the caller's thread.
@@ -372,19 +387,34 @@ impl Dataset {
         }
         let last = pending.last().copied().unwrap_or(checkpoint);
         for seq in pending {
-            let bytes = fs::read(path(&self.root, seq)).map_err(storage)?;
-            let entry = read_entry(&self.plans, &bytes)?;
-            if entry.seq != seq {
-                return Err(storage("WAL sequence mismatch"));
+            let file = path(&self.root, seq);
+            if file.metadata().map_err(storage)?.len() > grouped::FILE_LIMIT as u64 {
+                return Err(storage("oversized WAL file"));
             }
-            self.durable_batch(entry.rows, entry.retry, Some(seq))?;
+            let bytes = fs::read(file).map_err(storage)?;
+            // A group is named by its final sequence. Only a fully verified
+            // prefix may leave Dataset::open; no flush runs during recovery.
+            let records = grouped::records(&bytes)?;
+            let first = seq
+                .checked_sub((records.len() - 1) as u64)
+                .ok_or_else(|| storage("invalid WAL sequence"))?;
+            for (i, record) in records.into_iter().enumerate() {
+                let entry = read_entry(&self.plans, record)?;
+                if entry.seq != first + i as u64 {
+                    return Err(storage("WAL sequence mismatch"));
+                }
+                self.durable_batch(entry.rows, entry.retry, Some(entry.seq))?;
+            }
         }
         Ok(last)
     }
 
     pub(super) fn retire_wal(&self, previous: u64, next: u64) {
+        // Sequences inside an immutable group have no separate file.
         for seq in previous + 1..=next {
-            if let Err(e) = fs::remove_file(path(&self.root, seq)) {
+            if let Err(e) = fs::remove_file(path(&self.root, seq))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
                 eprintln!("WAL cleanup deferred until reopen: {e}");
             }
         }
