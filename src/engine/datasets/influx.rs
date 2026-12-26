@@ -8,6 +8,7 @@ fn options(path: &str) -> Result<(&str, i64)> {
     let (route, query) = path.split_once('?').ok_or("400 bucket required")?;
     let mut bucket = None;
     let mut precision = None;
+    let (mut rp, mut consistency) = (false, false);
     let selector = match route {
         "/write" => "db",
         "/api/v2/write" => "bucket",
@@ -19,12 +20,18 @@ fn options(path: &str) -> Result<(&str, i64)> {
             k if k == selector && bucket.is_none() && valid(value) => bucket = Some(value),
             "precision" if precision.is_none() => {
                 precision = Some(match value {
+                    "" if route == "/write" => 1_000_000_000,
                     "ns" | "n" => 1_000_000_000,
                     "us" | "u" => 1_000_000,
                     "ms" => 1000,
                     "s" => 1,
                     _ => return Err("400 unsupported precision".into()),
                 })
+            }
+            // The InfluxDB 1.x Go client sends both defaults, even when unset.
+            "rp" if route == "/write" && !rp && value.is_empty() => rp = true,
+            "consistency" if route == "/write" && !consistency && value.is_empty() => {
+                consistency = true
             }
             "org" | "orgID" => {}
             _ => return Err("400 invalid write option".into()),
@@ -36,24 +43,38 @@ fn options(path: &str) -> Result<(&str, i64)> {
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Route {
-    token: String,
+pub(super) struct Route {
+    default_table: Option<String>,
+    measurement_column: Option<String>,
+    #[serde(default)]
+    normalize_keys: NormalizeKeys,
+    #[serde(default)]
+    collision: Collision,
     #[serde(default)]
     allow: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, deserialize_with = "nonempty_tables")]
     tables: BTreeMap<String, Mapping>,
     #[serde(default)]
     projections: Vec<Projection>,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mapping {
-    #[serde(default)]
-    aliases: BTreeMap<String, String>,
-    #[serde(default)]
-    extra: Option<String>,
+// A TOML writer without a table list retains the old schema-wide behavior.
+// Reject an explicitly empty list so removing the last rule cannot widen access.
+fn nonempty_tables<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Mapping>, D::Error> {
+    let tables = BTreeMap::<String, Mapping>::deserialize(deserializer)?;
+    if tables.is_empty() {
+        return Err(serde::de::Error::custom("empty influx table allowlist"));
+    }
+    Ok(tables)
 }
+
+mod mapping;
+pub(crate) use mapping::NormalizeKeys;
+use mapping::{Collision, Mapper, Mapping};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Projection {
@@ -67,7 +88,7 @@ struct Projection {
 pub(super) struct Recent {
     seen: std::collections::HashSet<[u8; 32]>,
     queue: std::collections::VecDeque<[u8; 32]>,
-    initialized: bool,
+    warmed: BTreeSet<String>,
 }
 fn fingerprint(name: &str, row: &Row) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -77,8 +98,13 @@ fn fingerprint(name: &str, row: &Row) -> [u8; 32] {
     // digest 0.11 hashers no longer implement io::Write.
     struct Feed<'a>(&'a mut Sha256);
     impl std::io::Write for Feed<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> { self.0.update(bytes); Ok(bytes.len()) }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     serde_json::to_writer(Feed(&mut digest), row).expect("serializable row");
     digest.finalize().into()
@@ -92,27 +118,25 @@ impl Recent {
             }
         }
     }
-    fn warm(&mut self, db: &Dataset, routes: &BTreeMap<String, Route>) -> Result<()> {
-        if self.initialized {
-            return Ok(());
-        }
-        let now = derived::now_us();
-        let names: BTreeSet<_> = routes
-            .values()
-            .flat_map(|r| {
-                r.tables
-                    .keys()
-                    .chain(r.projections.iter().map(|p| &p.target))
-            })
-            .collect();
-        for name in names {
+    fn warm(&mut self, db: &Dataset, route: &Route) -> Result<()> {
+        // Only consult this writer's dataset. A reload can add tables while
+        // earlier routes on the same dataset have already warmed their cache.
+        for name in route
+            .tables
+            .keys()
+            .chain(route.projections.iter().map(|p| &p.target))
+        {
+            if self.warmed.contains(name) {
+                continue;
+            }
+            let now = derived::now_us();
             let unit = db.plans.get(name).ok_or("503 unknown route table")?.time.0;
             let tick = |us: i64| ((us as i128 * unit as i128) / 1_000_000) as i64;
             for row in db.range(name, tick(now - 120_000_000), tick(now + 1_000_000))? {
                 self.record(fingerprint(name, &row));
             }
+            self.warmed.insert(name.clone());
         }
-        self.initialized = true;
         Ok(())
     }
 }
@@ -122,7 +146,7 @@ fn batch(
     body: &[u8],
     precision: i64,
     route: Option<&Route>,
-) -> Result<(Batch, bool)> {
+) -> Result<(Batch, bool, usize)> {
     let text = std::str::from_utf8(body).map_err(|_| "400 expected UTF-8")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -131,10 +155,25 @@ fn batch(
     let mut rows = Batch::new();
     let mut retry = true;
     let mut cells = 0;
+    let mut count = 0;
+    let mut mappers = BTreeMap::new();
+    let default = route.and_then(|r| r.default_table.as_deref().map(|name| (r, name)));
+    if let Some((_, target)) = default {
+        let (name, plan) = dataset
+            .plans
+            .get_key_value(target)
+            .ok_or("503 unknown route table")?;
+        mappers.insert(name, Mapper::new(plan, name, route)?);
+    }
     for (i, item) in parse_lines(text).enumerate() {
         let line = item.map_err(|_| format!("400 invalid line protocol point {}", i + 1))?;
-        let name = line.series.measurement.as_str();
-        let plan = dataset.plans.get(name).ok_or("400 unknown measurement")?;
+        let measurement = line.series.measurement.as_str();
+        let fallback = default.filter(|(r, _)| !r.tables.contains_key(measurement));
+        let target = fallback.map_or(measurement, |(_, name)| name);
+        let (name, plan) = dataset
+            .plans
+            .get_key_value(target)
+            .ok_or("400 unknown measurement")?;
         cells += plan.columns.len();
         if i >= 65536 || cells > 1_000_000 {
             return Err("413 too many cells".into());
@@ -151,54 +190,14 @@ fn batch(
             .map_err(|_| "400 timestamp overflow")?;
         let mut row = vec![Value::Null; plan.columns.len()];
         row[0] = Value::from(tick);
-        let mapping = route
-            .map(|r| r.tables.get(name).ok_or("403 measurement not allowed"))
-            .transpose()?;
-        let overflow = mapping.and_then(|m| m.extra.as_deref());
-        let extra = plan
-            .columns
-            .iter()
-            .position(|(n, t)| n == overflow.unwrap_or("influx_extra") && t == "json");
-        if overflow.is_some() && extra.is_none() {
-            return Err("503 invalid overflow column".into());
-        }
-        let mut other = serde_json::Map::new();
-        let mut put = |k: &str, mut v: Value| -> Result<()> {
-            let field = mapping
-                .and_then(|m| m.aliases.get(k))
-                .map_or(k, String::as_str);
-            if let Some(j) = plan.columns.iter().position(|(name, _)| name == field) {
-                if j == 0 || Some(j) == extra || !row[j].is_null() {
-                    return Err("400 reserved or duplicate key".into());
-                }
-                if mapping.is_some() && plan.columns[j].1 == "decimal" && v.is_number() {
-                    v = Value::String(v.to_string());
-                }
-                row[j] = v;
-            } else if extra.is_none() || other.insert(k.to_owned(), v).is_some() {
-                return Err("400 unknown or duplicate key".into());
+        let mapper = match mappers.entry(name) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(Mapper::new(plan, name, route)?)
             }
-            Ok(())
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
         };
-        for (k, v) in line.series.tag_set.into_iter().flatten() {
-            put(k.as_str(), Value::from(v.as_str()))?;
-        }
-        for (k, v) in line.field_set {
-            let value = match v {
-                FieldValue::I64(x) => Value::from(x),
-                FieldValue::U64(x) => Value::from(x),
-                FieldValue::F64(x) if x.is_finite() => Value::from(x),
-                FieldValue::F64(_) => return Err("400 non-finite value".into()),
-                FieldValue::Boolean(x) => Value::from(x),
-                FieldValue::String(x) => Value::from(x.as_str()),
-            };
-            put(k.as_str(), value)?;
-        }
-        if let Some(j) = extra
-            && (!other.is_empty() || overflow.is_some())
-        {
-            row[j] = Value::Object(other);
-        }
+        mapper.fill(&mut row, line, fallback.is_some())?;
+        count += 1;
         if let Some(r) = route {
             let get = |key: &str| {
                 plan.columns
@@ -212,7 +211,7 @@ fn batch(
                     return Err("403 column value not allowed".into());
                 }
             }
-            for p in r.projections.iter().filter(|p| p.source == name) {
+            for p in r.projections.iter().filter(|p| p.source == *name) {
                 if p.matches
                     .iter()
                     .any(|(k, v)| get(k).ok().and_then(Value::as_str) != Some(v))
@@ -242,11 +241,11 @@ fn batch(
         }
         rows.entry(name.to_owned()).or_default().push(row);
     }
-    Ok((rows, retry))
+    Ok((rows, retry, count))
 }
 
 impl Dataset {
-    fn buffered_influx(&self, rows: Batch, retry: bool) -> Result<()> {
+    fn buffered_influx(&self, rows: Batch, retry: bool) -> Result<bool> {
         use sha2::{Digest, Sha256};
 
         // Prepare every table before taking the lock. A rejected request must
@@ -284,7 +283,7 @@ impl Dataset {
         let key = retry.then(|| <[u8; 32]>::from(digest.finalize()));
         let mut state = self.state.lock().unwrap();
         if key.is_some_and(|k| state.influx_retries.contains(&k)) {
-            return Ok(());
+            return Ok(true);
         }
         self.check_append(&state)?;
         for (name, batch, prepared, count, bytes) in tables {
@@ -298,23 +297,27 @@ impl Dataset {
             }
             state.influx_retries.push_back(key);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
-type Routes = BTreeMap<String, Route>;
+mod routing;
+use routing::JsonRoute;
+pub(super) use routing::{Stats, Writer, Writers};
 
 pub(super) struct RouteCache {
     bytes: Vec<u8>,
-    routes: Arc<Routes>,
+    routes: Arc<Writers>,
 }
 
 impl Store {
     pub(crate) fn write_limit(&self) -> usize {
-        self.runtime.as_ref().map_or(crate::engine::MAX_REQUEST_BYTES, |r| r.limit)
+        self.runtime
+            .as_ref()
+            .map_or(crate::engine::MAX_REQUEST_BYTES, |r| r.limit)
     }
 
-    fn load_routes(&self, path: &Path) -> Result<Arc<Routes>> {
+    fn load_routes(&self, path: &Path) -> Result<Arc<Writers>> {
         // Check the actual contents on every request. Revocations can have
         // the same file length and modification time as the previous rules.
         let bytes = fs::read(path).map_err(|_| "503 route file unavailable")?;
@@ -324,13 +327,86 @@ impl Store {
         {
             return Ok(entry.routes.clone());
         }
-        let routes: Arc<Routes> =
-            Arc::new(serde_json::from_slice(&bytes).map_err(|_| "503 invalid route file")?);
+        let routes = Arc::new(
+            routing::resolve(&bytes, cache.as_ref().map(|c| c.routes.as_ref()))
+                .map_err(|_| "503 invalid route file")?,
+        );
+        self.check_writer_tokens(&routes)
+            .map_err(|_| "503 invalid route file")?;
         *cache = Some(RouteCache {
             bytes,
             routes: routes.clone(),
         });
         Ok(routes)
+    }
+
+    pub(crate) fn influx_status(&self) -> Value {
+        let writers;
+        let routes = if let Some(map) = self.runtime.as_ref().and_then(|r| r.writers.as_ref()) {
+            map
+        } else if std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES").is_some() {
+            // Diagnostics must stay available if a replacement file is malformed.
+            writers = self
+                .routes
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|cache| cache.routes.clone());
+            let Some(ref routes) = writers else {
+                return json!({});
+            };
+            routes
+        } else {
+            return match std::env::var("BREAKTEST_DB_INFLUX_BUCKET") {
+                Ok(id) if valid(&id) => json!({&id: self.influx_stats.snapshot(&id)}),
+                _ => json!({}),
+            };
+        };
+        Value::Object(
+            routes
+                .iter()
+                .map(|(key, writer)| (key.clone(), writer.stats.snapshot(&writer.dataset)))
+                .collect(),
+        )
+    }
+
+    fn with_writer<T>(
+        &self,
+        bucket: &str,
+        authorize: impl Fn(Option<&str>) -> bool,
+        apply: impl FnOnce(&str, Option<&Route>, &Stats) -> Result<T>,
+    ) -> Result<T> {
+        let json;
+        let writers = if let Some(toml) = self.runtime.as_ref().and_then(|r| r.writers.as_ref()) {
+            toml
+        } else if let Some(path) = std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES") {
+            json = self.load_routes(Path::new(&path))?;
+            &json
+        } else {
+            let id = std::env::var("BREAKTEST_DB_INFLUX_BUCKET")
+                .map_err(|_| "404 write endpoint disabled")?;
+            if !valid(&id) {
+                return Err("503 invalid destination".into());
+            }
+            if self.runtime.is_none()
+                && let Ok(token) = std::env::var("BREAKTEST_DB_INFLUX_TOKEN")
+            {
+                self.check_writer_token(&token)
+                    .map_err(|_| "503 invalid writer credentials")?;
+            }
+            if !authorize(None) {
+                return Err("403 write token required".into());
+            }
+            if id != bucket {
+                return Err("403 bucket not allowed".into());
+            }
+            return apply(&id, None, &self.influx_stats);
+        };
+        let writer = writers.get(bucket).ok_or("403 bucket not allowed")?;
+        if !authorize(Some(&writer.token)) {
+            return Err("403 write token required".into());
+        }
+        apply(&writer.dataset, writer.route.as_ref(), &writer.stats)
     }
 
     pub(crate) fn influx_write(
@@ -341,62 +417,65 @@ impl Store {
         body: &[u8],
         authorize: impl Fn(Option<&str>) -> bool,
     ) -> Result<()> {
-        let (id, precision) = options(path)?;
+        let (bucket, precision) = options(path)?;
         let limit = self.write_limit();
         if body.len() > limit {
             return Err("413 write budget".into());
         }
-        let mut routes = None;
-        let mut route = None;
-        let destination;
-        let id = if let Some(writers) = self.runtime.as_ref().and_then(|r| r.writers.as_ref()) {
-            let (target, token) = writers.get(id).ok_or("403 bucket not allowed")?;
-            if !authorize(Some(token)) {
-                return Err("403 write token required".into());
-            }
-            target.as_str()
-        } else {
-            destination = std::env::var("BREAKTEST_DB_INFLUX_BUCKET")
-                .map_err(|_| "404 write endpoint disabled")?;
-            if !valid(&destination) {
-                return Err("503 invalid destination".into());
-            }
-            if let Some(path) = std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES") {
-                routes = Some(self.load_routes(Path::new(&path))?);
-                let r = routes
-                    .as_ref()
-                    .unwrap()
-                    .get(id)
-                    .ok_or("403 bucket not allowed")?;
-                if !authorize(Some(&r.token)) {
-                    return Err("403 write token required".into());
+        self.with_writer(bucket, authorize, |id, route, stats| {
+            let mut decoded = Vec::new();
+            let body = match encoding {
+                "gzip" => {
+                    flate2::read::MultiGzDecoder::new(body)
+                        .take(limit as u64 + 1)
+                        .read_to_end(&mut decoded)
+                        .map_err(|_| "400 invalid gzip")?;
+                    decoded.as_slice()
                 }
-                route = Some(r);
-            } else {
-                if !authorize(None) {
-                    return Err("403 write token required".into());
-                }
-                if id != destination {
-                    return Err("403 bucket not allowed".into());
-                }
+                "" | "identity" => body,
+                _ => return Err("415 unsupported encoding".into()),
+            };
+            if body.len() > limit {
+                return Err("413 line protocol batch too large".into());
             }
-            destination.as_str()
-        };
-        let mut decoded = Vec::new();
-        let body = match encoding {
-            "gzip" => {
-                flate2::read::MultiGzDecoder::new(body)
-                    .take(limit as u64 + 1)
-                    .read_to_end(&mut decoded)
-                    .map_err(|_| "400 invalid gzip")?;
-                decoded.as_slice()
-            }
-            "" | "identity" => body,
-            _ => return Err("415 unsupported encoding".into()),
-        };
-        if body.len() > limit {
-            return Err("413 line protocol batch too large".into());
+            let result = self.ingest_points(root, id, body, precision, route, false);
+            stats.record(body, &result);
+            result.map(|_| ())
+        })
+    }
+
+    // Only the offline importer can use this entry point. It targets a fresh
+    // store and preserves all source points, including identical repetitions.
+    pub(crate) fn influx_import(
+        &self,
+        root: &Path,
+        dataset: &str,
+        body: &[u8],
+        precision: i64,
+        route: &Value,
+    ) -> Result<usize> {
+        let spec: JsonRoute =
+            serde_json::from_value(route.clone()).map_err(|_| "invalid import route")?;
+        if !valid(dataset)
+            || spec.dataset.as_deref().is_some_and(|id| id != dataset)
+            || !matches!(precision, 1 | 1_000 | 1_000_000 | 1_000_000_000)
+        {
+            return Err("invalid import parameters".into());
         }
+        let route = spec.route.checked(false)?;
+        self.ingest_points(root, dataset, body, precision, route.as_ref(), true)
+            .map(|(count, _)| count)
+    }
+
+    fn ingest_points(
+        &self,
+        root: &Path,
+        id: &str,
+        body: &[u8],
+        precision: i64,
+        route: Option<&Route>,
+        importing: bool,
+    ) -> Result<(usize, usize)> {
         let d = {
             let mut catalog = self.catalog.datasets.lock().unwrap();
             if let Some(d) = catalog.get(id) {
@@ -412,27 +491,36 @@ impl Store {
             }
         };
         self.wake();
-        let (mut rows, retry) = batch(&d, body, precision, route)?;
+        let (mut rows, retry, count) = batch(&d, body, precision, route)?;
+        let retry = retry && !importing;
         let mut recent = None;
         let mut pending = std::collections::HashSet::new();
-        if let Some(routes) = &routes {
+        let mut duplicates = 0;
+        if let Some(route) = route.filter(|_| !importing) {
             let mut cache = d.points.lock().unwrap();
-            cache.warm(&d, routes)?;
+            cache.warm(&d, route)?;
             for (name, data) in &mut rows {
                 d.validate(name, data)?;
+                let before = data.len();
                 data.retain(|row| {
                     let key = fingerprint(name, row);
                     !cache.seen.contains(&key) && pending.insert(key)
                 });
+                if route.tables.contains_key(name) {
+                    duplicates += before - data.len();
+                }
             }
             rows.retain(|_, data| !data.is_empty());
             recent = Some(cache);
         }
         if !rows.is_empty() {
-            if d.effective.durable_writes {
-                d.durable_batch(rows, retry, None)?;
+            let duplicate = if d.effective.durable_writes {
+                d.durable_batch(rows, retry, None)?["duplicate"] == true
             } else {
-                d.buffered_influx(rows, retry)?;
+                d.buffered_influx(rows, retry)?
+            };
+            if duplicate {
+                duplicates = count;
             }
             if let Some(mut cache) = recent {
                 for key in pending {
@@ -441,6 +529,6 @@ impl Store {
             }
             self.wake();
         }
-        Ok(())
+        Ok((count, duplicates))
     }
 }

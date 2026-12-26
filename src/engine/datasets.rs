@@ -11,7 +11,7 @@ mod derived;
 mod filters;
 mod group_commit;
 #[cfg(feature = "server")]
-mod influx;
+pub(super) mod influx;
 mod maintenance;
 mod raw;
 mod repair;
@@ -147,7 +147,7 @@ fn query_result(columns: Value, rows: Vec<Row>, transpose: bool) -> Value {
     result
 }
 
-fn valid(name: &str) -> bool {
+pub(super) fn valid(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -996,7 +996,7 @@ impl Dataset {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let (start, end, interval) = plan.time.bounds(q)?;
         let transpose = columnar(q)?;
-        if ["columns", "filters", "order_by", "limit", "offset"]
+        if ["columns", "filters", "order_by", "order", "limit", "offset"]
             .iter()
             .any(|k| q.get(*k).is_some())
         {
@@ -1177,6 +1177,8 @@ pub(crate) struct Store {
     catalog: Arc<Catalog>,
     #[cfg(feature = "server")]
     routes: Mutex<Option<influx::RouteCache>>,
+    #[cfg(feature = "server")]
+    influx_stats: influx::Stats,
     worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
 }
 

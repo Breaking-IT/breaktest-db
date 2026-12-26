@@ -1,8 +1,18 @@
 #![cfg(feature = "server")]
 #[path = "influx_wal/consolidation.rs"]
 mod consolidation;
+#[path = "influx_wal/latest.rs"]
+mod latest;
+#[path = "influx_wal/home_assistant.rs"]
+mod home_assistant;
+#[path = "influx_wal/mapping.rs"]
+mod mapping;
 #[path = "influx_wal/modes.rs"]
 mod modes;
+#[path = "influx_wal/routes.rs"]
+mod routes;
+#[path = "influx_wal/readers.rs"]
+mod readers;
 
 use serde_json::{Value, json};
 use std::{

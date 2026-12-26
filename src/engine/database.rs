@@ -21,14 +21,22 @@ pub(super) fn scoped_token(key: &str, token: &str) -> bool {
 }
 
 #[cfg(feature = "server")]
-fn dataset_reader(path: &str, token: &str) -> bool {
-    let Ok(id) = std::env::var("BREAKTEST_DB_INFLUX_BUCKET") else {
+fn dataset_reader(store: &datasets::Store, path: &str, token: &str) -> bool {
+    let Some((id, op)) = path
+        .strip_prefix("/datasets/")
+        .and_then(|s| s.split_once('/'))
+    else {
         return false;
     };
-    matches!(
-        path.strip_prefix(&format!("/datasets/{id}/")),
-        Some("status" | "query" | "aggregate" | "tags")
-    ) && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN", token)
+    if !datasets::valid(id) || !matches!(op, "status" | "query" | "aggregate" | "tags") {
+        return false;
+    }
+    store
+        .reader_granted(id, &Sha256::digest(token).into())
+        .unwrap_or_else(|| {
+            std::env::var("BREAKTEST_DB_INFLUX_BUCKET").is_ok_and(|bucket| bucket == id)
+                && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN", token)
+        })
 }
 
 impl Database {
@@ -64,7 +72,7 @@ impl Database {
         let _ = token;
         if !admin {
             #[cfg(feature = "server")]
-            if !dataset_reader(path, token) {
+            if !dataset_reader(self.datasets.get_or_init(Default::default), path, token) {
                 return Err("403 admin required".into());
             }
             #[cfg(not(feature = "server"))]
@@ -105,9 +113,16 @@ impl Database {
                 Err("503 draining or insufficient memory/disk headroom; inspect /status".into())
             };
         }
-        Ok(
-            json!({"ready":ready,"draining":operations::STOP.load(Ordering::SeqCst),"role":if self.readonly {"main"}else{"live"},"disk":disk,"minimum_free_bytes":minimum,"memory":memory,"counters":operations::counters()}),
-        )
+        let status = json!({"ready":ready,"draining":operations::STOP.load(Ordering::SeqCst),"role":if self.readonly {"main"}else{"live"},"disk":disk,"minimum_free_bytes":minimum,"memory":memory,"counters":operations::counters()});
+        #[cfg(feature = "server")]
+        let status = {
+            let mut status = status;
+            if let Some(store) = self.datasets.get() {
+                status["influx_routes"] = store.influx_status();
+            }
+            status
+        };
+        Ok(status)
     }
     pub(super) fn dispatch_into(
         &self,

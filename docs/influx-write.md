@@ -2,7 +2,7 @@
 
 Any client that sends InfluxDB line protocol can write to an existing [dataset](datasets.md). The server accepts the v1 and v2 write formats. Queries use the [BreakTest DB API](api.md). A [Telegraf configuration example](telegraf-live.md) is available separately.
 
-Set `BREAKTEST_DB_INFLUX_BUCKET` to the destination dataset ID and `BREAKTEST_DB_INFLUX_TOKEN` to an independent write secret of at least 32 characters. For a dataset named `metrics` with a `queue` table containing `time` and an integer `depth`, send a point with no tags using either endpoint.
+For [multiple destinations, aliases and tag conflicts](influx-routes.md), [Home Assistant](home-assistant.md) or [UniFi Poller](unifi-influx.md), configure mapped writers. For a single unrestricted dataset, set `BREAKTEST_DB_INFLUX_BUCKET` to the destination dataset ID and `BREAKTEST_DB_INFLUX_TOKEN` to an independent write secret of at least 32 characters. For a dataset named `metrics` with a `queue` table containing `time` and an integer `depth`, send a point with no tags using either endpoint.
 
 ```sh
 curl --fail-with-body -H "Authorization: Token $BREAKTEST_DB_INFLUX_TOKEN" \
@@ -10,13 +10,13 @@ curl --fail-with-body -H "Authorization: Token $BREAKTEST_DB_INFLUX_TOKEN" \
   "$BT_DB_URL/api/v2/write?bucket=metrics&precision=s"
 ```
 
-The v1 equivalent is `/write?db=metrics&precision=s`. Both accept Token or Bearer authentication, plain or gzip bodies and timestamps in seconds, milliseconds, microseconds or nanoseconds (default). Measurements select tables. Tags and fields map to columns. Unknown keys require an overflow JSON column. Unknown measurements and incompatible types reject the batch. Requests are limited to 8 MiB before and after decompression and 65,536 points, subject to expansion limits.
+The v1 equivalent is `/write?db=metrics&precision=s`. Both accept Token or Bearer authentication, plain or gzip bodies and timestamps in seconds, milliseconds, microseconds or nanoseconds (default). The v1 path also accepts HTTP Basic with a nonempty username and the writer token as password. By default measurements select tables. Tags and fields map to columns. Unknown keys require an overflow JSON column. Unknown measurements and incompatible types reject the batch. Requests are limited to 8 MiB before and after decompression and 65,536 points, subject to expansion limits.
 
 HTTP 204 acknowledges the validated batch. Buffered writes become queryable immediately and may be lost before a flush. For crash recovery, calendar datasets with aligned rollups disabled can opt into `settings.durable_writes=true` at creation. The writer then syncs a write-ahead log before acknowledging the batch, or publishes the final data and catalog when [direct commits](dataset-wal.md#direct-durable-commits) are enabled. Both modes use append semantics. Retry the same ordered batch with explicit timestamps. The last 128 normalized batch hashes are remembered in memory and persist across restarts only in durable mode.
 
 ## Route multiple buckets into one dataset
 
-For a server with several existing writers, set `BREAKTEST_DB_INFLUX_BUCKET` to the destination dataset and `BREAKTEST_DB_INFLUX_ROUTES` to the path of a private JSON file. When configured, the file replaces single-token authentication for line protocol. Only listed buckets are accepted. Use separate random tokens of at least 32 characters. Restrict the file to the server user and keep it outside version control.
+A JSON route can set `dataset` and `token_env` independently. For a shared destination, set `BREAKTEST_DB_INFLUX_BUCKET` to the destination dataset and `BREAKTEST_DB_INFLUX_ROUTES` to the path of a private JSON file. When configured, the file replaces single-token authentication for line protocol. Only listed buckets are accepted. Use separate random tokens of at least 32 characters. Restrict the file to the server user and keep it outside version control.
 
 ```json
 {

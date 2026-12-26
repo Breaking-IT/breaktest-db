@@ -46,6 +46,10 @@ Back up the store, stop the current writer and keep the existing credentials, da
 
 Upgrade writers, readers and backup tools together before adopting tags. Before downgrading, flush and shut down cleanly. Version 0.4.0 cannot replay pending binary WAL records or open profiles with the new tag declarations. See [dataset recovery](dataset-wal.md#wal-mode) and [run tags](run-tags.md).
 
+## Unreleased InfluxDB changes
+
+Before upgrading from 0.5.0, [validate all JSON routes](influx-routes.md#upgrading-json-routes-from-050). A single invalid entry now blocks the whole file. Existing unmapped TOML writers keep ordered-batch retry semantics. The new [Home Assistant](home-assistant.md) options are opt-in. The [raw query](queries.md) now honors `order` as a time direction and rejects invalid values or requests that also specify `order_by`.
+
 ## Changes in 0.5.0
 
 Read the [full release notes](release-notes/0.5.0.md) for measurements against 0.4.0, benchmark conditions and upgrade guidance.

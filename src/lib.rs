@@ -200,7 +200,13 @@ pub fn run_cli() {
         return;
     }
     match args.get(1).map(String::as_str) {
-        Some("--help") | Some("-h") => println!("{usage}"),
+        Some("--help") | Some("-h") => println!("{usage}\n       breaktest-db influx inspect|import FILE [options]"),
+        Some("influx") => {
+            if let Err(message) = engine::influx_cli::run(&args[2..]) {
+                eprintln!("influx: {message}");
+                std::process::exit(2);
+            }
+        }
         Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
         #[cfg(all(feature = "generic", not(feature = "breaktest")))]
         Some("serve") | Some("service") if args.len() == 4 => engine::serve_generic(&args[1..]),

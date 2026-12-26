@@ -21,6 +21,8 @@ With the standard binary, add `--generic` to serve application-defined datasets 
 breaktest-db serve ./data/tutorial 127.0.0.1:8099 --generic
 ```
 
+For InfluxDB clients, [route writes](docs/influx-routes.md) directly from [Home Assistant](docs/home-assistant.md) or [UniFi Poller](docs/unifi-influx.md). To migrate history, [export a range](docs/influx-export.md) and [inspect and import it](docs/influx-import.md).
+
 For a [configured server](docs/configuration.md), use `breaktest-db serve --config FILE --generic`. This mode keeps dataset queries, tags, rollups, configured Influx writes and operational endpoints. It skips run recovery, checkpoint workers, sealed readers and run-directory cleanup. Run, profile creation, host and synthetic monitoring routes are unavailable. Existing dataset files work in either mode. Stop the previous writer before switching.
 
 To compile a dataset-only server, use `cargo build --locked --release --no-default-features --features server,generic`. Its ordinary `serve` command starts in generic mode. This build omits the BreakTest catalog, run engine and monitoring commands, including the monitoring backup command. The standard build keeps those features for existing installations. To back up generic datasets, stop the writer and use the standard binary with `backup ROOT --offline-include-host-metrics`.

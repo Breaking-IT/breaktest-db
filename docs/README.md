@@ -42,6 +42,8 @@ A **run** collects requests, errors, transactions and virtual users from one tes
 ## Reference
 
 - [HTTP and embedded API](api.md) · [Field types](datasets.md#field-types) · [Rollup selection](datasets.md#automatic-rollup-selection)
+- [InfluxDB routing and credentials](influx-routes.md) · [Home Assistant](home-assistant.md) · [UniFi Poller](unifi-influx.md)
+- [Export InfluxDB 1.x history](influx-export.md) · [Inspect and import line protocol](influx-import.md)
 - [Docker Compose and InfluxDB writes](docker.md#choose-an-image) · [Delete selected data and repair rollups](selective-delete.md)
 - [Operations, backups and compatibility](operations.md) · [Continuous storage](continuous-storage.md)
 - [Architecture and proposed changes](architecture.md) · [Schema benchmarks](schema-benchmark.md) · [Optional BreakTest workload performance](optional-breaktest-performance.md) · [Error storage study](error-storage-study.md)

@@ -15,6 +15,8 @@ mod database;
 mod operations;
 #[cfg(feature = "server")]
 mod http;
+#[cfg(feature = "server")]
+pub(crate) mod influx_cli;
 pub use database::Database;
 #[cfg(all(feature = "generic", not(feature = "breaktest")))]
 pub use database::Database as Embedded;

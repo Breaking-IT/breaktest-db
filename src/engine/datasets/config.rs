@@ -5,6 +5,7 @@ use super::*;
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     server: Server,
+    readers: Option<Vec<Reader>>,
     #[serde(default)]
     storage: Overrides,
     #[serde(default)]
@@ -57,6 +58,8 @@ struct Writer {
     enabled: bool,
     bucket: Option<String>,
     token_env: Option<String>,
+    #[serde(flatten)]
+    route: influx::Route,
 }
 
 // Flatten only into a strict map of policy keys. Unknown settings must fail
@@ -153,10 +156,51 @@ impl Overrides {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reader {
+    token_env: String,
+    datasets: Vec<String>,
+}
+
+type ReadGrants = BTreeMap<[u8; 32], BTreeSet<String>>;
+
+fn read_grants(readers: Vec<Reader>) -> Result<ReadGrants> {
+    use sha2::{Digest, Sha256};
+    let mut grants = BTreeMap::new();
+    for reader in readers {
+        let key = reader.token_env;
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err("invalid reader token_env".into());
+        }
+        let secret = std::env::var(&key)
+            .ok()
+            .filter(|s| s.len() >= 32 && s.trim() == s)
+            .ok_or_else(|| format!("missing or short reader token in {key}"))?;
+        if std::env::var("BREAKTEST_DB_ADMIN_TOKEN").as_ref() == Ok(&secret) {
+            return Err("reader token must differ from administrator token".into());
+        }
+        let mut ids = BTreeSet::new();
+        if reader.datasets.is_empty()
+            || reader
+                .datasets
+                .into_iter()
+                .any(|id| !valid(&id) || !ids.insert(id))
+        {
+            return Err("readers require distinct valid dataset names".into());
+        }
+        if grants.insert(Sha256::digest(secret).into(), ids).is_some() {
+            return Err("duplicate reader token, list its datasets together".into());
+        }
+    }
+    Ok(grants)
+}
+
 pub(super) struct Runtime {
+    readers: Option<ReadGrants>,
     pub(super) defaults: Policy,
     pub(super) policies: BTreeMap<String, Policy>,
-    pub(super) writers: Option<BTreeMap<String, (String, String)>>,
+    pub(super) writers: Option<influx::Writers>,
     pub(super) limit: usize,
     pub(super) connections: Option<usize>,
 }
@@ -183,7 +227,13 @@ impl Store {
         let enabled = endpoint.as_ref().is_some_and(|e| e.enabled);
         let limit = endpoint
             .and_then(|e| e.max_request_size)
-            .map(|q| q.bytes("max_request_size", 1, crate::engine::MAX_REQUEST_BYTES as u64))
+            .map(|q| {
+                q.bytes(
+                    "max_request_size",
+                    1,
+                    crate::engine::MAX_REQUEST_BYTES as u64,
+                )
+            })
             .transpose()?
             .unwrap_or(crate::engine::MAX_REQUEST_BYTES);
         for (id, db) in file.databases {
@@ -201,23 +251,18 @@ impl Store {
                     continue;
                 }
                 let bucket = writer.bucket.unwrap_or_else(|| id.clone());
-                let key = writer.token_env.ok_or("missing token_env")?;
-                if !valid(&bucket)
-                    || key.is_empty()
-                    || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    return Err("invalid bucket or token_env".into());
+                let resolved = influx::Writer::configured(id, writer.token_env, writer.route)?;
+                if !valid(&bucket) {
+                    return Err("invalid bucket".into());
                 }
-                let token = std::env::var(key)
-                    .ok()
-                    .filter(|t| t.len() >= 32)
-                    .ok_or_else(|| format!("missing or short write token for {id}"))?;
-                if targets.insert(bucket, (id, token)).is_some() {
+                if targets.insert(bucket, resolved).is_some() {
                     return Err("duplicate influx bucket".into());
                 }
             }
         }
+        let readers = file.readers.map(read_grants).transpose()?;
         let runtime = Runtime {
+            readers,
             defaults,
             policies,
             writers,
@@ -226,6 +271,27 @@ impl Store {
         };
         let mut store = Self::default();
         store.runtime = Some(runtime);
+        if let Some(writers) = store.runtime.as_ref().and_then(|r| r.writers.as_ref()) {
+            store.check_writer_tokens(writers)?;
+        } else if std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES").is_none()
+            && std::env::var_os("BREAKTEST_DB_INFLUX_BUCKET").is_some()
+            && let Ok(secret) = std::env::var("BREAKTEST_DB_INFLUX_TOKEN")
+        {
+            store.check_writer_token(&secret)?;
+        }
+        let mapped: BTreeMap<_, _> = store
+            .runtime
+            .as_ref()
+            .and_then(|r| r.writers.as_ref())
+            .into_iter()
+            .flat_map(|writers| writers.values())
+            .filter_map(|writer| {
+                writer
+                    .route
+                    .as_ref()
+                    .map(|route| (writer.dataset.as_str(), route))
+            })
+            .collect();
         let parent = server.data_dir.join(".datasets");
         if parent.try_exists().map_err(storage)? {
             for entry in fs::read_dir(parent).map_err(storage)? {
@@ -240,6 +306,11 @@ impl Store {
                 };
                 let bytes = fs::read(entry.path().join("profile.json")).map_err(storage)?;
                 let profile: Profile = serde_json::from_slice(&bytes).map_err(storage)?;
+                if let Some(route) = mapped.get(id) {
+                    route
+                        .validate_schema(&profile)
+                        .map_err(|e| format!("{id}: {e}"))?;
+                }
                 store
                     .policy(id)
                     .apply(&profile.settings)
@@ -248,6 +319,42 @@ impl Store {
         }
         Ok((server, store))
     }
+    /// None selects legacy environment grants. An explicitly empty list denies all readers.
+    pub(crate) fn reader_granted(&self, id: &str, digest: &[u8; 32]) -> Option<bool> {
+        let readers = self.runtime.as_ref()?.readers.as_ref()?;
+        Some(readers.get(digest).is_some_and(|ids| ids.contains(id)))
+    }
+
+    pub(super) fn check_writer_tokens(&self, writers: &influx::Writers) -> Result<()> {
+        for writer in writers.values() {
+            self.check_writer_token(&writer.token)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_writer_token(&self, secret: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let reader = if let Some(grants) = self.runtime.as_ref().and_then(|r| r.readers.as_ref()) {
+            let digest: [u8; 32] = Sha256::digest(secret).into();
+            grants.contains_key(&digest)
+        } else {
+            std::env::var("BREAKTEST_DB_DATASET_READ_TOKEN").as_deref() == Ok(secret)
+        };
+        if reader || std::env::var("BREAKTEST_DB_ADMIN_TOKEN").as_deref() == Ok(secret) {
+            return Err("write token must differ from administrator and reader tokens".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn influx_enabled(&self) -> bool {
+        if let Some(writers) = self.runtime.as_ref().and_then(|r| r.writers.as_ref()) {
+            return !writers.is_empty();
+        }
+        std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES").is_some()
+            || (std::env::var_os("BREAKTEST_DB_INFLUX_BUCKET").is_some()
+                && std::env::var_os("BREAKTEST_DB_INFLUX_TOKEN").is_some())
+    }
+
     pub(crate) fn max_connections(&self) -> Option<usize> {
         self.runtime.as_ref()?.connections
     }
