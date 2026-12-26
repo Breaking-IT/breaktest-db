@@ -4,6 +4,8 @@
 
 For a concurrent importer, try `BREAKTEST_DB_DIRECT_COMMIT=1` with durable writes enabled. Leave sync serial initially. At 4,096 rows and four writers, Docker direct reached 1.72M rows/s with 0.65 MiB written, versus 1.29M and 1.04 MiB for ordinary WAL. For small interactive writes, compare grouped WAL as well. See [settings and rollback](dataset-wal.md), [larger imports](durable-performance.md) and [all measured trials](small-direct-results.json).
 
+See the [follow-up on incremental catalogs and rollup consolidation](incremental-direct.md) for measurements of the two newer opt-in settings.
+
 ## Real UniFi replay
 
 Measured 26 December 2026 on an Apple M4 Pro, with release builds of `75489b5` (previous) and `b7a7bda` (new). Native runs used macOS APFS and Rust 1.98.1. Linux used Docker Desktop ARM64, Rust 1.100.1 Bookworm, four CPUs, 4 GiB, no swap and a fresh Linux volume. Each trial used a new server and database. Clients ran on the host over loopback. The same anonymized 24-hour `usw_ports` export supplied 63,250 rows with nullable PoE readings and traffic counters. The source received no benchmark traffic.

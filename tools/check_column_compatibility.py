@@ -152,14 +152,62 @@ def group_rollback(old, new):
                 grouped_replay=True, clean_rollback=True)
 
 
+def direct_catalog_rollback(old, new, delta):
+    """Check that pre-delta writers refuse a pending catalog without touching it."""
+    config = profile(False)
+    config["settings"]["durable_writes"] = True
+    rows = samples(0) + samples(1)
+    magic = b"BTCONT04" if delta else b"BTCONT05"
+    with tempfile.TemporaryDirectory() as root:
+        with patch.dict(os.environ, {"BREAKTEST_DB_DIRECT_DELTA": "1" if delta else "0",
+                                     "BREAKTEST_DB_DIRECT_ROLLUPS": "1"}):
+            with writer(new, root, direct=True) as post:
+                post(ROUTE+"create", config)
+                append(post, samples(0), "plain")
+                append(post, samples(1), "zstd")
+        catalog, = Path(root, ".datasets").rglob("catalog.bt")
+        before = catalog.read_bytes()
+        if not before.startswith(magic):
+            raise ValueError(f"expected {magic!r}")
+        with writer(old, root) as post:
+            try:
+                post(ROUTE+"status")
+            except RuntimeError as err:
+                if err.args[0][1] != 503:
+                    raise
+            else:
+                raise ValueError("older build accepted a pending catalog")
+        if catalog.read_bytes() != before:
+            raise ValueError("older build replaced a pending catalog")
+        with writer(new, root, crash=False) as post:
+            verify(post, rows, 0)
+            post(ROUTE+"flush")
+        if not catalog.read_bytes().startswith(b"BTCONT01"):
+            raise ValueError("full checkpoint missing after drain")
+        with writer(old, root, crash=False) as post:
+            verify(post, rows, 0)
+    return dict(catalog=magic.decode(), recovered_rows=len(rows), clean_rollback=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("v040")
     parser.add_argument("candidate")
+    parser.add_argument("--direct-catalogs", action="store_true",
+                        help="also check that the old build rejects uncheckpointed direct catalogs")
+    parser.add_argument("--catalogs-only", action="store_true",
+                        help="use a pre-delta baseline that already writes binary WAL")
     args = parser.parse_args()
+    if args.catalogs_only:
+        for delta in (False, True):
+            print(json.dumps(direct_catalog_rollback(args.v040, args.candidate, delta)), flush=True)
+        return
     for direct in (False, True):
         print(json.dumps(scenario(args.v040, args.candidate, direct)), flush=True)
     print(json.dumps(group_rollback(args.v040, args.candidate)), flush=True)
+    if args.direct_catalogs:
+        for delta in (False, True):
+            print(json.dumps(direct_catalog_rollback(args.v040, args.candidate, delta)), flush=True)
 
 
 if __name__ == "__main__":

@@ -2,13 +2,33 @@
 
 The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for acknowledged appends to datasets with effective `durable_writes` enabled. The server applies runtime durability overrides before choosing the write path. The native performance-run API uses its own checkpoints.
 
-See the [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
+See the [incremental publication results](incremental-direct.md), [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
 
 ## Direct durable commits
 
 Set `BREAKTEST_DB_DIRECT_COMMIT=1` on the writer process before opening a **continuous** dataset with `settings.durable_writes=true` or an effective `durability="sync"` override. The process reads the flag once per dataset open. The setting affects all eligible writes in that process, including Influx-compatible writes. It leaves buffered datasets and native performance runs unchanged. Unset the variable and restart the writer to return to WAL mode.
 
-The direct path writes final container blocks and publishes the existing catalog with its sequence and recent retry keys. One caller leads publication while concurrent arrivals can share the next commit. An isolated writer can commit immediately. In-process queries continue to read the last committed snapshot. A successful durable response waits for the data files, replacement catalog and directory publication barriers. This can trade fewer disk writes for longer acknowledgements, particularly with small batches.
+The direct path writes final container blocks and publishes the catalog with its sequence and recent retry keys. One caller leads publication while concurrent arrivals can share the next commit. An isolated writer can commit immediately. In-process queries continue to read the last committed snapshot. A successful durable response waits for the data files, replacement catalog and directory publication barriers. This can trade fewer disk writes for longer acknowledgements, particularly with small batches.
+
+### Incremental catalogs and grouped rollup consolidation
+
+Two independent options apply to direct commits only. They are off by default. Set either or both on the writer before opening the dataset. Readers and writers must understand the new catalog types while the options are in use.
+
+```sh
+export BREAKTEST_DB_DIRECT_COMMIT=1
+export BREAKTEST_DB_DIRECT_DELTA=1
+export BREAKTEST_DB_DIRECT_ROLLUPS=1
+```
+
+**Incremental publication** (`BREAKTEST_DB_DIRECT_DELTA=1`) appends a checksummed catalog frame to the active period shard on direct publications of up to 16,384 rows. It replaces `catalog.bt` with a small checksummed pointer (`BTCONT04`). The first frame holds a compressed index. Subsequent frames contain changed root suffixes, shard lengths, the checkpoint and changes to retry history, and any outstanding rollup extent. A new base starts after 64 frames. Each frame has a 256 KiB limit before and after compression. Shard capacity, unsupported changes or oversized metadata can force a full catalog instead. Recovery only follows the published pointer. An incomplete frame beyond a committed prefix cannot become visible by scanning forward.
+
+This reduces repeated metadata writes for a large catalog. Frames remain in the shard after the next checkpoint. They add space and do not eliminate file and directory syncs. A tiny catalog may already fit in one filesystem block.
+
+**Grouped rollup consolidation** (`BREAKTEST_DB_DIRECT_ROLLUPS=1`) lets eligible direct publications share one reduction across several requests. A publication must have at most 16,384 rows, one table, one calendar period and no pre-encoded chunks. Datasets with deletion audit records or retained ranges use eager summaries. The raw blocks, retry keys and description of the unsummarized rows are durable before acknowledgement. A full catalog with outstanding grouped summaries uses `BTCONT05`. Queries read completed buckets from summaries and the affected suffix from raw blocks, including after late arrivals. Global summaries keep their ordinary publication rules.
+
+The writer caches up to 65,536 rows, 8 MiB of logical cells and 1,024 chunks. These limits exclude allocator overhead, compression buffers and query snapshots. The writer drains the suffix before exceeding a limit or switching tables or periods, on an explicit flush, and when the background worker observes the flush interval has elapsed. The worker can defer work while a direct commit is active. Two independent resolution levels can encode concurrently using the existing worker permits. Read-only opens never publish. A writable reopen reconstructs outstanding summaries from committed raw frames before accepting appends, even when both options have since been disabled.
+
+**Before downgrading**, stop producers and flush every affected dataset using a build with support for these catalogs. Check that the flush succeeded and shut down cleanly. The flush publishes a conventional full catalog, preserving existing format requirements for tags and selective deletion. A zero pending row count alone only establishes that raw rows were published. Older builds reject the new catalog types. Do not remove the catalog, truncate shards or delete WAL files manually.
 
 ### Small direct appends
 
@@ -32,9 +52,9 @@ Serial sync remains the default. To try parallel sync with direct commits, set `
 
 The parallel sync path keeps up to four shard writers per direct publication. This avoids repeated syncs when a backfill switches between the same months. Up to four shared helper threads can sync flushed shard files while the publisher writes and syncs the private catalog. There is no background job queue. A busy pool makes the publisher do the work. Publication waits for every sync, including the directory barrier for new shards, before replacing the catalog. The publisher drains outstanding work even after failure. The final directory barrier still precedes every successful acknowledgement.
 
-Container writes combine adjacent frames in a 256 KiB buffer per open writer. The writer drains it before the existing file sync. Offsets include pending bytes, and the block layout, checksums and catalog are unchanged. The BTC decoder can retain one idle decompression buffer of up to 8 MiB across connections.
+Container writes combine adjacent frames in a 256 KiB buffer per open writer. The writer drains it before the existing file sync. Offsets include pending bytes. The data block layout and checksums are unchanged. The BTC decoder can retain one idle decompression buffer of up to 8 MiB across connections.
 
-On writable reopen, the writer validates the catalog and committed file prefixes before discarding unpublished tails. On a switch to direct or buffered mode, the writer first replays and checkpoints any pending WAL from the previous writer. The on-disk profile, blocks, checksums and catalog layout are unchanged. No conversion is needed when switching modes between builds that understand the same dataset and WAL versions.
+On writable reopen, the writer validates the catalog and committed file prefixes before discarding unpublished tails. On a switch to direct or buffered mode, the writer first replays and checkpoints any pending WAL from the previous writer. No conversion is needed when switching modes between builds that understand the same dataset, catalog and WAL versions.
 
 A failed request or lost response can leave the outcome unknown. A later retry of a failed publication can still commit the batch. Plain append requests lack exactly-once semantics. Timestamped Influx retries use the existing bounded retry-key history.
 

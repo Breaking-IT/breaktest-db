@@ -59,6 +59,11 @@ def trial(binary, build, mode, fmt, args, lib, expected):
         "BREAKTEST_DB_DIRECT_SYNC": "serial" if mode == "direct-serial" else "parallel",
         "BREAKTEST_DB_DIRECT_GATHER_US": str(args.gather_us),
     }
+    if mode.startswith("direct") and build == "candidate":
+        if args.delta is not None:
+            env["BREAKTEST_DB_DIRECT_DELTA"] = args.delta
+        if args.rollups is not None:
+            env["BREAKTEST_DB_DIRECT_ROLLUPS"] = args.rollups
     docker = args.runtime == "docker"
 
     def write(post, worker):
@@ -166,6 +171,8 @@ def trial(binary, build, mode, fmt, args, lib, expected):
         latencies = sorted(v for worker in durations for v in worker)
         return dict(
             runtime=args.runtime,
+            delta=env.get("BREAKTEST_DB_DIRECT_DELTA"),
+            rollups=env.get("BREAKTEST_DB_DIRECT_ROLLUPS"),
             gather_us=args.gather_us if mode.startswith("direct") else None,
             client_cpu_s=round(client, 4),
             append_p95_ms=round(latencies[(len(latencies) * 95 - 1) // 100], 3),
@@ -198,6 +205,8 @@ def main():
         action="store_true",
         help="Compare both builds for each pre-existing mode",
     )
+    parser.add_argument("--delta", choices=["0", "1"], help="override incremental direct catalogs on the candidate")
+    parser.add_argument("--rollups", choices=["0", "1"], help="override direct rollup consolidation on the candidate")
     parser.add_argument("--gather-us", type=int, default=250)
     parser.add_argument("--batch", type=int, default=50000)
     parser.add_argument("--writers", type=int, default=4)

@@ -11,6 +11,7 @@ must return on reopen. Buffered runs check only the flushed rows.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import http.client
 from itertools import product
 import json
@@ -66,6 +67,11 @@ def server(args, root, mode, crash):
     env = {"BREAKTEST_DB_DIRECT_COMMIT": str(int(mode.startswith("direct"))),
            "BREAKTEST_DB_DIRECT_SYNC": "serial" if mode == "direct-serial" else "parallel",
            "BREAKTEST_DB_WAL_GROUP": str(int(mode == "grouped"))}
+    if mode.startswith("direct") and args.build != "previous":
+        if getattr(args, "delta", None) is not None:
+            env["BREAKTEST_DB_DIRECT_DELTA"] = args.delta
+        if getattr(args, "rollups", None) is not None:
+            env["BREAKTEST_DB_DIRECT_ROLLUPS"] = args.rollups
     if args.runtime == "docker":
         with docker_serve(args.server, root, env=env, crash=crash) as post:
             yield post
@@ -131,7 +137,22 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
     def shifted(index):
         return rows if not index else [[t+index*span, *rest] for t, *rest in rows]
 
+    # Populate older calendar partitions outside the timer. Reuse a short
+    # prefix, anchored in the middle of each month to avoid boundary splits.
+    history = []
+    months = getattr(args, "history_months", 0)
+    if months:
+        dt = datetime.fromtimestamp(start // 1_000_000, timezone.utc)
+        for offset in range(months, 0, -1):
+            year, month = divmod(dt.year * 12 + dt.month - 1 - offset, 12)
+            base = int(datetime(year, month + 1, 15, tzinfo=timezone.utc).timestamp()) * 1_000_000
+            history.extend([base + tick - rows[0][0], *rest] for tick, *rest in rows[:1024])
+        if history[0][0] < 0 or history[-1][0] >= start:
+            raise ValueError("history seed is outside the available time range")
+
     def verify(post):
+        if history:
+            exact(history, read_rows(post, history[0][0], start))
         for i in range(args.copies):
             lo = start + span*i
             exact(shifted(i), read_rows(post, lo, lo+span))
@@ -152,6 +173,14 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
     with docker_volume() if args.runtime == "docker" else tempfile.TemporaryDirectory() as root:
         with server(args, root, mode, True) as post:
             post(ROUTE+"create", config)
+            if history:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    seed = [(frame(history[i:i+4096], wire, encoder), len(history[i:i+4096]))
+                            for i in range(0, len(history), 4096)]
+                    send(pool, 1, post, seed, connection, content, durable)
+                post(ROUTE+"flush")
+                initial_size = stored_bytes(post, ".datasets", root=root)
+                generations = post(ROUTE+"status")["generations"]
             with ThreadPoolExecutor(max_workers=clients) as pool:
                 initial = snapshot(post)
                 cpu = process_time()
@@ -176,6 +205,14 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
                           store_bytes=stored_bytes(post, ".datasets", root=root), **counters)
             verify(post)
             record["publications"] = post(ROUTE+"status")["generations"]
+            if history:
+                record.update(history_months=months, history_rows=len(history),
+                              initial_store_bytes=initial_size)
+                record["publications"] -= generations
+            if mode.startswith("direct") and args.build != "previous":
+                for flag in ("delta", "rollups"):
+                    if getattr(args, flag, None) is not None:
+                        record[flag] = int(getattr(args, flag))
             record.update(grouped(post, rows, start, start+span, tagged, args.reads, track_fallback=True))
             if durable:
                 extra = [(frame(tail[i:i+burst_size], wire, encoder), burst_size)
@@ -194,7 +231,7 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
             verify(post)
             exact(tail, read_rows(post, end, end+span))
             grouped(post, rows, start, start+span, tagged, 0, track_fallback=True)
-            record["recovered_rows"] = n + len(tail)
+            record["recovered_rows"] = n + len(tail) + len(history)
     return record
 
 
@@ -205,6 +242,10 @@ def main():
     parser.add_argument("--runtime", choices=["native", "docker"], default="native")
     parser.add_argument("--build", default="candidate")
     parser.add_argument("--previous-direct", help="pair serial direct trials with this older binary or image")
+    parser.add_argument("--delta", choices=["0", "1"], help="override incremental direct catalogs on the candidate")
+    parser.add_argument("--rollups", choices=["0", "1"], help="override direct rollup consolidation on the candidate")
+    parser.add_argument("--history-months", type=int, default=0,
+                        help="seed 0-48 previous calendar months with up to 1024 rows each")
     parser.add_argument("--legacy-schema", action="store_true")
     parser.add_argument("--limit", type=int, help="first N rows, for smoke tests")
     parser.add_argument("--rounds", type=int, default=3)
@@ -217,6 +258,8 @@ def main():
     parser.add_argument("--connections", nargs="+", choices=["reuse", "close"], default=["reuse"])
     parser.add_argument("--encoders", nargs="+", choices=["bulk", "reference"], default=["bulk"])
     args = parser.parse_args()
+    if not 0 <= args.history_months <= 48:
+        parser.error("--history-months must be between 0 and 48")
     if min(args.rounds, args.reads, args.copies, *args.batches, *args.writers) <= 0 \
             or max(args.batches) > 65536 or (args.limit is not None and args.limit < 1):
         parser.error("positive counts and batch <= 65536 required")
