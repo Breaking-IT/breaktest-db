@@ -6,6 +6,49 @@ mod tags;
 use super::*;
 use std::io::{Seek, SeekFrom};
 
+impl Files {
+    pub(in crate::engine) fn write_packed(&mut self, name: &str, rows: &[PackedRaw]) {
+        if rows.is_empty() {
+            return;
+        }
+        let block = encode_packed(self.level, rows, (0..rows.len() as u32).collect());
+        self.append_encoded(name, block);
+    }
+    /// Append a block encoded by `encode_packed` and publish its metadata.
+    pub(in crate::engine) fn append_encoded(&mut self, name: &str, block: EncodedBlock) {
+        self.append_columns(name, block, raw_columns());
+    }
+    pub(in crate::engine) fn append_columns(
+        &mut self,
+        name: &str,
+        block: EncodedBlock,
+        c: Vec<(String, String)>,
+    ) {
+        let _profile = crate::engine::profile::span("append_block");
+        assert_eq!(self.mode, "breaktest-db");
+        self.schemas.insert(name.into(), c.clone());
+        self.ensure_open(name, &c);
+        let key = if self.shared_segments {
+            "segment"
+        } else {
+            name
+        };
+        let f = match self.open.get_mut(key).unwrap() {
+            Writer::Columns(f) => f,
+            #[cfg(feature = "experiments")]
+            _ => unreachable!(),
+        };
+        let offset = f.metadata().unwrap().len();
+        f.write_all(&block.bytes).unwrap();
+        let end = offset + block.bytes.len() as u64;
+        let path = &self.entries.iter().rev().find(|(n, _)| n == key).unwrap().1;
+        self.blocks.push(json!({"stream":name,"file":path.file_name().unwrap().to_str().unwrap(),"offset":offset,"length":end-offset,"rows":block.rows,"min_time":block.min_time,"max_time":block.max_time,"ids":block.ids}));
+        if end >= 128 * 1024 * 1024 {
+            self.close(key);
+        }
+    }
+}
+
 pub(crate) const BLOCK_SECONDS: [i64; 4] = [1, 5, 10, 300];
 
 // Metadata only: never cache decoded samples. Beyond the cap, retain the

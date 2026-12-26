@@ -1,3 +1,4 @@
+#![cfg(any(feature = "breaktest", not(feature = "generic")))]
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

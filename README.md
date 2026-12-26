@@ -1,6 +1,6 @@
 # BreakTest DB
 
-BreakTest DB is an embedded and standalone time-series database for performance tests, monitoring and application-defined data. The HTTP service and in-process Rust library share a storage engine. No external database is required.
+BreakTest DB is an embedded and standalone time-series database for application-defined data. The optional BreakTest workload adds performance tests and monitoring. The HTTP service and in-process Rust library share a storage engine. No external database is required.
 
 **[Documentation](docs/README.md)** · [Install](docs/install.md) · [Server configuration](docs/configuration.md) · [Your first dataset](docs/first-dataset.md) · [Query methods](docs/queries.md) · [Grafana](grafana/breaktest-datasource/README.md) · [BreakTest runs](docs/runs.md) · [Embed in Rust](docs/embedded.md)
 
@@ -12,6 +12,20 @@ BreakTest DB is an embedded and standalone time-series database for performance 
 | Performance tests | Raw request timings, errors, transactions, virtual users, runtime metrics and screenshots. One-second aggregates, success histograms, live queries and portable sealed results. |
 | Host monitoring | Generator and container metrics partitioned by UTC day. Hourly summaries accelerate longer queries, with raw samples for partial hours. |
 | Synthetic monitoring | Per-customer executions, requests, errors, custom metrics and screenshots. Immutable segments, hourly rollups, trends and retention operations. |
+
+## Run with datasets only
+
+With the standard binary, add `--generic` to serve application-defined datasets without starting the BreakTest workload. Set `BREAKTEST_DB_ADMIN_TOKEN` as in the quick start.
+
+```sh
+breaktest-db serve ./data/tutorial 127.0.0.1:8099 --generic
+```
+
+For a [configured server](docs/configuration.md), use `breaktest-db serve --config FILE --generic`. This mode keeps dataset queries, tags, rollups, configured Influx writes and operational endpoints. It skips run recovery, checkpoint workers, sealed readers and run-directory cleanup. Run, profile creation, host and synthetic monitoring routes are unavailable. Existing dataset files work in either mode. Stop the previous writer before switching.
+
+To compile a dataset-only server, use `cargo build --locked --release --no-default-features --features server,generic`. Its ordinary `serve` command starts in generic mode. This build omits the BreakTest catalog, run engine and monitoring commands, including the monitoring backup command. The standard build keeps those features for existing installations. To back up generic datasets, stop the writer and use the standard binary with `backup ROOT --offline-include-host-metrics`.
+
+For an embedded application, use [Database::open](docs/embedded.md#choose-an-embedded-api).
 
 ## Quick start
 

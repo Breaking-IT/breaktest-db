@@ -1,5 +1,6 @@
 //! Shared block, segment and persisted-index writer used by offline and direct ingestion.
 use super::*;
+#[cfg(any(test,feature="breaktest",not(feature="generic")))]
 use std::io::{Seek, SeekFrom};
 
 pub(super) struct Files {
@@ -162,25 +163,6 @@ impl Files {
             }
         }
     }
-    pub(super) fn write_packed(&mut self,name:&str,rows:&[live::PackedRaw]) {
-        if rows.is_empty() {return;}
-        let block=live::encode_packed(self.level,rows,(0..rows.len() as u32).collect());
-        self.append_encoded(name,block);
-    }
-    /// Append a block encoded by `live::encode_packed` and publish its metadata.
-    pub(super) fn append_encoded(&mut self,name:&str,block:live::EncodedBlock) {
-        self.append_columns(name,block,raw_columns());
-    }
-    pub(super) fn append_columns(&mut self,name:&str,block:live::EncodedBlock,c:Vec<(String,String)>) {
-        let _profile=crate::engine::profile::span("append_block");
-        assert_eq!(self.mode,"breaktest-db");self.schemas.insert(name.into(),c.clone());self.ensure_open(name,&c);
-        let key=if self.shared_segments {"segment"} else {name};
-        let f = match self.open.get_mut(key).unwrap() { Writer::Columns(f) => f, #[cfg(feature = "experiments")] _ => unreachable!() };
-        let offset=f.metadata().unwrap().len();f.write_all(&block.bytes).unwrap();let end=offset+block.bytes.len() as u64;
-        let path=&self.entries.iter().rev().find(|(n,_)|n==key).unwrap().1;
-        self.blocks.push(json!({"stream":name,"file":path.file_name().unwrap().to_str().unwrap(),"offset":offset,"length":end-offset,"rows":block.rows,"min_time":block.min_time,"max_time":block.max_time,"ids":block.ids}));
-        if end>=128*1024*1024 {self.close(key);}
-    }
     pub(super) fn close(&mut self, name: &str) {
         match self.open.remove(name).unwrap() {
             Writer::Columns(f) => f.sync_all().unwrap(),
@@ -236,6 +218,8 @@ impl Files {
     }
 }
 
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(super) mod live;
 
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(crate) mod checkpoints;

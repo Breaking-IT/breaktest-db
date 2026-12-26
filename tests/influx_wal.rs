@@ -33,7 +33,10 @@ fn start_with_direct(root: &Path, addr: &str, direct: bool) -> Child {
     command.env("BREAKTEST_DB_DIRECT_COMMIT", if direct { "1" } else { "0" });
     launch(root, addr, command)
 }
-fn launch(root: &Path, addr: &str, mut command: Command) -> Child {
+fn launch(root: &Path, addr: &str, command: Command) -> Child {
+    launch_mode(root,addr,command,false)
+}
+fn launch_mode(root:&Path,addr:&str,mut command:Command,generic:bool)->Child {
     let routes = root.join("routes.json");
     command.env_remove("BREAKTEST_DB_INFLUX_ROUTES");
     if routes.exists() {
@@ -47,6 +50,7 @@ fn launch(root: &Path, addr: &str, mut command: Command) -> Child {
     } else {
         command.args(["serve", root.to_str().unwrap(), addr]);
     }
+    if generic {command.arg("--generic");}
     let child = command
         .env_remove("BREAKTEST_DB_ROLE")
         .env("BREAKTEST_DB_ADMIN_TOKEN", "a".repeat(48))
@@ -857,4 +861,44 @@ fn direct_commit_honors_runtime_policy_and_checkpoints_inherited_wal() {
         s.post("/datasets/demo/query", "a", false, query, 200)["rows"],
         json!([[1000, 42], [2000, 43]])
     );
+}
+
+#[test]
+fn generic_server_skips_run_maintenance_and_exposes_only_datasets() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let root = std::env::temp_dir().join(format!("generic-http-{}", std::process::id()));
+    let staging = root.join(".trim-preserve");
+    fs::create_dir_all(&staging).unwrap();
+    drop(listener);
+    let server = Server {
+        child: launch_mode(&root, &addr, Command::new(env!("CARGO_BIN_EXE_breaktest-db")), true),
+        root,
+        addr,
+    };
+    assert_eq!(
+        server.post("/health", "a", false, b"{}", 200)["engines"],
+        json!(["datasets"])
+    );
+    server.post("/runs/list", "a", false, b"{}", 404);
+    server.post("/datasets/demo/create","a",false,br#"{"version":1,"lifecycle":"continuous","settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536},"tables":{"p":[["time","timestamp_us",false],["x","float64",false]]}}"#,200);
+    server.post(
+        "/datasets/demo/append",
+        "a",
+        false,
+        br#"{"table":"p","rows":[[1,3.0]]}"#,
+        200,
+    );
+    assert_eq!(
+        server.post(
+            "/datasets/demo/query",
+            "r",
+            false,
+            br#"{"table":"p","start_us":0,"end_us":2}"#,
+            200
+        )["rows"],
+        json!([[1, 3.0]])
+    );
+    assert!(staging.is_dir());
+    assert!(!server.root.join(".trim-maintenance.lock").exists());
 }

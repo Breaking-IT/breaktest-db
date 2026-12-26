@@ -8,7 +8,7 @@ readme = "README.md"
 keywords = ["time-series", "database", "embedded", "monitoring", "load-testing"]
 categories = ["database-implementations"]
 include = ["/src/**", "/tests/**", "/examples/**", "/LICENSE", "/README.md", "/Cargo.lock"]
-description = "Embedded and standalone storage for performance tests and monitoring"
+description = "Embedded and standalone time-series database with an optional BreakTest workload"
 repository = "https://github.com/Breaking-IT/breaktest-db"
 
 [dependencies]
@@ -37,11 +37,14 @@ regex-lite = "0.1.9"
 opt-level = 3
 
 [features]
-default = ["server"]
+# Featureless builds remain compatible with existing embedded clients.
+default = ["server", "breaktest"]
+generic = []
+breaktest = []
 server = ["dep:toml", "dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]
-histogram-bench = []
+histogram-bench = ["breaktest"]
 # Historical offline codecs and prototype servers; excluded from release images.
-experiments = ["server", "dep:parquet"]
+experiments = ["server", "breaktest", "dep:parquet"]
 
 [[bin]]
 name = "btdb"

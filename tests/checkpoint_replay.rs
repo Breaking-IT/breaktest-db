@@ -1,3 +1,4 @@
+#![cfg(any(feature = "breaktest", not(feature = "generic")))]
 use breaktest_db::Embedded;
 use bt_ingest::{Batch, Request, Series};
 use serde_json::{Value, json};

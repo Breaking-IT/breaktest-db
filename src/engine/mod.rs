@@ -1,29 +1,48 @@
-//! Production storage engine: compressed blocks, watermark aggregates and portable sealed runs.
+//! Shared time-series storage and optional workload modules.
 pub(crate) mod memory;
 mod ingest_buffer;
 use super::*;
 mod codec;
+// Existing clients use --no-default-features to embed the run service.
+// An explicit generic build omits it unless another dependency enables breaktest.
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 pub(crate) mod host_metrics;
 mod datasets;
+mod database;
+mod operations;
+#[cfg(feature = "server")]
+mod http;
+pub use database::Database;
+#[cfg(all(feature = "generic", not(feature = "breaktest")))]
+pub use database::Database as Embedded;
 pub(crate) mod monitor_segments;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 pub(crate) mod monitor_store;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 mod monitor_hourly;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 mod monitor_ingest;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 pub(crate) mod monitor_native;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 mod monitor_records;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 mod monitor_series;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 pub(crate) mod monitor_backup;
 #[cfg(test)]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 mod monitor_tests;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 #[cfg(feature = "server")]
 pub(crate) mod monitor_trend;
 mod profile;
@@ -31,20 +50,32 @@ mod profile;
 #[path = "../experiments/jmeter.rs"]
 mod jmeter;
 pub mod schema;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod run_profile;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod live;
 #[cfg(feature = "server")]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(crate) use live::btdb;
+#[cfg(feature = "server")]
+#[cfg(all(feature = "generic", not(feature = "breaktest")))]
+pub(crate) use http::btdb;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub use live::{Embedded, RequestTiming};
 mod storage;
 use storage::Files;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod stats;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod hist;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(crate) use hist::Hist;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod indexed;
 #[cfg(feature = "experiments")]
 #[path = "../experiments/summary.rs"]
 mod summary;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 use stats::Stats;
 fn i64cell(x: i64) -> Option<Vec<u8>> {
     Some(x.to_be_bytes().to_vec())
@@ -64,6 +95,7 @@ fn columns(names: &[(&str, &str)]) -> Vec<(String, String)> {
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect()
 }
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn raw_columns() -> Vec<(String, String)> {
     columns(&[
         ("time", "timestamp with time zone"),
@@ -75,6 +107,7 @@ fn raw_columns() -> Vec<(String, String)> {
         ("response_time", "integer"),
     ])
 }
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn hist_columns() -> Vec<(String, String)> {
     columns(&[
         ("bucket", "timestamp with time zone"),
@@ -84,6 +117,7 @@ fn hist_columns() -> Vec<(String, String)> {
         ("successful", "bigint"),
     ])
 }
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn hist_row(t: i64, g: u32, s: &Stats) -> Row {
     vec![
         i64cell(t),
@@ -286,6 +320,7 @@ fn flush(
     }
 }
 #[cfg(any(test, feature = "experiments"))]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn query(files: &Files, groups: &[Row], name: &str) -> Value {
     match name {
         "full_chart" => {
@@ -369,9 +404,16 @@ fn current_memory() -> Value {
 #[path = "../experiments/series.rs"]
 pub(crate) mod experiment;
 #[cfg(feature = "server")]
+pub(crate) fn serve_generic(args: &[String]) {
+    http::generic(args);
+}
+#[cfg(feature = "server")]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(crate) fn serve(args: &[String]) { live::service(args); }
-pub(crate) fn probe() { live::service_probe(); }
+pub(crate) fn probe() { operations::probe(); }
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(crate) fn inspect(path: &Path) -> Value { live::inspect_full(path) }
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 pub(crate) fn optimize(args: &[String]) { live::optimize(args); }
 
 #[cfg(test)]
@@ -397,6 +439,7 @@ mod tests {
         fs::remove_dir_all(out).unwrap();
     }
     #[test]
+    #[cfg(any(feature = "breaktest", not(feature = "generic")))]
     fn aggregate_queries_reopen_files_and_preserve_null_semantics() {
         for mode in if cfg!(feature = "experiments") { vec!["breaktest-db", "parquet"] } else { vec!["breaktest-db"] } {
             for level in [1, 3] {

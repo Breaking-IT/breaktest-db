@@ -1,3 +1,4 @@
+#![cfg(any(feature = "breaktest", not(feature = "generic")))]
 //! Exercise the public API without relying on any private engine types.
 use breaktest_db::Embedded;
 use serde_json::json;

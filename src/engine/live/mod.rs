@@ -1,4 +1,5 @@
-//! Multi-source ingestion, watermark tracking and live queries.
+//! Optional BreakTest workload. Multi-source ingestion, watermark tracking and live queries.
+pub(super) mod catalog;
 mod chart_changes;
 mod pressure;
 mod replay;
@@ -6,12 +7,14 @@ mod overview;
 mod missing;
 mod leases;
 use super::*;
-use std::io::{BufRead, BufReader};
-#[cfg(feature = "server")]
+#[cfg(feature="experiments")]
+use std::io::BufRead;
+use std::io::BufReader;
+#[cfg(any(feature="server",feature="experiments"))]
 use std::net::TcpListener;
+#[cfg(any(all(test,feature="server"),feature="experiments"))]
 use std::net::TcpStream;
-#[cfg(feature = "server")]
-use std::os::fd::AsRawFd;
+
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -1878,8 +1881,6 @@ mod trim;
 pub(super) fn optimize(a:&[String]) {optimize::run(a);}
 
 mod operations;
-
-pub fn service_probe() {operations::probe();}
 
 mod request_analysis;
 

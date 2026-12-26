@@ -105,7 +105,14 @@ fn lifecycle_preserves_address_credentials_and_pending_rows() {
         .arg(&store.0)
         .output()
         .unwrap();
-    assert!(archive.status.success());
+    // The full build provides the run/monitoring archive command. A generic
+    // build must reject it rather than silently produce an incomplete archive.
+    if cfg!(any(feature = "breaktest", not(feature = "generic"))) {
+        assert!(archive.status.success());
+    } else {
+        assert_eq!(archive.status.code(), Some(2));
+        assert!(archive.stdout.is_empty());
+    }
     assert!(
         !archive
             .stdout
