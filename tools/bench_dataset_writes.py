@@ -25,7 +25,6 @@ from roundtrip import serve
 
 ROUTE = "/datasets/scale/"
 START = 1735689600 * 1000000
-BATCH = 50000
 TEXT = "run_id location transaction_name sampler_name".split()
 FIELDS = "failed request_size response_size response_code response_connect_time response_latency response_time".split()
 SCHEMA = (
@@ -36,6 +35,8 @@ SCHEMA = (
 
 
 def prepare(path, rows):
+    if rows < 1000 or rows % 1000:
+        raise ValueError("the fixture stores counters per complete 1,000-row second")
     lib = ct.CDLL(str(path.resolve()))
     lib.init_fixture.restype = ct.POINTER(ct.c_uint64)
     lib.fixture_stats.restype = ct.POINTER(ct.c_int64)
@@ -64,12 +65,12 @@ def trial(binary, build, mode, fmt, args, lib, expected):
         latencies = []
         retries = total = 0
         length = ct.c_int()
-        for start in range(worker * BATCH, args.rows, args.writers * BATCH):
+        for start in range(worker * args.batch, args.rows, args.writers * args.batch):
             ptr = lib.encode_batch(
                 {"json": 0, "plain": 5, "zstd": 6}[fmt],
                 0,
                 start,
-                start + BATCH,
+                start + args.batch,
                 ct.byref(length),
             )
             if not ptr or length.value <= 0:
@@ -80,7 +81,7 @@ def trial(binary, build, mode, fmt, args, lib, expected):
             for attempt in range(25):
                 try:
                     reply = post(ROUTE + "append", body)
-                    if reply["accepted"] != BATCH or bool(reply.get("durable")) != (
+                    if reply["accepted"] != args.batch or bool(reply.get("durable")) != (
                         mode != "buffered"
                     ):
                         raise ValueError(reply)
@@ -155,6 +156,7 @@ def trial(binary, build, mode, fmt, args, lib, expected):
             client = process_time() - cpu
             counters = delta(initial, snapshot(post))
             size = stored_bytes(post, ".datasets", root=root)
+            publications = post(ROUTE + "status")["generations"]
             times = []
             for _ in range(1 + args.reads):
                 before = perf_counter()
@@ -173,6 +175,8 @@ def trial(binary, build, mode, fmt, args, lib, expected):
             format=fmt,
             writers=args.writers,
             rows=args.rows,
+            batch=args.batch,
+            publications=publications,
             ack_rows_s=round(args.rows / (ack - start)),
             flush_ms=round(1000 * (drain - ack), 3),
             rows_s=round(args.rows / (drain - start)),
@@ -195,6 +199,7 @@ def main():
         help="Compare both builds for each pre-existing mode",
     )
     parser.add_argument("--gather-us", type=int, default=250)
+    parser.add_argument("--batch", type=int, default=50000)
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--rows", type=int, default=4_000_000)
     parser.add_argument("--rounds", type=int, default=3)
@@ -216,17 +221,19 @@ def main():
         not 0 <= args.gather_us <= 2000
         or not 1 <= args.writers <= 64
         or not 1 <= args.rows <= 1_000_000_000
-        or args.rows % (args.writers * BATCH)
+        or not 1 <= args.batch <= 65536
+        or args.rows % 1000
+        or args.rows % (args.writers * args.batch)
         or min(args.reads, args.rounds) < 1
     ):
         parser.error(
-            "Use 1-64 writers, 0-2000 gather microseconds, positive counts and a multiple of 50000 rows per writer up to 1B total"
+            "Use 1-64 writers, 0-2000 gather microseconds, 1-65536 rows per batch and up to 1B rows divisible by both 1000 and writers × batch"
         )
     lib, expected = prepare(args.fixture, args.rows)
     cases = []
     for fmt in args.formats:
         for mode in args.modes:
-            if args.paired and mode in ("buffered", "wal", "direct"):
+            if args.paired and mode in ("buffered", "wal", "direct", "direct-serial"):
                 cases.append((args.baseline, "baseline", mode, fmt))
             elif not args.paired and fmt == "json" and mode in ("buffered", "wal"):
                 cases.append((args.baseline, "v040", mode, fmt))

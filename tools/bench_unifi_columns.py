@@ -77,7 +77,7 @@ def exact(rows, recovered):
         raise ValueError(f"raw row mismatch, expected {len(rows)}, got {len(recovered)}")
 
 
-def grouped(post, rows, start, end, tagged, reads):
+def grouped(post, rows, start, end, tagged, reads, *, track_fallback=False):
     device = min(r[1] for r in rows if r[4] is not None)
     prefix = "tag." if tagged else ""
     result = {}
@@ -87,7 +87,17 @@ def grouped(post, rows, start, end, tagged, reads):
                      aggregates=[["count", "*"], ["avg", "poe_power"],
                                  ["sum", "rx_bytes"], ["sum", "tx_bytes"]])
         reply = post(ROUTE+"aggregate", dict(query, explain=True))
-        if reply["plan"]["interval"] != (None if raw else STEP):
+        plan = reply["plan"]
+        # Overlapping grouped fragments may require exact floating-point
+        # replay over more than 64 ranges. Keep checking all returned values.
+        fallback = (not raw and track_fallback and plan.get("full_raw_fallback")
+                    and plan.get("replayed_buckets", 0) > 0 and plan["interval"] is None
+                    and plan["summary_blocks"] > 0 and plan["raw_blocks"] > 0)
+        if track_fallback and not raw:
+            result.update(full_raw_fallback=bool(fallback),
+                          replayed_buckets=plan["replayed_buckets"],
+                          raw_blocks=plan["raw_blocks"], summary_blocks=plan["summary_blocks"])
+        if not fallback and plan["interval"] != (None if raw else STEP):
             raise ValueError("unexpected rollup selection")
         check(rows, reply["rows"], device)
         result["groups"] = len(reply["rows"])

@@ -175,7 +175,8 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
                           flush_ms=round((flushed-ack)*1000, 3),
                           store_bytes=stored_bytes(post, ".datasets", root=root), **counters)
             verify(post)
-            record.update(grouped(post, rows, start, start+span, tagged, args.reads))
+            record["publications"] = post(ROUTE+"status")["generations"]
+            record.update(grouped(post, rows, start, start+span, tagged, args.reads, track_fallback=True))
             if durable:
                 extra = [(frame(tail[i:i+burst_size], wire, encoder), burst_size)
                          for i in range(0, len(tail), burst_size)]
@@ -192,7 +193,7 @@ def trial(args, rows, batch, writers, wire, mode, connection, encoder):
             record["restart_open_ms"] = round(1000*(perf_counter()-restart), 3)
             verify(post)
             exact(tail, read_rows(post, end, end+span))
-            grouped(post, rows, start, start+span, tagged, 0)
+            grouped(post, rows, start, start+span, tagged, 0, track_fallback=True)
             record["recovered_rows"] = n + len(tail)
     return record
 
@@ -203,6 +204,7 @@ def main():
     parser.add_argument("server", help="native binary or local Docker image")
     parser.add_argument("--runtime", choices=["native", "docker"], default="native")
     parser.add_argument("--build", default="candidate")
+    parser.add_argument("--previous-direct", help="pair serial direct trials with this older binary or image")
     parser.add_argument("--legacy-schema", action="store_true")
     parser.add_argument("--limit", type=int, help="first N rows, for smoke tests")
     parser.add_argument("--rounds", type=int, default=3)
@@ -225,10 +227,19 @@ def main():
         raise ValueError("bulk encoder disagrees with reference")
     cases = list(product(args.batches, args.writers, args.formats, args.modes,
                          args.connections, args.encoders))
+    paired = []
+    for case in cases:
+        if case[3] == "direct-serial" and args.previous_direct:
+            previous = argparse.Namespace(**vars(args))
+            previous.server, previous.build = args.previous_direct, "previous"
+            paired.append((previous, case))
+        paired.append((args, case))
+    cases = paired
     for i in range(args.rounds):
-        for case in cases:
-            print(json.dumps(dict(round=i+1, **trial(args, rows, *case))), flush=True)
-        cases = cases[1:] + cases[:1]
+        for run, case in cases:
+            print(json.dumps(dict(round=i+1, **trial(run, rows, *case))), flush=True)
+        # Reverse alternate rounds to avoid always giving one binary a warm host.
+        cases.reverse()
 
 
 if __name__ == "__main__":
