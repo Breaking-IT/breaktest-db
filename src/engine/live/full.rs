@@ -5,7 +5,7 @@ mod native;
 pub(super) use native::{decode_native,Cache};
 // Untrusted transport bounds, not run-size limits: producers split work into
 // many batches. The HTTP layer enforces the body cap before allocating it.
-pub(super) const FULL_WIRE: usize = 8 * 1024 * 1024;
+pub(super) use crate::engine::MAX_REQUEST_BYTES as FULL_WIRE;
 const FULL_DECODED: usize = 32 * 1024 * 1024;
 const FULL_WINDOW_LOG: u32 = 18;
 pub(super) struct Decoded {

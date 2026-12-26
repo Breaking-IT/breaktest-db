@@ -612,6 +612,9 @@ impl Service {
             let _read=crate::engine::profile::span("query_read");
             if s.halted { return Err("503 run halted; restart required".into()); }
             let v = match query { Some(q) => q, None => json()? };
+            if !verify && !s.sealed {
+                run.dashboard.observe(&v, s.frontier);
+            }
             let _table=crate::engine::profile::span(match v["table"].as_str().unwrap_or("") {
                 "requests_aggregated_1s"=>"q_requests_aggregated_1s","requests_reduced"=>"q_requests_reduced",
                 "virtual_users"=>"q_virtual_users","virtual_users_totals"=>"q_virtual_users_totals","jvm_chart"=>"q_jvm_chart","hardware_chart"=>"q_hardware_chart","requests_error"=>"q_requests_error","error_groups"=>"q_error_groups",
@@ -1358,9 +1361,12 @@ mod tests {
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
         // A tiny reader leaves the sent body queued at the socket on Linux.
         // Also check a header-only rejection without waiting for a body.
-        for body in [&[][..], &[b'x'; 1025][..]] {
+        for (length, body) in [
+            (full::FULL_WIRE + 1, &[][..]),
+            (usize::MAX, &[b'x'; 1025][..]),
+        ] {
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: 1099511627776\r\n\r\n").unwrap();
+            write!(client,"POST /runs/x/ingest/batch HTTP/1.1\r\nContent-Length: {length}\r\n\r\n").unwrap();
             client.write_all(body).unwrap();
             let mut reader = BufReader::with_capacity(32, listener.accept().unwrap().0);
             assert!(!connection(&mut reader, &service, 100));

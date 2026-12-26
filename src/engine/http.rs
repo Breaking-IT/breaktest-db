@@ -212,11 +212,11 @@ pub(super) fn connection<B: Backend>(
             .database()
             .datasets
             .get()
-            .map_or(8 << 20, |s| s.write_limit());
+            .map_or(MAX_REQUEST_BYTES, |s| s.write_limit());
         if influx && len > limit {
             return Err("413 write budget".into());
         }
-        if len > 8 << 20 {
+        if len > MAX_REQUEST_BYTES {
             return Err("413 body budget".into());
         }
         if let Err(error) = crate::engine::memory::admit(&path) {

@@ -1,6 +1,9 @@
 //! Shared time-series storage and optional workload modules.
 pub(crate) mod memory;
 mod ingest_buffer;
+// Maximum encoded body before allocation. Configured Influx limits may be lower.
+#[cfg(any(feature = "server", feature = "breaktest", not(feature = "generic")))]
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 use super::*;
 mod codec;
 // Existing clients use --no-default-features to embed the run service.
