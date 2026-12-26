@@ -505,52 +505,87 @@ pub(super) fn plan(s: &State, q: &Value) -> Result<read::DeferredWire> {
             vec![]
         };
         let mut bins = 0usize;
-        let mut consume = |t: i64, id: usize, n: u64, x: Option<i32>, hist: Option<&[u8]>| {
-            if totals.len() > 100_000 || bins > 2_000_000 {
-                return;
+        // Whole-range raw queries have no bucket lookup. Count common
+        // durations directly (at most 2 MiB) and fold them into the same
+        // exact histogram as outliers once per distinct value.
+        if !roll && single && (1..=1024).contains(&dense.len()) {
+            let mut counters = vec![[0u64; 256]; dense.len()];
+            p.scan_numeric_while(false, |v| {
+                if let Some((id, failed)) = selected[v[1].unwrap() as usize] {
+                    let g = &mut dense[id];
+                    g.n += 1;
+                    g.errors += u64::from(failed);
+                    if let Some(x) = v[2] {
+                        if (x as u64) < 256 {
+                            counters[id][x as usize] += 1;
+                        } else {
+                            let before = g.h.len();
+                            g.observe(x as i32, 1);
+                            bins += g.h.len() - before;
+                        }
+                    }
+                }
+                bins <= 2_000_000
+            });
+            for (g, counts) in dense.iter_mut().zip(counters) {
+                for (ms, count) in counts.into_iter().enumerate() {
+                    if count != 0 {
+                        bins += 1;
+                        if bins > 2_000_000 {
+                            return Err("413 tag result budget".into());
+                        }
+                        g.observe(ms as i32, count);
+                    }
+                }
             }
-            if let Some((group, failed)) = selected[id] {
-                let g = if single {
-                    &mut dense[group]
+        } else {
+            let mut consume = |t: i64, id: usize, n: u64, x: Option<i32>, hist: Option<&[u8]>| {
+                if totals.len() > 100_000 || bins > 2_000_000 {
+                    return;
+                }
+                if let Some((group, failed)) = selected[id] {
+                    let g = if single {
+                        &mut dense[group]
+                    } else {
+                        let bucket = start + (t - start) / width * width;
+                        totals.entry((bucket, group)).or_default()
+                    };
+                    g.n += n;
+                    if failed {
+                        g.errors += n;
+                    }
+                    let before = g.h.len();
+                    if let Some(b) = hist {
+                        stats::visit_hist(b, |x, n| g.observe(x, n));
+                    }
+                    if let Some(x) = x {
+                        g.observe(x, 1);
+                    }
+                    bins += g.h.len() - before;
+                }
+            };
+            if !names.is_empty() {
+                if roll {
+                    p.scan(start, end, |r| {
+                        consume(
+                            int64(&r[0]),
+                            i32v(r[1].as_deref().unwrap()) as usize,
+                            int64(&r[2]) as u64,
+                            None,
+                            r[3].as_deref(),
+                        )
+                    });
                 } else {
-                    let bucket = start + (t - start) / width * width;
-                    totals.entry((bucket, group)).or_default()
-                };
-                g.n += n;
-                if failed {
-                    g.errors += n;
+                    p.scan_numeric(|v| {
+                        consume(
+                            v[0].unwrap(),
+                            v[1].unwrap() as usize,
+                            1,
+                            v[2].map(|x| x as i32),
+                            None,
+                        )
+                    });
                 }
-                let before = g.h.len();
-                if let Some(b) = hist {
-                    stats::visit_hist(b, |x, n| g.observe(x, n));
-                }
-                if let Some(x) = x {
-                    g.observe(x, 1);
-                }
-                bins += g.h.len() - before;
-            }
-        };
-        if !names.is_empty() {
-            if roll {
-                p.scan(start, end, |r| {
-                    consume(
-                        int64(&r[0]),
-                        i32v(r[1].as_deref().unwrap()) as usize,
-                        int64(&r[2]) as u64,
-                        None,
-                        r[3].as_deref(),
-                    )
-                });
-            } else {
-                p.scan_numeric(|v| {
-                    consume(
-                        v[0].unwrap(),
-                        v[1].unwrap() as usize,
-                        1,
-                        v[2].map(|x| x as i32),
-                        None,
-                    )
-                });
             }
         }
         if totals.len() > 100_000 || bins > 2_000_000 {
