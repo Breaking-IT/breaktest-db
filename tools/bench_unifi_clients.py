@@ -63,7 +63,8 @@ def frame(rows, wire, encoder):
 
 @contextmanager
 def server(args, root, mode, crash):
-    env = {"BREAKTEST_DB_DIRECT_COMMIT": str(int(mode == "direct")),
+    env = {"BREAKTEST_DB_DIRECT_COMMIT": str(int(mode.startswith("direct"))),
+           "BREAKTEST_DB_DIRECT_SYNC": "serial" if mode == "direct-serial" else "parallel",
            "BREAKTEST_DB_WAL_GROUP": str(int(mode == "grouped"))}
     if args.runtime == "docker":
         with docker_serve(args.server, root, env=env, crash=crash) as post:
@@ -209,7 +210,7 @@ def main():
     parser.add_argument("--copies", type=int, default=1)
     parser.add_argument("--batches", nargs="+", type=int, default=[4096, 16384, 50000])
     parser.add_argument("--writers", nargs="+", type=int, default=[1, 4])
-    parser.add_argument("--modes", nargs="+", choices=["buffered", "wal", "grouped", "direct"], default=["wal", "direct"])
+    parser.add_argument("--modes", nargs="+", choices=["buffered", "wal", "grouped", "direct", "direct-serial"], default=["wal", "direct"])
     parser.add_argument("--formats", nargs="+", choices=["json", "plain", "zstd"], default=["zstd"])
     parser.add_argument("--connections", nargs="+", choices=["reuse", "close"], default=["reuse"])
     parser.add_argument("--encoders", nargs="+", choices=["bulk", "reference"], default=["bulk"])

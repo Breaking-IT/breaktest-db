@@ -34,7 +34,7 @@ static HELPERS: LazyLock<Vec<mpsc::SyncSender<Job>>> = LazyLock::new(|| {
 
 pub(super) fn enabled() -> bool {
     static PARALLEL: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("BREAKTEST_DB_DIRECT_SYNC").as_deref() != Some("serial".as_ref())
+        std::env::var_os("BREAKTEST_DB_DIRECT_SYNC").as_deref() == Some("parallel".as_ref())
     });
     *PARALLEL
 }
