@@ -1,6 +1,6 @@
 # Write Home Assistant states directly to BreakTest DB
 
-Use the built-in [InfluxDB integration](https://www.home-assistant.io/integrations/influxdb/) in API v2 mode. No bridge or custom component is required for writes. Home Assistant's InfluxDB query sensors require a separate InfluxDB query service. BreakTest DB reads use the dataset API.
+Use the built-in [InfluxDB integration](https://www.home-assistant.io/integrations/influxdb/) in API v2 mode. No bridge or custom component is required for writes. For query sensors and historical migration, use the [optional Home Assistant gateway](ha-influx.md). Direct BreakTest DB reads use the dataset API.
 
 ## Create the dataset once
 

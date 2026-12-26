@@ -21,7 +21,7 @@ With the standard binary, add `--generic` to serve application-defined datasets 
 breaktest-db serve ./data/tutorial 127.0.0.1:8099 --generic
 ```
 
-For InfluxDB clients, [route writes](docs/influx-routes.md) directly from [Home Assistant](docs/home-assistant.md) or [UniFi Poller](docs/unifi-influx.md). To migrate history, [export a range](docs/influx-export.md) and [inspect and import it](docs/influx-import.md).
+For InfluxDB clients, [route writes](docs/influx-routes.md) directly from [Home Assistant](docs/home-assistant.md) or [UniFi Poller](docs/unifi-influx.md). For Home Assistant query sensors and history, see the [optional InfluxDB gateway](docs/ha-influx.md). To migrate other history, [export a range](docs/influx-export.md) and [inspect and import it](docs/influx-import.md).
 
 For a [configured server](docs/configuration.md), use `breaktest-db serve --config FILE --generic`. This mode keeps dataset queries, tags, rollups, configured Influx writes and operational endpoints. It skips run recovery, checkpoint workers, sealed readers and run-directory cleanup. Run, profile creation, host and synthetic monitoring routes are unavailable. Existing dataset files work in either mode. Stop the previous writer before switching.
 
