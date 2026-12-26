@@ -2,13 +2,25 @@
 
 The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for acknowledged appends to datasets with effective `durable_writes` enabled. The server applies runtime durability overrides before choosing the write path. The native performance-run API uses its own checkpoints.
 
-See [durability benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
+See the [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
 
 ## Direct durable commits
 
 Set `BREAKTEST_DB_DIRECT_COMMIT=1` on the writer process before opening a **continuous** dataset with `settings.durable_writes=true` or an effective `durability="sync"` override. The process reads the flag once per dataset open. The setting affects all eligible writes in that process, including Influx-compatible writes. It leaves buffered datasets and native performance runs unchanged. Unset the variable and restart the writer to return to WAL mode.
 
-The direct path writes final container blocks and publishes the existing catalog with its sequence and recent retry keys. One caller leads publication while concurrent arrivals can share the next commit. No timer is required to flush a single append. In-process queries continue to read the last committed snapshot. A successful durable response waits for the data files, replacement catalog and directory publication barriers. This can trade fewer disk writes for longer acknowledgements, particularly with small batches.
+The direct path writes final container blocks and publishes the existing catalog with its sequence and recent retry keys. One caller leads publication while concurrent arrivals can share the next commit. An isolated writer can commit immediately. In-process queries continue to read the last committed snapshot. A successful durable response waits for the data files, replacement catalog and directory publication barriers. This can trade fewer disk writes for longer acknowledgements, particularly with small batches.
+
+### Small direct appends
+
+Appends below 8,192 rows can now share a publication more often. Each dataset tracks the largest recent number of unpublished appends, capped at 32. After observing overlap, a publisher can wait up to 1,000 µs for a group of that size. The deadline starts when it takes over publication. Reaching the target or the configured flush threshold ends the wait. The estimate expires after 100 ms without renewed evidence, and a large append clears it. A lone producer starts without a timer. When other producers leave, the next undersized group may use one bounded wait before lowering the target.
+
+Set `BREAKTEST_DB_DIRECT_COALESCE_US` to 0–2,000 before opening the dataset to tune this budget. Zero disables it. Larger values are capped, and invalid values use 1,000. This setting does not affect the separate large-encoder wait. No rows are acknowledged on a timer. Every caller still needs a published checkpoint covering its sequence.
+
+Direct publications of up to 16,384 rows and 4 MiB of logical input can encode raw blocks and independent grouped rollups concurrently under the existing worker limits. Eligible sections have at least 512 rows, up to two chunks and up to two grouped levels. Global continuation sums, pre-encoded chunks, repairs and oversized sections use the ordinary path. Only the publisher writes the frames, in the original order. With parallel sync enabled the writer can stage the private catalog before starting the syncs. Set `BREAKTEST_DB_DIRECT_SMALL=0` and restart to disable this scheduling optimization.
+
+All continuous container writers reuse a Zstandard compression context within each short block below 512 rows. The writer still compares compressed candidates, and the BTC4 reader and checksums are unchanged.
+
+### Large direct appends and publication
 
 When a publication has another batch waiting or encoding, large appends can prepare immutable blocks before acquiring their sequence numbers. The writer rechecks admission after preparation. Up to eight producers per dataset can prepare concurrently, using a shared pool of compression helpers with no queued jobs. The pool uses the existing `BREAKTEST_DB_CONTINUOUS_WORKERS` setting and reserves one lane for the caller. A busy pool leaves the work to the producers. The writer reverts to ordinary preparation after eight eligible arrivals without renewed contention.
 

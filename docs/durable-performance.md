@@ -2,6 +2,8 @@
 
 Measured 26 December 2026 on an Apple M4 Pro. [Per-trial counters](durable-results.json) cover both replay clients, the anonymized UniFi capture and isolated file publications. See the [writer options and rollback procedure](dataset-wal.md).
 
+See the [follow-up on small direct commits](small-direct.md) for updated measurements at 256 to 4,096 rows per request.
+
 ## Which settings to use
 
 * **Continuous bulk imports with a low I/O budget** — enable durable writes and `BREAKTEST_DB_DIRECT_COMMIT=1`. Try eight concurrent producers with 50,000-row compressed column batches. Adjust concurrency to the available memory and observe retries. Leave sync serial for this workload. With eight writers, serial direct reached 9.19M rows/s on macOS and 10.53M on Linux. It used less CPU time and peak memory than parallel sync in these single sustained trials. The direct path already supported sharing commits. Increasing concurrency produced a larger gain than changing the sync implementation.
