@@ -1,10 +1,13 @@
 #![cfg(feature = "server")]
+#[path = "influx_wal/modes.rs"]
+mod modes;
+
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     time::Duration,
 };
@@ -20,12 +23,15 @@ impl Drop for Server {
         let _ = fs::remove_dir_all(&self.root);
     }
 }
-fn start(root: &PathBuf, addr: &str) -> Child {
+fn start(root: &Path, addr: &str) -> Child {
     start_with_direct(root, addr, false)
 }
-fn start_with_direct(root: &PathBuf, addr: &str, direct: bool) -> Child {
+fn start_with_direct(root: &Path, addr: &str, direct: bool) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_breaktest-db"));
     command.env("BREAKTEST_DB_DIRECT_COMMIT", if direct { "1" } else { "0" });
+    launch(root, addr, command)
+}
+fn launch(root: &Path, addr: &str, mut command: Command) -> Child {
     let routes = root.join("routes.json");
     command.env_remove("BREAKTEST_DB_INFLUX_ROUTES");
     if routes.exists() {
@@ -401,12 +407,15 @@ fn routed_writer_can_send_untagged_points_without_a_host_column() {
 
 impl Server {
     fn configure(&mut self, policy: &str) {
+        self.write_config(policy);
+        self.reboot();
+    }
+    fn write_config(&self, policy: &str) {
         let toml = format!(
             "[server]\nlisten = {:?}\ndata_dir = {:?}\n{}",
             self.addr, self.root, policy
         );
         fs::write(self.root.join("server.toml"), toml).unwrap();
-        self.reboot();
     }
 }
 
