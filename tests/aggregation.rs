@@ -137,6 +137,9 @@ fn upgraded_generations_merge_with_published_and_failed_flush_buffers_once() {
     call(&db, "upgrade", &json!({})).unwrap();
     append(&db, json!([[5, 20, "published"], [6, 30, "tail"]]));
     call(&db, "flush", &json!({})).unwrap();
+    // Block publication before the background worker can see the retry row.
+    let pending = root.join(".catalog.pending");
+    fs::create_dir(&pending).unwrap();
     append(&db, json!([[6, 40, "retry"]]));
     let q = json!({"table":"points","start":0,"end":7,"interval":7,
         "aggregates":[["avg","watts"],["count","*"],["first","state"],["last","state"]]});
@@ -144,8 +147,6 @@ fn upgraded_generations_merge_with_published_and_failed_flush_buffers_once() {
     assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
 
     // Keep an unpublished buffer frozen and verify the writer and reader snapshots independently.
-    let pending = root.join(".catalog.pending");
-    fs::create_dir(&pending).unwrap();
     assert!(call(&db, "flush", &json!({})).is_err());
     assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
     assert_eq!(
