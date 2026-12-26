@@ -76,16 +76,27 @@ pub(super) fn late_prepared(s:&mut State,mut loc:Groups,mut tx:Groups) {
     let _profile=crate::engine::profile::span("chart_late_commit");
     if !s.chart_aggregates {return;}
     let end=s.frontier*1_000_000;
-    let newest=loc.keys().chain(tx.keys()).map(|(t,_)|*t).max().unwrap_or(end);
-    let mut future_loc=Groups::new();let mut future_tx=Groups::new();
-    loc.retain(|(t,k),v| {if *t>=end {future_loc.insert((*t,k.clone()),*v);false}else{true}});
-    tx.retain(|(t,k),v| {if *t>=end {future_tx.insert((*t,k.clone()),*v);false}else{true}});
-    for (which,groups) in [future_loc,future_tx].into_iter().enumerate() {
-        for ((t,k),v) in groups {
-            if t<s.prepared_charts.floor {continue;}
-            let pair=s.prepared_charts.seconds.entry(t).or_default();let g=if which==0 {&mut pair.0}else{&mut pair.1};
-            if !g.contains_key(&(t,k.clone())) {s.prepared_charts.bytes+=128+k.len()*24+k.iter().flatten().map(Vec::len).sum::<usize>();}
-            let a=g.entry((t,k)).or_default();a.0+=v.0;a.1+=v.1;
+    let mut newest = end;
+    // Keep corrections for write() and move pending keys directly into the
+    // per-second maps. An empty row sorts before any key at the frontier.
+    for (which, groups) in [&mut loc, &mut tx].into_iter().enumerate() {
+        let pending = if groups.first_key_value().is_some_and(|((t, _), _)| *t < end) {
+            groups.split_off(&(end, Vec::new()))
+        } else {
+            std::mem::take(groups)
+        };
+        for ((t, k), v) in pending {
+            newest = newest.max(t);
+            if t < s.prepared_charts.floor { continue; }
+            let pair = s.prepared_charts.seconds.entry(t).or_default();
+            let g = if which == 0 { &mut pair.0 } else { &mut pair.1 };
+            let a = g.entry((t, k)).or_insert_with_key(|(_, key)| {
+                s.prepared_charts.bytes += 128 + key.len() * 24
+                    + key.iter().flatten().map(Vec::len).sum::<usize>();
+                (0, 0)
+            });
+            a.0 += v.0;
+            a.1 += v.1;
         }
     }
     if s.prepared_charts.bytes>8*1024*1024 {s.prepared_charts.reset_through(newest);}
@@ -169,4 +180,38 @@ pub(super) fn query(s:&State,q:&Value)->Result<Value> {
         }
     }
     Ok(json!({"read_stats":{"aggregate_rows":aggregate_rows.get(),"raw_rows":raw_rows.get()},"coverage":{"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown},"columns":["time",if location {"location"}else{"transaction_name"},"sum","count"],"rows":groups.into_iter().map(|((t,name),(sum,n))|json!([t,name,sum,n])).collect::<Vec<_>>()}))
+}
+
+#[test]
+fn mixed_corrections_merge_pending_keys_and_charge_each_once() {
+    let dir = std::env::temp_dir().join(format!("bt-chart-merge-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(
+        &dir,
+        json!({"epochs":[1],"run_id":"chart","block_seconds":10}),
+    )
+    .unwrap();
+    s.checkpoint().unwrap();
+    s.close(0, vec![]).unwrap();
+    let loc = vec![Some(b"sample".to_vec()), None, Some(b"remote".to_vec())];
+    let tx = vec![Some(b"transaction".to_vec())];
+    let groups = |key: &Row| {
+        Groups::from([
+            ((0, key.clone()), (12, 1)),
+            ((1_000_000, key.clone()), (7, 1)),
+        ])
+    };
+    for _ in 0..2 {
+        late_prepared(&mut s, groups(&loc), groups(&tx));
+        let p = &s.prepared_charts;
+        assert_eq!(p.seconds.len(), 1);
+        let (locations, transactions) = &p.seconds[&1_000_000];
+        assert_eq!(p.bytes, charge(locations) + charge(transactions));
+    }
+    let (locations, transactions) = s.prepared_charts.take(1_000_000).unwrap();
+    assert_eq!(locations[&(1_000_000, loc)], (14, 2));
+    assert_eq!(transactions[&(1_000_000, tx)], (14, 2));
+    assert_eq!(s.prepared_charts.bytes, 0);
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
 }

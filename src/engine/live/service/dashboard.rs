@@ -6,7 +6,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Dashboard {
     last_window: Mutex<Option<Instant>>,
-    last_chart: Mutex<Option<Instant>>,
+    last_chart: Mutex<Option<(Instant, i64, i64)>>,
     current: Mutex<Option<Arc<View>>>,
 }
 
@@ -21,6 +21,7 @@ struct View {
     frontier: i64,
     sources: Vec<(i64, bool)>,
     first: i64,
+    end: i64,
     rows: Vec<(i64, u32, ChartStats)>,
     labels: BTreeMap<u32, Row>,
     unknown: bool,
@@ -34,29 +35,34 @@ impl Dashboard {
         }
         let engine = s.engine.as_ref()?;
         // A disconnected dashboard must not keep imposing work on later commits.
-        let recent = |at: &Mutex<Option<Instant>>| {
-            at.lock()
-                .unwrap()
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
-        };
-        let chart = recent(&self.last_chart);
-        if !chart && !recent(&self.last_window) {
+        let recent = |t: Instant| t.elapsed() < Duration::from_secs(5);
+        // Only copy the requested closed seconds. A historical query should
+        // never force every producer to snapshot an unrelated live tail.
+        let chart = self
+            .last_chart
+            .lock()
+            .unwrap()
+            .filter(|(at, _, _)| recent(*at))
+            .and_then(|(_, first, end)| {
+                let end = end.min(s.frontier);
+                (first < end
+                    && end - first <= 16
+                    && s.chart_cache
+                        .first_key_value()
+                        .is_some_and(|(&t, _)| t <= first))
+                .then_some((first, end))
+            });
+        let window = || self.last_window.lock().unwrap().is_some_and(recent);
+        if chart.is_none() && !window() {
             return None;
         }
-        let first = s
-            .chart_cache
-            .first_key_value()
-            .map_or(s.frontier, |(&k, _)| k.max(s.frontier - 16).min(s.frontier));
-        let span = s.chart_cache.range(first..s.frontier);
-        let count: usize = if chart {
-            span.clone().map(|(_, m)| m.len()).sum()
-        } else {
-            0
-        };
+        let (first, end) = chart.unwrap_or((s.frontier, s.frontier));
+        let span = s.chart_cache.range(first..end);
+        let count: usize = span.clone().map(|(_, m)| m.len()).sum();
         let mut rows = Vec::new();
         let mut labels = BTreeMap::new();
         let mut floor = s.frontier;
-        if chart && count <= 512 && engine.labels.len() <= 256 {
+        if chart.is_some() && count <= 512 && engine.labels.len() <= 256 {
             let bytes = engine
                 .labels
                 .values()
@@ -72,10 +78,14 @@ impl Dashboard {
                 floor = first;
             }
         }
+        if floor >= end && !window() {
+            return None;
+        }
         let (latest, stable) = s.window_bounds();
         let view = View {
             frontier: s.frontier * 1_000_000,
             first: floor * 1_000_000,
+            end: end * 1_000_000,
             rows,
             labels,
             sources: s
@@ -102,12 +112,17 @@ impl Dashboard {
             }
             _ => return None,
         };
-        let interest = if window {
-            &self.last_window
+        if window {
+            *self.last_window.lock().unwrap() = Some(Instant::now());
         } else {
-            &self.last_chart
-        };
-        *interest.lock().unwrap() = Some(Instant::now());
+            let a = q["start_us"].as_i64()?;
+            let b = q["end_us"].as_i64()?;
+            if a < 0 || b <= a || b > MAX_SECONDS * 1_000_000 {
+                return None;
+            }
+            *self.last_chart.lock().unwrap() =
+                Some((Instant::now(), a / 1_000_000, (b + 999_999) / 1_000_000));
+        }
         let v = self.current.lock().unwrap().clone()?;
         if window {
             let (latest, stable, inc, changes) = &v.window;
@@ -117,7 +132,7 @@ impl Dashboard {
         }
         let a = q["start_us"].as_i64()?;
         let b = q["end_us"].as_i64()?;
-        if a < 0 || a < v.first || b <= a || b > v.frontier || b > MAX_SECONDS * 1_000_000 {
+        if a < v.first || b > v.end {
             return None;
         }
         let coverage = json!({"frontier_us":v.frontier,"sealed":false,"gaps":[],"unknown":v.unknown,
@@ -200,5 +215,40 @@ fn dashboard_isolation_during_late_correction() {
     assert!(d.read(&q, None).is_none());
     drop(s);
     drop(lock);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn historical_snapshot_only_serves_the_requested_cached_interval() {
+    use crate::engine::live::tests::full_batch;
+    let dir = std::env::temp_dir().join(format!("bt-dashboard-range-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(
+        &dir,
+        json!({"epochs":[1],"run_id":"chart","block_seconds":10}),
+    )
+    .unwrap();
+    s.checkpoint().unwrap();
+    s.accept_full(0, 1, 1, "test-boundary", &full_batch("chart", 5))
+        .unwrap();
+    s.commit_watermark(0, 1, 1, 20_000_000).unwrap();
+    let d = Dashboard::default();
+    let query = |a, b| json!({"table":"requests_aggregated_1s","start_us":a,"end_us":b});
+    let q = query(0, 1_000_001);
+    let expected = s.read(&q).unwrap();
+    assert!(!expected["rows"].as_array().unwrap().is_empty());
+    assert!(d.read(&q, None).is_none());
+    {
+        let _guard = d.publish(&s).unwrap();
+        assert_eq!(d.read(&q, None), Some(expected));
+        // A wider request cannot infer that unselected seconds are empty.
+        assert!(d.read(&query(0, 2_000_001), None).is_none());
+        assert!(d.read(&query(0, 20_000_000), None).is_none());
+    }
+    assert!(d.publish(&s).is_none());
+    assert!(d.read(&q, None).is_none());
+    s.commit_watermark(0, 1, 1, 70_000_000).unwrap();
+    assert!(d.publish(&s).is_none());
+    drop(s);
     fs::remove_dir_all(dir).unwrap();
 }

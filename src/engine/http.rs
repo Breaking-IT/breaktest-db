@@ -20,6 +20,21 @@ pub(super) enum Body {
     },
 }
 
+// A TCP_NODELAY socket otherwise sends even small acknowledgements in
+// separate header and body writes. Keep streamed results out of this path.
+fn write_response(out: &mut impl Write, header: &[u8], body: &[u8]) -> io::Result<()> {
+    let mut parts = &mut [io::IoSlice::new(header), io::IoSlice::new(body)][..];
+    while !parts.is_empty() {
+        match out.write_vectored(parts) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => io::IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl Body {
     pub(super) fn len(&self) -> u64 {
         match self {
@@ -305,9 +320,10 @@ pub(super) fn connection<B: Backend>(
         bytes.len(),
         if keep_alive { "keep-alive" } else { "close" }
     );
-    let sent = socket
-        .write_all(header.as_bytes())
-        .and_then(|_| bytes.send(socket));
+    let sent = match bytes {
+        Body::Bytes(body) => write_response(socket, header.as_bytes(), &body),
+        stream => socket.write_all(header.as_bytes()).and_then(|_| stream.send(socket)),
+    };
     if code == 413 && sent.is_ok() {
         // Send FIN before closing. On Linux, closing with queued request bytes
         // can reset the connection and discard the client's 413 response.
@@ -742,5 +758,55 @@ pub(super) fn run<B: Backend>(
             eprintln!("storage_shutdown_failed: {other:?}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+        calls: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[io::IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, parts: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let start = self.bytes.len();
+            self.bytes
+                .extend(parts.iter().flat_map(|p| p.iter()).take(self.limit));
+            Ok(self.bytes.len() - start)
+        }
+    }
+
+    #[test]
+    fn response_retries_short_writes_across_the_header_boundary() {
+        for limit in [1, 5, 6, 7, 64] {
+            for body in [b"body".as_slice(), b""] {
+                let mut out = ShortWriter {
+                    limit,
+                    ..Default::default()
+                };
+                write_response(&mut out, b"header", body).unwrap();
+                assert_eq!(out.bytes, [b"header".as_slice(), body].concat());
+                assert_eq!(out.calls, 1 + out.bytes.len().div_ceil(limit));
+            }
+        }
+        let err = write_response(&mut ShortWriter::default(), b"header", b"body").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 }
