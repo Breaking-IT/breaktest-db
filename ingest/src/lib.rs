@@ -698,6 +698,12 @@ mod tag_tests {
         );
         for bytes in [frame, &compressed] {
             assert_eq!(decode(bytes).unwrap(), b);
+            let (projected, receipt) = decode_projected(bytes, |pairs| pairs.len()).unwrap();
+            assert_eq!(receipt, digest(&b).unwrap());
+            assert_eq!(projected.tag_sets, vec![3usize]);
+            assert_eq!(projected.metadata, b.metadata);
+            assert_eq!(projected.requests, b.requests);
+            assert_eq!(projected.series, b.series);
             assert_eq!(
                 decode_with_digest(bytes).unwrap(),
                 (b.clone(), digest(&b).unwrap())
