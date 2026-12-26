@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 from ..influx_export import source, types, escaped, field, NoRedirect
 from .store import MAX_TIME, MAX_ROWS, PREFIX
-from .query import nanos, stamp, SECOND
+from .timestamps import nanos, stamp, SECOND
 
 
 def limit(points):

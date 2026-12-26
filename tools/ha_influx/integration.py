@@ -5,7 +5,6 @@ import os
 import json
 import pathlib
 import tempfile
-import threading
 import subprocess
 import socket
 import time
@@ -17,8 +16,7 @@ from influxdb import InfluxDBClient as V1
 from influxdb_client import InfluxDBClient as V2
 from influxdb_client.client.write_api import SYNCHRONOUS
 from .store import Store, PROFILE, route
-from .server import Gateway
-from .query import stamp, SECOND
+from .timestamps import stamp, SECOND
 from .migrate import v1, v2, migrate
 
 BASE = 1740000000 * SECOND
@@ -89,6 +87,7 @@ class Compatibility(unittest.TestCase):
             BREAKTEST_DB_ADMIN_TOKEN=ADMIN,
             BREAKTEST_DB_DATASET_READ_TOKEN=READ,
             BREAKTEST_DB_INFLUX_BUCKET="ha",
+            BREAKTEST_DB_INFLUX_QUERY_DATASET="ha",
             BREAKTEST_DB_INFLUX_ROUTES=str(routes),
             HA_WRITE_TOKEN=WRITE,
         )
@@ -114,11 +113,7 @@ class Compatibility(unittest.TestCase):
                 time.sleep(0.025)
         else:
             self.fail("startup timeout")
-        gw = Gateway(0, self.store)
-        self.url = f"http://127.0.0.1:{gw.server_port}"
-        self.addCleanup(gw.server_close)
-        self.addCleanup(gw.shutdown)
-        threading.Thread(target=gw.serve_forever, daemon=True).start()
+        self.url = self.store.base
 
     def compare_ql(self):
         with one(self.url, READ) as db, one(REF1, "") as ref:
@@ -237,7 +232,7 @@ class Compatibility(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "401"):
                 c.query("SHOW DATABASES")
         with two(self.url, READ) as c:
-            with self.assertRaisesRegex(Exception, "401"):
+            with self.assertRaisesRegex(Exception, "403"):
                 c.write_api(write_options=SYNCHRONOUS).write("ha", record=DATA)
             with self.assertRaisesRegex(Exception, "400"):
                 c.query_api().query('from(bucket:"other") |> range(start: -1h)')
@@ -266,6 +261,47 @@ class Compatibility(unittest.TestCase):
                 ),
                 [],
             )
+
+    def test_native_scope_and_opt_in(self):
+        for token in (ADMIN, WRITE, "x" * 48):
+            with one(self.url, token) as db:
+                with self.assertRaisesRegex(Exception, "401"):
+                    db.query("SHOW DATABASES")
+            with two(self.url, token) as db:
+                with self.assertRaisesRegex(Exception, "401"):
+                    db.query_api().query("buckets()")
+
+        # A normal server built with the feature still needs an explicit target.
+        addr = f"127.0.0.1:{free_port()}"
+        env = dict(
+            os.environ,
+            BREAKTEST_DB_ADMIN_TOKEN=ADMIN,
+            BREAKTEST_DB_INFLUX_BUCKET="ha",
+            BREAKTEST_DB_DATASET_READ_TOKEN=READ,
+        )
+        env.pop("BREAKTEST_DB_INFLUX_QUERY_DATASET", None)
+        with tempfile.TemporaryDirectory() as root:
+            with subprocess.Popen(
+                [os.environ.get("BTDB", "target/release/btdb"), "serve", root, addr],
+                env=env,
+            ) as proc:
+                try:
+                    for _ in range(200):
+                        try:
+                            with socket.create_connection(
+                                ("127.0.0.1", int(addr.split(":")[1]))
+                            ):
+                                break
+                        except OSError:
+                            time.sleep(0.025)
+                    with one("http://" + addr, READ) as db:
+                        with self.assertRaisesRegex(Exception, "404"):
+                            db.query("SHOW DATABASES")
+                    with two("http://" + addr, READ) as db:
+                        with self.assertRaisesRegex(Exception, "404"):
+                            db.query_api().query("buckets()")
+                finally:
+                    proc.terminate()
 
     def test_empty_and_scoped(self):
         with one(self.url, READ) as db:

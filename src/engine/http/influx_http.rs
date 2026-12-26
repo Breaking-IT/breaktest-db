@@ -54,7 +54,7 @@ fn chunk_boundaries_and_budget() {
     }
 }
 
-/// Only Influx writes accept a v1 Basic password. Native routes remain Bearer-only.
+/// Only Influx endpoints accept a v1 Basic password. Native routes remain Bearer-only.
 pub(super) fn token(auth: &str, v1: bool) -> Result<std::borrow::Cow<'_, str>, String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     if let Some(t) = auth

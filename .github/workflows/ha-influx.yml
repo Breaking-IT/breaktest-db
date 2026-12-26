@@ -24,5 +24,6 @@ jobs:
         with:
           python-version: '3.13'
       - run: python3 -m pip install -r tools/ha_influx/requirements-test.txt
-      - run: cargo build --locked --release --bin btdb
+      - run: cargo build --locked --release --features influx-query --bin btdb
+      - run: cargo test --locked --release --features influx-query --lib influx_query
       - run: bash tools/ha_influx/test.sh

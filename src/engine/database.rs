@@ -21,7 +21,7 @@ pub(super) fn scoped_token(key: &str, token: &str) -> bool {
 }
 
 #[cfg(feature = "server")]
-fn dataset_reader(store: &datasets::Store, path: &str, token: &str) -> bool {
+pub(super) fn dataset_reader(store: &datasets::Store, path: &str, token: &str) -> bool {
     let Some((id, op)) = path
         .strip_prefix("/datasets/")
         .and_then(|s| s.split_once('/'))

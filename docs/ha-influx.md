@@ -1,12 +1,14 @@
 # Move Home Assistant InfluxDB sensors and history to BreakTest DB
 
-The optional gateway accepts a subset of InfluxQL and Flux from [Home Assistant's built-in integration](https://www.home-assistant.io/integrations/influxdb/). It runs as a separate process. BreakTest DB holds all points. The gateway translates reads into dataset queries and forwards writes to the existing Influx writer. The standard Rust server, its image and embedded clients need no changes. For write-only installations use [direct ingestion](home-assistant.md).
+BreakTest DB can serve [Home Assistant's built-in InfluxDB integration](https://www.home-assistant.io/integrations/influxdb/) on its normal HTTP port. The Rust server accepts the existing line-protocol writes, translates a subset of InfluxQL and Flux into dataset reads, and returns JSON or annotated CSV. Both directions use one process, one dataset and the same listener.
 
-Use Python 3.11+ from the root of this checkout. Only differential testing requires Python packages or Docker. This is a single-dataset service for trusted HA clients. Keep the listener on loopback. For a remote Home Assistant instance use a TLS reverse proxy with network restrictions and request limits. Run the gateway and migrations on a separate host or with resource limits if sharing hardware with a load test. Dataset requests still use database resources.
+Build the server with `cargo build --locked --release --features influx-query --bin btdb`. This feature is off in standard builds. It adds no dependencies. The server exposes reads only for the dataset named by `BREAKTEST_DB_INFLUX_QUERY_DATASET`. Leave the setting unset to disable both query endpoints. For write-only installations use [direct ingestion](home-assistant.md).
+
+The optional setup, check and history transfer commands use Python 3.11+ from this checkout and exit after use. The running database requires no Python installation. Only differential testing requires Python packages or Docker. Keep the listener on loopback or use a TLS reverse proxy with network restrictions for remote HA clients.
 
 ## 1. Prepare an isolated destination
 
-Choose a fresh dataset and keep your original InfluxDB running. The example uses a separate BreakTest server on port 8099, gateway on 8087 and source on 8086. Set three independent random secrets of at least 32 ASCII characters in a private environment. Save them securely for restarts. The gateway needs only HA_WRITE_TOKEN and HA_READ_TOKEN.
+Choose a fresh dataset and keep your original InfluxDB running. The example uses BreakTest DB on port 8099 and source InfluxDB on 8086. Set three independent random secrets of at least 32 ASCII characters in a private environment. Save them securely for restarts.
 
 ```sh
 umask 077
@@ -17,13 +19,14 @@ mkdir -p .btdb/ha
 export BREAKTEST_DB_INFLUX_ROUTES="$PWD/.btdb/ha/routes.json"
 python3 -m tools.ha_influx routes > "$BREAKTEST_DB_INFLUX_ROUTES"
 export BREAKTEST_DB_INFLUX_BUCKET=ha
+export BREAKTEST_DB_INFLUX_QUERY_DATASET=ha
 export BREAKTEST_DB_DATASET_READ_TOKEN="$HA_READ_TOKEN"
-btdb serve .btdb/ha/data 127.0.0.1:8099
+target/release/btdb serve .btdb/ha/data 127.0.0.1:8099
 ```
 
 For an existing service, merge the generated route into the private file and configure a [reader scoped to ha](configuration.md#dataset-readers). Preserve all existing credentials. A TOML ingestion section takes precedence over JSON routes. The generated mapping distinguishes extra tags using the reserved prefix `tag:`. Older unprefixed extras cannot reliably distinguish tags from fields.
 
-In another shell with the same secrets, create the dataset once. The check command sends an authenticated empty write, reads the samples schema through a narrow query and lists measurements.
+In another shell with the same secrets, create the dataset once. The check command sends an authenticated empty write, reads the samples schema through a narrow query and lists measurements after validating InfluxQL discovery.
 
 ```sh
 ha_db() { python3 -m tools.ha_influx --url http://127.0.0.1:8099 --dataset ha "$@"; }
@@ -54,18 +57,13 @@ The importer discovers measurements and maps units such as °C, %, m³ and kWh t
 
 ## 3. Query and switch connections
 
-Remove source credentials from the gateway environment. Run under a supervisor with the working directory set to the checkout root.
-
-```sh
-unset INFLUX_TOKEN INFLUX_USERNAME INFLUX_PASSWORD
-ha_db serve --port 8087
-```
+Keep source credentials out of the server environment. After migration, unset INFLUX_TOKEN, INFLUX_USERNAME and INFLUX_PASSWORD in the migration shell. Run `ha_db check` once more. The server is already listening on the destination port.
 
 Before redirecting production writes, compare the actual sensor queries against both databases. Reuse queries within the supported subset. Configure the integration writer and query sensors separately.
 
 | Setting | Writer | Query sensors |
 | --- | --- | --- |
-| URL | Gateway URL or direct BreakTest writer | Gateway URL |
+| URL | http://127.0.0.1:8099 | http://127.0.0.1:8099 |
 | v2 bucket and organization | ha and home | ha and home |
 | v2 token | HA_WRITE_TOKEN | HA_READ_TOKEN |
 | v1 database and username | ha and a nonempty username | ha and a nonempty username |
@@ -78,17 +76,31 @@ Organization is accepted for client compatibility. The configured dataset and cr
 - InfluxQL `GET` or form `POST /query` supports SHOW DATABASES, MEASUREMENTS, FIELD KEYS and TAG KEYS. SELECT accepts one field or function, aliases, a measurement, AND comparisons, UTC time bounds, now() with fixed offsets, GROUP BY tags and time, fill with null, none, previous or a number, ORDER BY time, LIMIT and OFFSET. Functions include mean, min, max, sum, count, first, last, spread, difference, derivative and integral. The last three use raw points and default second units.
 - Flux `POST /api/v2/query` returns annotated CSV. Supports buckets(), from, range, initial filter stages with AND comparisons, group, keep, sort, limit, aggregateWindow over populated windows, first, last, mean, sum, count, min, max and integral with range bounds. Includes strings.containsStr, literal identifiers with optional anchors for regexp.matchRegexpString and mapping _time into _value. Window counts require createEmpty false. Use bounded ranges. Arbitrary programs, joins, custom functions, calendar intervals, multi-statement queries and management commands are outside scope.
 - Query example for v1 is `select mean(value) as value from "°C" where "entity_id" = 'hall' and time > now() - 1h`. For v2 use `from(bucket:"ha") |> range(start: -1h) |> filter(fn: (r) => r._field == "value" and r.entity_id == "hall") |> mean(column: "_value")`.
-- Time and common tag equalities are pushed into native reads. Simple first and last selectors use a bounded timestamp lookup. Other queries including field discovery can hit the native 100,000-row or 32 MiB input budget. Flux expansion and responses are also bounded. Two queries may run concurrently. Reduce the interval or narrow the entity filter if a request exceeds a budget.
-- The underlying dataset is append-only. The gateway merges fields at identical series timestamps in scan order. Overlapping corrections, retries suppressed by the native deduplication cache, simultaneous writers and repeated equal timestamps across segments can differ from InfluxDB overwrite behavior. Retain the source until query parity is verified.
+- Time and common tag equalities are pushed into native reads. Simple first and last selectors use a bounded timestamp lookup. Other queries including field discovery can hit the native 100,000-row or 32 MiB input budget. Flux expansion and responses are also bounded. Two compatibility queries may execute concurrently. Query memory admission is shared with native reads. Responses are limited to 16 MiB. On a shared platform instance, active HA queries and backfills consume CPU, memory and storage bandwidth. Schedule large backfills outside load tests. Reduce the interval or narrow the entity filter if a request exceeds a budget.
+- The underlying dataset is append-only. The Rust query adapter merges fields at identical series timestamps in scan order. Overlapping corrections, retries suppressed by the native deduplication cache, simultaneous writers and repeated equal timestamps across segments can differ from InfluxDB overwrite behavior. Retain the source until query parity is verified.
 
 ## Reproduce the reference tests
 
 ```sh
-cargo build --locked --release --bin btdb
+cargo build --locked --release --features influx-query --bin btdb
 python3.13 -m venv target/haenv
 . target/haenv/bin/activate
 python3 -m pip install -r tools/ha_influx/requirements-test.txt
 bash tools/ha_influx/test.sh
 ```
 
-The script starts disposable loopback InfluxDB 1.8.10 and 2.7.12 containers, exercises the [clients pinned by HA Core 2026.12.3](https://github.com/home-assistant/core/blob/2026.12.3/homeassistant/components/influxdb/manifest.json) against the reference servers and gateway, and stops the containers. It checks query data, timestamps, discovery, credential separation, partial copies, replay, verification and continued ingestion. It does not launch a full HA installation.
+The script starts disposable loopback InfluxDB 1.8.10 and 2.7.12 containers, exercises the [clients pinned by HA Core 2026.12.3](https://github.com/home-assistant/core/blob/2026.12.3/homeassistant/components/influxdb/manifest.json) against the reference servers and the Rust server directly, and stops the containers. It checks query data, timestamps, discovery, credential separation, partial copies, replay, verification and continued ingestion. It does not launch a full HA installation.
+
+## Compare platform performance
+
+Keep a release binary from the base revision. Build the default and query-enabled binaries with the same compiler, build settings and machine. Save separate copies because both builds write to the same output path.
+
+```sh
+cargo build --locked --release --bin btdb
+cp target/release/btdb target/platform
+cargo build --locked --release --features influx-query --bin btdb
+cp target/release/btdb target/native
+PYTHONPATH=tools python3 -m tools.ha_influx.benchmark /path/to/baseline/btdb target/platform target/native
+```
+
+The benchmark rotates four cases for five rounds on disposable databases. Each case ingests one million requests with dynamic tags and verifies live, sealed and filtered groups and the pooled P95. The fourth case also queries the mean of 1,000 HA readings on the same server, waiting 10 ms after each completed query. Compare rows per second and median live and sealed read latency across runs. This is a local contention check. Sustained ingestion, large historical scans and production concurrency need workload-specific testing.

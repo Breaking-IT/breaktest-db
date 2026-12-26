@@ -5,7 +5,6 @@ import os
 from urllib.error import HTTPError
 import json
 from .store import Store, PROFILE, route, secret, checked_url
-from .server import Gateway
 from . import migrate
 
 
@@ -19,8 +18,6 @@ def main():
     commands.add_parser("routes")
     commands.add_parser("create")
     commands.add_parser("check")
-    server = commands.add_parser("serve")
-    server.add_argument("--port", default=8087, type=int)
     copy = commands.add_parser("migrate")
     copy.add_argument("--source", required=True)
     copy.add_argument("--database", required=True, help="source database or bucket")
@@ -58,15 +55,10 @@ def main():
     else:
         store.write(b"")
         store.points(0, 1)
-        if args.command == "check":
-            print(
-                json.dumps(
-                    {"dataset": store.dataset, "measurements": store.measurements()}
-                )
-            )
-        else:
-            with Gateway(args.port, store) as gateway:
-                gateway.serve_forever()
+        store.check_queries()
+        print(
+            json.dumps({"dataset": store.dataset, "measurements": store.measurements()})
+        )
 
 
 if __name__ == "__main__":

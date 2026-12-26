@@ -9,6 +9,8 @@ use std::{
     time::Duration,
 };
 mod influx_http;
+#[cfg(feature = "influx-query")]
+mod influx_query;
 type Result<T> = std::result::Result<T, String>;
 const RELAY_CHUNK: usize = 1 << 20;
 pub(super) enum Body {
@@ -149,6 +151,8 @@ pub(super) fn connection<B: Backend>(
     let mut dataset_read = false;
     let mut influx = false;
     let mut gzip = false;
+    #[cfg(feature = "influx-query")]
+    let mut csv = false;
     let _ = r.get_mut().set_read_timeout(Some(Duration::from_secs(10)));
     let _ = r.get_mut().set_write_timeout(Some(Duration::from_secs(30)));
     let result = (|| -> Result<Body> {
@@ -159,13 +163,19 @@ pub(super) fn connection<B: Backend>(
             .map_err(|_| "400 request")?;
         let words: Vec<_> = line.split_whitespace().collect();
         let ping = words.len() == 3 && words[0] == "GET" && influx_http::ping(words[1]);
+        #[cfg(feature = "influx-query")]
+        let query = words.len() == 3 && influx_query::route(words[0], words[1]);
+        #[cfg(not(feature = "influx-query"))]
+        let query = false;
         if words.len() != 3
-            || (!ping && words[0] != "POST")
+            || (!ping && !query && words[0] != "POST")
             || !["HTTP/1.1", "HTTP/1.0"].contains(&words[2])
         {
             return Err("400 POST required".into());
         }
         let path = words[1].to_string();
+        #[cfg(feature = "influx-query")]
+        let query_get = query && words[0] == "GET";
         let http11 = words[2] == "HTTP/1.1";
         influx = path.starts_with("/api/v2/write?") || path.starts_with("/write?");
         let mut headers = HashMap::new();
@@ -220,6 +230,13 @@ pub(super) fn connection<B: Backend>(
             influx = true;
             return Ok(Body::Bytes(Vec::new()));
         }
+        #[cfg(feature = "influx-query")]
+        if query_get {
+            if headers.get("content-length").is_some_and(|s| s != "0") {
+                return Err("400 unexpected query body".into());
+            }
+            headers.insert("content-length".into(), "0".into());
+        }
         let len = if chunked {
             0
         } else {
@@ -237,6 +254,10 @@ pub(super) fn connection<B: Backend>(
             .map_or(MAX_REQUEST_BYTES, |s| s.write_limit());
         if influx && len > limit {
             return Err("413 write budget".into());
+        }
+        #[cfg(feature = "influx-query")]
+        if query && len > 65536 {
+            return Err("413 query budget".into());
         }
         if len > MAX_REQUEST_BYTES {
             return Err("413 body budget".into());
@@ -289,6 +310,12 @@ pub(super) fn connection<B: Backend>(
                     },
                 )?;
             return Ok(Body::Bytes(Vec::new()));
+        }
+        #[cfg(feature = "influx-query")]
+        if query {
+            csv = path.starts_with("/api/v2/query");
+            return influx_query::respond(service.database(), &path, &headers, &body, csv)
+                .map(Body::Bytes);
         }
         dataset_read = path.starts_with("/datasets/")
             && (path.ends_with("/query")
@@ -343,6 +370,12 @@ pub(super) fn connection<B: Backend>(
         bytes.len(),
         if keep_alive { "keep-alive" } else { "close" }
     );
+    #[cfg(feature = "influx-query")]
+    let header = if csv && code == 200 {
+        header.replacen("application/json", "text/csv; charset=utf-8", 1)
+    } else {
+        header
+    };
     let sent = match bytes {
         Body::Bytes(body) => write_response(socket, header.as_bytes(), &body),
         stream => socket

@@ -161,6 +161,12 @@ class Store:
             "Bearer " + self.reader,
         )
 
+    def check_queries(self):
+        params = urllib.parse.urlencode({"db": self.dataset, "q": "SHOW DATABASES"})
+        result = self.post("/query?" + params, b"", "Token " + self.reader)
+        if [self.dataset] not in result["results"][0]["series"][0]["values"]:
+            raise ValueError("query dataset mismatch")
+
     def measurements(self):
         result = self.read("tags", tag="unit", start=0, end=MAX_TIME)
         if result.get("truncated"):
