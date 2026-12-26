@@ -156,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           python tools/recovery_compat.py candidate/server --previous pin/server --profile results/profile.json
-          BT_BENCH_BLOCK_SECONDS=300 python tools/run_profile_bench.py pin --candidate candidate \
+          BT_COMPARE_LEGACY_PAYLOAD=1 BT_BENCH_BLOCK_SECONDS=300 python tools/run_profile_bench.py pin --candidate candidate \
             --baseline-profile --profile results/profile.json --rounds 2 > results/fixed.json
           python tools/workload_bench.py pin/server candidate/server results/profile.json \
             --seconds 6 --pairs 1 > results/workloads.json
