@@ -62,6 +62,20 @@ struct Resolved {
     success: bool,
 }
 
+fn single_location_charts(d: &mut Decoded, location: &Option<Vec<u8>>) {
+    // Every series in this plan shares one location, so its label
+    // histogram already contains the exact chart sum and count.
+    for (&sec, groups) in &d.groups {
+        for (&label, g) in groups {
+            let mut key = d.labels[label as usize].clone();
+            key.push(location.clone());
+            d.charts
+                .0
+                .insert((sec * 1_000_000, key), (g.sum[0], g.n[0]));
+        }
+    }
+}
+
 pub(in crate::engine::live) fn decode_native(
     run: &str,
     wire: &[u8],
@@ -242,6 +256,12 @@ pub(in crate::engine::live) fn decode_native(
         // Series vary by all tags, but the location chart uses only the
         // sampler/transaction label and location. Share a counter across
         // those variants before creating ordered chart keys.
+        let single_location = series
+            .first()
+            .filter(|first| {
+                !tag_sets.is_empty() && series.iter().all(|s| s.location == first.location)
+            })
+            .map(|first| Some(first.location.as_bytes().to_vec()));
         let mut chart_ids = HashMap::<(u32, &str), i32, crate::engine::FxBuild>::default();
         let mut ids = vec![None; series.len()];
         // Keep only the most recent second per hot key. A late row goes
@@ -280,7 +300,7 @@ pub(in crate::engine::live) fn decode_native(
                             d.labels.push(vec![sampler.clone(), transaction.clone()]);
                             label
                         });
-                    let mut key = Vec::with_capacity(6 + usize::from(s.tag_set != 0));
+                    let mut key = Vec::with_capacity(7 + usize::from(s.tag_set != 0));
                     key.extend([
                         sampler,
                         transaction,
@@ -303,10 +323,10 @@ pub(in crate::engine::live) fn decode_native(
                     d.series.push(key);
                     // Custom tags can split one sampler into many series. Keep the
                     // compact 24-byte location counters hot up to 96 KiB.
-                    if locations.len() < 4096 {
+                    if single_location.is_none() && locations.len() < 4096 {
                         locations.push((start, (0, 0)));
                     }
-                    let chart_id = if tag_sets.is_empty() {
+                    let chart_id = if tag_sets.is_empty() || single_location.is_some() {
                         id
                     } else {
                         *chart_ids.entry((label, s.location.as_str())).or_insert(id)
@@ -357,18 +377,20 @@ pub(in crate::engine::live) fn decode_native(
 
             // Native elapsed values are non-null. Fold chart preparation
             // into this pass instead of scanning the packed rows again.
-            let loc = match locations.get_mut(chart_id as usize) {
-                Some((time, loc)) if start >= *time => {
-                    if start != *time {
-                        numeric.insert((*time, chart_id), std::mem::take(loc));
-                        *time = start;
+            if single_location.is_none() {
+                let loc = match locations.get_mut(chart_id as usize) {
+                    Some((time, loc)) if start >= *time => {
+                        if start != *time {
+                            numeric.insert((*time, chart_id), std::mem::take(loc));
+                            *time = start;
+                        }
+                        loc
                     }
-                    loc
-                }
-                _ => numeric.entry((start, chart_id)).or_default(),
-            };
-            loc.0 += i64::from(r.elapsed);
-            loc.1 += 1;
+                    _ => numeric.entry((start, chart_id)).or_default(),
+                };
+                loc.0 += i64::from(r.elapsed);
+                loc.1 += 1;
+            }
             d.packed.push(packed);
         }
         for (label, (second, group)) in stats.into_iter().enumerate() {
@@ -393,6 +415,9 @@ pub(in crate::engine::live) fn decode_native(
             &d.series,
             d.tables.get("transactions").map_or(&[], Vec::as_slice),
         );
+        if let Some(location) = single_location {
+            single_location_charts(&mut d, &location);
+        }
         d.jvm = metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[], Vec::as_slice));
         d.errors =
             error_groups::stream_rows(d.tables.get("requests_error").map_or(&[], Vec::as_slice));

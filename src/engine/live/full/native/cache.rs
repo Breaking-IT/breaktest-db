@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 pub(in crate::engine::live) struct Cache([Mutex<Slot>; 4]);
 #[derive(Default)]
 struct Slot {
-    plan: Option<Arc<Plan>>,
+    pending: Option<Plan>,
+    catalog: Option<Arc<Catalog>>,
     misses: u8,
     skip: u8,
 }
@@ -18,10 +19,89 @@ struct Plan {
     location: Option<Vec<u8>>,
     mapping: Arc<OnceLock<Vec<i32>>>,
 }
+// Keep a union of accepted dictionaries. Worker batches often contain
+// different subsets of the same population. Resolve each wire key against
+// the union in a single lookup, even when no entire batch repeats.
+const MAX_SLOTS: usize = 8192;
+const KEY_BUDGET: usize = 2 << 20;
+struct Catalog {
+    source: usize,
+    dictionary: bt_ingest::Dictionary,
+    key_bytes: usize,
+    slots: Vec<(i32, usize, bool)>,
+    labels: Vec<Row>,
+    location: Option<Vec<u8>>,
+}
+impl Slot {
+    // A cold decode cannot publish an ID until storage has admitted the
+    // batch. Promote only a fully bound plan, at the next lookup.
+    fn ready(&mut self, source: usize) -> Option<Arc<Catalog>> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.source == source && p.mapping.get().is_some())
+        {
+            let plan = self.pending.take().unwrap();
+            let mapping = plan.mapping.get().unwrap();
+            let bytes = plan.dictionary.key_bytes();
+            if let Some(current) = self.catalog.as_mut().and_then(Arc::get_mut)
+                && current.source == source
+                && current.location == plan.location
+                && current.slots.len() + plan.slots.len() <= MAX_SLOTS
+                && current.key_bytes + bytes <= KEY_BUDGET
+            {
+                let mut labels: HashMap<_, _, crate::engine::FxBuild> = current
+                    .labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| (l, i))
+                    .collect();
+                let mut indices = Vec::with_capacity(plan.labels.len());
+                for label in &plan.labels {
+                    let next = labels.len();
+                    indices.push(*labels.entry(label).or_insert(next));
+                }
+                if labels.len() <= 256 {
+                    for (label, &i) in plan.labels.into_iter().zip(&indices) {
+                        if i == current.labels.len() {
+                            current.labels.push(label);
+                        }
+                    }
+                    current
+                        .dictionary
+                        .append(plan.dictionary, current.slots.len());
+                    current.key_bytes += bytes;
+                    current.slots.extend(
+                        plan.slots
+                            .into_iter()
+                            .map(|(id, label, ok)| (mapping[id], indices[label], ok)),
+                    );
+                    return self.catalog.clone();
+                }
+            }
+            // Readers holding the previous catalog always finish on their
+            // original mapping. Start afresh instead of copying a shared map.
+            self.catalog = Some(Arc::new(Catalog {
+                source,
+                dictionary: plan.dictionary,
+                key_bytes: bytes,
+                slots: plan
+                    .slots
+                    .into_iter()
+                    .map(|(id, label, ok)| (mapping[id], label, ok))
+                    .collect(),
+                labels: plan.labels,
+                location: plan.location,
+            }));
+        }
+        self.catalog
+            .as_ref()
+            .filter(|p| p.source == source)
+            .cloned()
+    }
+}
 impl Cache {
-    // A rotating set of unrelated dictionaries makes copying the next plan
-    // counterproductive. After three misses, sample one pair of consecutive
-    // batches every ten calls until reuse resumes.
+    // Back off once unrelated dictionaries have exhausted the bounded catalog.
     pub(super) fn probe(&self, source: usize) -> bool {
         let mut slot = self.0[source % self.0.len()].lock().unwrap();
         if slot.skip != 0 {
@@ -37,7 +117,7 @@ impl Cache {
         d: &mut Decoded,
         ids: &[Option<Resolved>],
     ) {
-        if d.labels.len() > 256 || ids.len() > 8192 || ids.iter().any(Option::is_none) {
+        if d.labels.len() > 256 || ids.len() > MAX_SLOTS || ids.iter().any(Option::is_none) {
             return;
         }
         let Some(first) = d.series.first() else {
@@ -48,10 +128,18 @@ impl Cache {
         }
         {
             let mut slot = self.0[source % self.0.len()].lock().unwrap();
-            if slot.misses >= 2 {
+            if slot.misses >= 3
+                || (slot.misses >= 2
+                    && slot
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|p| p.slots.len() + ids.len() > MAX_SLOTS))
+            {
                 slot.misses = 1;
-                slot.skip = 8;
-                slot.plan = None;
+                // Keep the accepted union. During churn, sample a pair of
+                // batches after a short cooldown rather than rebuilding on
+                // every new dictionary. A hit returns to probing every batch.
+                slot.skip = 5;
                 return;
             }
         }
@@ -67,14 +155,14 @@ impl Cache {
         d.binding = Some(mapping.clone());
         let mut slot = self.0[source % self.0.len()].lock().unwrap();
         slot.misses = slot.misses.saturating_add(1);
-        slot.plan = Some(Arc::new(Plan {
+        slot.pending = Some(Plan {
             source,
             dictionary,
             slots,
             labels: d.labels.clone(),
             location: first[4].clone(),
             mapping,
-        }));
+        });
     }
     pub(super) fn hit(
         &self,
@@ -82,20 +170,13 @@ impl Cache {
         source: usize,
         frame: &bt_ingest::Frame<'_>,
     ) -> Option<Decoded> {
-        let plan = self.0[source % self.0.len()].lock().unwrap().plan.clone()?;
-        if plan.source != source {
-            return None;
-        }
-        let mapping = plan.mapping.get()?;
+        let plan = self.0[source % self.0.len()]
+            .lock()
+            .unwrap()
+            .ready(source)?;
         let (ids, requests) = frame.repeated(&plan.dictionary)?;
         self.0[source % self.0.len()].lock().unwrap().misses = 0;
-        let slots: Vec<_> = ids
-            .iter()
-            .map(|&i| {
-                let (id, label, success) = plan.slots[i];
-                (mapping[id], label, success)
-            })
-            .collect();
+        let slots: Vec<_> = ids.iter().map(|&i| plan.slots[i]).collect();
         let mut d = empty(run, requests.len());
         d.labels = plan.labels.clone();
         let mut groups = vec![(i64::MIN, Stats::default()); d.labels.len()];
@@ -148,17 +229,7 @@ impl Cache {
             d.admission.first_request = Some(lo);
             d.admission.times = Some((lo, hi));
         }
-        // Every series in this plan shares one location, so its label
-        // histogram already contains the exact chart sum and count.
-        for (&sec, groups) in &d.groups {
-            for (&label, g) in groups {
-                let mut key = d.labels[label as usize].clone();
-                key.push(plan.location.clone());
-                d.charts
-                    .0
-                    .insert((sec * 1_000_000, key), (g.sum[0], g.n[0]));
-            }
-        }
+        single_location_charts(&mut d, &plan.location);
         Some(d)
     }
 }
@@ -237,4 +308,57 @@ fn reuse_requires_accepted_source_and_exact_series_and_tags() {
         .metadata
         .push((1, vec![("trace".into(), "traceid".into())]));
     misses(&batch);
+}
+
+#[test]
+fn aggregate_partial_dictionaries_remaps_labels_and_excludes_failed_plans() {
+    let cache = Cache::default();
+    let make = |keys: &[(&str, &str, bool)]| {
+        let mut batch = Batch::default();
+        for (i, &(sampler, cohort, ok)) in keys.iter().enumerate() {
+            batch.tag_sets.push(vec![("cohort".into(), cohort.into())]);
+            batch.series.push(Series {
+                run_id: "r".into(),
+                sampler: sampler.into(),
+                location: "west".into(),
+                success: ok,
+                tag_set: i as u32 + 1,
+                ..Series::default()
+            });
+            batch.requests.push(bt_ingest::Request {
+                time: 23,
+                series: i as u32,
+                elapsed: 11 + i as i32,
+                ..Default::default()
+            });
+        }
+        bt_ingest::encode(&batch).unwrap()
+    };
+    let a = ("login", "a", true);
+    let b = ("buy", "a", false);
+    let c = ("buy", "c", true);
+    let d = ("logout", "b", true);
+    let bad = ("logout", "rejected", true);
+    for (keys, ids) in [(vec![a, b], vec![4, 1]), (vec![c, d], vec![2, 6])] {
+        let w = make(&keys);
+        let (_, cold) = decode_native("r", &w, None, Some((&cache, 0))).unwrap();
+        cold.binding.unwrap().set(ids).unwrap();
+    }
+    let rejected = make(&[bad]);
+    let _ = decode_native("r", &rejected, None, Some((&cache, 0))).unwrap();
+    assert!(
+        cache
+            .hit("r", 0, &bt_ingest::Frame::new(&rejected).unwrap())
+            .is_none()
+    );
+    let union = make(&[b, d, a, c]);
+    let (_, hot) = decode_native("r", &union, None, Some((&cache, 0))).unwrap();
+    let (_, reference) = decode_native("r", &union, None, None).unwrap();
+    assert!(hot.series.is_empty());
+    assert_eq!(hot.charts, reference.charts);
+    assert_eq!(
+        hot.packed.iter().map(|r| r.series).collect::<Vec<_>>(),
+        [1, 6, 4, 2]
+    );
+    assert_eq!(hot.groups[&0][&1].errors, 1);
 }

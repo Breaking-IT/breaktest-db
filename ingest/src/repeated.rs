@@ -135,6 +135,26 @@ impl<'a> Frame<'a> {
 pub struct Dictionary(
     std::collections::HashMap<Vec<u8>, std::collections::HashMap<Vec<u8>, usize>>,
 );
+impl Dictionary {
+    /// Number of retained series and tag bytes, excluding hash table overhead.
+    /// Call once at capture, never on a request lookup.
+    pub fn key_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(key, tags)| key.len() + tags.keys().map(Vec::len).sum::<usize>())
+            .sum()
+    }
+    /// Combine validated keys and point their indices at the appended
+    /// resolution table. Equal keys can use either resolution.
+    pub fn append(&mut self, other: Self, offset: usize) {
+        for (key, tags) in other.0 {
+            self.0
+                .entry(key)
+                .or_default()
+                .extend(tags.into_iter().map(|(tag, id)| (tag, id + offset)));
+        }
+    }
+}
 struct Parts<'a> {
     series: Vec<&'a [u8]>,
     tags: Vec<&'a [u8]>,
