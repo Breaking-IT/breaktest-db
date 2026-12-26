@@ -69,7 +69,18 @@ Before redirecting production writes, compare the actual sensor queries against 
 | v1 database and username | ha and a nonempty username | ha and a nonempty username |
 | v1 password | HA_WRITE_TOKEN | HA_READ_TOKEN |
 
-Organization is accepted for client compatibility. The configured dataset and credentials determine access. Update database or bucket names embedded in queries if they differ. Test a new state change and confirm the latest reading and historical aggregates. Keep the old source and configuration until satisfied. To roll back, restore the original connections and reconcile points received since cutover. No Recorder configuration changes are required.
+Organization is accepted for client compatibility. The configured dataset and credentials determine access. Update database or bucket names embedded in queries if they differ.
+
+### Cut over the reader first
+
+The order matters when Home Assistant restores entity states on restart. In the Docker test, moving the writer first caused the last temperature of 21.5 °C to be recorded again during restart. After the next 24 °C reading, the sample count was five instead of four and the mean was 21.1 °C instead of 21 °C. These are new state events with new timestamps. The migration itself copied each point once.
+
+1. Pause or buffer events and verify the final copy. Keep the original data and connection settings for rollback. The test stops the disposable source to rule out fallback reads.
+2. Change the connection properties for the query sensors first. For YAML sensors, update their secrets and restart HA. Leave the existing InfluxDB writer pointed at the old destination during startup. An offline source can produce temporary writer connection errors.
+3. Compare sensor values, units and counts after HA finishes starting. Reconfigure the existing InfluxDB integration writer through **Settings → Devices & services**. Switch its URL and credentials to BreakTest DB without another HA restart.
+4. Resume events. Check a fresh reading and verify the count and aggregate after the normal sensor refresh. Reconcile any events buffered during the switch. On rollback restore the original connections and reconcile points received since cutover.
+
+This sequence avoids counting startup state restoration in the new dataset during cutover. Future HA restarts can still emit state events. Plan for those events when calculating sample counts or means. No Recorder configuration changes are required.
 
 ## Query coverage and limits
 
@@ -90,6 +101,22 @@ bash tools/ha_influx/test.sh
 ```
 
 The script starts disposable loopback InfluxDB 1.8.10 and 2.7.12 containers, exercises the [clients pinned by HA Core 2026.12.3](https://github.com/home-assistant/core/blob/2026.12.3/homeassistant/components/influxdb/manifest.json) against the reference servers and the Rust server directly, and stops the containers. It checks query data, timestamps, discovery, credential separation, partial copies, replay, verification and continued ingestion. It does not launch a full HA installation.
+
+## Test a real Home Assistant cutover
+
+From the checkout on Docker Desktop, with Python 3.11+ and `host.docker.internal` able to reach host loopback, run the following. The test uses random loopback ports and temporary credentials. It runs the native Rust binary on the host. Docker runs HA and the source databases. No existing HA configuration or database is used.
+
+```sh
+cargo build --locked --release --features influx-query --bin btdb
+python3 -m tools.ha_influx.e2e
+```
+
+Append `--version 1` or `--version 2` to test only one API. The test creates a fresh HA 2026.12.3 instance for each source, InfluxDB 1.8.10 and 2.7.12. It uses HA onboarding, the built-in InfluxDB config flow, four event-driven template sensors and ten query sensors. Each run checks the following.
+
+- HA writes three sets of temperature, humidity, energy and mode readings to the source. Its query sensors read back seven temperature functions, mean humidity, latest energy and latest mode.
+- The migration and verification commands compare all 12 points, including timestamps, measurements, tags and fields. InfluxDB is then stopped.
+- The same HA instance restarts with new reader connection secrets. A SHA-256 comparison verifies that `configuration.yaml`, including every sensor definition, is unchanged. The test compares entity IDs, states and units, then reconfigures the same writer entry.
+- Four new readings go through the HA writer. The test waits for HA's own polling cycle and checks all ten results, the unchanged historical interval and exactly 16 stored points. The temporary instances and their volumes are removed on exit.
 
 ## Compare platform performance
 
