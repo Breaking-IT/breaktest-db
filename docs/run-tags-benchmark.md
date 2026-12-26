@@ -1,5 +1,8 @@
 # Request tag benchmark
 
+These measurements describe the first tagged release candidate. See the
+[dynamic tag follow-up](dynamic-tags-performance.md) for the optimized engine.
+
 The DB baseline was `0f76c2c`. Both release binaries ran on the same Apple
 M4 Pro with Rust 1.98.1 over loopback HTTP. Each process used a new temporary
 store. These timings describe one workstation with other applications running.

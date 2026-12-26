@@ -41,6 +41,28 @@ Missing dimensions group as null, distinct from an empty string. A missing
 tag never matches an equality filter. See the [wire limits](../ingest/README.md)
 for reserved names and lengths.
 
+## Dynamic tags and storage
+
+Send one dictionary per batch as usual. The server can reuse a previous
+source's series IDs within the same run even when dictionary order changes.
+It checks both the exact series bytes and tag bytes and still validates
+request references, frame integrity, sequence and watermark. Changed values
+take the full admission path. The server backs off after repeated misses.
+
+This optimization covers request-only native v2 wire batches with one
+location, up to 256 sampler/transaction pairs, up to 8,192 series and at
+most 512 KiB of dictionary and header data. Four slots per run hold the
+most recent eligible dictionaries. Sources sharing a slot can evict each
+other. Embedded typed batches, metadata, transactions and mixed locations
+use the ordinary decoder. No client option is required.
+
+For smaller stores, set `"compact_request_columns": true` on
+`/runs/create` or `/profiles/create`. This omits presence flags in
+fully populated sent-byte, received-byte and latency columns. A column with
+any missing cells keeps the normal encoding. The default is off.
+**Upgrade every reader and backup or trim tool before enabling this option.**
+Older readers cannot decode dense columns. The wire protocol is unchanged.
+
 ## Query a run
 
 Send JSON to `POST /runs/shop/query` with a bearer credential. Discover
@@ -120,4 +142,4 @@ A query supports at most 16 grouping dimensions, 64 predicates, 100,000
 occupied groups across buckets and two million distinct histogram bins.
 Use shorter windows or fewer keys if a query exceeds a budget.
 
-See [benchmarks and reproduction steps](run-tags-benchmark.md).
+See the [dynamic tag benchmarks](dynamic-tags-performance.md) and [original comparison](run-tags-benchmark.md).
