@@ -125,7 +125,7 @@ def benchmark(binary, case, seconds, repeats):
         with serve(binary, root) as post:
             config = {"run_id": "demo", "source_tokens": [PRODUCER], "origin_us": 0}
             if case == "rollups":
-                config["tag_rollups"] = True
+                config.update(tag_rollups=True, tag_rollup_by=["service"])
             post("/runs/create", config)
             hello = post(RUN + "/hello", {}, PRODUCER)
             assert hello["native_v2" if tagged else "native_v1_plain"], hello
@@ -141,7 +141,7 @@ def benchmark(binary, case, seconds, repeats):
             result.update(ingest_s=round(took, 5), rows_per_s=round(SIZE*seconds/took))
             window = dict(start_us=0, end_us=seconds*1_000_000)
             summary = dict(table="requests_aggregated_1s", histograms=False,
-                           bucket_us=1_000_000, **window)
+                           bucket_us=1_000_000, start_us=0, end_us=min(seconds,60)*1_000_000)
             _, result["live_ms"] = measure(post, summary, repeats)
             tag_query = dict(table="requests_by_tag", group_by=["service"], **window)
             if tagged:
@@ -172,6 +172,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-last", action="store_true")
     parser.add_argument("--cases", nargs="+", choices=["untagged", "static", "dynamic", "rollups"],
                         default=["untagged", "static", "dynamic"])
     parser.add_argument("--seconds", type=int, default=20)
@@ -181,6 +182,8 @@ def main():
         parser.error("seconds and repeats must be positive")
     cases = ([("baseline", args.baseline)] if args.baseline else []) + [
         (case, args.binary) for case in args.cases]
+    if args.baseline and args.baseline_last:
+        cases.append(cases.pop(0))
     for case, binary in cases:
         print(json.dumps(benchmark(binary, case, args.seconds, args.repeats)), flush=True)
 

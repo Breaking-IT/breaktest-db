@@ -2,6 +2,8 @@
 
 BreakTest DB stores performance test results and time series on disk. Run it as an HTTP service for several clients or open a directory from Rust. Both use the same storage engine.
 
+[Group requests and transactions by tag](run-tags.md) or [use tags on continuous datasets](dataset-tags.md).
+
 ## Get started
 
 1. [Install BreakTest DB](install.md) from a [release package](releases.md), [Docker Hub](docker.md#run-directly-from-docker-hub) or Cargo and check that it accepts requests.

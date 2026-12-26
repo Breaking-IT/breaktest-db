@@ -2,6 +2,8 @@
 
 Use the native run API for data written by BreakTest. A run has a source for each producer, a live period and a sealed result. The controller reads the result with admin credentials.
 
+[Group requests and transactions by tag](run-tags.md) or [use tags on continuous datasets](dataset-tags.md).
+
 Producers can negotiate [binary ingestion](../ingest/README.md) during the run handshake. Existing producers can continue using multipart COPY.
 
 ## Try a known result
