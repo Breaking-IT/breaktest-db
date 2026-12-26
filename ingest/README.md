@@ -1,4 +1,15 @@
-# BreakTest binary ingress v1
+# BreakTest binary ingress
+
+## Upgrading to bt-ingest 0.2.0
+
+This release adds tagged binary ingress v2 and sparse request metadata.
+Untagged v1 payloads retain their wire format. When constructing untagged
+Rust values with struct literals, set `Series::tag_set` to zero and initialize
+`Batch::tag_sets` and `Batch::metadata` with empty vectors. You can also use
+`..Default::default()` for these fields. Use `batch.content_type()` and check
+the server's advertised capabilities before sending a tagged batch.
+
+## Binary ingress v1
 
 The Rust producer and DB share the `bt-ingest` crate. Embedded callers pass a borrowed `Batch` directly. By default, HTTP callers use `application/x-breaktest-binary-v1` with a single Zstandard frame containing a declared content size. The reference encoder adds a checksum, uses level 1 and sets a 256 KiB compression window. No multipart or additional HTTP content encoding is necessary.
 

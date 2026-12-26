@@ -223,6 +223,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/release-notes
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -235,9 +239,14 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           sha256sum *.deb *.rpm *.pkg *.tar.gz *.zip > SHA256SUMS
+          notes="Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"
+          file="$GITHUB_WORKSPACE/docs/release-notes/$VERSION.md"
+          if [[ -s "$file" ]]; then
+            notes="$(cat "$file")"$'\n\n'"$notes"
+          fi
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "BreakTest DB $VERSION" --generate-notes \
-            --notes "Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"
+            --notes "$notes"
 
   publish-crate:
     needs: publish
