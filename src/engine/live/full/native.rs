@@ -66,14 +66,32 @@ pub(in crate::engine::live) fn decode_native(
         // Both paths validate sizes and dictionary references. Use the same
         // logical payload so a retry can be recompressed. The leading 0xff
         // cannot start a COPY receipt's UTF-8 multipart boundary.
-        let mut remote;
-        let (batch, hash, tables) = match local {
-            Some(batch) => (batch, bt_ingest::digest(batch)?, batch.tables.clone()),
+        let remote;
+        let (series, requests, metadata, hash, tables, tag_sets) = match local {
+            Some(batch) => (
+                &batch.series,
+                &batch.requests,
+                &batch.metadata,
+                bt_ingest::digest(batch)?,
+                batch.tables.clone(),
+                batch
+                    .tag_sets
+                    .iter()
+                    .map(|tags| serde_json::to_vec(tags).unwrap())
+                    .collect(),
+            ),
             None => {
                 let hash;
-                (remote, hash) = bt_ingest::decode_with_digest(wire)?;
-                let tables = std::mem::take(&mut remote.tables);
-                (&remote, hash, tables)
+                (remote, hash) =
+                    bt_ingest::decode_projected(wire, |pairs| serde_json::to_vec(pairs).unwrap())?;
+                (
+                    &remote.series,
+                    &remote.requests,
+                    &remote.metadata,
+                    hash,
+                    remote.tables,
+                    remote.tag_sets,
+                )
             }
         };
         let digest = hex::encode(
@@ -82,7 +100,7 @@ pub(in crate::engine::live) fn decode_native(
                 .chain_update(hash)
                 .finalize(),
         );
-        if batch.series.iter().any(|s| s.run_id != run) {
+        if series.iter().any(|s| s.run_id != run) {
             return Err("400 native run identity".into());
         }
         let mut d = Decoded {
@@ -91,7 +109,7 @@ pub(in crate::engine::live) fn decode_native(
             admission: Admission::default(),
             series: vec![],
             series_hash: vec![],
-            packed: Vec::with_capacity(batch.requests.len()),
+            packed: Vec::with_capacity(requests.len()),
             groups: BTreeMap::new(),
             charts: Default::default(),
             jvm: vec![],
@@ -159,15 +177,10 @@ pub(in crate::engine::live) fn decode_native(
             }
         }
 
-        let tag_sets: Vec<_> = batch
-            .tag_sets
-            .iter()
-            .map(|tags| serde_json::to_vec(tags).unwrap())
-            .collect();
         // One large tag set may be referenced by many series. Bound the
         // expansion before copying it into the temporary series keys.
         let mut expanded = 0usize;
-        for s in &batch.series {
+        for s in series {
             if s.tag_set != 0 {
                 expanded += tag_sets[s.tag_set as usize - 1].len();
                 if expanded > 16 << 20 {
@@ -175,11 +188,11 @@ pub(in crate::engine::live) fn decode_native(
                 }
             }
         }
-        if !batch.metadata.is_empty() {
+        if !metadata.is_empty() {
             let rows = d.tables.entry(tags::METADATA.into()).or_default();
-            for (index, fields) in &batch.metadata {
-                let r = &batch.requests[*index as usize];
-                let s = &batch.series[r.series as usize];
+            for (index, fields) in metadata {
+                let r = &requests[*index as usize];
+                let s = &series[r.series as usize];
                 let data = serde_json::to_vec(
                     &fields
                         .iter()
@@ -211,7 +224,7 @@ pub(in crate::engine::live) fn decode_native(
         let mut labels =
             HashMap::<(&String, &Option<String>), u32, crate::engine::FxBuild>::default();
         let mut series_labels = Vec::new();
-        let mut ids = vec![None; batch.series.len()];
+        let mut ids = vec![None; series.len()];
         // Keep only the most recent second per hot key. A late row goes
         // straight into the ordered map, so advancing never overwrites it.
         // Bound both caches independently of untrusted dictionary sizes.
@@ -220,7 +233,7 @@ pub(in crate::engine::live) fn decode_native(
         let mut locations = Vec::<(i64, (i64, i64))>::new();
         let mut numeric = BTreeMap::<(i64, i32), (i64, i64)>::new();
         let mut req_lo = i64::MAX;
-        for r in &batch.requests {
+        for r in requests {
             crate::engine::memory::row();
             req_lo = req_lo.min(r.time);
             lo = lo.min(r.time);
@@ -228,7 +241,7 @@ pub(in crate::engine::live) fn decode_native(
             let second = r.time.div_euclid(1_000_000);
             let start = second * 1_000_000;
             let index = r.series as usize;
-            let s = &batch.series[index];
+            let s = &series[index];
             let id = *ids[index].get_or_insert_with(|| {
                 *by_key.entry(s).or_insert_with(|| {
                     let sampler = Some(s.sampler.as_bytes().to_vec());

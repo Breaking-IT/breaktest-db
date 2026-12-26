@@ -51,7 +51,7 @@ fn set_len(set: &TagSet, pairs_left: &mut usize, metadata: bool) -> Result<usize
     Ok(total)
 }
 
-impl Batch {
+impl<T> Decoded<T> {
     pub fn content_type(&self) -> &'static str {
         if self.has_annotations() {
             CONTENT_TYPE_V2
@@ -68,7 +68,8 @@ impl Batch {
                 .iter()
                 .any(|(name, _)| name == "tagged_transactions")
     }
-
+}
+impl Batch {
     // References are checked by the existing series pass.
     pub(crate) fn annotation_len(&self) -> Result<usize, String> {
         if !self.has_annotations() {
@@ -121,29 +122,51 @@ fn emit_set(set: &TagSet, emit: &mut impl FnMut(&[u8])) {
     }
 }
 
-impl Cursor<'_> {
-    fn annotation_text(&mut self, max: usize) -> Result<String, String> {
+pub(super) fn owned(set: &[(&str, &str)]) -> TagSet {
+    set.iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+impl<'a> Cursor<'a> {
+    fn annotation_text(&mut self, max: usize) -> Result<&'a str, String> {
         let data = self.value()?.ok_or(BAD)?;
         bounded(data.len(), max)?;
-        Ok(std::str::from_utf8(data).map_err(|_| BAD)?.to_owned())
+        std::str::from_utf8(data).map_err(|_| BAD.into())
     }
-    fn set(&mut self, remaining: &mut usize) -> Result<TagSet, String> {
+    fn set<'b>(
+        &mut self,
+        remaining: &mut usize,
+        metadata: bool,
+        scratch: &'b mut [(&'a str, &'a str); MAX_SET_WIDTH],
+    ) -> Result<&'b [(&'a str, &'a str)], String> {
         let n = self.take(1)?[0] as usize;
         bounded(n, MAX_SET_WIDTH.min(*remaining))?;
         *remaining -= n;
         if n == 0 {
             return Err(BAD.into());
         }
-        let mut set = Vec::with_capacity(n);
-        for _ in 0..n {
-            set.push((
-                self.annotation_text(MAX_KEY_BYTES)?,
-                self.annotation_text(MAX_VALUE_BYTES)?,
-            ));
+        let mut previous = "";
+        for entry in &mut scratch[..n] {
+            let k = self.annotation_text(MAX_KEY_BYTES)?;
+            let valid = if metadata {
+                valid_metadata_key(k)
+            } else {
+                valid_tag_key(k)
+            };
+            if !valid || previous >= k {
+                return Err(BAD.into());
+            }
+            previous = k;
+            *entry = (k, self.annotation_text(MAX_VALUE_BYTES)?);
         }
-        Ok(set)
+        Ok(&scratch[..n])
     }
-    pub(crate) fn annotations(&mut self, batch: &mut Batch) -> Result<(), String> {
+    pub(crate) fn annotations<T>(
+        &mut self,
+        batch: &mut Decoded<T>,
+        mut project: impl FnMut(&[(&str, &str)]) -> T,
+    ) -> Result<(), String> {
         let sets = self.count()?;
         let sparse = self.count()?;
         bounded(sets, batch.series.len())?;
@@ -163,14 +186,24 @@ impl Cursor<'_> {
         let mut remaining = MAX_PAIRS;
         batch.tag_sets.reserve_exact(sets);
         batch.metadata.reserve_exact(sparse);
+        let mut scratch = [("", ""); MAX_SET_WIDTH];
         for _ in 0..sets {
-            batch.tag_sets.push(self.set(&mut remaining)?);
-        }
-        for _ in 0..sparse {
             batch
-                .metadata
-                .push((self.count()? as u32, self.set(&mut remaining)?));
+                .tag_sets
+                .push(project(self.set(&mut remaining, false, &mut scratch)?));
         }
-        batch.annotation_len().map(|_| ())
+        let mut first = 0;
+        for _ in 0..sparse {
+            let idx = self.count()?;
+            if idx < first || idx >= batch.requests.len() {
+                return Err(BAD.into());
+            }
+            first = idx + 1;
+            batch.metadata.push((
+                idx as u32,
+                owned(self.set(&mut remaining, true, &mut scratch)?),
+            ));
+        }
+        Ok(())
     }
 }

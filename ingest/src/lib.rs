@@ -24,10 +24,13 @@ const BAD: &str = "400 invalid native batch";
 
 pub type Row = Vec<Option<Vec<u8>>>;
 
+pub type Batch = Decoded<TagSet>;
+
+/// A native batch with the tag dictionary projected into the consumer's representation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Batch {
+pub struct Decoded<T> {
     /// One-based dictionary of sorted tag sets. Zero means no tags.
-    pub tag_sets: Vec<TagSet>,
+    pub tag_sets: Vec<T>,
     /// Sorted, sparse pairs of zero-based request index and metadata.
     pub metadata: Vec<(u32, TagSet)>,
     pub series: Vec<Series>,
@@ -326,6 +329,12 @@ impl<'a> Cursor<'a> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Batch, String> {
+    parse_projected(bytes, tags::owned)
+}
+fn parse_projected<T>(
+    bytes: &[u8],
+    project: impl FnMut(&[(&str, &str)]) -> T,
+) -> Result<Decoded<T>, String> {
     let mut c = Cursor(bytes);
     let magic = c.take(4)?;
     if magic != MAGIC && magic != MAGIC_V2 {
@@ -388,14 +397,15 @@ fn parse(bytes: &[u8]) -> Result<Batch, String> {
         }
         tables.push((name, rows));
     }
-    let mut batch = Batch {
+    let mut batch = Decoded {
         series,
         requests,
         tables,
-        ..Default::default()
+        tag_sets: vec![],
+        metadata: vec![],
     };
     if magic == MAGIC_V2 {
-        c.annotations(&mut batch)?;
+        c.annotations(&mut batch, project)?;
     } else if batch.has_annotations() {
         return Err(BAD.into());
     }
@@ -416,6 +426,16 @@ pub fn decode(body: &[u8]) -> Result<Batch, String> {
 /// Decode and identify the same canonical bytes as [digest] with no second
 /// columnization pass on HTTP. Parsing rejects noncanonical encodings.
 pub fn decode_with_digest(body: &[u8]) -> Result<(Batch, [u8; 32]), String> {
+    decode_projected(body, tags::owned)
+}
+
+/// Validate and project each tag set directly from borrowed wire strings.
+/// The projection must be side-effect free: later bytes may still fail validation.
+/// The returned receipt always covers the original canonical bytes.
+pub fn decode_projected<T>(
+    body: &[u8],
+    project: impl FnMut(&[(&str, &str)]) -> T,
+) -> Result<(Decoded<T>, [u8; 32]), String> {
     if body.starts_with(MAGIC) || body.starts_with(MAGIC_V2) {
         bounded(body.len(), MAX_WIRE)?;
         let (plain, checksum) = body.split_at(body.len().checked_sub(32).ok_or(BAD)?);
@@ -423,10 +443,10 @@ pub fn decode_with_digest(body: &[u8]) -> Result<(Batch, [u8; 32]), String> {
         if checksum != hash {
             return Err(BAD.into());
         }
-        return Ok((parse(plain)?, hash));
+        return Ok((parse_projected(plain, project)?, hash));
     }
     let buf = decompress(body)?;
-    let batch = parse(&buf)?;
+    let batch = parse_projected(&buf, project)?;
     Ok((batch, Sha256::digest(&buf).into()))
 }
 
