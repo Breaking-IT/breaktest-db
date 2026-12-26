@@ -395,3 +395,54 @@ fn shared_wire_keys_stay_source_local_when_dictionary_slots_collide() {
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn whole_range_counters_match_bucketed_queries_at_dense_boundaries() {
+    let root = std::env::temp_dir().join(format!("bt-dense-tags-{}", std::process::id()));
+    let db = Embedded::open(&root, "a".repeat(48), false).unwrap();
+    let token = "b".repeat(48);
+    let cfg = db
+        .admin(
+            "/runs/create",
+            &json!({
+                "run_id":"demo","source_tokens":[token],"origin_us":0
+            }),
+        )
+        .unwrap();
+    let h = HashMap::from([
+        ("authorization".into(), format!("Bearer {token}")),
+        (
+            "x-incarnation".into(),
+            cfg["incarnation"].as_str().unwrap().into(),
+        ),
+        ("x-sequence".into(), "1".into()),
+    ]);
+    let mut b = sample();
+    b.tables.clear();
+    b.metadata.clear();
+    b.requests.clear();
+    let times = [0, 1, 255, 256, 511, 65535, 255, 255, 0, 50, 175, 1024];
+    for i in 0..3000 {
+        b.requests.push(Request {
+            time: i,
+            series: (i % 3) as u32,
+            elapsed: times[(i / 3) as usize % times.len()],
+            ..Default::default()
+        });
+    }
+    db.ingest_typed(PATH, &h, &b).unwrap();
+    for filter in [
+        json!({}),
+        json!({"service":"api"}),
+        json!({"service":"missing"}),
+    ] {
+        let mut q = json!({"table":"requests_by_tag","group_by":["service"],"tag_filters":filter,
+                         "start_us":0,"end_us":2000000});
+        let single = query(&db, q.clone());
+        q["bucket_us"] = json!(1000000);
+        let bucketed = query(&db, q);
+        assert_eq!(single["rows"], bucketed["rows"]);
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
