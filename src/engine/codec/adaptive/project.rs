@@ -10,6 +10,17 @@ pub(in crate::engine) enum Block<'a> {
     Segment(&'a [u8]),
 }
 
+/// Read the row count before projection when the timestamp frame can be
+/// skipped. The normal scan still validates the header and frame extents.
+pub(in crate::engine) fn verified_rows(data: &[u8]) -> Result<usize, String> {
+    let bytes = data.get(4..8).ok_or("503 invalid dataset block")?;
+    let n = u32::from_be_bytes(bytes.try_into().unwrap()) as usize;
+    if !(1..=8192).contains(&n) {
+        return Err("503 invalid dataset block".into());
+    }
+    Ok(n)
+}
+
 pub(in crate::engine) struct Decoder {
     zstd: zstd::bulk::Decompressor<'static>,
     scratch: Vec<u8>,

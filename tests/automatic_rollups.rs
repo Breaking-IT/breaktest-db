@@ -1344,3 +1344,87 @@ fn raw_numeric_and_histogram_scans_respect_deletions_and_null_keys() {
         json!([[0, "a", 0.25, 1, 1], [0, "b", 1.75, 3, 2]])
     );
 }
+
+#[test]
+fn raw_integer_total_merges_overlapping_blocks_masks_and_pending_rows() {
+    let dir = Temp::new("integer-total");
+    let db = dir.db(false);
+    let schema = json!({
+        "version":1,"lifecycle":"continuous",
+        "tables":{"points":[["time","timestamp_s",false],["x","int64",false],
+            ["y","int32",true],["meter","text",false],["f","float64",false]]},
+        "settings":{"flush_ms":60000,"flush_bytes":8388608,"flush_rows":50000,"max_block_rows":16}
+    });
+    call(&db, "create", &schema).unwrap();
+    // Two overlapping runs with irregular timestamps and negative values.
+    let mut input = Vec::new();
+    for pass in 0..2 {
+        let mut rows = Vec::new();
+        for i in 0..2048_i64 {
+            let time = 7 + 3 * i + i % 2;
+            let x = i - 1000 + pass;
+            let y = (i % 3 != 0).then_some(-i);
+            let drop = i % 29 == 0;
+            let f = [1e20, -1e20, 0.125, 0.25][i as usize % 4];
+            rows.push(json!([time, x, y, if drop { "drop" } else { "keep" }, f]));
+            if !drop {
+                input.push((time, x, y));
+            }
+        }
+        append(&db, Value::Array(rows));
+        flush(&db);
+    }
+    let mut q = json!({"table":"points","origin":7,"start":7,"end":7007,
+        "interval":7000,"use_rollups":false,"explain":true,
+        "aggregates":[["count","x"],["sum","x"],["count","y"],["sum","y"],["count","*"]]});
+    let all = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(all["plan"]["raw_blocks"], 256);
+    assert_eq!(all["rows"][0][1], 4096);
+    assert_eq!(all["rows"][0][2], 98304);
+    assert_eq!(all["columns"][1], "count_x");
+    confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"filters":[["meter","eq","drop"]]}),
+    );
+    append(&db, json!([[37, -5, null, "keep", 0.5]]));
+    input.push((37, -5, None));
+    for (a, b, w) in [
+        (7, 7007, 7000),
+        (11, 6115, 7000),
+        (11, 6115, 117),
+        (10, 11, 7000),
+    ] {
+        q["start"] = json!(a);
+        q["end"] = json!(b);
+        q["interval"] = json!(w);
+        let mut expected = std::collections::BTreeMap::new();
+        for &(t, x, y) in &input {
+            if !(a..b).contains(&t) {
+                continue;
+            }
+            let key = 7 + (t - 7) / w * w;
+            let e = expected.entry(key).or_insert((0, 0, 0, 0));
+            e.0 += 1;
+            e.1 += x;
+            if let Some(y) = y {
+                e.2 += 1;
+                e.3 += y;
+            }
+        }
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(t, (n, x, m, y))| json!([t, n, x, m, (m > 0).then_some(y), n]))
+            .collect();
+        assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!(expected));
+    }
+    q["start"] = json!(7);
+    q["end"] = json!(7007);
+    q["aggregates"] = json!([["sum", "f"], ["count", "x"]]);
+    let floats = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(floats["plan"]["scan_workers"], 1);
+    q["aggregates"] = json!([["first", "x"], ["last", "x"]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[7, -999, 1048]])
+    );
+}

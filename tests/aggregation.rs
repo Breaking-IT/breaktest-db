@@ -1382,3 +1382,44 @@ fn parallel_integer_partials_match_pending_rows_with_gaps_and_empty_measures() {
     q.as_object_mut().unwrap().remove("group_by");
     assert_eq!(call(&db, "aggregate", &q).unwrap(), plain);
 }
+
+#[test]
+fn raw_total_widens_before_merging_and_preserves_null_only_buckets() {
+    let dir = Temp::new("wide-total");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    // A worker's subtotal may exceed u64 even though the final sum fits.
+    // Equal timestamps must not duplicate rows or prevent splitting leaves.
+    let rows = (0..256)
+        .map(|i| {
+            json!([
+                9,
+                if (i / 2) % 2 == 0 {
+                    i64::MAX
+                } else {
+                    -i64::MAX
+                },
+                null
+            ])
+        })
+        .collect();
+    append(&db, Value::Array(rows));
+    call(&db, "flush", &json!({})).unwrap();
+    let q = json!({"table":"points","start":9,"end":10,"interval":1,
+        "use_rollups":false,"aggregates":[["count","*"],["count","watts"],["sum","watts"]]});
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[9, 256, 256, 0]])
+    );
+    append(&db, Value::Array(vec![json!([10, null, null]); 256]));
+    call(&db, "flush", &json!({})).unwrap();
+    let mut nulls = q.clone();
+    nulls["start"] = json!(10);
+    nulls["end"] = json!(11);
+    assert_eq!(
+        call(&db, "aggregate", &nulls).unwrap()["rows"],
+        json!([[10, 256, 0, null]])
+    );
+    append(&db, Value::Array(vec![json!([9, i64::MAX, null]); 3]));
+    assert!(call(&db, "aggregate", &q).unwrap_err().contains("overflow"));
+}

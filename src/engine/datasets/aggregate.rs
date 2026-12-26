@@ -502,27 +502,33 @@ impl<'a> Query<'a> {
         if !self.plan.required[col]
             || !self.fields[col]
                 .iter()
-                .all(|&id| matches!(self.metrics[id].op, Sum | Avg))
+                .all(|&id| matches!(self.metrics[id].op, Count | Sum | Avg))
             || !project::dense_i32(data, n, &self.plan.columns[col].1, &mut self.integers)
         {
             return false;
         }
         for &idx in &self.fields[col] {
+            // Dense decoding verified every row is present. Count uses
+            // exactly the same selection as sum, including clipped spans.
+            let count_only = self.metrics[idx].op == Count;
             let states = &mut self.metrics[idx].states;
             if let Some(slots) = slots {
                 for (&slot, &x) in slots.iter().zip(&self.integers) {
                     if slot != usize::MAX {
                         let state = &mut states[slot];
-                        state.integer += i128::from(x);
+                        if !count_only {
+                            state.integer += i128::from(x);
+                        }
                         state.count += 1;
                     }
                 }
             } else {
                 for span in &self.spans {
                     let xs = &self.integers[span.lo..span.hi];
-                    let partial = widened_sum(xs);
                     let state = &mut states[span.slot];
-                    state.integer += i128::from(partial);
+                    if !count_only {
+                        state.integer += i128::from(widened_sum(xs));
+                    }
                     state.count += xs.len() as u64;
                 }
             }
@@ -553,10 +559,31 @@ impl<'a> Query<'a> {
         decoder: &mut project::Decoder,
         block: project::Block<'_>,
         deleted: container::Deleted,
+        bounds: Option<(i64, i64)>,
     ) -> Result<()> {
         memory::admit("/query")?;
+        let mut mask = self.mask;
+        // Only a verified leaf can prove that every row belongs to one
+        // bucket. Its high timestamp is inclusive, the query end exclusive.
+        if let Some((lo, hi)) = bounds
+            && lo >= self.start
+            && hi < self.end
+            && deleted.is_empty()
+            && self.fields[0]
+                .iter()
+                .all(|&id| self.metrics[id].op == Count)
+            && !self.metrics.iter().any(|m| matches!(m.op, First | Last))
+            && self.lower(lo)? == self.lower(hi)?
+            && let project::Block::VerifiedContainer(data) = &block
+        {
+            let n = project::verified_rows(data)?;
+            self.spans.clear();
+            self.span(lo, 0, n)?;
+            self.time_metrics(&[])?;
+            mask &= !1;
+        }
         let mut times = Vec::new();
-        decoder.scan(block, self.fields.len(), self.mask, |col, n, data| {
+        decoder.scan(block, self.fields.len(), mask, |col, n, data| {
             if col == 0 {
                 // Only first/last use individual timestamps after grouping.
                 if deleted.is_empty()
