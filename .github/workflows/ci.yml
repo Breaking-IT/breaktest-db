@@ -155,6 +155,13 @@ jobs:
           set -euo pipefail
           cargo build --manifest-path legacy-dataset/Cargo.toml --locked --bin breaktest-db
           python tools/check_column_compatibility.py legacy-dataset/target/debug/breaktest-db candidate/server > results/wal-recovery.jsonl
+      - name: Check out the v0.5.0 compact request writer
+        if: matrix.check == 'compatibility'
+        uses: actions/checkout@v7
+        with:
+          ref: a84c3ed42ce21736752e60cd6ffb707e4ce26bd8
+          path: compact-writer
+          persist-credentials: false
       - name: Service compatibility and dataset benchmarks
         if: matrix.check == 'compatibility'
         run: |
@@ -162,6 +169,7 @@ jobs:
           candidate/embedded
           python tools/roundtrip.py candidate/server
           python tools/tag_recovery.py candidate/server
+          cargo build --manifest-path compact-writer/Cargo.toml --locked --bin breaktest-db
           python tools/recovery_compat.py candidate/server
           python tools/continuous_compat.py candidate/server
           python tools/continuous_bench.py candidate/server --years 1 --aggregate
@@ -171,7 +179,8 @@ jobs:
         if: matrix.check == 'compatibility'
         run: |
           set -euo pipefail
-          python tools/recovery_compat.py candidate/server --previous pin/server --profile results/profile.json
+          python tools/recovery_compat.py candidate/server --previous pin/server --profile results/profile.json \
+            --compact-writer compact-writer/target/debug/breaktest-db
           BT_COMPARE_LEGACY_PAYLOAD=1 BT_BENCH_BLOCK_SECONDS=300 python tools/run_profile_bench.py pin --candidate candidate \
             --baseline-profile --profile results/profile.json --rounds 2 > results/fixed.json
           python tools/workload_bench.py pin/server candidate/server results/profile.json \

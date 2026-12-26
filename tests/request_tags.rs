@@ -523,6 +523,13 @@ fn discovery_predicates_ranked_buckets_and_source_preserving_format_copy() {
     q["group_by"] = json!(["tier"]);
     q["tag_filters"] = json!({"tier":{"regex":"^prem"}});
     assert_eq!(query(&db, q)["rows"][0][2], 2);
+    for request in [
+        json!({"start_us":0,"end_us":1000000,"compact_request_columns":false}),
+        json!({"start_us":0,"end_us":1000000,"target_run_id":"demo","compact_request_columns":true}),
+        json!({"start_us":0,"end_us":1000000,"target_run_id":"legacy","compact_request_columns":null}),
+    ] {
+        assert!(db.admin("/runs/demo/trim", &request).unwrap_err().starts_with("400"));
+    }
     let copy = json!({"target_run_id":"legacy","start_us":0,"end_us":2000000,"compact_request_columns":false});
     let result = db.admin("/runs/demo/trim", &copy).unwrap();
     assert_eq!(result["bundle"]["storage_format_version"], 2);

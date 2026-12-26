@@ -20,7 +20,7 @@ struct Create {
     // Accepted as a deprecated backwards-compatible no-op for existing clients.
     #[serde(default)]
     #[allow(dead_code)]
-    compact_request_columns: Option<bool>,
+    compact_request_columns: bool,
     tag_rollup_by: Option<Vec<String>>,
     tag_rollup_us: Option<i64>,
 }

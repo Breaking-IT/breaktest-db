@@ -15,6 +15,7 @@ import struct
 import subprocess
 import tempfile
 
+from migrate_run_columns import migrate
 from restore import verify_bundle
 from roundtrip import PRODUCER, RUN, batch, restore, serve
 
@@ -176,7 +177,23 @@ def check_v1(source, writer, reader, queries):
             read_v1_bundle(marker, writer, reader, queries)
 
 
-def interrupted(writer, reader, profile, *, rollback=False):
+def check_compact_trim(root, reader, previous, query, expected):
+    if previous:
+        with serve(previous, root) as post:
+            try:
+                post(RUN + "/query", query)
+            except RuntimeError as err:
+                assert err.args[0][1] == 409
+            else:
+                raise AssertionError("legacy reader accepted a mixed v4 bundle")
+    with serve(reader, root) as post:
+        result = post(RUN + "/trim", dict(start_us=0, end_us=2_000_000))
+        assert result["bundle"]["storage_format_version"] == 2
+    with serve(previous or reader, root) as post:
+        assert post(RUN + "/query", query)["rows"] == expected
+
+
+def interrupted(writer, reader, profile, *, rollback=False, compact_writer=False, previous=None):
     batches = [batch(i) for i in range(2)]
     query = dict(table="requests_raw", start_us=0, end_us=2_000_000, limit=500)
     with tempfile.TemporaryDirectory() as work:
@@ -192,7 +209,10 @@ def interrupted(writer, reader, profile, *, rollback=False):
             else:
                 created = post("/runs/create", params)
             before = config.read_bytes()
-            assert json.loads(before)["storage_format_version"] == 1
+            stored = json.loads(before)
+            assert stored["storage_format_version"] == (2 if compact_writer else 1)
+            if compact_writer:
+                assert stored["compact_request_columns"] is True
             old = created["incarnation"]
             assert send(post, old, 1, batches[0])["accepted"] == 1
             assert post(RUN + "/checkpoint", {"compact": True})["checkpoint_seq"] == [1]
@@ -237,12 +257,10 @@ def interrupted(writer, reader, profile, *, rollback=False):
             assert sealed["sealed"] and not sealed["run_complete"]
             assert sealed["gaps"][0]["max_second"] == 2
             assert config.read_bytes() == before
-            assert (
-                json.loads((root / "demo/data/bundle.json").read_bytes())[
-                    "storage_format_version"
-                ]
-                == 2
-            )
+            marker = json.loads((root / "demo/data/bundle.json").read_bytes())
+            version = 4 if compact_writer else 2
+            assert marker["storage_format_version"] == version
+            assert marker["format"] == f"breaktest-run-bundle-v{version}"
             verified = post(RUN + "/verify")
             chart = dict(table="requests_aggregated_1s", start_us=0, end_us=2_000_000)
             series = post(RUN + "/query", chart)["rows"]
@@ -255,6 +273,13 @@ def interrupted(writer, reader, profile, *, rollback=False):
                 assert post(RUN + "/verify") == verified
                 view = post(RUN + "/snapshot")
                 assert not view["run_complete"] and view["gaps"] == sealed["gaps"]
+                if compact_writer:
+                    # Each server must be able to replay the mixed bundle to v2.
+                    migrate(post, "demo", "old_copy" if binary == writer else "new_copy")
+        if compact_writer:
+            check_compact_trim(restored, reader, previous, query, expected)
+            print(f"{writer} -> {reader} passed compact recovery, v4 restore, v2 migration and trim")
+            return
         check_v1(
             root / "demo/data", writer, reader, [(query, expected), (chart, series)]
         )
@@ -325,6 +350,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--legacy", type=Path, help="historical continuous generation writer"
     )
+    parser.add_argument("--compact-writer", type=Path, help="v0.5.0 compact writer")
     parser.add_argument("--profile", type=Path, help="application run profile")
     parser.add_argument(
         "--v1-bundle",
@@ -341,6 +367,11 @@ if __name__ == "__main__":
     for marker in args.v1_bundle:
         read_v1_bundle(marker, pin, args.binary)
         print("Historical v1 bundle passed query comparison and restore")
+    if args.compact_writer:
+        interrupted(
+            args.compact_writer, args.binary, profile,
+            compact_writer=True, previous=args.previous,
+        )
     interrupted(pin, args.binary, profile)
     if pin != args.binary:
         interrupted(args.binary, pin, profile, rollback=True)

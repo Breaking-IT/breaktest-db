@@ -22,11 +22,11 @@ Check the listed flags, schema and inventory before offering a feature.
 
 | Artifact | Accepted identifier | Available data and capabilities | Migration |
 | --- | --- | --- | --- |
-| Live run `config.json` | `storage_format_version: 2` | Compact request columns enabled. | Default on new runs. Upgrade readers before use. |
+| Live run `config.json` | `storage_format_version: 2` | Existing v0.5.0 runs can contain compact columns. | Resume with a compact-capable reader. Sealing preserves the v4 or v5 marker. |
 | Sealed run | Bundle v4 or retained v5 | Compact-capable variant of v2 or v3 respectively. Marker and numeric version must agree. | Use updated tools or make a legacy copy. |
-| Live run `config.json` | `storage_format_version: 1` or absent on older runs | Checkpoint recovery follows `recovery_contract`. Inspect the aggregate flags for available reductions. | Resume and seal normally. |
+| Live run `config.json` | `storage_format_version: 1` or absent on older runs | Checkpoint recovery follows `recovery_contract`. Inspect the aggregate flags for available reductions. | Default for new runs. Historical opt-in compact runs still need a compact-capable reader. |
 | Sealed run `bundle.json` | `breaktest-run-bundle-v1` | Individual compressed checkpoint deltas, with files listed in the inventory. | Read directly. |
-| Sealed run | `breaktest-run-bundle-v2` and storage version 2 | Indexed checkpoints in `sealed-manifest.bin`. Check the inventory for optional summaries and hardware snapshots. | Compatibility output with compact columns disabled. |
+| Sealed run | `breaktest-run-bundle-v2` and storage version 2 | Indexed checkpoints in `sealed-manifest.bin`. Check the inventory for optional summaries and hardware snapshots. | Default for newly sealed runs and replayed copies. |
 | Sealed run | `breaktest-run-bundle-v3` and storage version 3 | V2 layout plus a retained TimescaleDB aggregate snapshot. Expired raw samples cannot be recovered from it. | Used for retained imports. Keep ordinary V2 runs as they are. |
 | Dataset `profile.json` | Storage version 1 or an older profile without a partition | Generation directories. Bounded datasets can seal. Legacy continuous datasets can keep appending generations. | Optional for continuous datasets only. |
 | Dataset `profile.json` | Storage version 2 or an older profile with a calendar partition | Yearly or monthly containers plus any historical generations. Tables specify timestamp units. Rollups specify available resolutions. | Default continuous layout. Existing summaries can accelerate compatible aggregate requests. |
@@ -202,20 +202,34 @@ For example, with a 60,000 ms timeout, send activity every 10 seconds.
 
 ## Changing request column formats
 
-New runs default to live format 2 and sealed format 4 (5 for retained
-snapshots). For legacy readers set `compact_request_columns` to false
-at run creation. The wire protocol stays the same. Historical opt-in
-compact runs may still carry older markers. Use the new reader for them.
+New runs use live format 1 and canonical BTC3 request columns. They seal
+as v2 bundles, or v3 with a retained TimescaleDB snapshot. The wire
+protocol is unchanged. Canonical columns favor ingest and query speed
+and can take more disk space than compact columns.
+
+When a v0.5.0 compact run resumes, the server keeps its checkpointed
+blocks and writes new blocks in canonical form. The resulting v4 or v5
+bundle requires a compact-capable reader. This also applies to historical
+live format 1 runs that opted into compact columns. To use an older reader,
+replay a sealed run into a new v2 copy.
+
+The deprecated `compact_request_columns` field accepts only booleans.
+On `/runs/create` and `/profiles/create` either value selects canonical
+columns. On `/runs/{id}/trim`, supplying either value requires a distinct
+`target_run_id` to protect the source. Omit the field for an in-place trim.
+An in-place trim also re-encodes the remaining rows and replaces a compact
+bundle with a v2 bundle.
 
 Back up the store first. Use a current writable server on loopback and
 set `BREAKTEST_DB_ADMIN_TOKEN` in the environment. Allow free space for
 a second complete copy. Choose an unused run ID.
 
 ```sh
-python3 tools/migrate_run_columns.py shop shop_compact --port 8080
-python3 tools/migrate_run_columns.py shop_compact shop_legacy --port 8080 --legacy
+python3 tools/migrate_run_columns.py shop shop_v2 --port 8080
 ```
 
+The tool explicitly requests canonical output so it also works against
+v0.5.0. The deprecated `--legacy` option has the same effect as omitting it.
 The tool calls the admin trim endpoint with the full time range. It
 requires sealed input and a different target ID. It leaves the original
 directory in place, recreates derived data and verifies row counts and

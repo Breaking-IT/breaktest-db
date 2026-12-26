@@ -694,8 +694,13 @@ impl Service {
                 Value::Null => id.to_string(),
                 t => t.as_str().filter(|t| valid_id(t)).ok_or("400 target_run_id")?.to_string(),
             };
-            if v.get("compact_request_columns").is_some_and(|x| !x.is_boolean()) {
-                return Err("400 compact_request_columns".into());
+            if let Some(compact) = v.get("compact_request_columns") {
+                if !compact.is_boolean() {
+                    return Err("400 compact_request_columns".into());
+                }
+                if target == id {
+                    return Err("400 format migration needs a new target_run_id".into());
+                }
             }
             let publication_lock = crate::platform::private_options().write(true).create(true).truncate(false).open(self.root.join(format!(".publish-{target}.lock")))
                 .map_err(|_| "503 publication lock")?;
