@@ -14,6 +14,8 @@ import (
 
 // Operation and Fields are retained for 0.1.0 dashboard targets.
 type query struct {
+	Run                                             string
+	TagFilters                                      map[string]string
 	Dataset, Table, Mode, Operation, Separator      string
 	Fields, GroupBy, Legends                        []string
 	Filters, Calculate                              []json.RawMessage
@@ -49,7 +51,7 @@ func (d *source) execute(ctx context.Context, b backend.DataQuery) (*data.Frame,
 	if q.Dataset == "" {
 		q.Dataset = strings.TrimSpace(strings.Split(d.cfg.Datasets, ",")[0])
 	}
-	if !identifier.MatchString(q.Table) {
+	if q.Mode != "runTags" && !identifier.MatchString(q.Table) {
 		return nil, fmt.Errorf("choose a table")
 	}
 	start, end := b.TimeRange.From.UnixMilli(), b.TimeRange.To.UnixMilli()
@@ -72,6 +74,9 @@ func (d *source) execute(ctx context.Context, b backend.DataQuery) (*data.Frame,
 	}
 	if step < 1 || step > math.MaxInt64/1000 {
 		return nil, fmt.Errorf("invalid interval")
+	}
+	if q.Mode == "runTags" {
+		return d.runFrame(ctx, q, start, end, step)
 	}
 	schema, err := d.schema(ctx, q.Dataset, false)
 	if err != nil {
