@@ -95,6 +95,7 @@ See the [embedded integration test](tests/embedded.rs) for write, finish, seal a
 See the [architecture review and proposed design](docs/architecture.md) for Engine and Enterprise integration, result interchange and the third-party query roadmap.
 
 - [Metric tags, filters and rollups](docs/run-tags.md)
+- [Dataset write modes and columnar batches](docs/dataset-wal.md) and [v0.4.0 performance comparison](docs/optimization-audit.md)
 - [Dynamic tag benchmarks](docs/tag-scale.md) and [UniFi stress replay](docs/real-unifi-stress.md)
 - [Continuous storage, timestamp units and five-year replay](docs/continuous-storage.md)
 - [Backups, recovery and compatibility](docs/operations.md)
