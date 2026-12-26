@@ -48,6 +48,8 @@ Upgrade writers, readers and backup tools together before adopting tags. Before 
 
 ## Changes in 0.5.0
 
+Read the [full release notes](release-notes/0.5.0.md) for measurements against 0.4.0, benchmark conditions and upgrade guidance.
+
 - Use [Database::open](embedded.md#choose-an-embedded-api) or [dataset-only server mode](../README.md#run-with-datasets-only) for application-defined time series. The existing embedded API and default service retain the BreakTest workload.
 - [Dataset tags](dataset-tags.md) and [run tags](run-tags.md) support filtering and grouping. Native v2 adds request tags and sparse metadata. Existing COPY and v1 clients keep their wire formats. Rust clients constructing batches should follow the [bt-ingest 0.2.0 migration notes](../ingest/README.md#upgrading-to-bt-ingest-020).
 - The release includes the [Grafana datasource](../grafana/breaktest-datasource/README.md) for Linux and macOS on Intel and ARM64.
