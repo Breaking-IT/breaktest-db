@@ -1,8 +1,111 @@
 # Optional BreakTest workload performance
 
+## Four-producer follow-up
+
+The original four-producer comparison later in this report raised a question about live-query latency. The follow-up build `79d7113` restricts dashboard snapshots to the requested cached interval, moves pending chart keys directly into their destination maps and sends in-memory HTTP headers and bodies in one vectored write when possible. The reader admission policy and streamed responses are unchanged.
+
+Each cell is the median of within-pair percentage changes. Higher throughput and query counts are better. Lower times and memory are better. Both comparisons use the same release profile and unmodified benchmark scripts. The preceding build is `449e10c` and main is `0d94d8a`.
+
+### Parallel HTTP producers
+
+Four producers sent 100 simulated seconds each while a client queried live data. The harness checked total request counts and sealed aggregate digests. Each comparison used two independent sets of 40 pairs with alternating execution order. The combined column uses all 80 pairs.
+
+| Baseline | Measure | First 40 | Next 40 | Combined |
+| --- | --- | ---: | ---: | ---: |
+| Main | rows_s | +3.50% | +1.79% | +2.77% |
+| Main | live_p95_ms | -7.80% | -4.23% | -5.76% |
+| Main | live_queries | +2.21% | +2.66% | +2.27% |
+| Main | cpu_ms | -5.05% | -4.58% | -4.84% |
+| Main | sealed_ms | +6.28% | +1.69% | +3.07% |
+| Main | live_mib | -1.79% | +0.36% | -0.82% |
+| Preceding build | rows_s | -1.41% | +0.89% | -0.12% |
+| Preceding build | live_p95_ms | -0.84% | -3.13% | -1.67% |
+| Preceding build | live_queries | +4.15% | +5.97% | +4.58% |
+| Preceding build | cpu_ms | -1.36% | -1.07% | -1.19% |
+| Preceding build | sealed_ms | +4.92% | +2.84% | +3.68% |
+| Preceding build | live_mib | -2.28% | -0.93% | -1.39% |
+
+Compared with main, the candidate had higher throughput in 53 of 80 pairs and lower live p95 in 53 of 80. Against the preceding build the throughput split was 40 of 80. The wider variation in the original comparison did not recur. The small increase in sealed time is one post-finalization query per run. Its median moved from 0.524 to 0.548 ms against main.
+
+### Release profile
+
+Each comparison ran 48 pairs per mode with 12 live repeats and 10-second blocks. The repository checker evaluates 20 metrics across both modes.
+
+| Mode | Metric | vs main | vs preceding build |
+| --- | --- | ---: | ---: |
+| embedded | rows_per_s | +5.82% | +3.89% |
+| embedded | peak_rows_s | +7.21% | +3.82% |
+| embedded | ingest_cpu_ms | -6.09% | -3.24% |
+| embedded | cpu_ms | -0.42% | -0.35% |
+| embedded | live_p95_us | -1.02% | -4.91% |
+| embedded | query_p95_us | +2.85% | +1.68% |
+| embedded | seal_ms | -2.41% | +0.71% |
+| embedded | live_rss_mib | +0.97% | +0.07% |
+| embedded | peak_mib | +0.36% | -0.73% |
+| embedded | bundle_bytes | -0.00% | -0.00% |
+| server | rows_per_s | +5.41% | +2.55% |
+| server | peak_rows_s | +5.25% | +2.49% |
+| server | ingest_cpu_ms | -7.55% | -3.34% |
+| server | cpu_ms | -4.45% | -2.10% |
+| server | live_p95_us | +0.21% | +0.77% |
+| server | query_p95_us | +0.29% | -1.27% |
+| server | seal_ms | -5.97% | +0.66% |
+| server | live_rss_mib | -0.79% | -1.25% |
+| server | peak_mib | +0.29% | +1.34% |
+| server | bundle_bytes | -0.00% | +0.00% |
+
+Both comparisons passed the repository performance gate. These are local results on the same Apple M4 Pro, with separate paired runs per baseline. The parallel benchmark has no timing gate. Its throughput includes client overhead and concurrent queries, so small changes can vary with scheduling.
+
+### Other checks
+
+All tag throughput floors passed. Four pairs of high-cardinality and error workloads matched query digests. Their paired median throughput changes against main were +23.5% and +0.9%, respectively. The small samples limit how much to infer from those timings.
+
+The paced workload ran four producers for ten seconds at 120,000 rows per second. Timing varied substantially in the first two pairs, so the comparison included six more pairs. Each column shows median within-pair changes against main.
+
+| Metric | First 2 | Next 6 | All 8 |
+| --- | ---: | ---: | ---: |
+| elapsed_s | -0.01% | +0.01% | -0.00% |
+| batch_p95_ms | +19.06% | -14.10% | -1.81% |
+| live_p95_ms | +33.06% | -16.12% | +8.86% |
+| saved_p95_ms | +31.04% | +19.75% | +19.75% |
+| seal_ms | +9.33% | +23.01% | +17.25% |
+| ingest_cpu_ms | +41.82% | -10.61% | -4.43% |
+
+Both builds completed the target workload with matching live and saved results. Sealing and the saved query p95 were slower in seven of the eight pairs against main. The medians per build were 62.4 and 74.4 ms for sealing and 0.600 and 0.753 ms for saved query p95. Each initial saved sweep contained only nine observations, so p95 was the slowest query in that sweep.
+
+A separate comparison against `449e10c` ran six pairs with `--saved-passes 12`. The first sweep follows a process restart and summary query. The full measurement covers 108 saved queries per run, including that first sweep.
+
+| Metric | Preceding build median | Follow-up median | Paired change | Slower pairs |
+| --- | ---: | ---: | ---: | ---: |
+| batch_p95_ms | 3.443 | 4.520 | +25.12% | 5/6 |
+| live_p95_ms | 2.115 | 2.239 | +10.64% | 4/6 |
+| first_saved_p95_ms | 0.682 | 0.748 | +11.96% | 5/6 |
+| saved_p95_ms | 0.519 | 0.564 | +12.10% | 5/6 |
+| seal_ms | 69.076 | 74.245 | +15.27% | 4/6 |
+| ingest_cpu_ms | 459.307 | 674.871 | +10.23% | 5/6 |
+
+### Concurrent paced check
+
+As a diagnostic for varying background load, a local wrapper ran the existing `sustained_run_bench.measure` function in three independent processes on the same host. Each round launched main, the preceding build and the follow-up with 17 ms between scheduled starts, rotating their order. Each process used four producers, ten seconds, 50 ms batches, one synthetic probe every three seconds, live reads and 12 saved passes. The three servers shared host resources, so these measurements supplement the sequential tests. They do not replace them.
+
+| Metric | Main median | Preceding median | Follow-up median | Paired vs main | Paired vs preceding |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| batch_p95_ms | 3.280 | 2.627 | 2.805 | +3.46% | +2.75% |
+| live_p95_ms | 1.094 | 1.285 | 1.283 | +12.40% | -2.21% |
+| first_saved_p95_ms | 0.664 | 0.747 | 0.681 | +1.26% | -12.37% |
+| saved_p95_ms | 0.480 | 0.552 | 0.492 | +2.30% | -1.59% |
+| seal_ms | 140.166 | 139.673 | 137.336 | -3.34% | -0.16% |
+| ingest_cpu_ms | 403.565 | 384.892 | 369.482 | -7.77% | -2.46% |
+
+All 12 rounds matched the same saved chart digest. The sequential increases in sealing time and saved query latency against the preceding build did not recur in the concurrent check. Paced live p95 remained higher against main in both comparisons (+8.86% sequential, +12.40% concurrent). The maximum-throughput benchmark showed lower live p95 against main in both sets of 40 pairs. These workloads differ in request pacing, chart interval and background monitoring. The improvements under maximum load do not establish equal or better latency at a fixed arrival rate.
+
+To reproduce the follow-up, use the build commands under [Reproduction](#reproduction) with `NEW` pointing to the follow-up and `BASE` pointing to each baseline in turn. Run the parallel command twice with 40 pairs, and the release comparison once with 48 rounds for each baseline. For the paced workload use main as the baseline and run with two and six pairs.
+
+## Original comparison
+
 Local Apple M4 Pro, macOS arm64, rustc 1.98.1. Baseline `0d94d8a` and candidate `449e10c` used the same release build command and default features. All BreakTest comparisons use the full build. The dataset comparison used the standalone generic build of `139c3ce`. The later COPY optimization is excluded from that build.
 
-## BreakTest release comparison
+### BreakTest release comparison
 
 Before the COPY optimization, 72 paired runs of `139c3ce` showed two statistically significant regressions. Embedded peak throughput fell 1.46% and server ingestion CPU rose 3.26%. The final build reuses per-label response sums and counts for single-location batches, avoiding a second grouping pass. Multi-location batches keep the per-series calculation.
 
@@ -33,7 +136,7 @@ Both comparisons passed the repository performance gate after this change. None 
 
 The repository checker uses a one-sided paired sign test with a family-wise significance level of 0.05 across 20 metrics and a 5% margin for embedded peak memory. A pass cannot establish equivalence. Background activity on this shared machine varied considerably. The fixed 300-second block fixture matched payloads and query results. The timed 10-second block runs allowed storage layout variation and checked query digests.
 
-## Additional workloads
+### Additional workloads
 
 These are medians per build. Small samples are useful for checking behavior under load but give limited precision for timing.
 
@@ -78,7 +181,7 @@ All four tag throughput checks passed. The paced runs used four workers, each ru
 
 ## Reproduction
 
-Build each revision with `cargo build --locked --release --example schema_bench --bin breaktest-db`. Copy the example and binary into each comparison directory as `embedded` and `server`. Set `BASE` and `NEW` to those directories. Run from the candidate checkout with 24 and then 48 rounds.
+Build each revision with `cargo build --locked --release --example schema_bench --bin breaktest-db`. Copy the example and binary into each comparison directory as `embedded` and `server`. Set `BASE` and `NEW` to those directories. Run from the candidate checkout with 48 and then 24 rounds.
 
 ```sh
 python3 tools/benchmark_profile.py > profile.json
