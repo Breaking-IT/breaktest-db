@@ -5,7 +5,7 @@ pub(super) mod jvm;
 pub(super) mod adaptive;
 mod requests;
 // Same frame of reference as tag 4. Every integer is present so there
-// are no presence flags. Only opt-in native request payloads emit it.
+// are no presence flags. Only native request payloads with compact columns emit it.
 const DENSE_I32: u8 = 0x84;
 pub(super) const MAX_ROWS: usize = 1_000_000;
 #[inline]

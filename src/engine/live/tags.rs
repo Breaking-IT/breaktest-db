@@ -207,26 +207,37 @@ impl Projection {
         if self.ids.len() == rows.len() {
             return Some(&self.ids);
         }
-        let index = rows.tag_index.get_or_init(|| Index::build(rows));
         let defaults = defaults(config).unwrap();
-        let defaults = &defaults;
+        // A reader may still pin the previous query index. Never rebuild all
+        // postings under the write lock just to project the appended suffix.
         let tuple = |i: usize| {
             let row = &rows[i];
+            let pairs: Vec<Pair<'_>> = rows
+                .tag_bytes(row)
+                .map(|b| serde_json::from_slice(b).unwrap())
+                .unwrap_or_default();
             keys.iter()
                 .map(|k| k.as_str().unwrap())
                 .chain(["success"])
-                .map(move |k| index.value(i, row, k, defaults))
+                .map(|k| {
+                    if let Some(col) = BUILTIN.iter().position(|&x| x == k) {
+                        return builtin(row, col).map(Cow::Borrowed);
+                    }
+                    match pairs.binary_search_by(|pair| pair.0.as_ref().cmp(k)) {
+                        Ok(pos) => Some(pairs[pos].1.clone()),
+                        Err(_) => defaults.get(k).map(|v| Cow::Borrowed(v.as_str())),
+                    }
+                })
+                .collect::<Vec<_>>()
         };
-        let mut values = Vec::with_capacity(keys.len() + 1);
         for id in self.ids.len()..rows.len() {
-            values.clear();
-            values.extend(tuple(id));
+            let values = tuple(id);
             let hash = self.groups.hasher().hash_one(&values);
             let candidates = self.groups.entry(hash).or_default();
             let rep = candidates
                 .iter()
                 .copied()
-                .find(|&prev| tuple(prev as usize).eq(values.iter().copied()))
+                .find(|&prev| tuple(prev as usize) == values)
                 .unwrap_or_else(|| {
                     candidates.push(id as i32);
                     id as i32
@@ -234,6 +245,14 @@ impl Projection {
             self.ids.push(rep);
         }
         Some(&self.ids)
+    }
+}
+fn builtin(row: &Row, col: usize) -> Option<&str> {
+    let b = row.get(col)?.as_deref()?;
+    if col == 2 {
+        Some(if b == [1] { "true" } else { "false" })
+    } else {
+        std::str::from_utf8(b).ok()
     }
 }
 impl Index {
@@ -281,12 +300,7 @@ impl Index {
         defaults: &'a Tags,
     ) -> Option<&'a str> {
         if let Some(i) = BUILTIN.iter().position(|&x| x == k) {
-            let b = row.get(i)?.as_deref()?;
-            return if i == 2 {
-                Some(if b == [1] { "true" } else { "false" })
-            } else {
-                std::str::from_utf8(b).ok()
-            };
+            return builtin(row, i);
         }
         self.sets
             .get(&self.owners[id])
@@ -744,19 +758,23 @@ fn appending_series_preserves_projection_and_pinned_postings() {
         projection.representatives(&rows, &config).unwrap(),
         [0, 1, 0]
     );
+    rows.tag_index.get_or_init(|| Index::build(&rows));
     let pinned = rows.clone();
     rows.extend([
         row(true, Some(br#"[["service","shop"]]"#.to_vec())),
         row(false, None),
+        row(true, Some(br#"[["service","shop\n"]]"#.to_vec())),
+        row(true, i32cell(5)),
     ]);
     assert_eq!(
         projection.representatives(&rows, &config).unwrap(),
-        [0, 1, 0, 3, 1]
+        [0, 1, 0, 3, 1, 5, 5]
     );
     let old = pinned.tag_index.get().unwrap();
     assert_eq!(old.owners.len(), 3);
     assert!(!old.postings["service"].contains_key("shop"));
-    let current = rows.tag_index.get().unwrap();
+    assert!(rows.tag_index.get().is_none(), "rollup rebuilt query index");
+    let current = rows.tag_index.get_or_init(|| Index::build(&rows));
     assert_eq!(current.postings["service"]["shop"].owners, [3]);
     assert_eq!(current.owners, Index::build(&rows).owners);
 }
