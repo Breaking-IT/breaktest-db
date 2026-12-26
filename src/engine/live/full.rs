@@ -2,13 +2,14 @@
 //! No SQL connection and no alternate persistence engine.
 use super::*;
 mod native;
-pub(super) use native::decode_native;
+pub(super) use native::{decode_native,Cache};
 // Untrusted transport bounds, not run-size limits: producers split work into
 // many batches. The HTTP layer enforces the body cap before allocating it.
 pub(super) const FULL_WIRE: usize = 8 * 1024 * 1024;
 const FULL_DECODED: usize = 32 * 1024 * 1024;
 const FULL_WINDOW_LOG: u32 = 18;
 pub(super) struct Decoded {
+    binding:Option<Arc<std::sync::OnceLock<Vec<i32>>>>,
     tables:BTreeMap<String,Vec<Row>>,
     labels:Vec<Row>,
     admission: Admission,
@@ -43,7 +44,7 @@ impl Decoded {
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
             let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());if let Some(hashes)=hashes{hashes.push(hash);}bucket.push(id);id
         }
-        let mut d=Self{tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![],transactions:Default::default()};
+        let mut d=Self{binding:None,tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![],transactions:Default::default()};
         // The label is the first two cells of the series key. Resolve it
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
@@ -144,7 +145,7 @@ impl Decoded {
         let jvm=metric_charts::jvm_rows(tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         let errors=error_groups::stream_rows(tables.get("requests_error").map_or(&[],Vec::as_slice));
         let transactions=transaction_summary::prepare(tables.get("transactions").map_or(&[],Vec::as_slice));
-        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,transactions,admission:Admission::default()};d.prepare_admission(run_id);d
+        let mut d=Self{binding:None,tables,labels,series,series_hash,packed,groups,charts,jvm,errors,transactions,admission:Admission::default()};d.prepare_admission(run_id);d
     }
 }
 
@@ -265,6 +266,11 @@ impl State {
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {
+            if let Some(binding)=prepared.binding {
+                // Publication follows successful admission of every key, never a
+                // rejected batch. Series identities only append within a Run.
+                let _=binding.set(self.engine.as_ref().unwrap().last_mapping.clone());
+            }
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
                 if name==tags::TX {

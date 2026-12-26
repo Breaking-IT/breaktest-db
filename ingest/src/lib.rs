@@ -3,7 +3,9 @@
 use sha2::{Digest, Sha256};
 use zstd::zstd_safe::{self, CParameter};
 
+mod repeated;
 mod tags;
+pub use repeated::{Dictionary, Frame};
 pub use tags::*;
 
 pub const CONTENT_TYPE_V2: &str = "application/x-breaktest-binary-v2";
@@ -436,18 +438,8 @@ pub fn decode_projected<T>(
     body: &[u8],
     project: impl FnMut(&[(&str, &str)]) -> T,
 ) -> Result<(Decoded<T>, [u8; 32]), String> {
-    if body.starts_with(MAGIC) || body.starts_with(MAGIC_V2) {
-        bounded(body.len(), MAX_WIRE)?;
-        let (plain, checksum) = body.split_at(body.len().checked_sub(32).ok_or(BAD)?);
-        let hash: [u8; 32] = Sha256::digest(plain).into();
-        if checksum != hash {
-            return Err(BAD.into());
-        }
-        return Ok((parse_projected(plain, project)?, hash));
-    }
-    let buf = decompress(body)?;
-    let batch = parse_projected(&buf, project)?;
-    Ok((batch, Sha256::digest(&buf).into()))
+    let frame = Frame::new(body)?;
+    Ok((frame.project(project)?, frame.digest))
 }
 
 fn decompress(body: &[u8]) -> Result<Vec<u8>, String> {

@@ -598,6 +598,7 @@ pub(crate) struct LiveFiles {
     pub labels: BTreeMap<u32, Row>,
     label_ids: HashMap<Row, u32, FxBuild>,
     // (source, decode-side key hash) -> series ids; a cache over `series`.
+    pub(crate) last_mapping:Vec<i32>,
     series_by_hash: HashMap<(usize, u64), Vec<u32>, FxBuild>,
     published_labels: std::collections::BTreeSet<u32>,
     aux_schemas: BTreeMap<String, Vec<(String, String)>>,
@@ -815,6 +816,7 @@ impl LiveFiles {
             tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
             labels: BTreeMap::new(),
             label_ids: HashMap::default(),
+            last_mapping:Vec::new(),
             series_by_hash: HashMap::default(),
             published_labels: Default::default(),
             aux_schemas: BTreeMap::new(),
@@ -1577,7 +1579,10 @@ impl LiveFiles {
         let source_cell=Some(source.to_string().into_bytes());
         // Producers repeat the same series every batch: find them by the hash
         // computed while decoding, comparing cells without building a key.
-        let mut ids=Vec::with_capacity(keys.len());
+        // The native dictionary cache can supply already resolved IDs.
+        let mut ids=std::mem::take(&mut self.last_mapping);
+        ids.clear();
+        ids.reserve(keys.len());
         for (mut key,&hash) in keys.into_iter().zip(hashes) {
             if key.len()==7 { self.intern_tags(&mut key,&source_cell); }
             let bucket=self.series_by_hash.entry((source,hash)).or_default();
@@ -1591,12 +1596,14 @@ impl LiveFiles {
                 let id=self.series.intern(key);bucket.push(id);id
             }) as i32);
         }
+        self.last_mapping=ids;
+        let ids=&self.last_mapping;
         if rows.is_empty() { return; }
         let width = self.block_seconds * 1_000_000;
         let first_block = rows[0].time.div_euclid(width);
         let mut single_block = true;
         for row in &mut rows {
-            row.series = ids[row.series as usize];
+            if !ids.is_empty() {row.series = ids[row.series as usize];}
             if row.time.div_euclid(width) != first_block {
                 single_block = false;
             }

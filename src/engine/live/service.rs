@@ -17,6 +17,7 @@ struct Run {
     directory_identity: (u64,u64),
     state: RwLock<State>,
     writer_gate: Mutex<()>,
+    native_cache: super::full::Cache,
     dashboard: dashboard::Dashboard,
     sealing_metrics: Mutex<Option<Arc<metric_charts::Snapshot>>>,
     source_by_hash: HashMap<String, usize>,
@@ -221,7 +222,7 @@ impl Service {
                 directory_identity:directory_identity(&data).ok_or("404 bundle directory")?,
                 source_by_hash: source_index(&attempt.config),
                 state: RwLock::new(attempt),
-                writer_gate: Mutex::new(()),
+                writer_gate: Mutex::new(()),native_cache:Default::default(),
                 sealing_metrics: Mutex::new(None),
                 dashboard: Default::default(),
                 readers_waiting: AtomicUsize::new(0),
@@ -259,7 +260,7 @@ impl Service {
             source_by_hash: source_index(&config),
             state: RwLock::new(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||State::restore(&root.join("data"), config)))
                 .map_err(|_| "503 invalid run")??),
-            writer_gate: Mutex::new(()),
+            writer_gate: Mutex::new(()),native_cache:Default::default(),
                 sealing_metrics: Mutex::new(None),
                 dashboard: Default::default(),
             readers_waiting: AtomicUsize::new(0),
@@ -713,7 +714,8 @@ impl Service {
         let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];
         let permit = (producer_batch && native)
             .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
-        let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed));
+        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+        let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed,source.map(|i|(&run.native_cache,i))));
         // Only decode needs the shared scratch budget. A blocked run must
         // not reserve a slot while waiting for its own writer queue.
         let decode_wait = permit.map(super::pressure::Permit::release);
@@ -723,7 +725,7 @@ impl Service {
             let digest = super::full::copy_digest(boundary, body)?;
             Ok::<_, String>((digest, super::full::decode_full(id, boundary, body)))
         });
-        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+
         // Only a matching receipt with no barrier to advance can bypass the
         // writer queue. A concurrent writer, stale source or malformed header
         // takes the normal ordered path, including its precise errors.
@@ -1891,7 +1893,7 @@ mod tests {
         let root=std::env::temp_dir().join(format!("bt-fair-writers-{}",now_inc()));
         fs::create_dir(&root).unwrap();
         let run=Run {directory:root.clone(),directory_identity:(0,0),source_by_hash:HashMap::new(),
-            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),sealing_metrics:Mutex::new(None),dashboard:Default::default(),
+            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),native_cache:Default::default(),sealing_metrics:Mutex::new(None),dashboard:Default::default(),
             readers_waiting:AtomicUsize::new(0),summary_cache:Default::default(),_lock:None};
         let held=run.write();let order=Mutex::new(Vec::new());
         std::thread::scope(|scope| {

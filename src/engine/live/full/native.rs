@@ -2,6 +2,8 @@
 //! V2 extends series keys and adds sparse streams for metadata and transactions.
 use super::*;
 use bt_ingest::{Batch, Series};
+mod cache;
+pub(in crate::engine::live) use cache::Cache;
 
 fn auxiliary(run: &str, name: &str, rows: &[Row]) -> Result<(Option<(i64, i64)>, usize)> {
     // requests_raw has a dedicated typed representation. JVM expansion is a
@@ -56,6 +58,7 @@ pub(in crate::engine::live) fn decode_native(
     run: &str,
     wire: &[u8],
     local: Option<&Batch>,
+    cache: Option<(&Cache, usize)>,
 ) -> Result<(String, Decoded)> {
     let _profile = crate::engine::profile::span("full_decode");
     if wire.len() > FULL_WIRE {
@@ -67,6 +70,7 @@ pub(in crate::engine::live) fn decode_native(
         // logical payload so a retry can be recompressed. The leading 0xff
         // cannot start a COPY receipt's UTF-8 multipart boundary.
         let remote;
+        let mut frame = None;
         let (series, requests, metadata, hash, tables, tag_sets) = match local {
             Some(batch) => (
                 &batch.series,
@@ -81,9 +85,16 @@ pub(in crate::engine::live) fn decode_native(
                     .collect(),
             ),
             None => {
-                let hash;
-                (remote, hash) =
-                    bt_ingest::decode_projected(wire, |pairs| serde_json::to_vec(pairs).unwrap())?;
+                let f = bt_ingest::Frame::new(wire)?;
+                let hash = f.digest;
+                if let Some((cache, source)) = cache
+                    && f.tagged()
+                    && let Some(d) = cache.hit(run, source, &f)
+                {
+                    return Ok((receipt(hash), d));
+                }
+                remote = f.project(|pairs| serde_json::to_vec(pairs).unwrap())?;
+                frame = Some(f);
                 (
                     &remote.series,
                     &remote.requests,
@@ -94,29 +105,11 @@ pub(in crate::engine::live) fn decode_native(
                 )
             }
         };
-        let digest = hex::encode(
-            Sha256::new()
-                .chain_update(b"\xffnative-v1")
-                .chain_update(hash)
-                .finalize(),
-        );
+        let digest = receipt(hash);
         if series.iter().any(|s| s.run_id != run) {
             return Err("400 native run identity".into());
         }
-        let mut d = Decoded {
-            tables: BTreeMap::new(),
-            labels: vec![],
-            admission: Admission::default(),
-            series: vec![],
-            series_hash: vec![],
-            packed: Vec::with_capacity(requests.len()),
-            groups: BTreeMap::new(),
-            charts: Default::default(),
-            jvm: vec![],
-            errors: vec![],
-            transactions: Default::default(),
-        };
-        d.admission.run = run.to_owned();
+        let mut d = empty(run, requests.len());
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         for (mut name, mut rows) in tables {
             if name == "tagged_transactions" {
@@ -353,6 +346,11 @@ pub(in crate::engine::live) fn decode_native(
             error_groups::stream_rows(d.tables.get("requests_error").map_or(&[], Vec::as_slice));
         d.transactions =
             transaction_summary::prepare(d.tables.get("transactions").map_or(&[], Vec::as_slice));
+        if let (Some((cache, source)), Some(f)) = (cache, frame)
+            && f.tagged()
+        {
+            cache.remember(source, &f, &mut d, &ids);
+        }
         Ok((digest, d))
     })
     .map_err(|_| "400 invalid native batch")?
@@ -413,7 +411,7 @@ mod tests {
         }
         let wire = bt_ingest::encode(&batch).unwrap();
         for local in [Some(&batch), None] {
-            let (_, d) = decode_native("r", &wire, local).unwrap();
+            let (_, d) = decode_native("r", &wire, local, None).unwrap();
             assert_eq!(
                 d.charts,
                 chart_aggregates::prepare(&d.packed, &d.series, &[])
@@ -600,4 +598,31 @@ mod tests {
         drop(db);
         fs::remove_dir_all(&root).unwrap();
     }
+}
+
+fn empty(run: &str, count: usize) -> Decoded {
+    let mut d = Decoded {
+        binding: None,
+        tables: BTreeMap::new(),
+        labels: vec![],
+        admission: Admission::default(),
+        series: vec![],
+        series_hash: vec![],
+        packed: Vec::with_capacity(count),
+        groups: BTreeMap::new(),
+        charts: Default::default(),
+        jvm: vec![],
+        errors: vec![],
+        transactions: Default::default(),
+    };
+    d.admission.run = run.to_owned();
+    d
+}
+fn receipt(hash: [u8; 32]) -> String {
+    hex::encode(
+        Sha256::new()
+            .chain_update(b"\xffnative-v1")
+            .chain_update(hash)
+            .finalize(),
+    )
 }
