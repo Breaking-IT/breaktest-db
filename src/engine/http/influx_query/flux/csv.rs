@@ -30,7 +30,12 @@ fn kind(v: &Value) -> Result<&'static str> {
         _ => Err(BAD.into()),
     }
 }
-pub(super) fn encode(tables: Vec<Table>, keys: &Keys, mapped: bool) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    tables: Vec<Table>,
+    keys: &Keys,
+    mapped: bool,
+    result: &str,
+) -> Result<Vec<u8>> {
     let mut out = String::new();
     for (i, rows) in tables.into_iter().filter(|r| !r.is_empty()).enumerate() {
         let mut cols = BTreeMap::new();
@@ -63,7 +68,7 @@ pub(super) fn encode(tables: Vec<Table>, keys: &Keys, mapped: bool) -> Result<Ve
         )?;
         line(
             &mut out,
-            prefix(["#default", "_result", ""]).chain(cols.keys().map(|_| String::new())),
+            prefix(["#default", result, ""]).chain(cols.keys().map(|_| String::new())),
         )?;
         line(
             &mut out,

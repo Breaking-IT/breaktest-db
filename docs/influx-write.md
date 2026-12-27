@@ -1,6 +1,6 @@
 # InfluxDB-compatible writes
 
-Any client that sends InfluxDB line protocol can write to an existing [dataset](datasets.md). The server accepts the v1 and v2 write formats. Queries use the [BreakTest DB API](api.md). For Home Assistant sensors the optional [native InfluxQL and Flux endpoints](ha-influx.md) share the same listener. A [Telegraf configuration example](telegraf-live.md) is available separately.
+Any client that sends InfluxDB line protocol can write to an existing [dataset](datasets.md). The server accepts the v1 and v2 write formats. Queries use the [BreakTest DB API](api.md). For compatible mapped datasets the [native InfluxQL and Flux endpoints](influx-compatibility.md) share the same listener. A [Telegraf configuration example](telegraf-live.md) is available separately.
 
 For [multiple destinations, aliases and tag conflicts](influx-routes.md), [Home Assistant](home-assistant.md) or [UniFi Poller](unifi-influx.md), configure mapped writers. For a single unrestricted dataset, set `BREAKTEST_DB_INFLUX_BUCKET` to the destination dataset ID and `BREAKTEST_DB_INFLUX_TOKEN` to an independent write secret of at least 32 characters. For a dataset named `metrics` with a `queue` table containing `time` and an integer `depth`, send a point with no tags using either endpoint.
 

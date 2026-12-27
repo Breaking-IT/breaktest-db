@@ -29,7 +29,7 @@ fn options(path: &str) -> Result<(&str, i64)> {
                 })
             }
             // The InfluxDB 1.x Go client sends both defaults, even when unset.
-            "rp" if route == "/write" && !rp && value.is_empty() => rp = true,
+            "rp" if route == "/write" && !rp && matches!(value, "" | "autogen") => rp = true,
             "consistency" if route == "/write" && !consistency && value.is_empty() => {
                 consistency = true
             }
@@ -46,6 +46,8 @@ fn options(path: &str) -> Result<(&str, i64)> {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Route {
+    #[serde(default)]
+    capture_measurement: bool,
     default_table: Option<String>,
     measurement_column: Option<String>,
     #[serde(default)]
@@ -73,6 +75,8 @@ fn nonempty_tables<'de, D: serde::Deserializer<'de>>(
 
 mod mapping;
 pub(crate) use mapping::NormalizeKeys;
+#[cfg(feature = "influx-query")]
+pub(crate) use mapping::QueryLayout;
 use mapping::{Collision, Mapper, Mapping};
 
 #[derive(Deserialize)]
@@ -168,7 +172,8 @@ fn batch(
     for (i, item) in parse_lines(text).enumerate() {
         let line = item.map_err(|_| format!("400 invalid line protocol point {}", i + 1))?;
         let measurement = line.series.measurement.as_str();
-        let fallback = default.filter(|(r, _)| !r.tables.contains_key(measurement));
+        let fallback =
+            default.filter(|(r, _)| r.capture_measurement || !r.tables.contains_key(measurement));
         let target = fallback.map_or(measurement, |(_, name)| name);
         let (name, plan) = dataset
             .plans
@@ -407,6 +412,20 @@ impl Store {
             return Err("403 write token required".into());
         }
         apply(&writer.dataset, writer.route.as_ref(), &writer.stats)
+    }
+
+    /// Return only reversible layout metadata. Reading still requires the
+    /// destination dataset grant, independently of the writer credential.
+    #[cfg(feature = "influx-query")]
+    pub(crate) fn influx_layout(&self, bucket: &str) -> Result<(String, QueryLayout)> {
+        self.with_writer(
+            bucket,
+            |_| true,
+            |id, route, _| {
+                let route = route.ok_or("503 missing Influx mapping")?;
+                Ok((id.into(), QueryLayout::from_route(route)?))
+            },
+        )
     }
 
     pub(crate) fn influx_write(

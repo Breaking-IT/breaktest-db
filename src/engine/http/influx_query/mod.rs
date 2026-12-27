@@ -1,7 +1,6 @@
-//! Native Home Assistant query endpoints. Only compiled with influx-query.
-//! The operator chooses a single HA dataset. Clients cannot select another
-//! dataset, and must have its existing reader grant (never admin or writer).
+//! InfluxDB reads require both operator opt-in and a dataset reader grant.
 use super::{Database, HashMap, Result, database, influx_http, memory};
+use crate::engine::datasets::influx::QueryLayout;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -65,6 +64,9 @@ fn params(url: &str, body: &str) -> Result<BTreeMap<String, String>> {
 struct Reader<'a> {
     db: &'a Database,
     id: String,
+    bucket: String,
+    layout: QueryLayout,
+    visible: Vec<String>,
     token: &'a str,
 }
 impl Reader<'_> {
@@ -78,7 +80,8 @@ impl Reader<'_> {
         )
     }
     fn check(&self) -> Result<()> {
-        self.read("tags", json!({"table":"samples"})).map(|_| ())
+        self.read("tags", json!({"table":self.layout.table}))
+            .map(|_| ())
     }
 }
 
@@ -99,18 +102,12 @@ pub(super) fn respond(
     body: &[u8],
     v2: bool,
 ) -> Result<Vec<u8>> {
-    let id = std::env::var("BREAKTEST_DB_INFLUX_QUERY_DATASET")
-        .ok()
-        .filter(|s| crate::engine::datasets::valid(s))
-        .ok_or("404 Influx queries disabled")?;
-    let token = influx_http::token(h.get("authorization").ok_or("401 reader required")?, !v2)?;
-    if !database::dataset_reader(
-        db.datasets.get_or_init(Default::default),
-        &format!("/datasets/{id}/query"),
-        &token,
-    ) {
-        return Err("401 dataset reader required".into());
+    let legacy = std::env::var("BREAKTEST_DB_INFLUX_QUERY_DATASET").ok();
+    let buckets = std::env::var("BREAKTEST_DB_INFLUX_QUERY_BUCKETS").ok();
+    if legacy.is_none() && buckets.is_none() {
+        return Err("404 Influx queries disabled".into());
     }
+    let token = influx_http::token(h.get("authorization").ok_or("401 reader required")?, !v2)?;
     if h.get("content-encoding").is_some_and(|s| s != "identity") {
         return Err(BAD.into());
     }
@@ -121,10 +118,40 @@ pub(super) fn respond(
         })
         .map_err(|_| "429 Influx query busy")?;
     let _slot = Slot;
-    let reader = Reader {
-        db,
-        id,
-        token: &token,
+    let store = db.datasets.get_or_init(Default::default);
+    let mut layouts = BTreeMap::new();
+    if let Some(id) = legacy.filter(|id| crate::engine::datasets::valid(id)) {
+        layouts.insert(id.clone(), (id, QueryLayout::legacy()));
+    }
+    if let Some(buckets) = buckets {
+        for bucket in buckets.split(',') {
+            if !crate::engine::datasets::valid(bucket)
+                || layouts.len() >= 32
+                || layouts.contains_key(bucket)
+            {
+                return Err("503 invalid Influx query buckets".into());
+            }
+            layouts.insert(bucket.to_owned(), store.influx_layout(bucket)?);
+        }
+    }
+    layouts.retain(|_, (id, _)| {
+        database::dataset_reader(store, &format!("/datasets/{id}/query"), &token)
+    });
+    if layouts.is_empty() {
+        return Err("401 dataset reader required".into());
+    }
+    let mut select = |name: Option<&str>| -> Result<Reader<'_>> {
+        let visible = layouts.keys().cloned().collect::<Vec<_>>();
+        let name = name.unwrap_or(&visible[0]);
+        let (bucket, (id, layout)) = layouts.remove_entry(name).ok_or("400 unknown bucket")?;
+        Ok(Reader {
+            db,
+            id,
+            layout,
+            bucket,
+            visible,
+            token: &token,
+        })
     };
     let raw = path.split_once('?').map_or("", |(_, q)| q);
     let text = std::str::from_utf8(body).map_err(|_| BAD)?;
@@ -146,18 +173,36 @@ pub(super) fn respond(
             }
             doc["query"].as_str().ok_or(BAD)?
         };
-        flux::run(&reader, Parser::new(q)?)
+        let mut probe = Parser::new(q)?;
+        while probe.take("import") {
+            probe.name()?;
+        }
+        let bucket = if probe.take("from") {
+            probe.expect("( bucket :")?;
+            Some(probe.name()?)
+        } else {
+            None
+        };
+        flux::run(&select(bucket.as_deref())?, Parser::new(q)?)
     } else {
         let args = params(raw, text)?;
         if args
             .keys()
             .any(|k| !matches!(k.as_str(), "db" | "q" | "epoch" | "pretty" | "rp"))
-            || args.get("rp").is_some_and(|s| !s.is_empty())
-            || args.get("db").is_some_and(|d| d != &reader.id)
+            || args
+                .get("rp")
+                .is_some_and(|s| !matches!(s.as_str(), "" | "autogen"))
         {
             return Err(BAD.into());
         }
-        let p = Parser::new(args.get("q").ok_or(BAD)?)?;
+        let reader = select(args.get("db").map(String::as_str))?;
+        let sql = args.get("q").ok_or(BAD)?;
+        let p = Parser::new(sql)?;
+        if !args.contains_key("db") && reader.visible.len() > 1 {
+            let mut probe = Parser::new(sql)?;
+            probe.expect("show databases")?;
+            probe.done()?;
+        }
         let result = influxql::run(
             &reader,
             p,

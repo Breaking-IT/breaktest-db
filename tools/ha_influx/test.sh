@@ -21,6 +21,7 @@ for attempt in {1..90}; do
   if curl -fs "$REF1/query?q=SHOW%20DATABASES" | grep -q '"ha"' &&
      curl -fs -H "Authorization: Token $REF_TOKEN" "$REF2/api/v2/buckets?name=ha" | grep -q '"ha"'; then
     python3 -m tools.ha_influx.integration
+    PYTHONPATH=tools python3 -m tools.influx.reference
     exit 0
   fi
   sleep 1

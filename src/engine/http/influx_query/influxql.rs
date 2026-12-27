@@ -29,15 +29,18 @@ fn show(reader: &Reader, p: &mut Parser) -> Result<Vec<Value>> {
         p.done()?;
         reader.check()?;
         return Ok(vec![
-            json!({"name":"databases","columns":["name"],"values":[[reader.id]]}),
+            json!({"name":"databases","columns":["name"],"values":reader.visible.iter().map(|s|[s]).collect::<Vec<_>>()}),
         ]);
     }
     if p.take("measurements") {
         p.done()?;
         let names = reader.read(
             "tags",
-            json!({"tag":"unit","table":"samples","start":0,"end":i64::MAX}),
+            json!({"tag":reader.layout.measurement,"table":reader.layout.table,"start":0,"end":i64::MAX}),
         )?;
+        if names["truncated"] == true {
+            return Err(LIMIT.into());
+        }
         let mut values = names["values"]
             .as_array()
             .ok_or(BAD)?
@@ -56,17 +59,72 @@ fn show(reader: &Reader, p: &mut Parser) -> Result<Vec<Value>> {
     if !field {
         p.need("tag")?
     }
-    p.need("keys")?;
+    let values = !field && p.take("values");
+    if !values {
+        p.need("keys")?;
+    }
     let measurement = if p.take("from") {
         Some(p.name()?)
     } else {
         None
     };
+    let key = if values {
+        p.expect("with key =")?;
+        let key = p.name()?;
+        if p.take("where") {
+            p.conditions(false, 0)?;
+        }
+        Some(key)
+    } else {
+        None
+    };
     p.done()?;
+    // Distinct tag values do not depend on field overwrites. The native
+    // grouped planner can discover them without loading every physical row.
+    if let (Some(key), Some(name)) = (&key, &measurement)
+        && let Some(column) = reader.layout.tags.get(key)
+        && p.predicates.is_empty()
+        && p.start < p.end
+        && !reader.layout.legacy
+    {
+        let response = reader.read(
+            "tags",
+            json!({
+                "table": reader.layout.table, "tag":column, "start":p.start,"end":p.end,
+                "filters":[[reader.layout.measurement,"eq",name]]
+            }),
+        );
+        match response {
+            Ok(data) => {
+                let mut values = data["values"]
+                    .as_array()
+                    .ok_or(BAD)?
+                    .iter()
+                    .map(|v| v.as_str().ok_or(BAD))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                values.sort_unstable();
+                if values.is_empty() {
+                    return Ok(vec![]);
+                }
+                return Ok(vec![json!({"name":name,"columns":["key","value"],
+                    "values":values.into_iter().map(|v|[key.as_str(),v]).collect::<Vec<_>>()})]);
+            }
+            Err(e) if e == "400 unknown tag" => {}
+            Err(e) => return Err(e),
+        }
+    }
     let mut sets: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
-    for ((_, name, tags), fields) in reader.points(p, measurement.as_deref(), None)? {
+    for ((_, name, tags), fields) in reader.points(p, measurement.as_deref(), None, None)? {
         let keys = sets.entry(name).or_default();
-        if field {
+        if let Some(key) = &key {
+            if let Some(value) = tags.get(key)
+                && p.predicates
+                    .iter()
+                    .all(|c| c.matches(tags.get(&c.key).map(|s| json!(s)).as_ref()))
+            {
+                keys.insert(vec![key.clone(), value.clone()]);
+            }
+        } else if field {
             for (k, v) in fields {
                 let kind = match v {
                     Value::Bool(_) => "boolean",
@@ -81,7 +139,9 @@ fn show(reader: &Reader, p: &mut Parser) -> Result<Vec<Value>> {
             keys.extend(tags.into_keys().map(|k| vec![k]));
         }
     }
-    let cols = if field {
+    let cols = if values {
+        vec!["key", "value"]
+    } else if field {
         vec!["fieldKey", "fieldType"]
     } else {
         vec!["tagKey"]
@@ -97,8 +157,11 @@ struct Select {
     measurement: String,
     field: String,
     alias: String,
+    projection: Vec<(String, String)>,
+    percentile: Option<f64>,
     function: String,
     group: Vec<String>,
+    all_tags: bool,
     width: Option<i64>,
     fill: Value,
     desc: bool,
@@ -108,14 +171,24 @@ struct Select {
 }
 impl Select {
     fn parse(p: &mut Parser) -> Result<Self> {
-        let name = p.name()?;
+        let wildcard = p.take("*");
+        let name = if wildcard { String::new() } else { p.name()? };
+        let mut percentile = None;
         let mut unit = SECOND;
         let (function, field) = if p.take("(") {
             let f = name.to_ascii_lowercase();
-            if !points::reducer(&f) {
+            if f != "percentile" && !points::reducer(&f) {
                 return Err(BAD.into());
             }
             let field = p.name()?;
+            if f == "percentile" {
+                p.need(",")?;
+                let q = p.pop()?.parse::<f64>().map_err(|_| BAD)?;
+                if !(0.0..=100.0).contains(&q) {
+                    return Err(BAD.into());
+                }
+                percentile = Some(q);
+            }
             if matches!(f.as_str(), "derivative" | "integral") && p.take(",") {
                 unit = parse::duration(p.pop()?)?
             }
@@ -131,6 +204,25 @@ impl Select {
         } else {
             function.clone()
         };
+        let mut projection = Vec::new();
+        if wildcard && !alias.is_empty() {
+            return Err(BAD.into());
+        }
+        if function.is_empty() && !wildcard {
+            projection.push((field.clone(), alias.clone()));
+            while p.take(",") {
+                if projection.len() >= 64 {
+                    return Err(LIMIT.into());
+                }
+                let name = p.name()?;
+                let label = if p.take("as") {
+                    p.name()?
+                } else {
+                    name.clone()
+                };
+                projection.push((name, label));
+            }
+        }
         p.need("from")?;
         let mut measurement = p.name()?;
         if p.take(".") {
@@ -143,6 +235,7 @@ impl Select {
             p.conditions(false, 0)?
         }
         let mut group = vec![];
+        let mut all_tags = false;
         let mut width = None;
         let mut fill = Value::Null;
         if p.take("group") {
@@ -160,7 +253,15 @@ impl Select {
                     p.need("(")?;
                     width = Some(parse::duration(p.pop()?)?);
                     p.need(")")?;
+                } else if p.take("*") {
+                    if all_tags || !group.is_empty() {
+                        return Err(BAD.into());
+                    }
+                    all_tags = true;
                 } else {
+                    if all_tags {
+                        return Err(BAD.into());
+                    }
                     group.push(p.name()?);
                     if group.len() > 16 {
                         return Err(LIMIT.into());
@@ -206,8 +307,11 @@ impl Select {
             measurement,
             field,
             alias,
+            projection,
+            percentile,
             function,
             group,
+            all_tags,
             width,
             fill,
             desc,
@@ -217,8 +321,97 @@ impl Select {
         })
     }
 
+    fn reduce(&self, rows: &[Sample]) -> Result<Vec<Sample>> {
+        if let Some(q) = self.percentile {
+            let rank = (rows.len() as f64 * q / 100.).round() as usize;
+            if rank == 0 {
+                return Ok(vec![]);
+            }
+            let mut ordered: Vec<_> = rows.iter().collect();
+            if ordered.iter().any(|r| !r.1.is_number()) {
+                return Err(BAD.into());
+            }
+            let (_, item, _) = ordered.select_nth_unstable_by(rank - 1, |a, b| {
+                parse::compare(&a.1, &b.1).unwrap().then(a.0.cmp(&b.0))
+            });
+            return Ok(vec![(item.0, item.1.clone())]);
+        }
+        reduce(&self.function, rows, self.unit)
+    }
+
+    fn raw(&self, reader: &Reader, p: &Parser, epoch: Option<i64>) -> Result<Vec<Value>> {
+        if self.all_tags || !self.group.is_empty() {
+            return Err(BAD.into());
+        }
+        let mut rows = Vec::new();
+        let mut keys = BTreeSet::new();
+        let mut tag_keys = BTreeSet::new();
+        for ((t, _, tags), fields) in reader.points(p, Some(&self.measurement), None, None)? {
+            if !p.predicates.iter().all(|c| match tags.get(&c.key) {
+                Some(s) => c.matches(Some(&json!(s))),
+                None => c.matches(fields.get(&c.key)),
+            }) {
+                continue;
+            }
+            if self.projection.is_empty() {
+                keys.extend(fields.keys().cloned());
+                tag_keys.extend(tags.keys().cloned());
+                if keys.len() + tag_keys.len() > 256 {
+                    return Err(LIMIT.into());
+                }
+            } else if !self.projection.iter().any(|(k, _)| fields.contains_key(k)) {
+                continue;
+            }
+            rows.push((t, tags, fields));
+        }
+        if self.desc {
+            rows.reverse();
+        }
+        let mut columns = vec![String::from("time")];
+        if self.projection.is_empty() {
+            columns.extend(keys.union(&tag_keys).cloned());
+            columns.extend(keys.intersection(&tag_keys).map(|k| format!("{k}_1")));
+        } else {
+            columns.extend(self.projection.iter().map(|(_, a)| a.clone()));
+        }
+        let mut values = Vec::new();
+        for (t, tags, fields) in rows.into_iter().skip(self.offset).take(self.limit) {
+            if (values.len() + 1) * columns.len() > 1_000_000 {
+                return Err(LIMIT.into());
+            }
+            let mut row = vec![epoch.map_or_else(|| json!(stamp(t)), |scale| json!(t / scale))];
+            if self.projection.is_empty() {
+                for k in keys.union(&tag_keys) {
+                    row.push(if keys.contains(k) {
+                        fields.get(k).cloned().unwrap_or_default()
+                    } else {
+                        json!(tags.get(k))
+                    });
+                }
+                for k in keys.intersection(&tag_keys) {
+                    row.push(json!(tags.get(k)));
+                }
+            } else {
+                for (k, _) in &self.projection {
+                    row.push(fields.get(k).cloned().unwrap_or_else(|| json!(tags.get(k))));
+                }
+            }
+            values.push(row);
+        }
+        if values.is_empty() {
+            return Ok(vec![]);
+        }
+        Ok(vec![
+            json!({"name":self.measurement,"columns":columns,"values":values}),
+        ])
+    }
+
     fn execute(&self, reader: &Reader, p: &Parser, epoch: Option<i64>) -> Result<Vec<Value>> {
+        if self.function.is_empty() && self.projection.len() != 1 {
+            return self.raw(reader, p, epoch);
+        }
         let edge = if self.width.is_none()
+            && !self.all_tags
             && self.group.is_empty()
             && matches!(self.function.as_str(), "first" | "last")
         {
@@ -232,7 +425,9 @@ impl Select {
         } else {
             p.end
         };
-        for ((t, _, mut tags), mut fields) in reader.points(p, Some(&self.measurement), edge)? {
+        for ((t, _, mut tags), mut fields) in
+            reader.points(p, Some(&self.measurement), edge, Some(&self.field))?
+        {
             if t >= end
                 || !p.predicates.iter().all(|c| match tags.get(&c.key) {
                     Some(s) => c.matches(Some(&json!(s))),
@@ -242,7 +437,9 @@ impl Select {
                 continue;
             }
             if let Some(value) = fields.remove(&self.field) {
-                tags.retain(|k, _| self.group.contains(k));
+                if !self.all_tags {
+                    tags.retain(|k, _| self.group.contains(k));
+                }
                 groups.entry(tags).or_default().push((t, value));
             }
         }
@@ -258,8 +455,11 @@ impl Select {
             } else if self.function.is_empty() {
                 rows
             } else {
-                let mut values = reduce(&self.function, &rows, self.unit)?;
-                if matches!(self.function.as_str(), "sum" | "count" | "mean" | "spread") {
+                let mut values = self.reduce(&rows)?;
+                if matches!(
+                    self.function.as_str(),
+                    "sum" | "count" | "mean" | "spread" | "median" | "stddev"
+                ) {
                     for row in &mut values {
                         row.0 = p.start;
                     }
@@ -309,9 +509,10 @@ impl Select {
             let t = first + n as i64 * width;
             let right = left + rows[left..].partition_point(|(x, _)| *x < t.saturating_add(width));
             let value = if right > left {
-                let (_, v) = reduce(&self.function, &rows[left..right], self.unit)?
+                let v = self
+                    .reduce(&rows[left..right])?
                     .pop()
-                    .ok_or(BAD)?;
+                    .map_or(Value::Null, |x| x.1);
                 left = right;
                 previous = v.clone();
                 v

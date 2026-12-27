@@ -52,6 +52,10 @@ impl Route {
     }
 
     pub(super) fn checked(self, allow_plain: bool) -> Result<Option<Self>> {
+        if self.capture_measurement && (self.measurement_column.is_none() || self.tables.len() != 1)
+        {
+            return Err("capture_measurement requires a single dynamic table".into());
+        }
         if self
             .default_table
             .as_ref()
