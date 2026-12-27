@@ -42,6 +42,7 @@ default = ["server", "breaktest"]
 generic = []
 breaktest = []
 server = ["dep:toml", "dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]
+influx-query = ["server"]
 histogram-bench = ["breaktest"]
 # Historical offline codecs and prototype servers; excluded from release images.
 experiments = ["server", "breaktest", "dep:parquet"]

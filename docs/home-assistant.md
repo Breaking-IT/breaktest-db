@@ -1,6 +1,6 @@
 # Write Home Assistant states directly to BreakTest DB
 
-Use the built-in [InfluxDB integration](https://www.home-assistant.io/integrations/influxdb/) in API v2 mode. No bridge or custom component is required for writes. Home Assistant's InfluxDB query sensors require a separate InfluxDB query service. BreakTest DB reads use the dataset API.
+Use the built-in [InfluxDB integration](https://www.home-assistant.io/integrations/influxdb/) in API v2 mode. No bridge or custom component is required for writes. For query sensors and historical migration, use the [native InfluxDB query feature](ha-influx.md). Direct BreakTest DB reads use the dataset API.
 
 ## Create the dataset once
 
@@ -50,7 +50,7 @@ Add the following bucket to `routes.json`. Set `BREAKTEST_DB_INFLUX_ROUTES` to i
 }
 ```
 
-This keeps units such as `°C`, `kWh`, `%` and `m³` as data. Unlisted attributes, including an attribute named `unit`, go into JSON under their original wire names. A numeric `value` can accompany a textual `state`. A quoted `value` uses the state column, so sending both a quoted value and a state rejects the batch. The integration decides which events to send and may skip unavailable entities.
+This keeps units such as `°C`, `kWh`, `%` and `m³` as data. Unlisted attributes, including an attribute named `unit`, go into JSON under their original wire names. Without `tags_attributes: [friendly_name]` in Home Assistant's `configuration.yaml`, Home Assistant sends `friendly_name_str` as a field instead of a `friendly_name` tag; add `"friendly_name_str": "friendly_name"` to `field_aliases` if you use UI-only setup without YAML event options. A numeric `value` can accompany a textual `state`. A quoted `value` uses the state column, so sending both a quoted value and a state rejects the batch. The integration decides which events to send and may skip unavailable entities.
 
 ## Home Assistant
 
