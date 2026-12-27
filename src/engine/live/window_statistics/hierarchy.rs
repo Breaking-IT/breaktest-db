@@ -1,5 +1,6 @@
 //! Lazy, per-sealed-run exact histograms. Cache the exact window first.
-//! For short pans, update the nearest cached window at its two edges.
+//! For short pans, update the nearest cached window at its two edges. Larger
+//! overlapping moves split the window into tiles for the following requests.
 //! No decoded data is persisted and the cache never outlives its State.
 use super::*;
 use crate::engine::memory;
@@ -107,7 +108,7 @@ impl Cache {
 
     // A small pan changes only two disjoint edge strips. Use the closest
     // equal-length window, without holding the cache lock while scanning.
-    // Beyond a quarter-window shift prefer aligned tiles or one full scan.
+    // Beyond a quarter-window shift prefer aligned tiles, see on_grid.
     fn nearby(&self, source: Source, start: i64, end: i64) -> Option<Arc<Tile>> {
         let len = end - start;
         self.0
@@ -122,15 +123,14 @@ impl Cache {
             .cloned()
     }
 
-    fn has_child(&self, source: Source, start: i64, end: i64, width: i64) -> bool {
+    // Tiles only pay off when later windows share their boundaries. Take an
+    // overlapping window or tile on the same grid as evidence of that. An
+    // isolated or unaligned window is cheaper to read in one scan.
+    fn on_grid(&self, source: Source, start: i64, end: i64, width: i64) -> bool {
         self.0.lock().is_ok_and(|entries| {
             entries.iter().any(|tile| {
                 let (kind, a, b) = tile.span;
-                kind == source
-                    && a >= start
-                    && a < end
-                    && (a - start) % width == 0
-                    && b == a.saturating_add(width).min(end)
+                kind == source && a < end && b > start && (a - start) % width == 0
             })
         })
     }
@@ -190,7 +190,7 @@ impl Cache {
             for (key, part) in scan(add.start, add.end, 0, 1).pop().unwrap() {
                 result.entry(key).or_default().merge(part);
             }
-        } else if width >= end - start || !self.has_child(source, start, end, width) {
+        } else if width >= end - start || !self.on_grid(source, start, end, width) {
             result = scan(start, end, 0, 1).pop().unwrap();
         } else {
             // Coalesce adjacent misses so a cold window reads each storage
@@ -447,6 +447,70 @@ fn cold_windows_scan_once_and_short_pans_read_only_the_edges() {
                 (172, 180, 1)
             ]
         );
+    }
+}
+
+#[test]
+fn half_window_pans_reuse_the_overlap_in_both_directions() {
+    let budget = 4 << 20;
+    let second = 1_000_000;
+    // Two rows per second, with one failure and a duration unique to its second.
+    let read = |a: i64, b: i64, width: i64, count: usize| {
+        let mut tiles: Vec<_> = (0..count).map(|_| Groups::new()).collect();
+        for i in (a - 57) / second..(b - 57) / second {
+            let tile = if count == 1 {
+                0
+            } else {
+                ((57 + i * second - a) / width) as usize
+            };
+            let g = tiles[tile].entry((None, None)).or_default();
+            g.add(Some(true), Some(i), false);
+            g.add(Some(false), Some(7), false);
+        }
+        tiles
+    };
+    let snapshot = |g: Groups| {
+        g.into_iter()
+            .map(|(key, g)| (key, g.count, g.failed, g.bins()))
+            .collect::<Vec<_>>()
+    };
+    for source in [
+        Source::Requests {
+            successful_only: false,
+        },
+        Source::Transactions {
+            successful_only: false,
+        },
+    ] {
+        for (lefts, expected) in [
+            // The first pan builds tiles. Later ones read only new data.
+            (
+                [100, 132, 164, 196],
+                [(100, 164, 1), (132, 196, 8), (196, 228, 4), (228, 260, 4)],
+            ),
+            (
+                [196, 164, 132, 100],
+                [(196, 260, 1), (164, 228, 8), (132, 164, 4), (100, 132, 4)],
+            ),
+            // These moves share no tile boundaries, so do not split the scan.
+            (
+                [100, 133, 166, 199],
+                [(100, 164, 1), (133, 197, 1), (166, 230, 1), (199, 263, 1)],
+            ),
+        ] {
+            let cache = Cache::default();
+            let mut scans = Vec::new();
+            for left in lefts {
+                let (a, b) = (57 + left * second, 57 + (left + 64) * second);
+                let actual = cache.reduce(source, a, b, budget, |a, b, width, count| {
+                    scans.push(((a - 57) / second, (b - 57) / second, count));
+                    read(a, b, width, count)
+                });
+                let full = read(a, b, 0, 1).pop().unwrap();
+                assert_eq!(snapshot(actual), snapshot(full));
+            }
+            assert_eq!(scans, expected);
+        }
     }
 }
 
