@@ -1,5 +1,5 @@
 //! Lazy, per-sealed-run exact histograms. Cache the exact window first.
-//! Build up to eight child tiles when overlapping reads show reuse.
+//! For short pans, update the nearest cached window at its two edges.
 //! No decoded data is persisted and the cache never outlives its State.
 use super::*;
 use crate::engine::memory;
@@ -105,20 +105,32 @@ impl Cache {
         }
     }
 
-    // A cold query only needs one accumulator per series. Avoid building,
-    // merging and freezing child histograms until the caller starts panning.
-    // A zoom sharing only the left edge should not pay that cost either.
-    fn should_tile(&self, source: Source, start: i64, end: i64, width: i64) -> bool {
+    // A small pan changes only two disjoint edge strips. Use the closest
+    // equal-length window, without holding the cache lock while scanning.
+    // Beyond a quarter-window shift prefer aligned tiles or one full scan.
+    fn nearby(&self, source: Source, start: i64, end: i64) -> Option<Arc<Tile>> {
+        let len = end - start;
+        self.0
+            .lock()
+            .ok()?
+            .iter()
+            .filter(|tile| {
+                let (kind, a, b) = tile.span;
+                kind == source && b - a == len && a != start && (a - start).abs() <= len / 4
+            })
+            .min_by_key(|tile| (tile.span.1 - start).abs())
+            .cloned()
+    }
+
+    fn has_child(&self, source: Source, start: i64, end: i64, width: i64) -> bool {
         self.0.lock().is_ok_and(|entries| {
             entries.iter().any(|tile| {
                 let (kind, a, b) = tile.span;
-                if kind != source || a >= end || b <= start {
-                    return false;
-                }
-                // Reuse an existing aligned tile, including a partial last
-                // tile, or start caching children on a same-size pan.
-                (a >= start && (a - start) % width == 0 && b == a.saturating_add(width).min(end))
-                    || (b - a == end - start && a != start)
+                kind == source
+                    && a >= start
+                    && a < end
+                    && (a - start) % width == 0
+                    && b == a.saturating_add(width).min(end)
             })
         })
     }
@@ -148,7 +160,37 @@ impl Cache {
         while width < (end - start + 7) / 8 {
             width *= 8;
         }
-        if width >= end - start || !self.should_tile(source, start, end, width) {
+        if let Some(tile) = self.nearby(source, start, end) {
+            let (_, a, b) = tile.span;
+            let (remove, add) = if a < start {
+                (a..start, b..end)
+            } else {
+                (end..b, start..a)
+            };
+            tile.add_to(&mut result);
+            // add_to materializes only sparse bins, combining any duplicate
+            // dense/sparse values. A sealed run is immutable, so the departing
+            // strip is a subset of this exact histogram, including failures.
+            for (key, part) in scan(remove.start, remove.end, 0, 1).pop().unwrap() {
+                let g = result.get_mut(&key).expect("missing cached series");
+                g.count -= part.count;
+                g.failed -= part.failed;
+                if g.count == 0 {
+                    result.remove(&key);
+                    continue;
+                }
+                for (ms, n) in part.bins() {
+                    let bin = g.sparse.get_mut(&ms).expect("missing cached duration");
+                    *bin -= n;
+                    if *bin == 0 {
+                        g.sparse.remove(&ms);
+                    }
+                }
+            }
+            for (key, part) in scan(add.start, add.end, 0, 1).pop().unwrap() {
+                result.entry(key).or_default().merge(part);
+            }
+        } else if width >= end - start || !self.has_child(source, start, end, width) {
             result = scan(start, end, 0, 1).pop().unwrap();
         } else {
             // Coalesce adjacent misses so a cold window reads each storage
@@ -238,7 +280,7 @@ fn shifted_windows_reuse_tiles_without_rounding_or_losing_errors() {
         }
         groups
     };
-    for (shift, expected) in [(0, 1), (0, 1), (8, 2)] {
+    for (shift, expected) in [(0, 1), (0, 1), (8, 3), (4, 5)] {
         let a = start + shift * 1_000_000;
         let result = cache.reduce(
             Source::Requests {
@@ -266,7 +308,7 @@ fn shifted_windows_reuse_tiles_without_rounding_or_losing_errors() {
         0,
         read,
     );
-    assert_eq!(calls.get(), 3);
+    assert_eq!(calls.get(), 6);
     assert!(cache.0.lock().unwrap().is_empty());
 }
 
@@ -366,7 +408,7 @@ fn same_window_keeps_source_and_failed_duration_policy_separate() {
 }
 
 #[test]
-fn cold_and_disjoint_windows_skip_children_then_pans_reuse_them() {
+fn cold_windows_scan_once_and_short_pans_read_only_the_edges() {
     let cache = Cache::default();
     let budget = 4 << 20;
     let second = 1_000_000;
@@ -396,7 +438,55 @@ fn cold_and_disjoint_windows_skip_children_then_pans_reuse_them() {
         }
         assert_eq!(
             scans,
-            [(0, 64, 1), (100, 164, 1), (108, 172, 8), (172, 180, 1)]
+            [
+                (0, 64, 1),
+                (100, 164, 1),
+                (100, 108, 1),
+                (164, 172, 1),
+                (108, 116, 1),
+                (172, 180, 1)
+            ]
         );
+    }
+}
+
+#[test]
+fn pans_match_full_scans_for_nulls_failures_and_disappearing_series() {
+    let cache = Cache::default();
+    for successful_only in [false, true] {
+        let source = Source::Transactions { successful_only };
+        let read = |a: i64, b: i64, _, count| {
+            assert_eq!(count, 1);
+            let mut out = Groups::new();
+            for i in a..b {
+                let label = if i < 80 {
+                    None
+                } else {
+                    Some("home".to_string())
+                };
+                let ms = match i % 7 {
+                    0 => None,
+                    1 => Some(35000),
+                    2 => Some(-1),
+                    _ => Some(13),
+                };
+                out.entry((label, None))
+                    .or_default()
+                    .add(Some(i % 3 != 0), ms, successful_only);
+            }
+            vec![out]
+        };
+        let snapshot = |g: Groups| {
+            g.into_iter()
+                .map(|(key, g)| (key, g.count, g.failed, g.bins()))
+                .collect::<Vec<_>>()
+        };
+        for start in [0, 80, 110, 39, 3, 83, 0] {
+            let actual = cache.reduce(source, start, start + 320, 4 << 20, read);
+            assert_eq!(
+                snapshot(actual),
+                snapshot(read(start, start + 320, 0, 1).pop().unwrap())
+            );
+        }
     }
 }
