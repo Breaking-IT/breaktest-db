@@ -818,6 +818,32 @@ impl Service {
         let wait=crate::engine::profile::span("write_lock_wait");
         let mut s = run.write();
         drop(wait);
+        // A publication already in flight can release the default backlog
+        // without another batch. Yield both locks before retrying so readers,
+        // barriers and the checkpoint timer can proceed. Keep explicit limits
+        // fail-fast and never delay a retry of an acknowledged sequence.
+        if prepared.as_ref().is_some_and(|batch| batch.is_ok()) && let Some(i) = source
+            && h.get("x-incarnation") == Some(&s.inc)
+            && let Some(seq) = h.get("x-sequence").and_then(|v| v.parse::<u64>().ok())
+        {
+            for delay in [5, 10, 20, 40, 50, 50, 50] {
+                if !s.can_wait_for_publication(i, seq) {
+                    break;
+                }
+                // Failed storage workers must halt the run just like failures
+                // inside accept_identified, without poisoning the writer lock.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.poll_checkpoint())).is_err() {
+                    s.halted = true;
+                    return Err("503 storage operation failed".into());
+                }
+                if s.checkpoint_cut.is_none() {
+                    break;
+                }
+                drop(s);
+                std::thread::sleep(Duration::from_millis(delay));
+                s = run.write();
+            }
+        }
         let pressure_wait = waiting.zip(decode_wait).map(|(start, queued)| queued + start.elapsed());
         if !admin && source.is_none() {
             return Err("403 token outside run scope".into());

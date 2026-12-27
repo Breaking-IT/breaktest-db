@@ -435,6 +435,28 @@ mod prepared_tests {
         assert_eq!(default_backlog_limit(512<<20,GIB),GIB);
     }
     #[test]
+    fn only_new_batches_wait_for_a_pending_default_backlog_cut() {
+        let root = std::env::temp_dir().join(format!("bt-cut-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let cfg = json!({"epochs":[1],"run_id":"tail","origin_us":0,"block_seconds":10});
+        let mut s = State::empty(&root, cfg).unwrap();
+        s.enable_async_checkpoints();
+        s.sources[0].seq = 1;
+        // Model a full backlog without allocating half the host's RAM.
+        s.engine.as_mut().unwrap().buffered_bytes = usize::MAX;
+        assert!(!s.can_wait_for_publication(0, 2));
+        s.checkpoint_cut = Some((vec![1], 0, 0));
+        assert!(s.can_wait_for_publication(0, 2));
+        assert!(!s.can_wait_for_publication(0, 1));
+        s.config["max_backlog_bytes"] = json!(1);
+        assert!(!s.can_wait_for_publication(0, 2));
+        s.config["max_backlog_bytes"] = Value::Null;
+        s.engine.as_mut().unwrap().buffered_bytes = 0;
+        assert!(!s.can_wait_for_publication(0, 2));
+        drop(s);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn unpublished_backlog_refuses_ingest_with_retryable_429_until_published() {
         let root=std::env::temp_dir().join(format!("bt-backlog-{}",now_inc()));fs::create_dir(&root).unwrap();
         let cfg=json!({"epochs":[1],"run_id":"tail","origin_us":0,"block_seconds":10,"grace_ms":600_000,"max_backlog_bytes":1});

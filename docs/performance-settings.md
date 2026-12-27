@@ -59,6 +59,8 @@ These tag settings belong at the top level of the create request. See [run tags]
 
 Use negotiated binary v2 for tagged batches. Reuse of tag sets is automatic. Native v1 and COPY remain options for compatible producers. Keep the default shared storage engine and aligned checkpoints. The lower-level run path also reads `finish_checkpoint_ms` (1,000, grouping finish barriers), `hard_age_ms` (60,000, exposure warning), `resume_grace_ms` (10,000, recovery grace before retiring unreconciled sources) and `max_backlog_bytes` (larger of twice the block buffer and half the admission budget). These are implementation controls outside the strict application profile. Avoid relying on them as portable profile options.
 
+When the default backlog fills during an asynchronous checkpoint, a new native batch can wait briefly for publication. The server releases both writer locks between checks and schedules at most 225 ms of sleep per attempt. Lock acquisition and storage work can add time. An explicit `max_backlog_bytes` keeps immediate rejection. Acknowledged retries and barriers skip this wait. On HTTP 429, back off and retry the same batch with the same sequence. Monitor `backlog_429_total` and reduce the producer rate if rejections continue.
+
 ## Generic continuous datasets
 
 For disposable or replayable telemetry use a dedicated dataset and a per-database override. The example is a section of a standalone server TOML file for a dataset named `loadtest`. The application still creates the schema.
