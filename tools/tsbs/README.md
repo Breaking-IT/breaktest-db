@@ -49,3 +49,5 @@ The client creates the dataset `tsbs` and leaves it in place. Use a fresh store 
 - Single groupings compute one-minute maxima across the selected hosts. CPU-max uses hourly maxima over eight hours. Double groupings use hourly averages per host over twelve hours. High CPU selects complete rows above 90 over twelve hours. Last point returns the entire latest row per host. The last-five query returns the five most recent occupied minute buckets before a random cutoff.
 - The native adapter splits large grouped reads at whole bucket boundaries. For all-host threshold reads it splits time into windows of at most 100,000 input points in native mode and 20,000 in InfluxQL mode. Each logical latency includes all parts. Run against an unchanged dataset so all parts see the same data.
 - Percentiles use nearest ranks. With 20 samples P99 is the maximum. Use more repetitions for tail analysis. This is a serial, warm local benchmark and does not measure saturation throughput.
+
+See the [0.5.3 candidate and ClickHouse comparison](../../docs/benchmarks/tsbs-053.md) for per-family measurements and product checks.
