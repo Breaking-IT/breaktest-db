@@ -1762,6 +1762,39 @@ impl LiveFiles {
     /// Collects one projected scan under the run lock; `ScanPlan::scan` runs it
     /// after the lock is released. Disk ranges are published append-only bytes;
     /// buffered rows are copied, projected to the selected columns.
+    /// A buffered row outside the newest K buffered errors cannot enter the
+    /// global top K, even when disk blocks overlap it. Rank borrowed rows
+    /// under the lock and only clone the winners. Match stream_rows' null-ID
+    /// ordering and use the original scan ordinal to break exact ties.
+    pub(crate) fn plan_latest_errors(&self, start: i64, end: i64, selected: &[usize], limit: usize) -> ScanPlan {
+        use std::cmp::Reverse;
+        let mut plan = self.plan_blocks("requests_error", start, end, selected);
+        let pending = self.inflight.iter().filter(|j| j.stream == "requests_error")
+            .flat_map(|j| j.aux.iter());
+        let buffered = self.raw.iter().filter(|((_, name), _)| name == "requests_error")
+            .flat_map(|(_, rows)| rows);
+        let mut best = std::collections::BinaryHeap::new();
+        for (ordinal, row) in pending.chain(buffered).enumerate() {
+            let time = int64(&row[0]);
+            if !(start..end).contains(&time) { continue; }
+            let candidate = Reverse((time, row[15].is_none(), row[15].as_deref(), Reverse(ordinal), row));
+            if best.len() < limit {
+                best.push(candidate);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if candidate < *worst { *worst = candidate; }
+            }
+        }
+        // Restore encounter order before merging with the disk scan.
+        let mut winners = best.into_vec();
+        winners.sort_unstable_by_key(|Reverse((_, _, _, Reverse(i), _))| *i);
+        for Reverse((_, _, _, _, row)) in winners {
+            let mut projected = vec![None; selected.last().unwrap() + 1];
+            for &i in selected { projected[i] = row[i].clone(); }
+            plan.memory.push(projected);
+        }
+        plan
+    }
+
     pub fn plan_projected(&self,name:&str,start:i64,end:i64,selected:&[usize])->ScanPlan {
         let mut plan = self.plan_blocks(name, start, end, selected);
         self.scan_aux(name, start, end, Some(selected), |r| plan.memory.push(r));

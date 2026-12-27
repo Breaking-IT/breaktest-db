@@ -1,4 +1,4 @@
-//! Divide raw scans only at complete output bucket boundaries. Each worker
+//! Divide ordered scans only at complete output bucket boundaries. Each worker
 //! reads its buckets in storage order, preserving even floating point sums.
 //! Use the same process-wide worker permits as other multi-block readers.
 use super::*;
@@ -58,6 +58,95 @@ impl<'a> Query<'a> {
             bytes: 0,
             budget: Some(budget),
         }
+    }
+
+    pub(super) fn scan_raw(
+        &mut self,
+        index: &container::Index,
+        root: &Path,
+        table: &str,
+        decoder: &mut project::Decoder,
+        lanes: std::ops::Range<usize>,
+        parts: usize,
+        report: &mut Report,
+    ) -> Result<()> {
+        index.aggregate_blocks(
+            root,
+            table,
+            self.start..self.end,
+            lanes,
+            parts,
+            |data, deleted, lo, hi| {
+                report.raw_blocks += 1;
+                self.block(
+                    decoder,
+                    project::Block::VerifiedContainer(data),
+                    deleted,
+                    Some((lo, hi)),
+                )
+            },
+        )
+    }
+
+    /// Integer totals can be reduced exactly across disjoint sets of leaves.
+    /// Keep a single snapshot and merge widened states before pending rows.
+    pub(super) fn reduce_total(
+        &mut self,
+        index: &container::Index,
+        root: &Path,
+        table: &str,
+        report: &mut Report,
+    ) -> Result<bool> {
+        if self
+            .metrics
+            .iter()
+            .any(|m| !(m.op == Count || (m.op == Sum && !m.float)))
+            || self.lower(self.start)? != self.lower(self.end - 1)?
+        {
+            return Ok(false);
+        }
+        let (_, _, blocks) = index.scan_size(table, self.start, self.end);
+        let parts = (blocks / 32).min(8);
+        if parts < 2 {
+            return Ok(false);
+        }
+        let budget = Arc::new(Budget::default());
+        let results = crate::engine::codec::parallel_chunks(parts, 1, |begin, end| {
+            if begin == end {
+                return Ok(None);
+            }
+            let mut q = self.partial(self.start, self.end, budget.clone());
+            let mut stats = Report::default();
+            let mut decoder = project::Decoder::new().map_err(storage)?;
+            q.scan_raw(
+                index,
+                root,
+                table,
+                &mut decoder,
+                begin..end,
+                parts,
+                &mut stats,
+            )?;
+            Ok::<_, String>(Some((q, stats.raw_blocks)))
+        });
+        let mut workers = 0;
+        for result in results {
+            let Some((part, blocks)) = result? else {
+                continue;
+            };
+            workers += 1;
+            report.raw_blocks += blocks;
+            if part.buckets.is_empty() {
+                continue;
+            }
+            let (_, slot) = self.slot(self.start)?;
+            for (dst, src) in self.metrics.iter_mut().zip(part.metrics) {
+                dst.states[slot].count += src.states[0].count;
+                dst.states[slot].integer += src.states[0].integer;
+            }
+        }
+        report.scan_workers = report.scan_workers.max(workers);
+        Ok(true)
     }
 
     /// The caller merges partitions in order before applying pending data.

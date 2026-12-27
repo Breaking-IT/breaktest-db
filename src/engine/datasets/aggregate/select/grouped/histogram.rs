@@ -2,6 +2,7 @@
 //! Partial ranges still check every timestamp. Mixed and pending data are
 //! merged via Grouped::slot using the same byte keys as the generic reader.
 use super::*;
+use std::sync::Mutex;
 
 struct Frequencies {
     dense: Vec<u64>,
@@ -33,11 +34,25 @@ impl Frequencies {
                 self.ensure(x as usize);
                 self.dense[x as usize] += 1;
             }
-            // Stop growing once the response would exceed the group limit.
             // Signed keys preserve their original two's complement bits.
-            Some(x) if self.other.len() <= 100_000 => *self.other.entry(x as u64).or_default() += 1,
-            _ => {}
+            Some(x) => *self.other.entry(x as u64).or_default() += 1,
         }
+    }
+
+    // Bound per-worker sparse memory without imposing a per-worker limit
+    // on query cardinality. The common dense path never takes the lock.
+    fn flush_sparse(&mut self, shared: &Mutex<BTreeMap<u64, u64>>) -> Result<()> {
+        if self.other.is_empty() {
+            return Ok(());
+        }
+        let mut map = shared.lock().unwrap();
+        for (x, count) in std::mem::take(&mut self.other) {
+            *map.entry(x).or_default() += count;
+            if map.len() > 100_000 {
+                return Err(LIMIT.into());
+            }
+        }
+        Ok(())
     }
 
     fn block(
@@ -49,16 +64,21 @@ impl Frequencies {
         dim: usize,
         kind: &str,
         range: std::ops::Range<i64>,
+        covered: bool,
     ) -> Result<()> {
         memory::admit("/query")?;
         let mut times = Vec::new();
-        decoder.scan(block, width, 1 | (1 << dim), |col, n, data| {
+        let mask = (1 << dim) | u64::from(!covered);
+        decoder.scan(block, width, mask, |col, n, data| {
             if col == 0 {
                 times = project::times(data, n);
                 deleted.hide(&mut times);
                 return Ok(());
             }
-            if times.iter().all(|t| range.contains(t))
+            if covered && project::packed_histogram(data, n, kind, &mut self.dense) {
+                return Ok(());
+            }
+            if covered
                 && project::dense_i32(data, n, kind, &mut self.scratch)
                 && self.scratch.iter().all(|&x| (x as u32) < 65536)
             {
@@ -68,13 +88,10 @@ impl Frequencies {
                 }
             } else {
                 project::visit_integers(data, n, kind, |i, x| {
-                    if range.contains(&times[i]) {
+                    if covered || range.contains(&times[i]) {
                         self.add(x);
                     }
                 })?;
-            }
-            if self.other.len() > 100_000 {
-                return Err(LIMIT.into());
             }
             Ok(())
         })
@@ -110,20 +127,61 @@ impl Grouped<'_> {
             "bigint" | "uint64" => 8,
             _ => return Ok(false),
         };
-        let mut decoder = project::Decoder::new().map_err(storage)?;
-        let mut partial = Frequencies::new();
-        index.blocks(root, table, 0, a, b, |bytes, deleted, _| {
-            report.raw_blocks += 1;
-            partial.block(
-                &mut decoder,
-                project::Block::VerifiedContainer(bytes),
-                deleted,
-                columns.len(),
-                dim,
-                kind,
+        let (_, _, blocks) = index.scan_size(table, a, b);
+        let parts = (blocks / 32).clamp(1, 8);
+        let sparse = Mutex::new(BTreeMap::new());
+        let results = crate::engine::codec::parallel_chunks(parts, 1, |begin, end| {
+            if begin == end {
+                return Ok(None);
+            }
+            let mut decoder = project::Decoder::new().map_err(storage)?;
+            let mut local = Frequencies::new();
+            let mut scanned = 0;
+            index.aggregate_blocks(
+                root,
+                table,
                 a..b,
-            )
-        })?;
+                begin..end,
+                parts,
+                |bytes, deleted, lo, hi| {
+                    scanned += 1;
+                    local.block(
+                        &mut decoder,
+                        project::Block::VerifiedContainer(bytes),
+                        deleted,
+                        columns.len(),
+                        dim,
+                        kind,
+                        a..b,
+                        deleted.is_empty() && lo >= a && hi < b,
+                    )?;
+                    if local.other.len() >= 4096 {
+                        local.flush_sparse(&sparse)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            local.flush_sparse(&sparse)?;
+            Ok::<_, String>(Some((local, scanned)))
+        });
+        let mut partial = Frequencies::new();
+        let mut workers = 0;
+        for result in results {
+            let Some((local, scanned)) = result? else {
+                continue;
+            };
+            workers += 1;
+            report.raw_blocks += scanned;
+            partial.nulls += local.nulls;
+            if !local.dense.is_empty() {
+                partial.ensure(local.dense.len() - 1);
+                for (dst, count) in partial.dense.iter_mut().zip(local.dense) {
+                    *dst += count;
+                }
+            }
+        }
+        report.scan_workers = report.scan_workers.max(workers);
+        partial.other = sparse.into_inner().unwrap();
         // count(key) excludes nulls but must still emit the null group.
         if partial.nulls > 0 {
             let (_, slot) = self.slot(a, vec![None])?;

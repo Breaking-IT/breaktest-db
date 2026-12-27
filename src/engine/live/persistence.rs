@@ -78,11 +78,22 @@ impl State {
     /// only a sustained compression/disk shortfall reaches it. Writers get a
     /// retryable 429 before any state changes; barriers and queries continue.
     /// Process-wide memory admission remains the backstop across runs.
-    pub(super) fn backlog_admits(&self)->Result<()> {
-        let Some(engine)=self.engine.as_ref().filter(|_|self.async_checkpoints) else {return Ok(());};
+    fn full_backlog(&self) -> Option<(u64, u64)> {
+        let engine = self.engine.as_ref().filter(|_| self.async_checkpoints)?;
         let limit=self.setting("max_backlog_bytes",default_backlog_limit(engine.buffer_cap as u64,crate::engine::memory::limit()));
         let backlog=engine.backlog_bytes() as u64;
-        if backlog>=limit {
+        (backlog >= limit).then_some((backlog, limit))
+    }
+    pub(super) fn can_wait_for_publication(&self, source: usize, seq: u64) -> bool {
+        self.checkpoint_cut.is_some()
+            && !self.halted && !self.sealed
+            && seq > self.sources[source].seq
+            && !self.sources[source].terminal() && !self.sources[source].retired
+            && self.config["max_backlog_bytes"].is_null()
+            && self.full_backlog().is_some()
+    }
+    pub(super) fn backlog_admits(&self)->Result<()> {
+        if let Some((backlog, limit)) = self.full_backlog() {
             super::operations::backlog_rejected();
             return Err(format!("429 storage backlog: {backlog} accepted bytes await encoding or publication (limit {limit}); retry"));
         }

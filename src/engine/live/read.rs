@@ -196,7 +196,13 @@ impl State {
             }
             "requests_error" if !(v["compact_series"] == true && v["sampler_bucket_us"].is_i64()) => {
                 let p = projection(v, table)?;
-                let plan = engine.plan_projected(table, start, end, &p.physical);
+                let top = v["limit"].as_u64().filter(|&n| latest_errors && n <= 4096
+                    && v["filters"].as_object().is_none_or(|f| f.is_empty())
+                    && v["error_types"].as_array().is_none_or(|a| a.is_empty()));
+                let plan = match top {
+                    Some(n) => engine.plan_latest_errors(start, end, &p.physical, n as usize),
+                    None => engine.plan_projected(table, start, end, &p.physical),
+                };
                 let coverage = self.stream_coverage();
                 Ok(Some(Box::new(move |_| {
                     let rows = stream_rows(&q, "requests_error", start, end, &p, &mut |l, r, c| plan.scan(l, r, c), None)?;
@@ -509,19 +515,28 @@ impl State {
                 let projected:&[usize]=if v["sampler_bucket_us"].is_i64() {&[0,1,6]}
                     else if v["metrics_bucket_us"].is_i64() {&[0,1,4,6]} else {&[0,1,2,3,4,5,6]};
 
-                engine.scan_numeric("requests_raw",start,end,projected,|values| {
+                // Filters are constant per dictionary entry, including null
+                // labels and the fallback location. Always check the mask even
+                // when the disk index can skip some blocks (buffered rows).
+                let matches = v["filters"].as_object().filter(|f| !f.is_empty()).map(|filters| {
+                    engine.series.rows.iter().map(|series| filters.iter().all(|(name, wanted)| {
+                        let actual = match name.as_str() {
+                            "sampler_name" => json!(text(&series[0])),
+                            "transaction_name" => json!(text(&series[1])),
+                            "location" => json!(text(&series[4]).filter(|x| !x.is_empty()).unwrap_or_else(|| "Unknown".into())),
+                            _ => Value::Null,
+                        };
+                        wanted.as_array().map_or_else(|| wanted == &actual, |options| options.contains(&actual))
+                    })).collect::<Vec<_>>()
+                });
+                let ids = matches.as_ref().filter(|m| m.len() <= 4096).map(|mask| {
+                    mask.iter().enumerate().filter_map(|(i, yes)| yes.then_some(i as u32)).collect::<Vec<_>>()
+                });
+                engine.scan_numeric_blocks("requests_raw",start,end,projected,ids.as_deref(),|values| {
+                    let index = values[1].unwrap() as usize;
+                    if matches.as_ref().is_some_and(|mask| !mask[index]) { return; }
                     let mut r=[None;7];for (&i,&value) in projected.iter().zip(values) {r[i]=value;}
-                    let series=&engine.series.rows[r[1].unwrap() as usize];
-                    if let Some(filters)=v["filters"].as_object() {
-                        if filters.iter().any(|(name,wanted)| {
-                            let actual=match name.as_str() {
-                                "sampler_name"=>json!(text(&series[0])), "transaction_name"=>json!(text(&series[1])),
-                                "location"=>json!(text(&series[4]).filter(|x|!x.is_empty()).unwrap_or_else(||"Unknown".into())),
-                                _=>Value::Null,
-                            };
-                            if let Some(options)=wanted.as_array() {!options.contains(&actual)} else {*wanted!=actual}
-                        }) {return;}
-                    }
+                    let series=&engine.series.rows[index];
                     let id=series_labels[r[1].unwrap() as usize].unwrap();
                     let t=r[0].unwrap();let t=if width==0 {t} else {t.div_euclid(width)*width};
                     // Unavailable connect times in old immutable bundles remain

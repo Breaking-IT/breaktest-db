@@ -371,6 +371,33 @@ impl Index {
         )
     }
 
+    /// All lanes walk the same immutable index in the same order. Select
+    /// leaves before reading their payload, even when time ranges overlap.
+    pub(super) fn aggregate_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        range: std::ops::Range<i64>,
+        lanes: std::ops::Range<usize>,
+        parts: usize,
+        mut visit: impl FnMut(&[u8], Deleted, i64, i64) -> Result<()>,
+    ) -> Result<()> {
+        let mut ordinal = 0;
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            range.start,
+            range.end,
+            None,
+            |_, _, _| {
+                let selected = lanes.contains(&(ordinal % parts));
+                ordinal += 1;
+                selected
+            },
+            |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
+        )
+    }
+
     pub(super) fn selected_blocks(
         &self,
         root: &Path,
@@ -418,7 +445,7 @@ impl Index {
         start: i64,
         end: i64,
         page: Option<&super::raw::TimePage>,
-        select: impl Fn(Address, i64, i64) -> bool,
+        mut select: impl FnMut(Address, i64, i64) -> bool,
         mut visit: impl FnMut(&[u8], Deleted, Address, &Node) -> Result<()>,
     ) -> Result<()> {
         let reverse = page.is_some_and(|p| p.reverse);

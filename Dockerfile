@@ -49,7 +49,7 @@ ENTRYPOINT ["python3", "-u", "/migration/auto.py"]
 FROM debian:trixie-slim AS runtime
 COPY LICENSE /usr/share/doc/breaktest-db/LICENSE
 # Bound glibc arena retention under concurrent ingestion and live queries.
-ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_ARENA_MAX=8
 # New named volumes inherit ownership for the unprivileged storage services.
 RUN mkdir /data && chown 1000:1000 /data
 RUN ln -s breaktest-db /usr/local/bin/btdb

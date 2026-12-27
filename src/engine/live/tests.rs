@@ -795,6 +795,17 @@ fn request_reductions_exclude_negative_connect_times_and_preserve_zero() {
     let before=s.read(&query).unwrap();
     assert_eq!(before["rows"][0][6][2],10);
     assert_eq!(before["rows"][0][7][2],2);
+    let mut filtered = query.clone();
+    filtered["sampler_bucket_us"] = json!(500000);
+    let all = s.read(&filtered).unwrap();
+    filtered["filters"] = json!({"sampler_name":["absent","sampler"],"location":"east","transaction_name":"transaction"});
+    let mut missing = filtered.clone();
+    missing["filters"]["location"] = json!("west");
+    for checkpoint in [false, true] {
+        if checkpoint { s.engine.as_mut().unwrap().checkpoint(json!({})); }
+        assert_eq!(s.read(&filtered).unwrap(), all);
+        assert_eq!(s.read(&missing).unwrap()["rows"], json!([]));
+    }
     s.engine.as_mut().unwrap().checkpoint(json!({}));
     assert_eq!(s.read(&query).unwrap(),before);
     fs::remove_dir_all(root).unwrap();
@@ -1180,6 +1191,14 @@ fn latest_errors_matches_full_sort_across_empty_windows_and_filters() {
     let mut latest=q.clone();latest["latest"]=json!(true);latest["limit"]=json!(100);
     assert_eq!(s.read(&latest).unwrap()["rows"],json!(expected));
     for q in [&q,&latest] {assert_deferred_matches(&s,q);}
+    for limit in [1, 3, 149, 150, 151] {
+        let mut bounded = latest.clone();
+        bounded["limit"] = json!(limit);
+        bounded["end_us"] = json!(14_500_123);
+        assert_deferred_matches(&s, &bounded);
+        bounded["filters"] = json!({"sampler_name":["absent"]});
+        assert_deferred_matches(&s, &bounded);
+    }
     s.checkpoint().unwrap();let mut restored=State::restore(&p,cfg).unwrap();
     assert_eq!(restored.read(&latest).unwrap()["rows"],json!(expected));
     latest["error_types"]=json!(["response_code - response_message"]);

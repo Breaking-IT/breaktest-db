@@ -508,10 +508,17 @@ impl Query<'_> {
                         &mut decoder,
                         project::Block::Segment(&data),
                         Default::default(),
+                        None,
                     )
                 })?;
             }
             if let Some(index) = &snapshot.index {
+                if paths.is_empty()
+                    && report.interval.is_none()
+                    && self.reduce_total(index, &dataset.root, table, &mut report)?
+                {
+                    continue;
+                }
                 if paths.is_empty()
                     && let Some(parts) = self.partitions(
                         index,
@@ -520,21 +527,7 @@ impl Query<'_> {
                         b,
                         |mut q, stats| {
                             let mut decoder = project::Decoder::new().map_err(storage)?;
-                            index.blocks(
-                                &dataset.root,
-                                table,
-                                0,
-                                q.start,
-                                q.end,
-                                |data, deleted, _| {
-                                    stats.raw_blocks += 1;
-                                    q.block(
-                                        &mut decoder,
-                                        project::Block::VerifiedContainer(data),
-                                        deleted,
-                                    )
-                                },
-                            )?;
+                            q.scan_raw(index, &dataset.root, table, &mut decoder, 0..1, 1, stats)?;
                             Ok(q)
                         },
                         &mut report,
@@ -552,14 +545,15 @@ impl Query<'_> {
                     continue;
                 }
                 report.scan_workers = report.scan_workers.max(1);
-                index.blocks(&dataset.root, table, 0, a, b, |data, deleted, _| {
-                    report.raw_blocks += 1;
-                    self.block(
-                        &mut decoder,
-                        project::Block::VerifiedContainer(data),
-                        deleted,
-                    )
-                })?;
+                self.scan_raw(
+                    index,
+                    &dataset.root,
+                    table,
+                    &mut decoder,
+                    0..1,
+                    1,
+                    &mut report,
+                )?;
             }
         }
         (self.start, self.end) = (start, end);
