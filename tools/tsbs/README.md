@@ -9,20 +9,21 @@ Use stable Rust, Python 3 and Go 1.22 or later. Run from the repository root.
 ```sh
 cargo build --release --locked --bin breaktest-db
 (cd tools/tsbs && go test ./...)
-python3 tools/tsbs/bench.py -scale 100 -queries 1 > native.jsonl
-python3 tools/tsbs/bench.py -scale 100 -queries 1 -rollups > rollup.jsonl
-python3 tools/tsbs/bench.py -scale 100 -queries 1 -mode influxql > influxql.jsonl
+python3 tools/tsbs/bench.py -scale 100 -queries 10 > native-raw.jsonl
+python3 tools/tsbs/bench.py -scale 100 -queries 10 -rollups > native-rollup.jsonl
+python3 tools/tsbs/bench.py -scale 100 -queries 10 -mode influxql > influxql-raw.jsonl
+python3 tools/tsbs/bench.py -scale 100 -queries 10 -mode influxql -rollups > influxql-rollup.jsonl
 ```
 
-Each invocation uses a fresh temporary store, random tokens and a loopback port. It stops the server and removes the store and fixture after the run. For a smoke test use `-scale 8 -queries 1`. See the [compatibility results](../../docs/benchmarks/tsbs.md). Increase `-queries` to collect more samples.
+Each invocation uses a fresh temporary store, random tokens and a loopback port. It stops the server and removes the store and fixture after the run. For a smoke test use `-scale 8 -queries 1`. See the [native and InfluxQL measurements](../../docs/benchmarks/tsbs-optimized.md). Increase `-queries` to collect more samples.
 
 ## Two query paths on one schema
 
 Both use the [generic Influx route](../../docs/influx-compatibility.md), a dedicated CPU table and separate admin, read and write credentials. The adapter generates reversible aliases for all ten tags and all ten integer metrics, and captures the measurement in a separate text column. The setup step checks the loaded count with a native aggregate in both modes.
 
 - **Native** (default) sends JSON to the dataset query and aggregate endpoints. Last point groups by hostname and requests the last timestamp and each other column in a single bucket. This is safe because the CPU-only generator always writes complete non-null records. For the last five minute buckets the client reverses and limits ascending aggregate output.
-- **InfluxQL** sends every timed read to `POST /query` with nanosecond precision. The adapter generates compatible statements rather than replaying the stock TSBS Influx binaries. It combines single-field selects and merges per-host maxima. Hourly averages split only on whole hour boundaries. Last point uses a descending wildcard query for each host. The last-five query reads bounded pages backwards with server-side ordering and limit. This mode supports 8–100 hosts so each hour fits within the point budget.
-- Each JSONL query record contains the total `timed_http_calls` across timed iterations. End-to-end time includes splitting requests, merging results and decoding every page. The request fingerprint covers logical inputs before protocol translation, including the warm-up. Compare identical seeds, scales and iteration counts. This measures the cost of the full adapter path. It cannot isolate SQL parsing time.
+- **InfluxQL** sends reads to `POST /query` with nanosecond precision. The adapter emits one statement per logical query except the all-host threshold scan, which pages large results. The server handles multiple projections, same-tag OR clauses, grouping and the last five minute buckets. The latest query requests `SELECT * ... GROUP BY hostname ORDER BY time DESC LIMIT 1`. The client accepts 8–1,000 hosts in this mode to stay within the snapshot validation budget for one day.
+- Each JSONL query record contains the total `timed_http_calls` across timed iterations. End-to-end time includes encoding, all HTTP calls and result decoding. The request fingerprint covers logical inputs before protocol translation, including the warm-up. Compare identical seeds, scales and iteration counts. The first eligible read validates the immutable snapshot. The separate `warmup_ms` measurement includes this cost for the first query family. Compare both warm-up and timed samples when assessing short-lived workloads.
 
 ## Dedicated external server
 
@@ -46,5 +47,5 @@ The client creates the dataset `tsbs` and leaves it in place. Use a fresh store 
 - One synchronous writer reads the pre-generated file in 5,000-point batches and uses authenticated `/write`. Acknowledgement time includes reading the file, HTTP and durable WAL writes. Flush-inclusive time also waits for the final explicit flush. The runner checks the stored count before querying. Rollups optionally maintain per-host one-minute and one-hour statistics on all ten fields.
 - One client runs a warm-up and then the requested number of queries per family. The timer includes JSON encoding, all HTTP calls, response transfer and lossless JSON decoding. A reference scan of the simulator points checks every result outside that timer. The client fails on mismatched keys, row counts, values or descending order. Compare fixture and per-family request hashes across runs.
 - Single groupings compute one-minute maxima across the selected hosts. CPU-max uses hourly maxima over eight hours. Double groupings use hourly averages per host over twelve hours. High CPU selects complete rows above 90 over twelve hours. Last point returns the entire latest row per host. The last-five query returns the five most recent occupied minute buckets before a random cutoff.
-- The adapter splits large grouped reads at whole bucket boundaries. For all-host threshold reads it splits time into windows of at most 100,000 input points in native mode and 20,000 in InfluxQL mode. Each logical latency includes all parts. Run against an unchanged dataset so all parts see the same data.
+- The native adapter splits large grouped reads at whole bucket boundaries. For all-host threshold reads it splits time into windows of at most 100,000 input points in native mode and 20,000 in InfluxQL mode. Each logical latency includes all parts. Run against an unchanged dataset so all parts see the same data.
 - Percentiles use nearest ranks. With 20 samples P99 is the maximum. Use more repetitions for tail analysis. This is a serial, warm local benchmark and does not measure saturation throughput.

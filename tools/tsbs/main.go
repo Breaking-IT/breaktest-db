@@ -219,6 +219,7 @@ func run(ref *reference) {
 		filler := family.make(g)
 		fingerprint := sha256.New()
 		var ms []float64
+		var warmup float64
 		var requests int
 		for i := 0; i <= *repeats; i++ {
 			q := filler.Fill(g.GenerateEmptyQuery()).(*cpuQuery)
@@ -233,7 +234,9 @@ func run(ref *reference) {
 			}
 			elapsed := time.Since(t).Seconds() * 1000
 			ref.verify(family.name, q.request, rows)
-			if i > 0 {
+			if i == 0 {
+				warmup = elapsed
+			} else {
 				requests += calls
 				ms = append(ms, elapsed)
 			}
@@ -241,7 +244,7 @@ func run(ref *reference) {
 		}
 		slices.Sort(ms)
 		pct := func(p float64) float64 { return ms[int(math.Ceil(p*float64(len(ms))))-1] }
-		report(object{"query": family.name, "timed_http_calls": requests, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)})
+		report(object{"query": family.name, "timed_http_calls": requests, "warmup_ms": warmup, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)})
 	}
 }
 func main() {
@@ -253,8 +256,8 @@ func main() {
 	if *mode != "native" && *mode != "influxql" {
 		log.Fatal("unknown mode")
 	}
-	if *mode == "influxql" && *scale > 100 {
-		log.Fatal("InfluxQL supports up to 100 hosts per hourly input window")
+	if *mode == "influxql" && *scale > 1000 {
+		log.Fatal("InfluxQL supports up to 1000 hosts within the snapshot validation budget")
 	}
 	if *scale < 8 || *scale > 10000 || *repeats < 1 || os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" || os.Getenv("BREAKTEST_DB_DATASET_READ_TOKEN") == "" {
 		log.Fatal("require 8..10000 hosts, positive query count and admin, reader and influx tokens")

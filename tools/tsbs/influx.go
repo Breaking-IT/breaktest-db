@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	d "github.com/timescale/tsbs/cmd/tsbs_generate_queries/uses/devops"
@@ -88,110 +89,75 @@ func where(lo, hi int64, host string) string {
 }
 
 func influxQuery(r request) []row {
-	var out []row
 	if len(r.Latest) > 0 {
-		// Wildcard GROUP BY is not supported. Each host has 8,640 points.
-		for h := 0; h < *scale; h++ {
-			sql := "SELECT *" + where(r.Start, r.End, fmt.Sprintf("host_%d", h)) + " ORDER BY time DESC LIMIT 1"
-			out = append(out, rawSQL(sql)...)
-		}
-		return out
-	}
-	hosts := []string{""}
-	for _, f := range r.Filters {
-		if f[0] == "hostname" {
-			if f[1] == "eq" {
-				hosts = []string{f[2].(string)}
-			} else {
-				hosts = f[2].([]string)
-			}
-		}
+		return rawSQL("SELECT *" + where(r.Start, r.End, "") + " GROUP BY hostname ORDER BY time DESC LIMIT 1")
 	}
 	if r.Interval == 0 {
+		host := ""
+		for _, f := range r.Filters {
+			if f[0] == "hostname" {
+				host = f[2].(string)
+			}
+		}
 		width := r.End - r.Start
-		if hosts[0] == "" {
+		if host == "" {
 			width = int64(20000 / *scale) * int64(step)
 		}
+		var out []row
 		for lo := r.Start; lo < r.End; lo += width {
-			sql := "SELECT *" + where(lo, min(r.End, lo+width), hosts[0]) + " AND usage_user > 90"
+			sql := "SELECT *" + where(lo, min(r.End, lo+width), host) + " AND usage_user > 90"
 			out = append(out, rawSQL(sql)...)
 		}
 		return out
 	}
-	if r.Order == "desc" {
-		// Read backwards in bounded pages ending on minute boundaries.
-		for hi := r.End; hi > r.Start && len(out) < r.Limit; {
-			lo := max(r.Start, (hi-1)/r.Interval*r.Interval-9*r.Interval)
-			sql := "SELECT max(usage_user)" + where(lo, hi, "") + " GROUP BY time(1m) fill(none) ORDER BY time DESC LIMIT " + fmt.Sprint(r.Limit-len(out))
-			for _, s := range selectSQL(sql) {
-				out = append(out, s.Values...)
-			}
-			hi = lo
-		}
-		return out
-	}
-	return aggregateSQL(r, hosts)
-}
-
-// PR 36 supports one reducer per SELECT and AND predicates. Combine
-// per-host maxima, but never average averages across partial buckets.
-func aggregateSQL(r request, hosts []string) []row {
-	byHost := len(r.Group) > 0
-	group := " GROUP BY time(1m)"
-	if r.Interval == int64(time.Hour) {
-		group = " GROUP BY time(1h)"
-	}
-	if byHost {
-		group += ",hostname"
-	}
-	values := map[key]row{}
-	for _, host := range hosts {
-		for j, m := range r.Aggregates {
-			op := m[0]
-			if op == "avg" {
-				op = "mean"
-			}
-			for lo := r.Start; lo < r.End; {
-				hi := r.End
-				if byHost {
-					hi = min(hi, (lo/r.Interval+int64(40000/(*scale*360)))*r.Interval)
-				}
-				sql := "SELECT " + op + "(" + m[1] + ")" + where(lo, hi, host) + group + " fill(none)"
-				for _, s := range selectSQL(sql) {
-					for _, v := range s.Values {
-						ts, e := v[0].(json.Number).Int64()
-						check(e)
-						k := key{ts, s.Tags["hostname"]}
-						if values[k] == nil {
-							values[k] = make(row, len(r.Aggregates))
-						}
-						old := values[k][j]
-						if old != nil {
-							if byHost {
-								panic("duplicate average bucket")
-							}
-							x, e := old.(json.Number).Float64()
-							check(e)
-							y, e := v[1].(json.Number).Float64()
-							check(e)
-							if x >= y {
-								continue
-							}
-						}
-						values[k][j] = v[1]
-					}
-				}
-				lo = hi
-			}
-		}
-	}
+	sql := aggregateSQL(r)
 	var out []row
-	for k, v := range values {
-		prefix := row{json.Number(fmt.Sprint(k.t))}
-		if byHost {
-			prefix = append(prefix, k.host)
+	for _, s := range selectSQL(sql) {
+		for _, v := range s.Values {
+			if len(r.Group) > 0 {
+				v = slices.Insert(v, 1, any(s.Tags["hostname"]))
+			}
+			out = append(out, v)
 		}
-		out = append(out, append(prefix, v...))
 	}
 	return out
+}
+
+// Emit the complete projection, hostname predicate and grouping in one
+// statement. No client-side combination of partial aggregate results.
+func aggregateSQL(r request) string {
+	var fields []string
+	for _, m := range r.Aggregates {
+		op := m[0]
+		if op == "avg" {
+			op = "mean"
+		}
+		fields = append(fields, fmt.Sprintf("%s(%s) AS %s", op, m[1], m[1]))
+	}
+	sql := "SELECT " + strings.Join(fields, ",") + where(r.Start, r.End, "")
+	for _, f := range r.Filters {
+		if f[0] != "hostname" {
+			panic("unsupported aggregate filter")
+		}
+		var terms []string
+		if f[1] == "eq" {
+			terms = []string{f[2].(string)}
+		} else {
+			terms = f[2].([]string)
+		}
+		sql += " AND (hostname = '" + strings.Join(terms, "' OR hostname = '") + "')"
+	}
+	width := "1m"
+	if r.Interval == int64(time.Hour) {
+		width = "1h"
+	}
+	sql += " GROUP BY time(" + width + ")"
+	if len(r.Group) > 0 {
+		sql += ",hostname"
+	}
+	sql += " fill(none)"
+	if r.Order == "desc" {
+		sql += fmt.Sprintf(" ORDER BY time DESC LIMIT %d", r.Limit)
+	}
+	return sql
 }

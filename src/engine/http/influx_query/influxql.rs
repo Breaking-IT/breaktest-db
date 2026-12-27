@@ -1,4 +1,5 @@
 use super::*;
+mod native;
 
 pub(super) fn run(
     reader: &Reader,
@@ -153,7 +154,14 @@ fn show(reader: &Reader, p: &mut Parser) -> Result<Vec<Value>> {
         .collect())
 }
 
+struct Measure {
+    op: String,
+    field: String,
+    label: String,
+}
+
 struct Select {
+    measures: Vec<Measure>,
     measurement: String,
     field: String,
     alias: String,
@@ -221,6 +229,45 @@ impl Select {
                     name.clone()
                 };
                 projection.push((name, label));
+            }
+        }
+        let mut measures = vec![];
+        if !function.is_empty() {
+            measures.push(Measure {
+                op: function.clone(),
+                field: field.clone(),
+                label: alias.clone(),
+            });
+            while p.take(",") {
+                if measures.len() >= 64 {
+                    return Err(LIMIT.into());
+                }
+                let op = p.name()?.to_ascii_lowercase();
+                p.need("(")?;
+                let field = p.name()?;
+                p.need(")")?;
+                let label = if p.take("as") {
+                    p.name()?
+                } else {
+                    let mut label = op.clone();
+                    let mut i = 1;
+                    while measures.iter().any(|m| m.label == label) {
+                        label = format!("{op}_{i}");
+                        i += 1;
+                    }
+                    label
+                };
+                if measures.iter().any(|m| m.label == label) {
+                    return Err(BAD.into());
+                }
+                measures.push(Measure { op, field, label });
+            }
+            if measures.len() > 1
+                && measures
+                    .iter()
+                    .any(|m| !matches!(m.op.as_str(), "max" | "min" | "sum" | "count" | "mean"))
+            {
+                return Err(BAD.into());
             }
         }
         p.need("from")?;
@@ -304,6 +351,7 @@ impl Select {
         let offset = if p.take("offset") { p.number()? } else { 0 };
         p.done()?;
         Ok(Self {
+            measures,
             measurement,
             field,
             alias,
@@ -340,8 +388,18 @@ impl Select {
     }
 
     fn raw(&self, reader: &Reader, p: &Parser, epoch: Option<i64>) -> Result<Vec<Value>> {
-        if self.all_tags || !self.group.is_empty() {
+        let latest = self.desc
+            && self.limit == 1
+            && self.offset == 0
+            && self.projection.is_empty()
+            && (!self.group.is_empty() || self.all_tags);
+        if !latest && (self.all_tags || !self.group.is_empty()) {
             return Err(BAD.into());
+        }
+        if self.projection.is_empty()
+            && let Some(result) = self.fast_rows(reader, p, epoch, latest)?
+        {
+            return Ok(result);
         }
         let mut rows = Vec::new();
         let mut keys = BTreeSet::new();
@@ -375,8 +433,15 @@ impl Select {
             columns.extend(self.projection.iter().map(|(_, a)| a.clone()));
         }
         let mut values = Vec::new();
-        for (t, tags, fields) in rows.into_iter().skip(self.offset).take(self.limit) {
-            if (values.len() + 1) * columns.len() > 1_000_000 {
+        let mut output = vec![];
+        let mut seen = BTreeSet::new();
+        let header = self.measurement.len() + columns.iter().map(String::len).sum::<usize>();
+        for (t, tags, fields) in
+            rows.into_iter()
+                .skip(self.offset)
+                .take(if latest { ROWS } else { self.limit })
+        {
+            if (values.len() + output.len() + 1) * columns.len() > 1_000_000 {
                 return Err(LIMIT.into());
             }
             let mut row = vec![epoch.map_or_else(|| json!(stamp(t)), |scale| json!(t / scale))];
@@ -396,7 +461,23 @@ impl Select {
                     row.push(fields.get(k).cloned().unwrap_or_else(|| json!(tags.get(k))));
                 }
             }
-            values.push(row);
+            if latest {
+                let key: Tags = tags
+                    .into_iter()
+                    .filter(|(k, _)| self.all_tags || self.group.contains(k))
+                    .collect();
+                if seen.insert(key.clone()) {
+                    if header.saturating_mul(seen.len()) > BYTES {
+                        return Err(LIMIT.into());
+                    }
+                    output.push(json!({"name":self.measurement,"tags":key,"columns":columns,"values":[row]}))
+                }
+            } else {
+                values.push(row);
+            }
+        }
+        if latest {
+            return Ok(output);
         }
         if values.is_empty() {
             return Ok(vec![]);
@@ -409,6 +490,9 @@ impl Select {
     fn execute(&self, reader: &Reader, p: &Parser, epoch: Option<i64>) -> Result<Vec<Value>> {
         if self.function.is_empty() && self.projection.len() != 1 {
             return self.raw(reader, p, epoch);
+        }
+        if let Some(result) = self.aggregate_query(reader, p, epoch)? {
+            return Ok(result);
         }
         let edge = if self.width.is_none()
             && !self.all_tags

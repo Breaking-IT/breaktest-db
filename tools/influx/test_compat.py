@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from urllib.error import HTTPError
 from urllib.request import urlopen, Request
 
-from roundtrip import serve
+from roundtrip import ADMIN, serve
 from .store import layout, Store
 from . import migrate
 
@@ -112,6 +112,70 @@ class Clients(unittest.TestCase):
         )
         q = "SELECT mean(duration) FROM latency WHERE time >= 100 AND time < 110 GROUP BY time(5ns) fill(null)"
         self.assertEqual(query(self.db, q)[0]["values"], [[100, 6.0], [105, None]])
+
+    def test_native_aggregate_and_updates(self):
+        def flush():
+            self.db.post("/datasets/metrics/flush", b"{}", "Bearer " + ADMIN)
+
+        self.db.write(
+            b"cpu,host=a,status=ok duration=2 100\n"
+            b"cpu,host=b,status=ok duration=5 101\n"
+            b"cpu,host=c,status=ok duration=99 102\n"
+            b"cpu,host=a,status=ok duration=4 110"
+        )
+        sql = ("SELECT max(duration), mean(duration) AS avg, count(duration) FROM cpu "
+               "WHERE (host='a' OR host='b') AND time >= 100 AND time < 120 "
+               "GROUP BY time(10ns) fill(none)")
+        expected = [[100, 5, 3.5, 2], [110, 4, 4, 1]]
+        latest = ("SELECT * FROM cpu WHERE time >= 100 AND time < 120 "
+                  "GROUP BY host ORDER BY time DESC LIMIT 1")
+
+        def check_latest(a):
+            result = query(self.db, latest)
+            self.assertEqual({s["tags"]["host"]: s["values"][0][0] for s in result},
+                             {"a": a, "b": 101, "c": 102})
+
+        self.assertEqual(query(self.db, sql)[0]["values"], expected)
+        flush()
+        result = query(self.db, sql)[0]
+        self.assertEqual(result["columns"], ["time", "max", "avg", "count"])
+        self.assertEqual(result["values"], expected)
+        check_latest(110)
+        self.assertEqual(query(self.db, "SELECT sum(duration) FROM cpu")[0]["values"],
+                         [[0, 110]])
+        multi = query(self.db, "SELECT count(duration), sum(duration) FROM cpu "
+                               "WHERE host='a' OR host='b'")
+        self.assertEqual(multi[0]["values"], [[0, 3, 11]])
+        historical = query(self.db, latest.replace("< 120", "< 105"))
+        self.assertEqual({s["tags"]["host"]: s["values"][0][0] for s in historical}["a"], 100)
+        self.db.write(b"other,host=a,status=ok duration=1000 113")
+        flush()
+        self.assertEqual(query(self.db, sql)[0]["values"], expected)
+        check_latest(110)
+
+        # A correction invalidates the proof immediately, then again after publication.
+        self.db.write(b"cpu,host=a,status=ok duration=8 100\ncpu,host=a,status=ok duration=6 115")
+        for persisted in (False, True):
+            if persisted:
+                flush()
+            self.assertEqual(query(self.db, sql)[0]["values"],
+                             [[100, 8, 6.5, 2], [110, 6, 5, 2]])
+            check_latest(115)
+
+    def test_sparse_projection_and_or_boundaries(self):
+        self.db.write(b"cpu,host=a duration=2,other=3i 100\ncpu,host=a duration=8 100")
+        sql = ("SELECT max(duration),max(other) FROM cpu "
+               "WHERE (host='a' OR host='b') AND time >= 100 AND time < 110 "
+               "GROUP BY time(5ns) fill(previous)")
+        result = query(self.db, sql)[0]
+        self.assertEqual(result["columns"], ["time", "max", "max_1"])
+        self.assertEqual(result["values"], [[100, 8, 3], [105, 8, 3]])
+        for expr in ("host='a' OR status='b'", "host='a' OR host='b' AND time < 110",
+                     "time >= 100 AND host='a' OR host='b'", "host='a' OR host!= 'b'"):
+            with self.assertRaises(HTTPError) as caught:
+                query(self.db, "SELECT max(duration) FROM cpu WHERE " + expr)
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
 
     def test_permissions(self):
         for db, token in [("metrics", WRITE), ("other", READ)]:

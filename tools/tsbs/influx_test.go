@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -27,42 +26,33 @@ func stubQuery(t *testing.T, reply func(string) string) {
 	})
 }
 
-func TestMergeHostMaximaByMetric(t *testing.T) {
+func TestOneQueryForAllHostsAndMeasures(t *testing.T) {
 	n := 0
 	stubQuery(t, func(sql string) string {
 		n++
-		value := 2
-		if strings.Contains(sql, "host_1") == strings.Contains(sql, "usage_user") {
-			value = 7
+		if !strings.Contains(sql, "max(usage_user) AS usage_user,max(usage_system) AS usage_system") || !strings.Contains(sql, "(hostname = 'host_1' OR hostname = 'host_2')") {
+			t.Fatal(sql)
 		}
-		return fmt.Sprintf(`{"values":[[1451606400000000000,%d]]}`, value)
+		return `{"values":[[1451606400000000000,7,9]]}`
 	})
 	r := request{Start: start.UnixNano(), End: end.UnixNano(), Filters: [][]any{{"hostname", "in", []string{"host_1", "host_2"}}}}
 	r.metrics("max", 2, time.Minute)
 	rows := influxQuery(r)
-	if n != 4 || string(encode(rows)) != "[[1451606400000000000,7,7]]" {
+	if n != 1 || string(encode(rows)) != "[[1451606400000000000,7,9]]" {
 		t.Fatal(n, rows)
 	}
 }
 
-func TestAverageWindowsKeepWholeHours(t *testing.T) {
-	previous := *scale
-	t.Cleanup(func() { *scale = previous })
-	*scale = 100
-	lo := start.Add(time.Second).UnixNano()
-	hi := start.Add(time.Hour + time.Second).UnixNano()
-	split := start.Add(time.Hour).UnixNano()
-	expected := []string{where(lo, split, ""), where(split, hi, "")}
+func TestGroupedAverages(t *testing.T) {
 	stubQuery(t, func(sql string) string {
-		if len(expected) == 0 || !strings.Contains(sql, expected[0]) || !strings.Contains(sql, "time(1h),hostname") {
+		if !strings.Contains(sql, "mean(usage_user)") || !strings.Contains(sql, "time(1h),hostname") {
 			t.Fatal(sql)
 		}
-		expected = expected[1:]
-		return ""
+		return `{"tags":{"hostname":"host_2"},"values":[[1451606400000000000,7.5]]}`
 	})
-	r := request{Start: lo, End: hi, Group: []string{"hostname"}}
+	r := request{Start: start.UnixNano(), End: end.UnixNano(), Group: []string{"hostname"}}
 	r.metrics("avg", 1, time.Hour)
-	if len(influxQuery(r)) != 0 || len(expected) != 0 {
-		t.Fatal(expected)
+	if got := string(encode(influxQuery(r))); got != `[[1451606400000000000,"host_2",7.5]]` {
+		t.Fatal(got)
 	}
 }
