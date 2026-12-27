@@ -802,7 +802,7 @@ impl Dataset {
         self.aggregate_core(q, wire, None)
     }
 
-    fn aggregate_core(
+    pub(super) fn aggregate_core(
         &self,
         q: &Value,
         wire: Option<&mut Vec<u8>>,

@@ -58,7 +58,7 @@ fn scan_order<T>(
 }
 
 impl Dataset {
-    fn projected(
+    pub(super) fn projected(
         &self,
         table: &str,
         plan: &Plan,

@@ -22,6 +22,11 @@ impl Reader<'_> {
             filters.push(json!([schema.measurement, "eq", m]))
         }
         for c in &p.predicates {
+            if c.op == "in"
+                && let Some(column) = schema.tags.get(&c.key)
+            {
+                filters.push(json!([column, "in", c.value]));
+            }
             if matches!(c.op.as_str(), "=" | "==") && c.value.is_string() {
                 if measurement.is_none() && c.key == "_measurement" {
                     filters.push(json!([schema.measurement, "eq", c.value]))

@@ -73,4 +73,21 @@ The server translates a [bounded InfluxQL and Flux subset](ha-influx.md#query-co
 
 Time, measurement and mapped tag equalities filter native reads. Typed fields can use column projection and bounded first/last probes. Mapped tag discovery uses native grouping. Repeated field updates are combined by timestamp, measurement and all tags before reduction. Counting physical writes would overcount those updates. Narrow reads exceeding the 100,000 raw row, 32 MiB point or 16 MiB response budgets. Large historical queries may need multiple requests.
 
+### Aggregate and latest-point queries
+
+Use up to 64 expressions combining `max`, `min`, `mean`, `sum` and `count`. Give duplicate output names distinct aliases. Repeated implicit names receive suffixes such as `max_1`. Combine same-tag string equalities with OR and put the alternatives in parentheses when combining them with AND. Mixed-key OR expressions are unsupported.
+
+```sql
+SELECT max(usage_user) AS peak, mean(usage_system) AS system
+FROM cpu WHERE (hostname='host_1' OR hostname='host_2')
+AND time >= 1451606400000000000 AND time < 1451610000000000000
+GROUP BY time(1m), hostname fill(none)
+```
+
+To return a complete latest observation per group, use `SELECT * FROM cpu GROUP BY hostname ORDER BY time DESC LIMIT 1`. The server also accepts time bounds. The row contains values from one logical point. Sparse field updates at the same timestamp and tag set are merged first.
+
+For a flushed calendar dataset the reader can use native projections, grouped aggregates and compatible rollups. It checks the immutable index on first use. Strictly increasing timestamps per selected tag and measurement prove that each physical row represents a distinct point. The check also verifies that mapped columns are populated and overflow is empty for that measurement. It examines up to ten million rows and tracks up to 100,000 tag values with 8 MiB of key bytes. The server caches one validation result tied to the index and mapping. Publication of a new index requires revalidation. For the validated tag an unfiltered latest query can skip data older than the earliest of the group tails.
+
+Pending writes, corrections, sparse points, populated overflow, unproven ordering and unsupported projections use the bounded logical-point reader. A wide range that succeeds on a stable snapshot may need smaller windows while writes are pending. A fast read can still exceed native output or Influx response limits. See the [TSBS comparison](benchmarks/tsbs-optimized.md) for measurements and first-read costs.
+
 See [local measurements and test commands](influx-compatibility-benchmark.md).

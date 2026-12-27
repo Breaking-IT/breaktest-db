@@ -37,6 +37,12 @@ pub(super) struct Predicate {
 impl Predicate {
     pub fn matches(&self, v: Option<&Value>) -> bool {
         let Some(v) = v else { return false };
+        if self.op == "in" {
+            return self
+                .value
+                .as_array()
+                .is_some_and(|values| values.contains(v));
+        }
         if let (Some(a), Some(b)) = (v.as_str(), self.value.as_str()) {
             if self.op == "contains" {
                 return a.contains(b);
@@ -238,6 +244,7 @@ impl<'a> Parser<'a> {
         if depth > 16 {
             return Err(BAD.into());
         }
+        let mut conjunction = false;
         loop {
             if self.take("(") {
                 self.conditions(flux, depth + 1)?;
@@ -290,11 +297,41 @@ impl<'a> Parser<'a> {
                     if value.is_null() {
                         return Err(BAD.into());
                     }
-                    self.predicates.push(Predicate {
+                    // Only fold a whole disjunction of string equalities on
+                    // the same key. Mixed AND/OR requires explicit parentheses.
+                    let mut test = Predicate {
                         key,
                         op: op.into(),
                         value,
-                    });
+                    };
+                    if !flux && self.take("or") {
+                        if conjunction
+                            || !matches!(op, "=" | "==")
+                            || !test.value.is_string()
+                            || test.key.eq_ignore_ascii_case("time")
+                        {
+                            return Err(BAD.into());
+                        }
+                        let mut items = vec![test.value];
+                        loop {
+                            if self.name()? != test.key
+                                || !matches!(self.pop()?, "=" | "==")
+                                || !self.peek().starts_with(['\'', '"'])
+                            {
+                                return Err(BAD.into());
+                            }
+                            items.push(json!(self.name()?));
+                            if !self.take("or") {
+                                break;
+                            }
+                        }
+                        if self.peek().eq_ignore_ascii_case("and") {
+                            return Err(BAD.into());
+                        }
+                        test.op = "in".into();
+                        test.value = Value::Array(items);
+                    }
+                    self.predicates.push(test);
                 }
             }
             if self.predicates.len() > 32 {
@@ -303,6 +340,7 @@ impl<'a> Parser<'a> {
             if !self.take("and") {
                 break;
             }
+            conjunction = true;
         }
         Ok(())
     }

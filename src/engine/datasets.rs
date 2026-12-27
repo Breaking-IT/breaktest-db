@@ -12,6 +12,8 @@ mod filters;
 mod group_commit;
 #[cfg(feature = "server")]
 pub(super) mod influx;
+#[cfg(feature = "influx-query")]
+pub(super) mod influx_read;
 mod maintenance;
 mod raw;
 mod repair;
@@ -1179,6 +1181,8 @@ pub(crate) struct Store {
     routes: Mutex<Option<influx::RouteCache>>,
     #[cfg(feature = "server")]
     influx_stats: influx::Stats,
+    #[cfg(feature = "influx-query")]
+    influx_proof: Mutex<Option<influx_read::Proof>>,
     worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
 }
 

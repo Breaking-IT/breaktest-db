@@ -1,0 +1,272 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"math/rand"
+	"net/http"
+	"os"
+	"slices"
+	"time"
+
+	d "github.com/timescale/tsbs/cmd/tsbs_generate_queries/uses/devops"
+	"github.com/timescale/tsbs/pkg/data"
+	sim "github.com/timescale/tsbs/pkg/data/usecases/devops"
+	"github.com/timescale/tsbs/pkg/targets/influx"
+)
+
+var (
+	routes  = flag.Bool("routes", false, "print PR 36 bucket route and exit")
+	mode    = flag.String("mode", "native", "native or influxql")
+	calls   int
+	baseURL = flag.String("url", "http://127.0.0.1:8099", "BreakTest DB base URL")
+	scale   = flag.Int("scale", 100, "hosts (8 to 10000)")
+	repeats = flag.Int("queries", 5, "timed queries per family")
+	seed    = flag.Int64("seed", 123, "TSBS random seed")
+	rollups = flag.Bool("rollups", false, "maintain minute and hourly summaries")
+	start   = time.Date(2016, 1, 1, 0, 0, 0, 0, time.UTC)
+	end     = start.Add(24 * time.Hour)
+	client  = http.Client{Timeout: 5 * time.Minute}
+)
+
+const step = 10 * time.Second
+
+type object = map[string]any
+
+func check(e error) {
+	if e != nil {
+		panic(e)
+	}
+}
+func encode(v any) []byte { b, e := json.Marshal(v); check(e); return b }
+func report(v any)        { fmt.Println(string(encode(v))) }
+
+func post(path string, b []byte) []byte {
+	calls++
+	token, kind := "BREAKTEST_DB_ADMIN_TOKEN", "application/json"
+	if path == "write" {
+		path = "/write?db=tsbs"
+		token, kind = "BREAKTEST_DB_INFLUX_TOKEN", "text/plain"
+	} else if path == "influxql" {
+		path = "/query"
+		token, kind = "BREAKTEST_DB_DATASET_READ_TOKEN", "application/x-www-form-urlencoded"
+	} else {
+		if path == "query" || path == "aggregate" {
+			token = "BREAKTEST_DB_DATASET_READ_TOKEN"
+		}
+		path = "/datasets/tsbs/" + path
+	}
+	req, e := http.NewRequest("POST", *baseURL+path, bytes.NewReader(b))
+	check(e)
+	req.Header.Set("Authorization", "Bearer "+os.Getenv(token))
+	req.Header.Set("Content-Type", kind)
+	resp, e := client.Do(req)
+	check(e)
+	defer resp.Body.Close()
+	out, e := io.ReadAll(resp.Body)
+	check(e)
+	if resp.StatusCode/100 != 2 {
+		panic(fmt.Sprintf("%s %s: %s", path, resp.Status, out))
+	}
+	return out
+}
+
+func generate(f *os.File) *reference {
+	rand.Seed(*seed)
+	cfg := sim.CPUOnlySimulatorConfig{HostCount: uint64(*scale), InitHostCount: uint64(*scale), HostConstructor: sim.NewHostCPUOnly, Start: start, End: end}
+	s := cfg.NewSimulator(step, 0)
+	fingerprint := sha256.New()
+	w := bufio.NewWriterSize(io.MultiWriter(f, fingerprint), 1<<20)
+	p := data.NewPoint()
+	ser := influx.Serializer{}
+	ref := &reference{tags: make([][]any, *scale), values: make([][10]byte, 0, *scale*8640)}
+	for !s.Finished() {
+		p.Reset()
+		if !s.Next(p) {
+			continue
+		}
+		check(ser.Serialize(p, w))
+		ref.add(p)
+	}
+	check(w.Flush())
+	_, e := f.Seek(0, 0)
+	check(e)
+	if len(ref.values) != *scale*8640 {
+		panic("unexpected simulator size")
+	}
+	report(object{"fixture_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil))})
+	return ref
+}
+
+func load(f *os.File, ref *reference) {
+	cols := [][]any{{"time", "timestamp_ns", false}}
+	for _, key := range sim.MachineTagKeys {
+		cols = append(cols, []any{string(key), "text", false})
+	}
+	for _, key := range d.GetAllCPUMetrics() {
+		cols = append(cols, []any{key, "int64", false})
+	}
+	cols = append(cols, []any{"measurement", "text", false})
+	profile := object{"version": 1, "lifecycle": "continuous", "tables": object{"cpu": cols}, "settings": object{"flush_ms": 60000, "flush_rows": 50000, "flush_bytes": 33554432, "durable_writes": true}}
+	if *rollups {
+		profile["grouped_rollups"] = object{"cpu": object{"dimensions": []string{"hostname"}, "fields": d.GetAllCPUMetrics(), "intervals": []int64{int64(time.Minute), int64(time.Hour)}}}
+	}
+	post("create", encode(profile))
+	scanner := bufio.NewScanner(f)
+	var batch bytes.Buffer
+	n := 0
+	t := time.Now()
+	for scanner.Scan() {
+		batch.Write(scanner.Bytes())
+		batch.WriteByte('\n')
+		n++
+		if n%5000 == 0 {
+			post("write", batch.Bytes())
+			batch.Reset()
+		}
+	}
+	check(scanner.Err())
+	if batch.Len() > 0 {
+		post("write", batch.Bytes())
+	}
+	ack := time.Since(t).Seconds()
+	post("flush", []byte("{}"))
+	total := time.Since(t).Seconds()
+	count := request{Table: "cpu", Start: start.UnixNano(), End: end.UnixNano(), Interval: int64(24 * time.Hour), Aggregates: [][2]string{{"count", "*"}}}
+	rows := execute(count)
+	if len(rows) != 1 || rows[0][1].(json.Number).String() != fmt.Sprint(len(ref.values)) {
+		panic("loaded count mismatch")
+	}
+	report(object{"mode": *mode, "hosts": *scale, "seed": *seed, "rollups": *rollups, "rows": n, "ack_s": ack, "flush_inclusive_s": total, "rows_s": float64(n) / ack, "metrics_s": 10 * float64(n) / ack})
+}
+
+type row = []any
+
+func execute(r request) []row {
+	if len(r.Latest) > 0 {
+		r.Latest = nil
+		r.Group = []string{"hostname"}
+		r.Interval = r.End - r.Start
+		r.Origin = r.Start
+		r.Aggregates = append(r.Aggregates, [2]string{"last", "time"})
+		for _, tag := range sim.MachineTagKeys[1:] {
+			r.Aggregates = append(r.Aggregates, [2]string{"last", string(tag)})
+		}
+		for _, m := range d.GetAllCPUMetrics() {
+			r.Aggregates = append(r.Aggregates, [2]string{"last", m})
+		}
+		rows := execute(r)
+		for i, v := range rows {
+			v[1], v[2] = v[2], v[1]
+			rows[i] = v[1:]
+		}
+		return rows
+	}
+	if r.Order == "desc" {
+		n := r.Limit
+		r.Limit = 0
+		r.Order = ""
+		rows := execute(r)
+		slices.Reverse(rows)
+		return rows[:min(n, len(rows))]
+	}
+	path := "aggregate"
+	if r.Interval == 0 {
+		path = "query"
+	}
+	// Keep whole grouped buckets together. Raw windows are half-open and
+	// bounded even if every sample passes the threshold.
+	width := r.End - r.Start
+	if len(r.Group) > 0 {
+		buckets := min(100000 / *scale, 500000/(*scale*(len(r.Aggregates)+1)))
+		width = int64(buckets) * r.Interval
+	} else if path == "query" && len(r.Latest) == 0 && len(r.Filters) == 1 {
+		width = int64(100000 / *scale) * int64(step)
+	}
+	var rows []row
+	end := r.End
+	for r.Start < end {
+		r.End = min(end, r.Start+width)
+		if r.End < end && r.Interval > 0 {
+			r.End -= r.End % r.Interval
+		}
+		if path == "query" {
+			r.Columns = cpuColumns()
+		}
+		var result struct{ Rows []row }
+		dec := json.NewDecoder(bytes.NewReader(post(path, encode(r))))
+		dec.UseNumber()
+		check(dec.Decode(&result))
+		rows = append(rows, result.Rows...)
+		r.Start = r.End
+	}
+	return rows
+}
+
+func run(ref *reference) {
+	core, e := d.NewCore(start, end, *scale)
+	check(e)
+	g := generator{core}
+	for _, family := range suite {
+		rand.Seed(*seed)
+		filler := family.make(g)
+		fingerprint := sha256.New()
+		var ms []float64
+		var warmup float64
+		var requests int
+		for i := 0; i <= *repeats; i++ {
+			q := filler.Fill(g.GenerateEmptyQuery()).(*cpuQuery)
+			fingerprint.Write(encode(q.request))
+			calls = 0
+			t := time.Now()
+			var rows []row
+			if *mode == "influxql" {
+				rows = influxQuery(q.request)
+			} else {
+				rows = execute(q.request)
+			}
+			elapsed := time.Since(t).Seconds() * 1000
+			ref.verify(family.name, q.request, rows)
+			if i == 0 {
+				warmup = elapsed
+			} else {
+				requests += calls
+				ms = append(ms, elapsed)
+			}
+			q.Release()
+		}
+		slices.Sort(ms)
+		pct := func(p float64) float64 { return ms[int(math.Ceil(p*float64(len(ms))))-1] }
+		report(object{"query": family.name, "timed_http_calls": requests, "warmup_ms": warmup, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)})
+	}
+}
+func main() {
+	flag.Parse()
+	if *routes {
+		report(route())
+		return
+	}
+	if *mode != "native" && *mode != "influxql" {
+		log.Fatal("unknown mode")
+	}
+	if *mode == "influxql" && *scale > 1000 {
+		log.Fatal("InfluxQL supports up to 1000 hosts within the snapshot validation budget")
+	}
+	if *scale < 8 || *scale > 10000 || *repeats < 1 || os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" || os.Getenv("BREAKTEST_DB_DATASET_READ_TOKEN") == "" {
+		log.Fatal("require 8..10000 hosts, positive query count and admin, reader and influx tokens")
+	}
+	f, e := os.CreateTemp("", "tsbs-*.lp")
+	check(e)
+	defer os.Remove(f.Name())
+	defer f.Close()
+	ref := generate(f)
+	load(f, ref)
+	run(ref)
+}

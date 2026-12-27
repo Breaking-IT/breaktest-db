@@ -112,6 +112,7 @@ See the [architecture review and proposed design](docs/architecture.md) for Engi
 
 - [Metric tags, filters and rollups](docs/run-tags.md)
 - [Dataset write modes and columnar batches](docs/dataset-wal.md) and [v0.4.0 performance comparison](docs/optimization-audit.md)
+- [Run TSBS CPU-only via native queries or InfluxQL](tools/tsbs/README.md)
 - [Dynamic tag benchmarks](docs/tag-scale.md) and [UniFi stress replay](docs/real-unifi-stress.md)
 - [Continuous storage, timestamp units and five-year replay](docs/continuous-storage.md)
 - [Backups, recovery and compatibility](docs/operations.md)
