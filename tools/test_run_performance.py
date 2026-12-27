@@ -22,12 +22,23 @@ class RunPerformance(unittest.TestCase):
         for mode in ("embedded", "server"):
             for row in samples[f"{mode}_profile"]:
                 row["peak_mib"] += 5
-                row["live_rss_mib"] += 1
         summary, failures = report(samples)
         self.assertIn("+5.00% | 16/16 | within margin", summary)
-        self.assertEqual(
-            failures, ["embedded.live_rss_mib", "server.live_rss_mib", "server.peak_mib"]
-        )
+        self.assertEqual(failures, ["server.peak_mib"])
+
+    def test_live_rss_margin_in_both_modes(self):
+        for increase in (4.99, 5, 5.01):
+            with self.subTest(increase=increase):
+                samples = series()
+                for mode in ("embedded", "server"):
+                    for row in samples[f"{mode}_profile"]:
+                        row["live_rss_mib"] += increase
+                summary, failures = report(samples)
+                if increase <= 5:
+                    self.assertEqual(summary.count("within margin"), 2)
+                    self.assertEqual(failures, [])
+                else:
+                    self.assertEqual(failures, ["embedded.live_rss_mib", "server.live_rss_mib"])
 
     def test_embedded_peak_uses_median_of_paired_ratios(self):
         samples = series()
