@@ -1,5 +1,5 @@
-//! Lazy, per-sealed-run exact histograms. Keep the requested parent and up
-//! to eight child tiles so a pan or a change in zoom can reuse earlier work.
+//! Lazy, per-sealed-run exact histograms. Cache the exact window first.
+//! Build up to eight child tiles when overlapping reads show reuse.
 //! No decoded data is persisted and the cache never outlives its State.
 use super::*;
 use crate::engine::memory;
@@ -105,6 +105,24 @@ impl Cache {
         }
     }
 
+    // A cold query only needs one accumulator per series. Avoid building,
+    // merging and freezing child histograms until the caller starts panning.
+    // A zoom sharing only the left edge should not pay that cost either.
+    fn should_tile(&self, source: Source, start: i64, end: i64, width: i64) -> bool {
+        self.0.lock().is_ok_and(|entries| {
+            entries.iter().any(|tile| {
+                let (kind, a, b) = tile.span;
+                if kind != source || a >= end || b <= start {
+                    return false;
+                }
+                // Reuse an existing aligned tile, including a partial last
+                // tile, or start caching children on a same-size pan.
+                (a >= start && (a - start) % width == 0 && b == a.saturating_add(width).min(end))
+                    || (b - a == end - start && a != start)
+            })
+        })
+    }
+
     fn reduce(
         &self,
         source: Source,
@@ -130,7 +148,7 @@ impl Cache {
         while width < (end - start + 7) / 8 {
             width *= 8;
         }
-        if width >= end - start {
+        if width >= end - start || !self.should_tile(source, start, end, width) {
             result = scan(start, end, 0, 1).pop().unwrap();
         } else {
             // Coalesce adjacent misses so a cold window reads each storage
@@ -344,5 +362,41 @@ fn same_window_keeps_source_and_failed_duration_policy_separate() {
                 assert_eq!(bins.contains_key(&42), !successful_only);
             }
         }
+    }
+}
+
+#[test]
+fn cold_and_disjoint_windows_skip_children_then_pans_reuse_them() {
+    let cache = Cache::default();
+    let budget = 4 << 20;
+    let second = 1_000_000;
+    for source in [
+        Source::Requests {
+            successful_only: true,
+        },
+        Source::Transactions {
+            successful_only: true,
+        },
+        Source::Transactions {
+            successful_only: false,
+        },
+    ] {
+        let mut scans = Vec::new();
+        for left in [0, 0, 100, 108, 116] {
+            cache.reduce(
+                source,
+                57 + left * second,
+                57 + (left + 64) * second,
+                budget,
+                |a, b, _, count| {
+                    scans.push(((a - 57) / second, (b - 57) / second, count));
+                    (0..count).map(|_| Groups::new()).collect()
+                },
+            );
+        }
+        assert_eq!(
+            scans,
+            [(0, 64, 1), (100, 164, 1), (108, 172, 8), (172, 180, 1)]
+        );
     }
 }
