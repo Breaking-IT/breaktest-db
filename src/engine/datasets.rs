@@ -471,6 +471,7 @@ struct Dataset {
     #[cfg(feature = "server")]
     points: Mutex<influx::Recent>,
     flush: Mutex<()>,
+    latest: Mutex<Option<raw::Tail>>,
     preview: Mutex<Option<maintenance::Preview>>,
     _owner: Option<File>,
 }
@@ -578,6 +579,7 @@ impl Dataset {
             plans,
             state: Mutex::new(state),
             flush: Mutex::new(()),
+            latest: Default::default(),
             preview: Default::default(),
             _owner: owner,
         };
@@ -997,8 +999,18 @@ impl Dataset {
     fn query(&self, table: &str, q: &Value) -> Result<Value> {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let (start, end, interval) = plan.time.bounds(q)?;
-        let transpose = columnar(q)?;
-        if ["columns", "filters", "order_by", "order", "limit", "offset"]
+        let dictionary = q.get("format").and_then(Value::as_str) == Some("dictionary");
+        let transpose = !dictionary && columnar(q)?;
+        if dictionary
+            || [
+                "columns",
+                "filters",
+                "order_by",
+                "order",
+                "limit",
+                "offset",
+                "latest_by",
+            ]
             .iter()
             .any(|k| q.get(*k).is_some())
         {

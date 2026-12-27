@@ -150,25 +150,6 @@ func load(f *os.File, ref *reference) {
 type row = []any
 
 func execute(r request) []row {
-	if len(r.Latest) > 0 {
-		r.Latest = nil
-		r.Group = []string{"hostname"}
-		r.Interval = r.End - r.Start
-		r.Origin = r.Start
-		r.Aggregates = append(r.Aggregates, [2]string{"last", "time"})
-		for _, tag := range sim.MachineTagKeys[1:] {
-			r.Aggregates = append(r.Aggregates, [2]string{"last", string(tag)})
-		}
-		for _, m := range d.GetAllCPUMetrics() {
-			r.Aggregates = append(r.Aggregates, [2]string{"last", m})
-		}
-		rows := execute(r)
-		for i, v := range rows {
-			v[1], v[2] = v[2], v[1]
-			rows[i] = v[1:]
-		}
-		return rows
-	}
 	if r.Order == "desc" {
 		n := r.Limit
 		r.Limit = 0
@@ -199,6 +180,12 @@ func execute(r request) []row {
 		}
 		if path == "query" {
 			r.Columns = cpuColumns()
+			if len(r.Latest) == 0 {
+				r.Format = "dictionary"
+				rows = append(rows, decodeColumns(post(path, encode(r)), r.Columns)...)
+				r.Start = r.End
+				continue
+			}
 		}
 		var result struct{ Rows []row }
 		dec := json.NewDecoder(bytes.NewReader(post(path, encode(r))))

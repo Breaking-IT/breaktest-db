@@ -5,6 +5,7 @@ use super::*;
 /// Container traversal has already verified the full compressed frame,
 /// including column headers, against the immutable index. Generations have
 /// no outer digest and require the checksum of each projected column.
+#[derive(Clone, Copy)]
 pub(in crate::engine) enum Block<'a> {
     VerifiedContainer(&'a [u8]),
     Segment(&'a [u8]),
@@ -150,6 +151,16 @@ pub(in crate::engine) fn filter_bytes(
     keep: &mut [bool],
     mut matches: impl FnMut(Option<&[u8]>) -> bool,
 ) -> Result<(), String> {
+    if let Some((dict, ids)) = byte_dictionary(data, keep.len()) {
+        let mut allowed = [false; 128];
+        for (i, key) in dict.iter().enumerate() {
+            allowed[i] = matches(*key);
+        }
+        for (ok, &id) in keep.iter_mut().zip(ids) {
+            *ok &= allowed[id as usize];
+        }
+        return Ok(());
+    }
     if !matches!(data[0], 0 | RUNS | DICT_RUNS) {
         return visit_bytes(data, keep.len(), |i, value| {
             if keep[i] {
@@ -300,20 +311,39 @@ struct Packed<'a> {
 impl Packed<'_> {
     fn values(&self) -> impl Iterator<Item = i32> + '_ {
         // A 32-bit delta and a bit offset of at most seven fit one word.
-        (0..self.n).map(|i| {
-            let bit = i * self.width;
-            let bytes = &self.src[bit / 8..];
-            let word = if let Some(word) = bytes.first_chunk::<8>() {
-                u64::from_le_bytes(*word)
-            } else {
-                let mut tail = [0; 8];
-                tail[..bytes.len()].copy_from_slice(bytes);
-                u64::from_le_bytes(tail)
-            };
-            self.base
-                .wrapping_add(((word >> (bit % 8)) & self.mask) as i32)
-        })
+        (0..self.n).map(|i| self.at(i))
     }
+
+    fn at(&self, i: usize) -> i32 {
+        let bit = i * self.width;
+        let bytes = &self.src[bit / 8..];
+        let word = if let Some(word) = bytes.first_chunk::<8>() {
+            u64::from_le_bytes(*word)
+        } else {
+            let mut tail = [0; 8];
+            tail[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(tail)
+        };
+        self.base
+            .wrapping_add(((word >> (bit % 8)) & self.mask) as i32)
+    }
+}
+
+// Decode just the selected lanes of a dense packed column. The header,
+// presence bitmap and complete payload extent are checked before indexing.
+pub(in crate::engine) fn gather_i32(
+    data: &[u8],
+    n: usize,
+    kind: &str,
+    indices: &[usize],
+    out: &mut Vec<i32>,
+) -> bool {
+    let Some(packed) = packed_i32(data, n, kind) else {
+        return false;
+    };
+    out.clear();
+    out.extend(indices.iter().map(|&i| packed.at(i)));
+    true
 }
 
 fn packed_i32<'a>(data: &'a [u8], n: usize, kind: &str) -> Option<Packed<'a>> {
@@ -385,6 +415,34 @@ pub(in crate::engine) fn packed_histogram(
         }
     }
     true
+}
+
+// A short dictionary has exactly one byte per row. Check even unselected
+// IDs so a sparse gather cannot silently accept an invalid code.
+pub(in crate::engine) fn byte_dictionary(
+    data: &[u8],
+    n: usize,
+) -> Option<(Vec<Option<&[u8]>>, &[u8])> {
+    if data[0] != 0 {
+        return None;
+    }
+    let mut src = &data[1..];
+    let len = get(&mut src) as usize;
+    if len > 127 {
+        return None;
+    }
+    assert!(len <= n);
+    let mut dict = Vec::with_capacity(len + 1);
+    dict.push(None);
+    for _ in 0..len {
+        let size = get(&mut src) as usize;
+        dict.push(Some(take(&mut src, size)));
+    }
+    if src.len() != n {
+        return None;
+    }
+    assert!(src.iter().all(|&id| id as usize <= len));
+    Some((dict, src))
 }
 
 /// Resolve only dictionary entries occurring in this frame, including ID 0

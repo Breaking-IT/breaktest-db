@@ -135,6 +135,7 @@ impl Grouped<'_> {
             .fold(0, |m, (p, _)| m | (1 << self.project[*p]));
         let mut keep = Vec::new();
         let mut slots = Vec::new();
+        let mut selected = Vec::new();
         let mut cache = Vec::new();
         let mut codes = Codes::default();
         index.aggregate_blocks(root, table, a..b, 0..1, 1, |bytes, deleted, lo, hi| {
@@ -240,6 +241,18 @@ impl Grouped<'_> {
             if q.mask == 1 {
                 return Ok(());
             }
+            // Filtered extrema often select only a few lanes of each frame.
+            // Compact them once for all measures, then reduce consecutive
+            // bucket runs with a vectorizable max on contiguous i32 slices.
+            selected.clear();
+            if self.dims.is_empty() && mask != 0 {
+                selected.extend(
+                    slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &s)| (s != usize::MAX).then_some(i)),
+                );
+            }
             decoder.scan(block(), width, q.mask & !1, |c, n, data| {
                 if codes.accumulate(q, c, n, data) {
                     return Ok(());
@@ -247,6 +260,27 @@ impl Grouped<'_> {
                 codes.expand(&mut slots);
                 let kind = &q.plan.columns[c].1;
                 if kind != "double precision" {
+                    if !selected.is_empty()
+                        && q.fields[c].iter().all(|&idx| q.metrics[idx].op == Max)
+                        && project::gather_i32(data, n, kind, &selected, &mut q.integers)
+                    {
+                        let mut first = 0;
+                        while first < selected.len() {
+                            let slot = slots[selected[first]];
+                            let mut end = first + 1;
+                            while end < selected.len() && slots[selected[end]] == slot {
+                                end += 1;
+                            }
+                            let x = *q.integers[first..end].iter().max().unwrap();
+                            for &id in &q.fields[c] {
+                                let state = &mut q.metrics[id].states[slot];
+                                State::number(Max, state.count, &mut state.integer, i128::from(x));
+                                state.count += (end - first) as u64;
+                            }
+                            first = end;
+                        }
+                        return Ok(());
+                    }
                     if q.batch_sum(c, n, data, Some(&slots)) {
                         return Ok(());
                     }

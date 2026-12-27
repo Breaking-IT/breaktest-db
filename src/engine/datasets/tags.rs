@@ -28,7 +28,7 @@ impl Dataset {
         if let Some(name) = body["table"].as_str() {
             table = self.plans.get_key_value(name).map(|(key, _)| key.as_str());
         }
-        for key in ["group_by", "filters"] {
+        for key in ["group_by", "filters", "latest_by"] {
             if let Some(values) = body.get_mut(key).and_then(Value::as_array_mut) {
                 for value in values {
                     let Some(name) = (if key == "filters" {
