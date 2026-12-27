@@ -61,6 +61,12 @@ Use negotiated binary v2 for tagged batches. Reuse of tag sets is automatic. Nat
 
 When the default backlog fills during an asynchronous checkpoint, a new native batch can wait briefly for publication. The server releases both writer locks between checks and schedules at most 225 ms of sleep per attempt. Lock acquisition and storage work can add time. An explicit `max_backlog_bytes` keeps immediate rejection. Acknowledged retries and barriers skip this wait. On HTTP 429, back off and retry the same batch with the same sequence. Monitor `backlog_429_total` and reduce the producer rate if rejections continue.
 
+### Linux container memory
+
+The server image sets `MALLOC_ARENA_MAX=8` to reduce glibc allocator contention with concurrent producers. This caps the number of arenas. It does not reserve eight copies of the heap or set a limit on RSS. To compare the previous setting, run the image with `-e MALLOC_ARENA_MAX=2`. Embedded applications choose their own allocator settings.
+
+Measure peak RSS, container memory including file cache, and query latency together. In local four-CPU tests with 100 million requests, eight arenas improved sustained ingestion but could use more peak memory than a slower two-arena run. A 4 GiB container still reached its memory limit during ingestion and required retries. Leave headroom for other processes and check the workload under its actual container limits.
+
 ## Generic continuous datasets
 
 For disposable or replayable telemetry use a dedicated dataset and a per-database override. The example is a section of a standalone server TOML file for a dataset named `loadtest`. The application still creates the schema.
