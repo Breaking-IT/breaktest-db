@@ -118,6 +118,10 @@ Append `--version 1` or `--version 2` to test only one API. The test creates a f
 - The same HA instance restarts with new reader connection secrets. A SHA-256 comparison verifies that `configuration.yaml`, including every sensor definition, is unchanged. The test compares entity IDs, states and units, then reconfigures the same writer entry.
 - Four new readings go through the HA writer. The test waits for HA's own polling cycle and checks all ten results, the unchanged historical interval and exactly 16 stored points. The temporary instances and their volumes are removed on exit.
 
+## Compare database performance
+
+See the [Home Assistant benchmark](ha-influx-benchmark.md) for a side-by-side comparison with InfluxDB 1.8.10 and 2.7.12. It covers result parity, writes, reads, concurrent traffic, storage, CPU and memory.
+
 ## Compare platform performance
 
 Keep a release binary from the base revision. Build the default and query-enabled binaries with the same compiler, build settings and machine. Save separate copies because both builds write to the same output path.
