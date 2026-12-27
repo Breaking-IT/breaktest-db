@@ -38,7 +38,7 @@ opt-level = 3
 
 [features]
 # Featureless builds remain compatible with existing embedded clients.
-default = ["server", "breaktest"]
+default = ["server", "breaktest", "influx-query"]
 generic = []
 breaktest = []
 server = ["dep:toml", "dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]

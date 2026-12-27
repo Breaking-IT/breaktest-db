@@ -162,7 +162,8 @@ pub(super) fn connection<B: Backend>(
             .read_line(&mut line)
             .map_err(|_| "400 request")?;
         let words: Vec<_> = line.split_whitespace().collect();
-        let ping = words.len() == 3 && words[0] == "GET" && influx_http::ping(words[1]);
+        let health = words.len() == 3 && words[0] == "GET" && words[1] == "/health";
+        let ping = health || (words.len() == 3 && matches!(words[0], "GET" | "HEAD") && influx_http::ping(words[1]));
         #[cfg(feature = "influx-query")]
         let query = words.len() == 3 && influx_query::route(words[0], words[1]);
         #[cfg(not(feature = "influx-query"))]
@@ -226,6 +227,9 @@ pub(super) fn connection<B: Backend>(
             }
             if operations::STOP.load(Ordering::SeqCst) {
                 return Err("503 draining".into());
+            }
+            if health {
+                return Ok(Body::Bytes(serde_json::to_vec(&json!({"name":"breaktest-db","status":"pass","version":env!("CARGO_PKG_VERSION")})).unwrap()));
             }
             influx = true;
             return Ok(Body::Bytes(Vec::new()));

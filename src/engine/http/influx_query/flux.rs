@@ -1,4 +1,4 @@
-//! Parse HA's Flux pipelines into a finite set of operations. No script evaluation.
+//! Parse Flux pipelines into a finite set of operations. No script evaluation.
 use super::*;
 mod csv;
 type Table = Vec<Fields>;
@@ -10,6 +10,7 @@ enum Step {
     MapTime,
     Sort(Vec<String>, bool),
     Limit(usize, usize),
+    Tail(usize, usize),
     Window(i64, String),
     Reduce(String, i64),
 }
@@ -55,8 +56,8 @@ fn stage(p: &mut Parser, name: &str) -> Result<Step> {
                     }
                     columns = Some(keys)
                 }
-                ("limit", "n") => n = Some(p.number()?),
-                ("limit", "offset") => offset = p.number()?,
+                ("limit" | "tail", "n") => n = Some(p.number()?),
+                ("limit" | "tail", "offset") => offset = p.number()?,
                 ("sort", "desc") | ("aggregateWindow", "createEmpty") => {
                     let value = p.pop()?.parse::<bool>().map_err(|_| BAD)?;
                     if arg == "desc" {
@@ -83,6 +84,7 @@ fn stage(p: &mut Parser, name: &str) -> Result<Step> {
         "group" => Step::Group(columns.unwrap_or_default().into_iter().collect()),
         "keep" => Step::Keep(columns.ok_or(BAD)?.into_iter().collect()),
         "sort" => Step::Sort(columns.unwrap_or_else(|| vec!["_value".into()]), desc),
+        "tail" => Step::Tail(n.ok_or(BAD)?, offset),
         "limit" => Step::Limit(n.ok_or(BAD)?, offset),
         "aggregateWindow" => {
             let f = function.filter(|s| allowed(s)).ok_or(BAD)?;
@@ -97,7 +99,7 @@ fn stage(p: &mut Parser, name: &str) -> Result<Step> {
     })
 }
 
-fn pipeline(p: &mut Parser, id: &str) -> Result<Vec<Step>> {
+fn pipeline(p: &mut Parser, id: &str) -> Result<(Vec<Step>, String)> {
     while p.take("import") {
         let name = p.name()?;
         if !matches!(name.as_str(), "strings" | "regexp") {
@@ -121,11 +123,19 @@ fn pipeline(p: &mut Parser, id: &str) -> Result<Vec<Step>> {
         return Err("400 invalid range".into());
     }
     p.need(")")?;
+    let mut result = String::from("_result");
     let mut steps = vec![];
     while p.take("|>") {
         let name = p.pop()?;
         p.need("(")?;
-        if name == "filter" && steps.is_empty() {
+        if name == "yield" {
+            if !p.take(")") {
+                p.expect("name :")?;
+                result = p.name()?;
+                p.need(")")?;
+            }
+            break;
+        } else if name == "filter" && steps.is_empty() {
             p.expect("fn : ( r ) =>")?;
             p.conditions(true, 0)?;
             p.need(")")?;
@@ -137,7 +147,7 @@ fn pipeline(p: &mut Parser, id: &str) -> Result<Vec<Step>> {
         }
     }
     p.done()?;
-    Ok(steps)
+    Ok((steps, result))
 }
 
 fn group(rows: impl Iterator<Item = Fields>, keys: &Keys) -> Result<Vec<Table>> {
@@ -225,6 +235,11 @@ fn transform(mut rows: Table, keys: &Keys, step: &Step) -> Result<Table> {
             });
             Ok(rows)
         }
+        Step::Tail(n, off) => {
+            let end = rows.len().saturating_sub(*off);
+            rows.truncate(end);
+            Ok(rows.split_off(end.saturating_sub(*n)))
+        }
         Step::Limit(n, off) => Ok(rows.into_iter().skip(*off).take(*n).collect()),
         Step::Reduce(f, unit) => Ok(vec![summary(&rows, keys, f, *unit)?]),
         Step::Window(w, f) => {
@@ -253,12 +268,19 @@ pub(super) fn run(reader: &Reader, mut p: Parser) -> Result<Vec<u8>> {
         p.done()?;
         reader.check()?;
         return csv::encode(
-            vec![vec![Fields::from([("name".into(), json!(reader.id))])]],
+            vec![
+                reader
+                    .visible
+                    .iter()
+                    .map(|name| Fields::from([("name".into(), json!(name))]))
+                    .collect(),
+            ],
             &Keys::new(),
             false,
+            "_result",
         );
     }
-    let steps = pipeline(&mut p, &reader.id)?;
+    let (steps, result) = pipeline(&mut p, &reader.bucket)?;
     let mut keys = Keys::from([
         "_start".into(),
         "_stop".into(),
@@ -268,7 +290,12 @@ pub(super) fn run(reader: &Reader, mut p: Parser) -> Result<Vec<u8>> {
     let mut rows = vec![];
     let mut cells = 0;
     let mut budget = BYTES * 2;
-    for ((t, m, tags), fields) in reader.points(&p, None, None)? {
+    let field = p
+        .predicates
+        .iter()
+        .find(|c| c.key == "_field" && c.op == "==")
+        .and_then(|c| c.value.as_str());
+    for ((t, m, tags), fields) in reader.points(&p, None, None, field)? {
         if tags
             .keys()
             .any(|k| k.starts_with('_') || matches!(k.as_str(), "table" | "result"))
@@ -347,7 +374,7 @@ pub(super) fn run(reader: &Reader, mut p: Parser) -> Result<Vec<u8>> {
             }
         }
     }
-    csv::encode(tables, &keys, mapped)
+    csv::encode(tables, &keys, mapped, &result)
 }
 
 #[cfg(test)]
@@ -372,8 +399,10 @@ mod tests {
             ("_time".into(), json!(1)),
             ("_value".into(), json!("a,\"b\"\n")),
         ]);
-        let result =
-            String::from_utf8(csv::encode(vec![vec![row]], &Keys::new(), false).unwrap()).unwrap();
+        let result = String::from_utf8(
+            csv::encode(vec![vec![row]], &Keys::new(), false, "_result").unwrap(),
+        )
+        .unwrap();
         assert!(result.contains("1970-01-01T00:00:00.000000001Z"));
         assert!(result.contains("\"a,\"\"b\"\"\n\""));
     }

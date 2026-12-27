@@ -80,6 +80,8 @@ Set `normalize_keys` and `collision` at route level or override them per table. 
 
 ## Dynamic measurement names and mixed fields
 
+For [generic InfluxDB queries](influx-compatibility.md), set `capture_measurement` to true with one dynamic table, a `default_table` and a `measurement_column`. This preserves every measurement, including one named after the table itself. Use a nanosecond time column. The overflow tag prefix is reserved for tags. The default remains false for existing routes.
+
 For [Home Assistant](home-assistant.md), set the writer's `default_table` to an existing table listed in its `tables` map. Explicit table names still win, including the default table's own name. All other measurements use the default table's mapping, even if another unlisted table has the same name as an incoming measurement. Without a default, the allowlist stays strict.
 
 Optionally set `measurement_column` to a text column of the default table. Only fallback rows receive the original measurement there. Omitting this column discards the original measurement and allows otherwise identical points from different units to be deduplicated. Configure it for mixed units. A tag or field mapped to the same slot rejects the batch. Use `aliases_only` with `extra` to keep unlisted keys in JSON instead. The timestamp and JSON overflow slots are reserved.

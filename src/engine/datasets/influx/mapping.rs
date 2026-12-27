@@ -118,6 +118,11 @@ impl Mapping {
         } else {
             None
         };
+        if route.capture_measurement
+            && (plan.time.0 != 1_000_000_000 || plan.columns[0].0 != "time")
+        {
+            return Err("503 dynamic Influx routing requires a time column in nanoseconds".into());
+        }
         // Fallback keys are target columns after aliasing and normalization.
         // Leave the vector unallocated on ordinary routes.
         let mut string_fallback = Vec::new();
@@ -190,6 +195,7 @@ pub(super) struct Mapper<'a> {
     plan: &'a Plan,
     mapping: Option<(&'a Mapping, &'a Compiled)>,
     extra: Option<usize>,
+    capture_measurement: bool,
     normalized: [HashMap<String, usize>; 2],
 }
 
@@ -215,6 +221,7 @@ impl<'a> Mapper<'a> {
             plan,
             mapping,
             extra,
+            capture_measurement: route.is_some_and(|r| r.capture_measurement),
             normalized: Default::default(),
         })
     }
@@ -284,6 +291,16 @@ impl<'a> Mapper<'a> {
                 }
                 row[j] = v;
             } else {
+                if !tag
+                    && self.mapping.is_some_and(|(m, _)| {
+                        m.extra_tag_prefix
+                            .as_deref()
+                            .is_some_and(|prefix| !prefix.is_empty() && k.starts_with(prefix))
+                    })
+                    && self.capture_measurement
+                {
+                    return Err("400 field uses reserved tag prefix".into());
+                }
                 let prefix = self
                     .mapping
                     .and_then(|(m, _)| m.extra_tag_prefix.as_deref())
@@ -410,5 +427,70 @@ mod tests {
         ] {
             assert!(read(&format!("outlet {fields}")).is_err());
         }
+    }
+}
+
+#[cfg(feature = "influx-query")]
+pub(crate) struct QueryLayout {
+    pub table: String,
+    pub measurement: String,
+    pub tags: BTreeMap<String, String>,
+    pub fields: BTreeMap<String, String>,
+    pub extra: Option<String>,
+    pub prefix: String,
+    pub legacy: bool,
+}
+
+#[cfg(feature = "influx-query")]
+impl QueryLayout {
+    pub(crate) fn legacy() -> Self {
+        let identity = |names: &[&str]| {
+            names
+                .iter()
+                .map(|&name| (name.into(), name.into()))
+                .collect()
+        };
+        Self {
+            table: "samples".into(),
+            measurement: "unit".into(),
+            tags: identity(&["domain", "entity_id", "friendly_name"]),
+            fields: identity(&["state", "value"]),
+            extra: Some("attributes".into()),
+            prefix: "tag:".into(),
+            legacy: true,
+        }
+    }
+
+    pub(super) fn from_route(route: &Route) -> Result<Self> {
+        let bad = "503 non-reversible Influx query mapping";
+        let table = route.default_table.as_ref().ok_or(bad)?;
+        let measurement = route.measurement_column.as_ref().ok_or(bad)?;
+        let m = route.tables.get(table).ok_or(bad)?;
+        let prefix = m.extra_tag_prefix.clone().unwrap_or_default();
+        let mut columns = BTreeSet::from(["time"]);
+        if !route.capture_measurement
+            || !m.aliases_only
+            || !m.aliases.is_empty()
+            || !m.string_fallback.is_empty()
+            || m.coerce
+            || (m.extra.is_some() && prefix.is_empty())
+            || !columns.insert(measurement)
+            || m.tag_aliases
+                .values()
+                .chain(m.field_aliases.values())
+                .chain(&m.extra)
+                .any(|c| !columns.insert(c))
+        {
+            return Err(bad.into());
+        }
+        Ok(Self {
+            table: table.clone(),
+            measurement: measurement.clone(),
+            tags: m.tag_aliases.clone(),
+            fields: m.field_aliases.clone(),
+            extra: m.extra.clone(),
+            prefix,
+            legacy: false,
+        })
     }
 }

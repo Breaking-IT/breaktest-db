@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'tools/ha_influx/**'
+      - 'tools/influx/**'
       - 'tools/influx_export.py'
       - 'src/engine/datasets/**'
       - 'src/engine/http*'
@@ -26,4 +27,5 @@ jobs:
       - run: python3 -m pip install -r tools/ha_influx/requirements-test.txt
       - run: cargo build --locked --release --features influx-query --bin btdb
       - run: cargo test --locked --release --features influx-query --lib influx_query
+      - run: PYTHONPATH=tools python3 -m tools.influx.test_compat
       - run: bash tools/ha_influx/test.sh
