@@ -156,8 +156,24 @@ pub(in crate::engine) fn filter_bytes(
         for (i, key) in dict.iter().enumerate() {
             allowed[i] = matches(*key);
         }
-        for (ok, &id) in keep.iter_mut().zip(ids) {
-            *ok &= allowed[id as usize];
+        // A single matching dictionary entry turns an indexed lookup into
+        // a contiguous byte comparison that the compiler can vectorize.
+        let mut hits = allowed[..dict.len()]
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &hit)| hit.then_some(id as u8));
+        match (hits.next(), hits.next()) {
+            (None, _) => keep.fill(false),
+            (Some(code), None) => {
+                for (ok, &id) in keep.iter_mut().zip(ids) {
+                    *ok &= id == code;
+                }
+            }
+            _ => {
+                for (ok, &id) in keep.iter_mut().zip(ids) {
+                    *ok &= allowed[id as usize];
+                }
+            }
         }
         return Ok(());
     }
@@ -441,7 +457,8 @@ pub(in crate::engine) fn byte_dictionary(
     if src.len() != n {
         return None;
     }
-    assert!(src.iter().all(|&id| id as usize <= len));
+    // Reduce the entire vector before branching, including masked IDs.
+    assert!(src.iter().copied().max().unwrap_or(0) as usize <= len);
     Some((dict, src))
 }
 
@@ -658,6 +675,36 @@ pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dictionary_filter_intersects_previous_masks_and_checks_hidden_ids() {
+        for n in [3, 15, 16, 17, 127, 128, 129, 8192] {
+            let mut data = vec![0, 2, 1, b'a', 1, b'b'];
+            let ids: Vec<_> = (0..n).map(|i| (i % 3) as u8).collect();
+            data.extend_from_slice(&ids);
+            for mask in 0..8 {
+                let mut keep: Vec<_> = (0..n).map(|i| i % 5 != 0).collect();
+                let expected: Vec<_> = keep
+                    .iter()
+                    .zip(&ids)
+                    .map(|(&ok, &id)| ok && mask & (1 << id) != 0)
+                    .collect();
+                filter_bytes(&data, &mut keep, |cell| {
+                    let id = match cell {
+                        None => 0,
+                        Some(b"a") => 1,
+                        Some(b"b") => 2,
+                        _ => unreachable!(),
+                    };
+                    mask & (1 << id) != 0
+                })
+                .unwrap();
+                assert_eq!(keep, expected);
+            }
+        }
+        let invalid = [0, 1, 1, b'a', 1, 2];
+        assert!(std::panic::catch_unwind(|| byte_dictionary(&invalid, 2)).is_err());
+    }
+
     #[test]
     fn dense_signed_projection_handles_all_packed_widths_and_tails() {
         let mut out = vec![];
