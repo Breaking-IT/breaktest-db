@@ -211,7 +211,7 @@ impl Grouped<'_> {
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.query.admit()?;
         let grouped = self.query.plan.grouped.as_ref().unwrap();
         let offset = 2 + grouped.dimensions.len();
         let mut mask = 3u64;
@@ -520,7 +520,7 @@ impl Grouped<'_> {
             .flatten()
             .chain(&snapshot.chunks)
         {
-            memory::admit("/query")?;
+            self.query.admit()?;
             chunk.visit(plan, start, end, |r| self.raw(r))?;
         }
         for rows in snapshot
@@ -546,7 +546,7 @@ impl Grouped<'_> {
         hi: i64,
         deleted: container::Deleted,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.query.admit()?;
         let width = self.query.plan.columns.len();
         let mask = self
             .project
@@ -707,6 +707,7 @@ impl Grouped<'_> {
                     slots,
                     &mut self.query.metrics,
                     self.query.interval as f64 / self.query.plan.time.0 as f64,
+                    self.query.plan.time.0 as f64,
                 )?;
             }
         }

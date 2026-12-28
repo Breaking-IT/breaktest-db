@@ -1,5 +1,7 @@
 //! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
 //! by occupied buckets and the selected fields, independent of the time range.
+mod distribution;
+mod panels;
 mod samples;
 pub(super) mod select;
 mod series;
@@ -246,6 +248,7 @@ fn chart_interval(start: i64, end: i64, origin: i64, limit: i64, ticks: i64) -> 
 }
 
 struct Query<'a> {
+    deadline: Option<Instant>,
     budget: Option<Arc<select::parallel::Budget>>,
     retained: Vec<(i64, i64)>,
     plan: &'a Plan,
@@ -267,7 +270,17 @@ struct Query<'a> {
     bytes: usize,
 }
 
+fn admit_block(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|t| Instant::now() >= t) {
+        return Err("503 dashboard deadline exceeded".into());
+    }
+    memory::admit("/query")
+}
+
 impl<'a> Query<'a> {
+    fn admit(&self) -> Result<()> {
+        admit_block(self.deadline)
+    }
     fn compile(plan: &'a Plan, q: &Value) -> Result<Self> {
         for key in q.as_object().ok_or("400 aggregate request")?.keys() {
             if !matches!(
@@ -338,7 +351,11 @@ impl<'a> Query<'a> {
             let field = pair[1].as_str().ok_or("400 field")?;
             let condition = name.strip_suffix("_if");
             let operation = condition.unwrap_or(name);
-            let args = if operation == "percentile" { 3 } else { 2 };
+            let args = if matches!(operation, "percentile" | "integral" | "time_weighted_avg") {
+                3
+            } else {
+                2
+            };
             let arity = args + usize::from(condition.is_some());
             let alias = if condition.is_some() && pair.len() == arity + 1 {
                 Some(
@@ -443,6 +460,7 @@ impl<'a> Query<'a> {
         }
         Ok(Self {
             retained: vec![],
+            deadline: None,
             budget: None,
             plan,
             start,
@@ -666,7 +684,7 @@ impl<'a> Query<'a> {
         deleted: container::Deleted,
         bounds: Option<(i64, i64)>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         let mut mask = self.mask;
         // Only a verified leaf can prove that every row belongs to one
         // bucket. Its high timestamp is inclusive, the query end exclusive.
@@ -778,7 +796,7 @@ impl<'a> Query<'a> {
         times: &[i64],
         mut read: impl FnMut(usize, usize) -> Value,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         self.group(times)?;
         for col in 1..self.fields.len() {
             if self.fields[col].is_empty() {
@@ -926,6 +944,12 @@ impl<'a> Query<'a> {
 
 impl Dataset {
     pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        if q.get("panels").is_some() {
+            return self.panels(q, wire);
+        }
+        if q.get("distribution").is_some() {
+            return self.distribution(q, wire);
+        }
         if ["fill", "calculate", "compare"]
             .iter()
             .any(|k| q.get(*k).is_some())
@@ -944,6 +968,15 @@ impl Dataset {
         wire: Option<&mut Vec<u8>>,
         shared: Option<&Snapshot>,
     ) -> Result<Value> {
+        self.execute(q, wire, shared, None)
+    }
+    fn execute(
+        &self,
+        q: &Value,
+        wire: Option<&mut Vec<u8>>,
+        shared: Option<&Snapshot>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         let started = match q.get("profile") {
             Some(Value::Bool(true)) => Some(Instant::now()),
             None | Some(Value::Bool(false)) => None,
@@ -952,6 +985,7 @@ impl Dataset {
         let table = q["table"].as_str().ok_or("400 table")?;
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let mut query = Query::compile(plan, q)?;
+        query.deadline = deadline;
         let flag = |name: &str, default| {
             q.get(name).map_or(Ok(default), |v| {
                 v.as_bool().ok_or_else(|| format!("400 invalid {name}"))

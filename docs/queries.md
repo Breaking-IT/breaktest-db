@@ -1,5 +1,7 @@
 # Query methods
 
+See [Discrete and irregular telemetry](telemetry.md) for historical frequencies, time-weighted queries, shared dashboards and storage inspection.
+
 Use the [checkout dataset](first-dataset.md) for the examples below. In a new shell, restore the [admin helper](install.md#check-readiness), set `dataset_id` to your saved ID and define `dataset() { admin "datasets/$dataset_id/$1" "$2"; }`.
 
 The filtered pages, new measures and comparisons below require 0.4.0 or later. Check your [container version](docker.md#run-directly-from-docker-hub) if a request reports an unknown option.

@@ -303,6 +303,59 @@ impl Index {
         }
         Ok(())
     }
+    // Inspect at most 256 sets of stream roots. A Node length at depth >0
+    // describes an index page, so summing lengths would undercount bytes.
+    pub(super) fn storage_stats(&self) -> crate::StorageStats {
+        let mut streams = vec![];
+        let mut truncated = false;
+        'catalog: for (&period, parts) in &self.partitions {
+            for (shard, part) in parts.iter().enumerate() {
+                for (stream, nodes) in &part.trees {
+                    if streams.len() == 256 {
+                        truncated = true;
+                        break 'catalog;
+                    }
+                    streams.push(crate::StorageStream {
+                        period,
+                        shard,
+                        stream: stream.clone(),
+                        shard_bytes: part.len,
+                        shard_masked_blocks: part.deleted.len(),
+                        blocks: nodes
+                            .iter()
+                            .map(|n| (FANOUT as u64).saturating_pow(n.depth.into()))
+                            .sum(),
+                        first: nodes.iter().map(|n| n.lo).min(),
+                        last: nodes.iter().map(|n| n.hi).max(),
+                    });
+                }
+            }
+        }
+        let mut recommendations = vec![];
+        if self.deferred.is_some() {
+            recommendations.push("Inspect deferred rollup backlog before expiring raw data".into());
+        }
+        if !self.dirty.is_empty() {
+            recommendations.push("Verify rollup repair coverage before retention".into());
+        }
+        if streams.iter().any(|s| s.shard_masked_blocks > 0) {
+            recommendations.push("Preview adaptive maintenance to estimate rewrite cost".into());
+        }
+        if !self.retired.is_empty() {
+            recommendations.push("Check reader lifetimes before reclaiming retired files".into());
+        }
+        crate::StorageStats {
+            partitions: self.partitions.len(),
+            shards: self.files(),
+            committed_bytes: self.bytes(),
+            retired_files: self.retired.len(),
+            dirty_tables: self.dirty.len(),
+            retained_tables: self.retained.len(),
+            streams,
+            truncated,
+            recommendations,
+        }
+    }
     // A catalog-only preview. Retired files can still be pinned by other
     // processes, so neither their lengths nor their availability are assumed.
     pub(super) fn maintenance_plan(&self) -> serde_json::Value {
