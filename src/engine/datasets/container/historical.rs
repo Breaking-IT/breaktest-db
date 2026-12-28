@@ -128,7 +128,7 @@ impl Dataset {
                     i64::MAX,
                     None,
                     true,
-                    false,
+                    ReadMode::Full,
                     None,
                     |_, _, _| true,
                     |data, _, _, node, edges| {
