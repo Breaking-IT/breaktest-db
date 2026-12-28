@@ -53,7 +53,7 @@ The named volume persists across restarts. Stop with `docker stop -t 60 bt-db-tu
 
 ### Linux or macOS
 
-[Install a package or archive](docs/releases.md) for 0.5.2. With a fresh store and no preset admin token, run the following.
+[Install a package or archive](docs/releases.md) for 0.5.3. With a fresh store and no preset admin token, run the following.
 
 ```sh
 btdb start
