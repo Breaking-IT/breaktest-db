@@ -33,6 +33,39 @@ struct Admission {
     aux_charge: usize,
 }
 
+// Each batch assigns consecutive label IDs on first use. Keep the latest
+// second for the first 256 labels here instead of looking up two trees on
+// every sample. Older arrivals go straight to the ordered groups. Moving
+// a label forward can therefore never replace a previously stored second.
+#[derive(Default)]
+struct CurrentGroups(Vec<(i64, Stats)>);
+
+impl CurrentGroups {
+    const LIMIT: usize = 256;
+
+    fn get<'a>(&'a mut self, batch: &'a mut Decoded, second: i64, label: u32) -> &'a mut Stats {
+        if label as usize == self.0.len() && self.0.len() < Self::LIMIT {
+            self.0.push((second, Stats::default()));
+        }
+        match self.0.get_mut(label as usize) {
+            Some((time, group)) if second >= *time => {
+                if second != *time {
+                    batch.groups.entry(*time).or_default().insert(label, std::mem::take(group));
+                    *time = second;
+                }
+                group
+            }
+            _ => batch.groups.entry(second).or_default().entry(label).or_default(),
+        }
+    }
+
+    fn finish(self, batch: &mut Decoded) {
+        for (label, (second, group)) in self.0.into_iter().enumerate() {
+            batch.groups.entry(second).or_default().insert(label as u32, group);
+        }
+    }
+}
+
 impl Decoded {
     fn single_location_charts(&mut self, location: &Option<Vec<u8>>) {
         // Every series in this plan shares one location, so its label
@@ -63,6 +96,7 @@ impl Decoded {
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
         let mut labels=HashMap::default();let mut series=HashMap::default();
+        let mut current = CurrentGroups::default();
         let mut expanded_bytes = 0;
         crate::wire::visit(body,boundary,run_id,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
             if table == "jvm_samples" {
@@ -85,9 +119,11 @@ impl Decoded {
             }
             let label=series_labels[series as usize];
             let packed=storage::live::PackedRaw::from_borrowed(r,series as i32);
-            d.groups.entry(packed.time.div_euclid(1_000_000)).or_default().entry(label).or_default().add_values(packed.stats_values(),r[5].map(|v|v[0]!=0));
+            current.get(&mut d, packed.time.div_euclid(1_000_000), label)
+                .add_values(packed.stats_values(), r[5].map(|v| v[0] != 0));
             d.packed.push(packed);
         });
+        current.finish(&mut d);
         let transactions: &[Row] = d.tables.get("transactions").map_or(&[], Vec::as_slice);
         // COPY series store location at index 4. Check distinct series once
         // before falling back to grouping individual samples by location.
@@ -676,6 +712,46 @@ mod prepared_tests {
             let d = decode_full("charts", "b", &body).unwrap();
             assert_eq!(d.charts.0.len(), 2 * locations);
             assert_eq!(d.charts, chart_aggregates::prepare(&d.packed, &d.series, &[]));
+        }
+    }
+    #[test]
+    fn copy_groups_match_serial_for_late_rows_and_uncached_labels() {
+        let n = CurrentGroups::LIMIT + 3;
+        let mut rows = Vec::new();
+        // Advance, revisit a closed second, fill a gap, then return to the
+        // latest second. Two series with the same label must share stats.
+        for (i, second) in [1, 4, 1, 2, 4, 5, 2].into_iter().enumerate() {
+            for (label, mut row) in pending_rows(n, "groups", second).into_iter().enumerate() {
+                row[4] = Some(format!("label-{label}").into_bytes());
+                row[5] = Some(vec![(i % 2) as u8]);
+                row[8] = (i % 2 != 0).then(|| b"200".to_vec());
+                row[11] = (i != 3).then(|| (label as i32 + i as i32).to_be_bytes().to_vec());
+                rows.push(row);
+            }
+        }
+        let mut wire = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+        for row in &rows {
+            wire.extend((row.len() as i16).to_be_bytes());
+            for value in row {
+                wire.extend(value.as_ref().map_or(-1, |v| v.len() as i32).to_be_bytes());
+                wire.extend_from_slice(value.as_deref().unwrap_or_default());
+            }
+        }
+        wire.extend(b"\xff\xff\r\n--b--\r\n");
+        let body = zstd::bulk::compress(&wire, 1).unwrap();
+        let actual = decode_full("groups", "b", &body).unwrap();
+        let expected = Decoded::prepare(BTreeMap::from([("requests_raw".into(), rows)]), "groups");
+        assert_eq!(actual.labels.len(), n);
+        assert_eq!(actual.labels, expected.labels);
+        assert_eq!(actual.series, expected.series);
+        assert_eq!(actual.charts, expected.charts);
+        assert_eq!(actual.groups.len(), expected.groups.len());
+        for (&second, groups) in &expected.groups {
+            let got = &actual.groups[&second];
+            assert_eq!(got.len(), groups.len());
+            for (&label, stats) in groups {
+                assert_eq!(got[&label].row(second, label, true), stats.row(second, label, true));
+            }
         }
     }
     #[test]

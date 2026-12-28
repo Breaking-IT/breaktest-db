@@ -250,11 +250,7 @@ pub(in crate::engine::live) fn decode_native(
             .map(|first| Some(first.location.as_bytes().to_vec()));
         let mut chart_ids = HashMap::<(u32, &str), i32, crate::engine::FxBuild>::default();
         let mut ids = vec![None; series.len()];
-        // Keep only the most recent second per hot key. A late row goes
-        // straight into the ordered map, so advancing never overwrites it.
-        // Bound both caches independently of untrusted dictionary sizes.
-        const HOT: usize = 256;
-        let mut stats = Vec::<(i64, Stats)>::new();
+        let mut stats = CurrentGroups::default();
         let mut locations = Vec::<(i64, (i64, i64))>::new();
         let mut numeric = BTreeMap::<(i64, i32), (i64, i64)>::new();
         let mut req_lo = i64::MAX;
@@ -280,9 +276,6 @@ pub(in crate::engine::live) fn decode_native(
                         .entry((&s.sampler, &s.transaction))
                         .or_insert_with(|| {
                             let label = d.labels.len() as u32;
-                            if stats.len() < HOT {
-                                stats.push((second, Stats::default()));
-                            }
                             d.labels.push(vec![sampler.clone(), transaction.clone()]);
                             label
                         });
@@ -341,24 +334,7 @@ pub(in crate::engine::live) fn decode_native(
                     Some(r.elapsed),
                 ],
             );
-            let group = match stats.get_mut(label as usize) {
-                Some((time, group)) if second >= *time => {
-                    if second != *time {
-                        d.groups
-                            .entry(*time)
-                            .or_default()
-                            .insert(label, std::mem::take(group));
-                        *time = second;
-                    }
-                    group
-                }
-                _ => d
-                    .groups
-                    .entry(second)
-                    .or_default()
-                    .entry(label)
-                    .or_default(),
-            };
+            let group = stats.get(&mut d, second, label);
             group.add_values(packed.stats_values(), Some(success));
 
             // Native elapsed values are non-null. Fold chart preparation
@@ -379,12 +355,7 @@ pub(in crate::engine::live) fn decode_native(
             }
             d.packed.push(packed);
         }
-        for (label, (second, group)) in stats.into_iter().enumerate() {
-            d.groups
-                .entry(second)
-                .or_default()
-                .insert(label as u32, group);
-        }
+        stats.finish(&mut d);
         for (id, (time, loc)) in locations.into_iter().enumerate() {
             if loc.1 != 0 {
                 numeric.insert((time, id as i32), loc);
