@@ -1104,8 +1104,14 @@ fn compress(chunk: &Chunk, columns: &segments::Schema) -> (Vec<u8>, Option<Strin
         if col == 0 {
             values.extend(ticks.iter().map(|t| Some(t.as_slice())));
         } else {
+            if columns[col].1 == "bigint"
+                && let Some(words) = chunk.bigint_words(col)
+            {
+                return Some(words);
+            }
             values.extend((0..chunk.len()).map(|i| chunk.cell(col, i)));
         }
+        None
     });
     (data, totals::encode(chunk, columns))
 }

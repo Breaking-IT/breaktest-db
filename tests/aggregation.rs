@@ -1483,6 +1483,15 @@ fn dictionary_groups_and_histograms_match_row_scans_across_block_boundaries() {
     clipped["end"] = json!(8171);
     clipped["origin"] = json!(13);
     let mut queries = vec![grouped, filtered, clipped];
+    for op in ["min", "max"] {
+        let q = json!({"table":"points","start":0,"end":8192,"interval":1024,
+            "group_by":["label"],"use_rollups":false,"aggregates":[[op,"w"]]});
+        queries.push(q.clone());
+        let mut fixed = q;
+        fixed["filters"] = json!([["label","eq","west"]]);
+        fixed["aggregates"] = json!([["min","w"],["max","w"],["count","*"]]);
+        queries.push(fixed);
+    }
     for key in ["x", "y", "w"] {
         for measure in ["*", key] {
             for (a, b) in [(0, 8192), (17, 8171)] {
