@@ -314,7 +314,7 @@ impl<'a> Mapper<'a> {
                     .mapping
                     .is_some_and(|(m, _)| m.drop_unknown || m.ignore_keys.contains(k))
                 {
-                    if !dropped.insert(k) {
+                    if !dropped.insert((tag, k)) {
                         return Err("400 unknown or duplicate key".into());
                     }
                     return Ok(());

@@ -234,3 +234,35 @@ fn selective_ignores_keep_overflow_and_enforce_line_budget() {
     routes(&s, json!({"tables":{"wifi":{"drop_unknown":true}}}));
     s.post(WRITE, "w", false, b"wifi value=2i 2", 503);
 }
+
+#[test]
+fn discarded_names_keep_tag_and_field_namespaces_separate() {
+    let line = b"wifi,radio=5G value=1i,radio=\"wifi0\" 1";
+    let columns = json!([
+        ["time", "timestamp_us", false],
+        ["value", "int64", false],
+        ["influx_extra", "json", true]
+    ]);
+    let s = prepare(
+        columns.clone(),
+        json!({"tables":{"wifi":{"extra_tag_prefix":"tag_","ignore_keys":["radio"]}}}),
+    );
+    s.post(WRITE, "w", false, line, 204);
+    assert_eq!(rows(&s), json!([[1, 1, null]]));
+
+    let s = prepare(
+        json!([columns[0], columns[1]]),
+        json!({"tables":{"wifi":{"drop_unknown":true}}}),
+    );
+    s.post(WRITE, "w", false, line, 204);
+    // Repeating a name within one namespace is still malformed.
+    for repeated in [
+        "wifi,radio=a,radio=b value=2i 2",
+        "wifi value=2i,radio=1i,radio=2i 2",
+    ] {
+        s.post(WRITE, "w", false, repeated.as_bytes(), 400);
+    }
+    assert_eq!(rows(&s), json!([[1, 1]]));
+    let status = s.post("/status", "a", false, b"{}", 200);
+    assert_eq!(status["influx_routes"]["west"]["dropped_keys"], 2);
+}
