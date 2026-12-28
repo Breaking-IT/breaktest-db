@@ -840,9 +840,9 @@ impl Index {
                                 return Err(storage("rollup endpoint checksum mismatch"));
                             }
                         }
-                        self.extend_block(key, &mut data)?;
+                        let data = self.extend_block(key, data)?;
                         visit(
-                            data,
+                            data.as_ref(),
                             Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
                             (period, shard, node.at),
                             &node,

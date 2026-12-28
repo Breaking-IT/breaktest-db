@@ -52,9 +52,13 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn extend_block(&self, key: &str, data: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn extend_block<'a>(
+        &self,
+        key: &str,
+        data: &'a [u8],
+    ) -> Result<std::borrow::Cow<'a, [u8]>> {
         let Some(widths) = self.widths.get(key) else {
-            return Ok(());
+            return Ok(std::borrow::Cow::Borrowed(data));
         };
         let width = u32::from_be_bytes(
             data.get(8..12)
@@ -63,13 +67,15 @@ impl Index {
                 .unwrap(),
         );
         let target = *widths.last().unwrap();
-        if width != target {
-            if !widths.contains(&width) {
-                return Err(storage("invalid historical block width"));
-            }
-            codec::adaptive::pad_nulls(data, width, target)?;
+        if width == target {
+            return Ok(std::borrow::Cow::Borrowed(data));
         }
-        Ok(())
+        if !widths.contains(&width) {
+            return Err(storage("invalid historical block width"));
+        }
+        let mut expanded = data.to_vec();
+        codec::adaptive::pad_nulls(&mut expanded, width, target)?;
+        Ok(std::borrow::Cow::Owned(expanded))
     }
 }
 
