@@ -2,7 +2,25 @@
 //! time-ordered counter history per bucket, regardless of output count.
 use super::*;
 
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Weight {
+    interpolation: Interpolation,
+    max_gap: u64,
+}
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Interpolation {
+    Step,
+    Linear,
+}
+
 pub(super) enum Samples {
+    Weighted {
+        options: Weight,
+        outputs: Vec<(usize, bool)>,
+        values: Vec<Vec<(i64, Option<f64>)>>,
+    },
     Percentiles {
         ranks: Vec<(usize, usize)>,
         values: Vec<Vec<u64>>,
@@ -129,6 +147,19 @@ impl Samples {
 
     pub(super) fn parse(name: &str, arg: Option<&Value>, id: usize) -> Result<Option<Self>> {
         let p = match name {
+            "integral" | "time_weighted_avg" => {
+                let options: Weight =
+                    serde_json::from_value(arg.ok_or("400 missing interpolation")?.clone())
+                        .map_err(|_| "400 expected interpolation and max_gap")?;
+                if options.max_gap == 0 {
+                    return Err("400 max_gap must be positive".into());
+                }
+                return Ok(Some(Self::Weighted {
+                    options,
+                    outputs: vec![(id, name == "integral")],
+                    values: vec![],
+                }));
+            }
             "percentile" => arg
                 .and_then(Value::as_u64)
                 .filter(|&p| p <= 100)
@@ -187,6 +218,19 @@ impl Samples {
         for &id in fields {
             match (metrics[id].samples.as_deref_mut(), &self) {
                 (
+                    Some(Self::Weighted {
+                        options, outputs, ..
+                    }),
+                    Self::Weighted {
+                        options: b,
+                        outputs: extra,
+                        ..
+                    },
+                ) if options == b => {
+                    outputs.extend(extra);
+                    return None;
+                }
+                (
                     Some(Self::Conditional {
                         bit: a,
                         percentile: Some(owner),
@@ -237,10 +281,9 @@ impl Samples {
         float: bool,
         matches: u64,
     ) -> Result<()> {
-        if v.is_null() {
-            return Ok(());
-        }
         match self {
+            Self::Weighted { values, .. } => append(values, slot, (t, v.as_f64()), bytes),
+            _ if v.is_null() => Ok(()),
             Self::Conditional {
                 bit,
                 op,
@@ -297,8 +340,51 @@ impl Samples {
         slots: impl Iterator<Item = (&'a (i64, crate::Row), &'a usize)>,
         metrics: &mut [Metric],
         seconds: f64,
+        ticks: f64,
     ) -> Result<()> {
         match self {
+            Self::Weighted {
+                options,
+                outputs,
+                mut values,
+            } => {
+                for (slot, bucket) in values.iter_mut().enumerate() {
+                    bucket.sort_unstable_by_key(|x| x.0);
+                    let mut area = 0.;
+                    let mut duration = 0u64;
+                    for pair in bucket.windows(2) {
+                        let [(t, a), (u, b)] = [pair[0], pair[1]];
+                        let dt = u.abs_diff(t);
+                        if dt == 0 && a != b {
+                            return Err("400 conflicting samples at same timestamp".into());
+                        }
+                        let (Some(a), Some(b)) = (a, b) else { continue };
+                        if dt == 0 || dt > options.max_gap {
+                            continue;
+                        }
+                        let height = match options.interpolation {
+                            Interpolation::Step => a,
+                            Interpolation::Linear => a * 0.5 + b * 0.5,
+                        };
+                        duration += dt;
+                        area += height * (dt as f64 / ticks);
+                    }
+                    if duration > 0 {
+                        for &(id, integral) in &outputs {
+                            set(
+                                metrics,
+                                id,
+                                slot,
+                                json!(if integral {
+                                    area
+                                } else {
+                                    area / (duration as f64 / ticks)
+                                }),
+                            )?;
+                        }
+                    }
+                }
+            }
             Self::Percentiles {
                 ranks,
                 mut values,
@@ -328,7 +414,7 @@ impl Samples {
                 ..
             } => {
                 if let Some(inner) = percentile {
-                    return inner.finish(owner, slots, metrics, seconds);
+                    return inner.finish(owner, slots, metrics, seconds, ticks);
                 }
                 let m = &mut metrics[owner];
                 for state in &mut m.states {

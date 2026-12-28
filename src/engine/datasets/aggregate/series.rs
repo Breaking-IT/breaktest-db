@@ -109,12 +109,20 @@ fn formulas(input: Option<&Value>, labels: &mut Vec<String>) -> Result<Vec<Formu
                         | "difference"
                         | "moving_avg"
                         | "moving_sum"
+                        | "derivative"
+                        | "non_negative_derivative"
                 )
             })
             .ok_or("400 invalid arithmetic operator")?;
         if matches!(
             op,
-            "lag" | "lead" | "difference" | "moving_avg" | "moving_sum"
+            "lag"
+                | "lead"
+                | "difference"
+                | "moving_avg"
+                | "moving_sum"
+                | "derivative"
+                | "non_negative_derivative"
         ) && (!a[1].is_string() || !a[3].as_u64().is_some_and(|n| (1..=100_000).contains(&n)))
         {
             return Err("400 expected numeric series and window of 1..100000".into());
@@ -143,7 +151,7 @@ fn formulas(input: Option<&Value>, labels: &mut Vec<String>) -> Result<Vec<Formu
 // Use a prefix of the current block and a suffix of the previous one.
 // Each point is added at most twice. No subtraction of expired readings
 // from a running total, which could lose a small value after a large spike.
-fn window(b: &mut Buckets, col: usize, op: &str, n: usize) -> Result<()> {
+fn window(b: &mut Buckets, col: usize, op: &str, n: usize, ticks: f64) -> Result<()> {
     let values: Vec<_> = b
         .values()
         .map(|row| &row[col])
@@ -155,6 +163,11 @@ fn window(b: &mut Buckets, col: usize, op: &str, n: usize) -> Result<()> {
             }
         })
         .collect::<Result<_>>()?;
+    let times: Vec<_> = if op.ends_with("derivative") {
+        b.keys().copied().collect()
+    } else {
+        vec![]
+    };
     let mut suffix = Vec::new();
     let mut prefix = (0., 0usize);
     for (i, row) in b.values_mut().enumerate() {
@@ -162,6 +175,19 @@ fn window(b: &mut Buckets, col: usize, op: &str, n: usize) -> Result<()> {
         let result = match op {
             "lag" => prev.cloned().unwrap_or_default(),
             "lead" => values.get(i + n).cloned().unwrap_or_default(),
+            "derivative" | "non_negative_derivative" => {
+                match (values[i].as_f64(), prev.and_then(Value::as_f64)) {
+                    (Some(a), Some(z)) => {
+                        let delta = difference(&values[i], prev.unwrap(), a, z);
+                        if delta < 0. && op == "non_negative_derivative" {
+                            Value::Null
+                        } else {
+                            number(delta / (times[i].abs_diff(times[i - n]) as f64 / ticks))?
+                        }
+                    }
+                    _ => Value::Null,
+                }
+            }
             "difference" => match (values[i].as_f64(), prev.and_then(Value::as_f64)) {
                 (Some(a), Some(z)) => number(difference(&values[i], prev.unwrap(), a, z))?,
                 _ => Value::Null,
@@ -204,6 +230,7 @@ fn transform(
     end: i64,
     width: i64,
     n: usize,
+    ticks: f64,
     calcs: &[Formula],
     bytes: &mut usize,
 ) -> Result<()> {
@@ -248,10 +275,16 @@ fn transform(
         if let (Operand::Column(col), Operand::Constant(n)) = (&c.left, &c.right)
             && matches!(
                 c.op.as_str(),
-                "lag" | "lead" | "difference" | "moving_avg" | "moving_sum"
+                "lag"
+                    | "lead"
+                    | "difference"
+                    | "moving_avg"
+                    | "moving_sum"
+                    | "derivative"
+                    | "non_negative_derivative"
             )
         {
-            window(b, *col, &c.op, n.as_u64().unwrap() as usize)?;
+            window(b, *col, &c.op, n.as_u64().unwrap() as usize, ticks)?;
             continue;
         }
         for row in b.values_mut() {
@@ -414,6 +447,7 @@ impl Dataset {
                 end,
                 width,
                 n,
+                plan.time.0 as f64,
                 &calc,
                 &mut bytes,
             )?;
@@ -425,6 +459,7 @@ impl Dataset {
                     end,
                     width,
                     n,
+                    plan.time.0 as f64,
                     &calc,
                     &mut bytes,
                 )?;

@@ -2245,3 +2245,50 @@ fn frequency_extremes_and_limits() {
         assert!(call(&db, "aggregate", &q).is_err());
     }
 }
+
+#[test]
+fn irregular_energy_and_sparse_derivatives() {
+    let dir = Temp::new("weight");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][0][1] = json!("timestamp_ms");
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([
+            [1500, 6, "a"],
+            [0, 2, "a"],
+            [500, 4, "a"],
+            [500, 4, "a"],
+            [1800, null, "a"],
+            [1900, 10, "a"],
+            [4000, 20, "a"],
+            [5100, 3, "a"]
+        ]),
+    );
+    let mut q = json!({"table":"points","start":0,"end":10000,"interval":5000,"aggregates":[["time_weighted_avg","watts",{"interpolation":"linear","max_gap":1000}],["integral","watts",{"interpolation":"linear","max_gap":1000}]]});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&db, "aggregate", &q).unwrap()["rows"],
+            json!([[0, 6.5 / 1.5, 6.5], [5000, null, null]])
+        );
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    q["aggregates"][1][2]["interpolation"] = json!("step");
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"][0][2], 5.);
+    append(&db, json!([[500, 8, "a"]]));
+    assert!(
+        call(&db, "aggregate", &q)
+            .unwrap_err()
+            .contains("conflicting")
+    );
+    q["aggregates"] = json!([["max", "watts"]]);
+    q["interval"] = json!(1000);
+    q["calculate"] = json!([
+        ["speed", "max_watts", "derivative", 1],
+        ["positive", "max_watts", "non_negative_derivative", 1]
+    ]);
+    let r = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(r["rows"][2], json!([4000, 20, 10. / 3., 10. / 3.]));
+    assert_eq!(r["rows"][3], json!([5000, 3, -17., null]));
+}

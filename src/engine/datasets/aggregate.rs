@@ -339,7 +339,11 @@ impl<'a> Query<'a> {
             let field = pair[1].as_str().ok_or("400 field")?;
             let condition = name.strip_suffix("_if");
             let operation = condition.unwrap_or(name);
-            let args = if operation == "percentile" { 3 } else { 2 };
+            let args = if matches!(operation, "percentile" | "integral" | "time_weighted_avg") {
+                3
+            } else {
+                2
+            };
             let arity = args + usize::from(condition.is_some());
             let alias = if condition.is_some() && pair.len() == arity + 1 {
                 Some(
