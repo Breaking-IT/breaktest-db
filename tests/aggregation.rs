@@ -771,6 +771,10 @@ fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
         &json!({"dry_run":false,"confirmation":p["confirmation"]}),
     )
     .unwrap();
+    let preview = call(&db, "status", &json!({"maintenance_plan":true})).unwrap();
+    let adaptive = &preview["maintenance_plan"]["adaptive"];
+    assert_eq!(adaptive["eligible_partitions"], 1);
+    assert_eq!(adaptive["candidates"][0]["operation"], "rewrite");
     // Only the first block in this disposable shard is dead. Its payload
     // checksum would reject a reader that still touched the obsolete bytes.
     let mut f = fs::OpenOptions::new()
@@ -784,6 +788,7 @@ fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
     let kept = json!([[2, 3, "keep"], [3, 4, "keep"]]);
     assert_eq!(call(&db, "query", &query).unwrap()["rows"], kept);
     let result = call(&db, "compact", &json!({"confirm":true,"adaptive":true})).unwrap();
+    assert_eq!(result["bytes_retired"], adaptive["rewrite_input_bytes"]);
     assert!(
         result["bytes_retired"].as_u64().unwrap() > result["bytes_published"].as_u64().unwrap()
     );

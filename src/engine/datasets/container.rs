@@ -289,6 +289,47 @@ impl Index {
         }
         Ok(())
     }
+    // A catalog-only preview. Retired files can still be pinned by other
+    // processes, so neither their lengths nor their availability are assumed.
+    pub(super) fn maintenance_plan(&self) -> serde_json::Value {
+        let mut candidates = Vec::new();
+        let mut eligible = 0usize;
+        let mut rewrite = 0u64;
+        let mut drop_bytes = 0u64;
+        let mut waste = 0u64;
+        for (&period, parts) in &self.partitions {
+            let drop = Part::drop_partition(parts);
+            let mut input = 0u64;
+            let mut estimated = 0u64;
+            for part in parts {
+                if drop || part.adaptive_candidate() {
+                    input += part.len;
+                    estimated += part.waste.values().sum::<u64>();
+                }
+            }
+            if input == 0 {
+                continue;
+            }
+            if drop {
+                drop_bytes += input;
+            } else {
+                rewrite += input;
+            }
+            waste += estimated;
+            eligible += 1;
+            if candidates.len() < 128 {
+                candidates.push(
+                    json!({"period":period,"operation":if drop {"retire"} else {"rewrite"},
+                    "shard_bytes":input,"estimated_deleted_bytes":estimated}),
+                );
+            }
+        }
+        json!({"commits":self.commits,"partitions":self.partitions.len(),"retired_files":self.retired.len(),
+            "deferred":self.deferred.as_ref().map(|d|json!({"table":d.table,"rows":d.rows,"blocks":d.blocks,"bytes":d.bytes})),
+            "adaptive":{"eligible_partitions":eligible,"rewrite_input_bytes":rewrite,"retire_only_bytes":drop_bytes,
+            "estimated_deleted_bytes":waste,"truncated":eligible>candidates.len(),"candidates":candidates}})
+    }
+
     pub fn files(&self) -> usize {
         self.partitions.values().map(Vec::len).sum()
     }
@@ -599,6 +640,13 @@ impl Index {
     }
 }
 impl Part {
+    fn drop_partition(parts: &[Self]) -> bool {
+        parts.iter().all(|p| p.expired() || p.trees.is_empty())
+    }
+    fn adaptive_candidate(&self) -> bool {
+        !self.deleted.is_empty()
+            && (self.expired() || self.waste.values().sum::<u64>() >= self.len.div_ceil(10))
+    }
     fn expired(&self) -> bool {
         let leaves: u64 = self
             .trees
@@ -1211,7 +1259,7 @@ impl Dataset {
             .map_err(storage)?;
         let mut saved = 0u64;
         for (&period, parts) in &index.partitions {
-            if parts.iter().all(|p| p.expired() || p.trees.is_empty()) {
+            if Part::drop_partition(parts) {
                 for (i, p) in parts.iter().enumerate() {
                     next.retired.push(p.name(period, i));
                     retired += p.len;
@@ -1225,10 +1273,7 @@ impl Dataset {
                 .enumerate()
                 .filter(|(_, part)| !part.deleted.is_empty())
             {
-                if adaptive
-                    && !old.expired()
-                    && old.waste.values().sum::<u64>() < old.len.div_ceil(10)
-                {
+                if adaptive && !old.adaptive_candidate() {
                     skipped += 1;
                     continue;
                 }
