@@ -13,7 +13,15 @@ pub(super) enum Samples {
         values: Vec<Vec<(i64, u64)>>,
         float: bool,
     },
-    Stddev,
+    Conditional {
+        col: usize,
+        test: filters::Test,
+        matched: bool,
+        op: Op,
+        fraction: bool,
+        percentile: Option<Box<Samples>>,
+    },
+    Moments(Vec<(usize, bool, bool)>),
 }
 
 #[derive(Clone, Copy)]
@@ -27,6 +35,14 @@ pub(super) enum Kind {
 // round an integer through a double or allocate a JSON number per sample.
 const SIGN: u64 = 1 << 63;
 impl Kind {
+    fn from_type(ty: &str) -> Self {
+        match ty {
+            "uint32" | "uint64" => Self::Unsigned,
+            "real" | "double precision" => Self::Float,
+            _ => Self::Signed,
+        }
+    }
+
     fn encode(self, v: &Value) -> Result<u64> {
         Ok(match self {
             Self::Signed => v.as_i64().ok_or("503 invalid integer")? as u64 ^ SIGN,
@@ -75,6 +91,38 @@ fn set(metrics: &mut [Metric], id: usize, slot: usize, value: Value) -> Result<(
 }
 
 impl Samples {
+    pub(super) fn conditional(
+        plan: &Plan,
+        name: &str,
+        predicate: &Value,
+        rank: Option<&Value>,
+    ) -> Result<Self> {
+        let op = match name {
+            "count" | "fraction" => Count,
+            "sum" => Sum,
+            "min" => Min,
+            "max" => Max,
+            "avg" => Avg,
+            "percentile" => Sample,
+            _ => return Err("400 unsupported conditional aggregate".into()),
+        };
+        let mut cols = vec![];
+        let (_, test) =
+            filters::filters(plan, Some(&json!([predicate])), &mut cols, false)?.remove(0);
+        Ok(Self::Conditional {
+            col: cols[0],
+            test,
+            op,
+            matched: false,
+            fraction: name == "fraction",
+            percentile: if op == Sample {
+                Self::parse(name, rank, 0)?.map(Box::new)
+            } else {
+                None
+            },
+        })
+    }
+
     pub(super) fn parse(name: &str, arg: Option<&Value>, id: usize) -> Result<Option<Self>> {
         let p = match name {
             "percentile" => arg
@@ -92,7 +140,13 @@ impl Samples {
                     float: false,
                 }));
             }
-            "stddev" => return Ok(Some(Self::Stddev)),
+            "variance" | "variance_sample" | "stddev" | "stddev_sample" => {
+                return Ok(Some(Self::Moments(vec![(
+                    id,
+                    name.ends_with("_sample"),
+                    name.starts_with("stddev"),
+                )])));
+            }
             _ => return Ok(None),
         };
         Ok(Some(Self::Percentiles {
@@ -111,12 +165,17 @@ impl Samples {
         metrics: &mut [Metric],
     ) -> Option<Box<Self>> {
         match &mut self {
-            Self::Percentiles { kind, .. } => {
-                *kind = match ty {
-                    "uint32" | "uint64" => Kind::Unsigned,
-                    "real" | "double precision" => Kind::Float,
-                    _ => Kind::Signed,
+            Self::Conditional {
+                percentile: Some(inner),
+                ..
+            } => {
+                if let Self::Percentiles { ranks, kind, .. } = inner.as_mut() {
+                    ranks[0].1 = metrics.len();
+                    *kind = Kind::from_type(ty);
                 }
+            }
+            Self::Percentiles { kind, .. } => {
+                *kind = Kind::from_type(ty);
             }
             Self::Counter { float, .. } => *float = matches!(ty, "real" | "double precision"),
             _ => {}
@@ -126,6 +185,10 @@ impl Samples {
                 (Some(Self::Percentiles { ranks, .. }), Self::Percentiles { ranks: extra, .. }) => {
                     ranks.extend(extra);
                     ranks.sort_unstable();
+                    return None;
+                }
+                (Some(Self::Moments(outputs)), Self::Moments(extra)) => {
+                    outputs.extend(extra);
                     return None;
                 }
                 (Some(Self::Counter { outputs, .. }), Self::Counter { outputs: extra, .. }) => {
@@ -145,11 +208,30 @@ impl Samples {
         v: &Value,
         bytes: &mut usize,
         state: &mut State,
+        float: bool,
     ) -> Result<()> {
         if v.is_null() {
             return Ok(());
         }
         match self {
+            Self::Conditional {
+                matched,
+                op,
+                fraction,
+                percentile,
+                ..
+            } => {
+                if *fraction {
+                    state.time += 1;
+                }
+                if !*matched {
+                    return Ok(());
+                }
+                if let Some(inner) = percentile {
+                    return inner.push(slot, t, v, bytes, state, float);
+                }
+                state.add(*op, float, t, v, bytes)
+            }
             Self::Percentiles { values, kind, .. } => append(values, slot, kind.encode(v)?, bytes),
             Self::Counter { values, float, .. } => {
                 let bits = if *float {
@@ -162,7 +244,7 @@ impl Samples {
                 };
                 append(values, slot, (t, bits), bytes)
             }
-            Self::Stddev => {
+            Self::Moments(_) => {
                 // Center in integer space first. Welford then sees the exact
                 // distance between adjacent readings even near u64::MAX.
                 let x = if let Some(n) = integer(v) {
@@ -212,13 +294,45 @@ impl Samples {
                     }
                 }
             }
-            Self::Stddev => {
-                for s in &mut metrics[owner].states {
-                    if s.count > 0 {
-                        s.selected = json!((s.prefix / s.count as f64).sqrt());
-                        if s.selected.is_null() {
-                            return Err("400 aggregate result overflow".into());
+            Self::Conditional {
+                op,
+                fraction,
+                percentile,
+                ..
+            } => {
+                if let Some(inner) = percentile {
+                    return inner.finish(owner, slots, metrics, seconds);
+                }
+                let m = &mut metrics[owner];
+                for state in &mut m.states {
+                    state.selected = if fraction {
+                        if state.time == 0 {
+                            continue;
                         }
+                        json!(state.count as f64 / state.time as f64)
+                    } else {
+                        state.result(op, m.float)?
+                    };
+                    state.count = 1;
+                }
+            }
+            Self::Moments(outputs) => {
+                for slot in 0..metrics[owner].states.len() {
+                    let state = &metrics[owner].states[slot];
+                    let (count, m2) = (state.count, state.prefix);
+                    for &(id, sample, sqrt) in &outputs {
+                        let denominator = count.saturating_sub(u64::from(sample));
+                        if denominator == 0 {
+                            metrics[id].states[slot].count = 0;
+                            continue;
+                        }
+                        let variance = m2 / denominator as f64;
+                        set(
+                            metrics,
+                            id,
+                            slot,
+                            json!(if sqrt { variance.sqrt() } else { variance }),
+                        )?;
                     }
                 }
             }

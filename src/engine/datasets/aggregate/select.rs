@@ -82,6 +82,34 @@ impl Query<'_> {
         self.metrics.iter().any(|m| matches!(m.op, First | Last))
     }
 
+    pub(super) fn preview(&self, dims: Option<&[usize]>, enabled: bool) -> Value {
+        let candidate = if enabled { self.choose(dims) } else { None };
+        let mask = dims
+            .unwrap_or_default()
+            .iter()
+            .fold(self.mask, |m, &col| m | (1 << col));
+        let projected: Vec<_> = self
+            .plan
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(col, _)| mask & (1 << col) != 0)
+            .map(|(_, (name, _))| name)
+            .collect();
+        let reason = if self.metrics.iter().any(|m| m.op == Sample) {
+            Some("raw_samples_required")
+        } else if !enabled {
+            Some("disabled_or_modified_range")
+        } else if candidate.is_none() {
+            Some("no_compatible_complete_bucket")
+        } else {
+            None
+        };
+        json!({"executed":false,"bucket_interval":self.interval,"projected_columns":projected,
+            "candidate_interval":candidate.map(|c|c.width),"raw_reason":reason,
+            "retained_ranges":self.retained.len()})
+    }
+
     fn choose(&self, dimensions: Option<&[usize]>) -> Option<Choice> {
         if self.fields[0]
             .iter()

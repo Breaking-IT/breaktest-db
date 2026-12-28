@@ -221,3 +221,84 @@ admin "monitoring/${customer:?Set customer first}/records" '{
 ```
 
 See [monitoring ingestion](api.md#long-running-data) and [registering a custom gauge](api.md#runtime-monitoring-schemas).
+
+## Conditional measurements and chart budgets
+
+These additions are unreleased. HTTP and Rust callers use the same
+`POST /datasets/{id}/aggregate` body. For example, on a millisecond
+table with a numeric temperature and a text mode, count samples while
+heating, measure the share of readings above 25, and compare variability.
+
+```json
+{
+  "table": "sensors", "start": 0, "end": 3600000, "max_points": 120,
+  "group_by": ["device"],
+  "aggregates": [
+    ["count_if", "*", ["mode", "eq", "heat"]],
+    ["fraction_if", "temperature", ["temperature", "gt", 25]],
+    ["avg_if", "temperature", ["mode", "eq", "heat"]],
+    ["percentile_if", "temperature", 95, ["mode", "eq", "heat"]],
+    ["variance_sample", "temperature"], ["stddev", "temperature"]
+  ],
+  "calculate": [
+    ["trend", "avg_if_temperature", "moving_avg", 5],
+    ["change", "trend", "difference", 1]
+  ]
+}
+```
+
+- Use `max_points` (1–100,000) **instead of** an explicit interval. The
+  engine chooses a fixed tick width from a seconds, minutes, hours and days
+  ladder including subsecond ticks where supported. The budget counts
+  possible buckets per group, including partial edges at the requested
+  origin. A budget of one can be impossible across the origin. Existing
+  overall group, cell and memory limits still apply. Empty slots stay
+  absent unless filled. No interpolation or sample thinning is implicit.
+  Read `plan.bucket_interval` for ordinary queries or `bucket_interval`
+  for calculated, filled and comparison results. `plan.interval` still
+  refers to the source rollup. Explicit widths remain available to match
+  a particular rollup or avoid a raw read on retained history.
+- Append one normal filter tuple to `count_if`, `fraction_if`, `sum_if`,
+  `avg_if`, `min_if`, `max_if` or `percentile_if`. The latter takes an
+  integer percentile 0–100 **before** the predicate and produces a label
+  such as `p95_if_temperature`. Use physical column names. Outer filters
+  apply first. Conditions do not remove buckets. Only non-null target
+  values participate. Use `*` with count or fraction for all rows, with
+  labels `count_if_all` and `fraction_if_all`. Fraction is matches divided
+  by eligible rows, from zero to one. No eligible rows gives zero for
+  counts and null for other measures. Append a unique alias after a
+  conditional predicate to reuse the same operation on a field, for
+  example `["count_if","*",["temperature","gt",30],"hot"]` and
+  `["count_if","*",["temperature","lt",0],"freezing"]`. Duplicate
+  labels are rejected.
+- `variance` and `stddev` use the population denominator. The
+  `variance_sample` and `stddev_sample` variants require two non-null
+  observations and divide by n minus one. Conditional and statistical
+  queries require raw input. Default retention checks apply. No stored
+  distributions or approximate results are introduced.
+- In `calculate`, use `[alias, numeric_label, operation, n]` with n from
+  1 to 100,000. `lag` and `lead` shift by n output rows, returning null
+  beyond the range. `difference` subtracts the lagged value, returning
+  null for a missing operand. `moving_sum` and `moving_avg` include the
+  current and up to n−1 previous rows, ignore nulls and return null for
+  all-null windows. Arithmetic returns floating point. Each group and
+  comparison side starts fresh after fill. Gaps without fill consume no
+  rows. Use `"fill":"null"` for a regular grid. These are sample counts
+  over ordered buckets, with no interpolation across raw observations.
+
+### Preview a base aggregate
+
+Send `"explain":"plan"` without profile, fill, calculate or compare. This
+validates the base request and reports projected raw columns, candidate
+rollup width, output width, retained range count and a machine-readable
+raw fallback reason. The preview does not decode blocks or copy pending
+rows. A candidate is provisional. Deferred summaries, retention, late
+writes and floating-point replay can affect execution. For actual block
+counts use `"explain":true`, adding `"profile":true` for timings.
+
+```rust
+let plan = db.admin("/datasets/home/aggregate", &serde_json::json!({
+    "table":"sensors", "start":0, "end":3600000, "max_points":120,
+    "aggregates":[["avg","temperature"]], "explain":"plan"
+}))?;
+```
