@@ -233,8 +233,7 @@ impl Grouped<'_> {
                             if keep[i] {
                                 let (lower, slot) = match cached {
                                     Some((lower, slot))
-                                        if t >= lower
-                                            && t.abs_diff(lower) < self.query.interval as u64 =>
+                                        if t >= lower && t < self.query.upper(lower) =>
                                     {
                                         (lower, slot)
                                     }
@@ -291,10 +290,7 @@ impl Grouped<'_> {
                     if keep[i] {
                         let t = if covered { lo } else { times[i] };
                         let (lower, slot) = cache[code];
-                        if slot == usize::MAX
-                            || t < lower
-                            || t.abs_diff(lower) >= self.query.interval as u64
-                        {
+                        if slot == usize::MAX || t < lower || t >= self.query.upper(lower) {
                             let mut tuple = template.clone();
                             tuple[pos] = key.map(<[u8]>::to_vec);
                             cache[code] = self.slot(t, tuple)?;

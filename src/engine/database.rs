@@ -5,7 +5,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// An embedded database exposing only datasets and operational endpoints.
 pub struct Database {
-    pub(super) datasets: OnceLock<datasets::Store>,
+    pub(super) datasets: OnceLock<std::sync::RwLock<datasets::Store>>,
     pub(super) root: PathBuf,
     pub(super) admin: String,
     pub(super) readonly: bool,
@@ -40,6 +40,35 @@ pub(super) fn dataset_reader(store: &datasets::Store, path: &str, token: &str) -
 }
 
 impl Database {
+    pub(super) fn store(&self) -> std::sync::RwLockReadGuard<'_, datasets::Store> {
+        self.datasets.get_or_init(Default::default).read().unwrap()
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn manage(&self, path: &str, admin: bool, body: &[u8]) -> Result<Value> {
+        if !admin {
+            return Err("403 admin required".into());
+        }
+        if path == "/metrics" {
+            return self.store().metrics(&self.root);
+        }
+        if self.readonly {
+            return Err("403 read-only".into());
+        }
+        if !body.is_empty() && serde_json::from_slice::<Value>(body).ok() != Some(json!({})) {
+            return Err("400 reload expects an empty object".into());
+        }
+        let path = self.store().config_path()?;
+        let (_, candidate) =
+            datasets::Store::configured(&path).map_err(|_| "400 invalid configuration")?;
+        self.datasets
+            .get()
+            .unwrap()
+            .write()
+            .unwrap()
+            .reload(candidate)
+    }
+
     /// Open a dataset directory. Writable handles create it on first use.
     pub fn open(root: &Path, admin: String, readonly: bool) -> Result<Self> {
         if !readonly {
@@ -70,21 +99,16 @@ impl Database {
     ) -> Result<Value> {
         #[cfg(not(feature = "server"))]
         let _ = token;
+        let store = self.store();
         if !admin {
             #[cfg(feature = "server")]
-            if !dataset_reader(self.datasets.get_or_init(Default::default), path, token) {
+            if !dataset_reader(&store, path, token) {
                 return Err("403 admin required".into());
             }
             #[cfg(not(feature = "server"))]
             return Err("403 admin required".into());
         }
-        self.datasets.get_or_init(Default::default).dispatch(
-            &self.root,
-            path,
-            body,
-            self.readonly,
-            wire,
-        )
+        store.dispatch(&self.root, path, body, self.readonly, wire)
     }
     pub(super) fn status(&self, path: &str, admin: bool) -> Result<Value> {
         if !admin {
@@ -118,7 +142,7 @@ impl Database {
         let status = {
             let mut status = status;
             if let Some(store) = self.datasets.get() {
-                status["influx_routes"] = store.influx_status();
+                status["influx_routes"] = store.read().unwrap().influx_status();
             }
             status
         };
@@ -139,6 +163,8 @@ impl Database {
             return Err("403 admin required".into());
         }
         match path {
+            #[cfg(feature = "server")]
+            "/metrics" | "/admin/reload" => self.manage(path, admin, body),
             "/status" | "/ready" => self.status(path, admin),
             "/health" => Ok(
                 json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":memory::status(),"protocol":"breaktest-db-v1","engines":["datasets"],"role":if self.readonly {"main"}else{"live"}}),
@@ -186,9 +212,7 @@ impl Database {
         if self.readonly {
             return Err("403 read-only".into());
         }
-        self.datasets
-            .get_or_init(Default::default)
-            .append_f64(&self.root, id, table, rows)
+        self.store().append_f64(&self.root, id, table, rows)
     }
 
     /// Read persisted rows from a continuous calendar table in storage order,
@@ -205,8 +229,7 @@ impl Database {
         if !self.readonly {
             return Err("409 read-only handle required".into());
         }
-        self.datasets
-            .get_or_init(Default::default)
+        self.store()
             .committed_f64(&self.root, id, table, start, end)
     }
 }

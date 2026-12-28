@@ -583,10 +583,13 @@ impl Store {
         }
         if !rows.is_empty() {
             let duplicate = if d.effective.durable_writes {
-                d.durable_batch(rows, retry, None)?["duplicate"] == true
+                d.durable_batch(rows, retry, None)
+                    .map(|v| v["duplicate"] == true)
             } else {
-                d.buffered_influx(rows, retry)?
+                d.buffered_influx(rows, retry)
             };
+            d.record_rejection(&duplicate);
+            let duplicate = duplicate?;
             if duplicate {
                 counts.duplicates = counts.points;
             }

@@ -73,6 +73,7 @@ impl Query<'_> {
         if explain {
             result["plan"] = json!(report);
             result["plan"]["bucket_interval"] = json!(grouped.query.interval);
+            grouped.query.describe(&mut result["plan"]);
             if let Some(r) = resolution {
                 result["plan"]["resolution"] = r;
             }
@@ -677,7 +678,7 @@ impl Grouped<'_> {
             } else {
                 let (lower, slot) = self.slot(t, key)?;
                 if self.dims.is_empty() {
-                    previous = Some((lower, lower.saturating_add(self.query.interval), slot));
+                    previous = Some((lower, self.query.upper(lower), slot));
                 }
                 slot
             };
@@ -702,11 +703,19 @@ impl Grouped<'_> {
         for id in 0..self.query.metrics.len() {
             if let Some(samples) = self.query.metrics[id].samples.take() {
                 let slots = self.ordered.iter().map(|(k, s)| (k, s)).chain(&self.slots);
+                let days = &self.query.days;
+                let width = self.query.interval;
+                let ticks = self.query.plan.time.0 as f64;
                 samples.finish(
                     id,
                     slots,
                     &mut self.query.metrics,
-                    self.query.interval as f64 / self.query.plan.time.0 as f64,
+                    |time| {
+                        days.as_ref()
+                            .map_or(width, |d| d[d.partition_point(|&t| t <= time)] - time)
+                            as f64
+                            / ticks
+                    },
                     self.query.plan.time.0 as f64,
                 )?;
             }
@@ -739,7 +748,7 @@ impl Grouped<'_> {
             for (v, &col) in keys.into_iter().zip(&self.dims) {
                 row.push(segments::value(v, &self.query.plan.columns[col].1));
             }
-            self.query.results(slot, &mut row)?;
+            self.query.results(time, slot, &mut row)?;
             if let Some(out) = wire.as_deref_mut() {
                 if i != 0 {
                     out.push(b',');

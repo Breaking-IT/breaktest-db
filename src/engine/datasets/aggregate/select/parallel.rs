@@ -30,6 +30,8 @@ impl Budget {
 impl<'a> Query<'a> {
     fn partial(&self, start: i64, end: i64, budget: Arc<Budget>) -> Self {
         Self {
+            days: None,
+            zone: None,
             retained: vec![],
             conditions: vec![],
             matched: 0,
@@ -163,7 +165,8 @@ impl<'a> Query<'a> {
         scan: impl Fn(Query<'a>, &mut Report) -> Result<T> + Sync,
         report: &mut Report,
     ) -> Result<Option<Vec<T>>> {
-        if report.interval.is_some()
+        if self.days.is_some()
+            || report.interval.is_some()
             || self
                 .metrics
                 .iter()

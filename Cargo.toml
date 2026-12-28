@@ -16,6 +16,7 @@ bt-ingest = { version = "0.2.0", path = "ingest" }
 toml = { version = "1", optional = true, default-features = false, features = ["parse", "serde"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10.4"
 parquet = { optional = true, version = "60.0.0", default-features = false, features = ["zstd"] }
 num-bigint = "0.5.1"
 num-traits = "0.2.19"

@@ -169,7 +169,10 @@ pub(super) fn connection<B: Backend>(
         #[cfg(not(feature = "influx-query"))]
         let query = false;
         if words.len() != 3
-            || (!ping && !query && words[0] != "POST")
+            || (!ping
+                && !query
+                && words[0] != "POST"
+                && !(words[0] == "GET" && words[1] == "/metrics"))
             || !["HTTP/1.1", "HTTP/1.0"].contains(&words[2])
         {
             return Err("400 POST required".into());
@@ -177,6 +180,7 @@ pub(super) fn connection<B: Backend>(
         let path = words[1].to_string();
         #[cfg(feature = "influx-query")]
         let query_get = query && words[0] == "GET";
+        let metrics_get = path == "/metrics" && words[0] == "GET";
         let http11 = words[2] == "HTTP/1.1";
         influx = path.starts_with("/api/v2/write?") || path.starts_with("/write?");
         let mut headers = HashMap::new();
@@ -222,7 +226,7 @@ pub(super) fn connection<B: Backend>(
                 return Err("400 unexpected ping body".into());
             }
             let db = service.database();
-            if db.readonly || !db.datasets.get_or_init(Default::default).influx_enabled() {
+            if db.readonly || !db.store().influx_enabled() {
                 return Err("404 write endpoint disabled".into());
             }
             if operations::STOP.load(Ordering::SeqCst) {
@@ -241,7 +245,10 @@ pub(super) fn connection<B: Backend>(
             }
             headers.insert("content-length".into(), "0".into());
         }
-        let len = if chunked {
+        if metrics_get && headers.get("content-length").is_some_and(|s| s != "0") {
+            return Err("400 unexpected metrics body".into());
+        }
+        let len = if metrics_get || chunked {
             0
         } else {
             headers
@@ -255,7 +262,7 @@ pub(super) fn connection<B: Backend>(
             .database()
             .datasets
             .get()
-            .map_or(MAX_REQUEST_BYTES, |s| s.write_limit());
+            .map_or(MAX_REQUEST_BYTES, |s| s.read().unwrap().write_limit());
         if influx && len > limit {
             return Err("413 write budget".into());
         }
@@ -289,8 +296,12 @@ pub(super) fn connection<B: Backend>(
             if service.database().readonly {
                 return Err("403 read-only".into());
             }
-            let auth = headers.get("authorization").ok_or("401 token required")?;
-            let supplied = influx_http::token(auth, path.starts_with("/write?"))?;
+            let store = service.database().store();
+            let (path, supplied) = influx_http::write_credentials(
+                &path,
+                headers.get("authorization").map(String::as_str),
+                store.query_password(),
+            )?;
             // The managed daemon can load its admin token from a private file.
             if equal(&service.database().admin, &supplied) {
                 return Err("403 write token required".into());
@@ -299,20 +310,12 @@ pub(super) fn connection<B: Backend>(
                 .get("content-encoding")
                 .map(String::as_str)
                 .unwrap_or("");
-            service
-                .database()
-                .datasets
-                .get_or_init(Default::default)
-                .influx_write(
-                    &service.database().root,
-                    &path,
-                    encoding,
-                    &body,
-                    |token| match token {
-                        Some(key) => key.len() >= 32 && equal(key, &supplied),
-                        None => scoped_token("BREAKTEST_DB_INFLUX_TOKEN", &supplied),
-                    },
-                )?;
+            store.influx_write(&service.database().root, &path, encoding, &body, |token| {
+                match token {
+                    Some(key) => key.len() >= 32 && equal(key, &supplied),
+                    None => scoped_token("BREAKTEST_DB_INFLUX_TOKEN", &supplied),
+                }
+            })?;
             return Ok(Body::Bytes(Vec::new()));
         }
         #[cfg(feature = "influx-query")]
@@ -540,7 +543,7 @@ pub(super) fn serve<B: Backend>(
         .database()
         .datasets
         .get()
-        .and_then(|store| store.max_connections())
+        .and_then(|store| store.read().unwrap().max_connections())
         .unwrap_or_else(|| (connection_budget / (16 * 1024)).max(37));
     // accept() failing for another reason (EMFILE/ENFILE) leaves the listener
     // readable; pause it briefly instead of spinning on poll.
@@ -732,7 +735,7 @@ pub(super) fn open(a: &[String]) -> (Database, TcpListener, Option<u64>) {
                     .set(bytes)
                     .expect("one server per process");
             }
-            datasets.get_or_init(|| store);
+            datasets.get_or_init(|| std::sync::RwLock::new(store));
             (
                 server.data_dir,
                 server.listen,
@@ -782,7 +785,7 @@ fn run_server(
     operations::install();
     run(listener, Arc::new(db), shutdown, started, |db| {
         if let Some(datasets) = db.datasets.get() {
-            datasets.close()?;
+            datasets.read().unwrap().close()?;
         }
         Ok(String::new())
     });

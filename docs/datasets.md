@@ -337,3 +337,17 @@ Source and target tables use microsecond timestamps. Output columns are the star
 After the configured delay the maintenance worker flushes the dataset and advances `windows-through.json`. This can shorten the buffered write interval. Status exposes `windows.through_us` and `windows.error`. Recovery checks previously written results and stops at a conflicting window. A `windows.paused` file in the same directory holds processing during migrations. Remove it once raw data has been verified. Data arriving after finalization stays available in raw tables and requires separate reconciliation for closed windows.
 
 For monitoring servers where floating-point approximation is acceptable, `BREAKTEST_DB_APPROXIMATE_DECIMAL=1` enables decimal arithmetic in ad hoc aggregate queries via float64. This applies to the whole process and can lose precision for large counters. Stored decimal values and decimal window calculations retain their own precision.
+
+## Local calendar days and counter endpoints
+
+For day boundaries in an IANA zone send the following aggregate request on a seconds table. This Amsterdam spring day spans 23 hours. Timestamps remain UTC ticks and ranges are half-open.
+
+```json
+{"table":"states","start":1743289200,"end":1743372000,
+ "calendar":"day","timezone":"Europe/Amsterdam",
+ "aggregates":[["counter_delta","kwh"],["count","*"]]}
+```
+
+The two fields replace the fixed interval, origin and point budget. Rates use the actual length of each civil day, including 23- and 25-hour days. The result labels each occupied day by its local midnight in epoch ticks. Clipped days include only requested samples. Existing weighted aggregates keep their within-bucket sampling rules. Compatible aligned summaries can serve complete intervals. Calendar mode supports groups, filters and panels. Omit fill, calculations, comparisons and distribution. A range can cover at most 100,000 days. Repeated midnights use the earliest occurrence. A nonexistent midnight returns an error.
+
+`counter_delta` subtracts the first non-null numeric sample from the last by timestamp. An empty field returns null and a single value returns zero. Decreases remain negative. Integer subtraction precedes conversion to JSON and out-of-range results are rejected. Existing `delta` computes maximum minus minimum. Use `increase` for reset-aware counters.

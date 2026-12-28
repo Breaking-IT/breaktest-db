@@ -1,6 +1,6 @@
 # Configure the standalone server
 
-Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db serve --config /etc/breaktest-db.toml`. Settings load at startup. Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
+Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db serve --config /etc/breaktest-db.toml`. Settings load at startup and support [administrator reloads](#changing-settings). Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
 
 See [performance testing, settings and recovery](performance-settings.md) for native run profiles, generic dataset tuning and how to reconcile missing samples.
 
@@ -33,7 +33,16 @@ Sync mode normally synchronizes the write-ahead log before acknowledging each ba
 
 ## Changing settings
 
-Edit TOML and restart the writer gracefully. Allow more than the configured shutdown timeout. Keep the same data directory and never edit `profile.json` or `catalog.bt`. The catalog fingerprint keeps the original profile for compatibility. Changes to runtime policy require no data migration. On first writable open, the server recovers pending WAL records and checkpoints them before it accepts buffered writes. Recovery errors block that dataset. Before downgrading to an older binary, explicitly flush and verify a clean shutdown with the current binary. Version 0.4.0 cannot replay pending binary WAL. It also requires a compatible stored profile without the new tag declarations. See [dataset recovery](dataset-wal.md#wal-mode).
+Update the TOML file used by `serve --config` and send an empty JSON object to the writer.
+
+```sh
+curl --fail-with-body -sS -H "Authorization: Bearer $BREAKTEST_DB_ADMIN_TOKEN" \
+  --data '{}' "$BT_DB_URL/admin/reload"
+```
+
+The server validates the candidate before applying reader grants, storage policies and Influx routes together. Invalid files return 400 and leave the active policy in place. Changes to `[server]` require a restart and return 409. An unchanged dataset keeps its writer and buffers. A storage policy change flushes that dataset before activation. In-flight requests can delay the switch and new requests may wait during publication. A failed flush leaves the previous policy active. Already flushed data stays published. Reload reads token variables from the running process, so newly exported shell variables require a restart.
+
+For server settings, restart the writer gracefully and allow more than the configured shutdown timeout. Keep the same data directory and never edit `profile.json` or `catalog.bt`. The catalog fingerprint keeps the original profile for compatibility. Changes to runtime policy require no data migration. On first writable open, the server recovers pending WAL records and checkpoints them before it accepts buffered writes. Recovery errors block that dataset. Before downgrading to an older binary, explicitly flush and verify a clean shutdown with the current binary. Version 0.4.0 cannot replay pending binary WAL. It also requires a compatible stored profile without the new tag declarations. See [dataset recovery](dataset-wal.md#wal-mode).
 
 With TOML enabled, `POST /datasets/ID/status` returns the active thresholds and `durable_writes` under `effective_settings`. The original settings remain under `profile.settings`. A create request can omit any flush threshold supplied by TOML. For omitted thresholds the stored compatibility defaults are 60 seconds, 50,000 rows and 8 MiB. If the application omits `durable_writes`, the stored fallback is buffered. Removing TOML overrides restores these stored values.
 
