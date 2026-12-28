@@ -371,18 +371,42 @@ impl Grouped<'_> {
                         }
                     } else if !first_ids.is_empty() {
                         if let Some((dict, ids)) = project::byte_dictionary(data, n) {
-                            pair_slots.clear();
-                            pair_slots.resize(first_keys.len() * dict.len(), usize::MAX);
-                            for ((&a, &b), dst) in first_ids.iter().zip(ids).zip(&mut slots) {
-                                let key = a as usize * dict.len() + b as usize;
-                                let slot = &mut pair_slots[key];
-                                if *slot == usize::MAX {
-                                    let mut tuple = template.clone();
-                                    tuple[1 - pos] = first_keys[a as usize].clone();
-                                    tuple[pos] = dict[b as usize].map(<[u8]>::to_vec);
-                                    *slot = self.slot(lo, tuple)?.1;
+                            let width = dict.len();
+                            let pairs = first_keys.len() * width;
+                            let mut resolve = |key: usize| -> Result<usize> {
+                                let mut tuple = template.clone();
+                                tuple[1 - pos] = first_keys[key / width].clone();
+                                tuple[pos] = dict[key % width].map(<[u8]>::to_vec);
+                                Ok(self.slot(lo, tuple)?.1)
+                            };
+                            let keys = first_ids
+                                .iter()
+                                .zip(ids)
+                                .map(|(&a, &b)| a as usize * width + b as usize);
+                            if pairs <= 128 {
+                                // Reuse the local integer reducers for a composite
+                                // code. Unsupported measures expand it on demand.
+                                slots.clear();
+                                let mut counts = [0u64; 128];
+                                codes.ids.extend(keys.map(|key| {
+                                    counts[key] += 1;
+                                    key as u8
+                                }));
+                                for (key, &n) in counts[..pairs].iter().enumerate() {
+                                    if n != 0 {
+                                        codes.groups.push((key, resolve(key)?, n));
+                                    }
                                 }
-                                *dst = *slot;
+                            } else {
+                                pair_slots.clear();
+                                pair_slots.resize(pairs, usize::MAX);
+                                for (key, dst) in keys.zip(&mut slots) {
+                                    let slot = &mut pair_slots[key];
+                                    if *slot == usize::MAX {
+                                        *slot = resolve(key)?;
+                                    }
+                                    *dst = *slot;
+                                }
                             }
                             return Ok(());
                         }
