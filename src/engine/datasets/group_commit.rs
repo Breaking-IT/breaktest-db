@@ -163,7 +163,9 @@ impl Dataset {
         if let Err(error) = self.check_append(&state) {
             let draining =
                 |s: &State| s.active.count > 0 && !s.sealing && !s.sealed && s.error.is_none();
-            if !self.direct_commit || !draining(&state) || state.waiting_for_space >= PREPARE_LIMIT
+            if (self.effective.durable_writes && !self.direct_commit)
+                || !draining(&state)
+                || state.waiting_for_space >= PREPARE_LIMIT
             {
                 return Err(error);
             }
@@ -527,5 +529,64 @@ fn small_wave_wakes_its_publisher_and_adapts_to_one_remaining_writer() {
     assert_eq!(state.index.as_ref().unwrap().commits, 5);
     drop(state);
     drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn buffered_backlog_waits_for_swap_and_rejects_flush_errors() {
+    use super::{Store, fs, json};
+    use std::{thread, time::Instant};
+
+    let dir = std::env::temp_dir().join(format!("buffered-space-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let profile = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":1,"flush_bytes":65536},
+        "tables":{"a":[["time","timestamp_us",false],["v","int64",false]]}});
+    Store::default()
+        .dispatch(
+            &dir,
+            "/datasets/test/create",
+            &serde_json::to_vec(&profile).unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+    let root = dir.join(".datasets/dataset-test");
+    let dataset = Dataset::open(root, false, super::Policy::default()).unwrap();
+    dataset
+        .append(
+            "a",
+            vec![vec![json!(0), json!(0)], vec![json!(1), json!(1)]],
+            32,
+        )
+        .unwrap();
+    let next = || dataset.append("a", vec![vec![json!(2), json!(2)]], 16);
+    {
+        let mut state = dataset.state.lock().unwrap();
+        state.space_wait_for_test = Some(Duration::ZERO);
+    }
+    assert_eq!(next().unwrap_err(), "429 dataset flush backlog");
+    {
+        let mut state = dataset.state.lock().unwrap();
+        state.space_wait_for_test = Some(Duration::from_secs(10));
+        state.error = Some("disk error".into());
+    }
+    assert_eq!(next().unwrap_err(), "429 dataset flush backlog");
+    dataset.state.lock().unwrap().error = None;
+    thread::scope(|scope| {
+        let job = scope.spawn(next);
+        let until = Instant::now() + Duration::from_secs(5);
+        while dataset.state.lock().unwrap().waiting_for_space == 0 {
+            assert!(Instant::now() < until && !job.is_finished());
+            thread::yield_now();
+        }
+        dataset.persist(false).unwrap();
+        assert_eq!(job.join().unwrap().unwrap()["accepted"], 1);
+    });
+    let state = dataset.state.lock().unwrap();
+    assert_eq!(state.active.count, 1);
+    assert_eq!(state.waiting_for_space, 0);
+    drop(state);
+    drop(dataset);
     fs::remove_dir_all(dir).unwrap();
 }
