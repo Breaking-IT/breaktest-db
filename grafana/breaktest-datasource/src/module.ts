@@ -207,6 +207,7 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
     'counter_rate',
     'rate',
     'delta',
+    'counter_delta',
     'first',
     'last',
   ];
@@ -396,6 +397,7 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
       legends: [],
       aliases: undefined,
       origin: undefined,
+      calendarZone: undefined,
       intervalMsOverride: 0,
     };
     function editMeasures(aggregates: Measure[], legendsOverride = legends) {
@@ -452,6 +454,7 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
             if (v === 'gauge') {
               delta.aggregates = measures.filter(([, f]) => numeric.includes(f)).map(([, f]) => ['last', f]);
             }
+            if (v !== 'aggregate') delta.calendarZone = undefined;
             if (v === 'rollup') delta.intervalMsOverride = widths[0] || 0;
             else if (mode === 'rollup') delta.intervalMsOverride = 0;
             patch(delta);
@@ -648,7 +651,7 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
         h(
           'div',
           null,
-          mode === 'aggregate' &&
+          mode === 'aggregate' && !q.calendarZone &&
             h(
               'div',
               { style: row },
@@ -688,7 +691,7 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
             'details',
             null,
             h('summary', null, 'Query options'),
-            field(
+            !q.calendarZone && field(
               'Bucket origin in table ticks',
               input(q.origin ?? '', (v) => patch({ origin: v === '' ? undefined : Number(v) }), '0', 'number'),
             ),
@@ -701,7 +704,12 @@ define(['react', '@grafana/data', '@grafana/runtime', '@grafana/ui'], (React, da
         h(
           'div',
           { style: row },
-          (mode === 'aggregate' || mode === 'positiveRate') &&
+          mode === 'aggregate' && toggle('Calendar days', Boolean(q.calendarZone), (on) =>
+            patch(on ? { calendarZone: 'Europe/Amsterdam', intervalMsOverride: 0, origin: undefined,
+              fill: undefined, compare: undefined, calculate: undefined } : { calendarZone: undefined })),
+          mode === 'aggregate' && q.calendarZone && field('IANA time zone',
+            input(q.calendarZone, (v) => patch({calendarZone: v}), 'Europe/Amsterdam')),
+          ((mode === 'aggregate' && !q.calendarZone) || mode === 'positiveRate') &&
             field(
               'Interval in ms',
               input(q.intervalMsOverride || '', (v) => patch({ intervalMsOverride: Number(v) }), 'Auto', 'number'),

@@ -12,6 +12,12 @@ See [InfluxDB-compatible writes](influx-write.md) for line protocol, gzip, scope
 
 JSON API requests use POST with an Authorization header containing Bearer followed by the token. Use JSON bodies except for binary ingestion. Check the HTTP status before accepting an answer. The embedded dispatch method expects lowercase header names. The embedded admin method builds those headers for trusted local callers.
 
+## Operations
+
+With an administrator Bearer token use [POST /admin/reload](configuration.md#changing-settings) or `GET /metrics` (also accepts POST). Metrics return JSON with `memory`, process `counters`, `influx_routes` and `datasets` keyed by ID. Route counters include `ignored_points` and `dropped_keys`.
+
+Each dataset reports visible `rows`, `committed_rows`, `pending_rows` (including `flushing_rows`), `bytes` for current containers and generation files, `container_bytes`, cumulative `generations`, `waiting_writers`, `flush_failed` and `http_429_total` for append backlog rejections. Row counts exclude deletion masks and include pending writes known to this process. A cold read observes committed files only. The first collection reads block headers and index pages. Subsequent requests reuse counts for unmasked immutable subtrees. An inaccessible dataset reports `unavailable`. Concurrent collections may return 429. Use a trusted collector to keep administrator credentials out of dashboards.
+
 ## Query endpoints
 
 Use the same paths and JSON bodies with HTTP POST or `Embedded::admin`. Ranges include the start and exclude the end.

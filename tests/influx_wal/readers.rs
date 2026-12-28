@@ -1,7 +1,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-fn raw(s: &Server, request: &str, code: u16) {
+pub(super) fn raw(s: &Server, request: &str, code: u16) {
     let mut conn = TcpStream::connect(&s.addr).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     conn.write_all(request.as_bytes()).unwrap();

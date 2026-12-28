@@ -17,6 +17,8 @@ pub(super) mod influx;
 #[cfg(feature = "influx-query")]
 pub(super) mod influx_read;
 mod maintenance;
+#[cfg(feature = "server")]
+mod metrics;
 mod raw;
 mod repair;
 mod rollup;
@@ -367,6 +369,7 @@ impl Buffer {
 
 #[derive(Default)]
 struct State {
+    rejected: u64,
     // Direct raw rows are already published. Bound how long their grouped
     // summaries can remain outstanding, even if the last producer goes idle.
     deferred_since: Option<Instant>,
@@ -431,7 +434,7 @@ struct Policy {
     durable: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq)]
 struct Effective {
     #[serde(skip_serializing_if = "is_disabled")]
     auto_compact_after: u64,
@@ -620,6 +623,12 @@ impl Dataset {
             }
         }
         Ok(dataset)
+    }
+
+    fn record_rejection<T>(&self, result: &Result<T>) {
+        if result.as_ref().is_err_and(|e| e.starts_with("429 ")) {
+            self.state.lock().unwrap().rejected += 1;
+        }
     }
 
     fn check_append(&self, state: &State) -> Result<()> {
@@ -1210,6 +1219,8 @@ pub(crate) struct Store {
     routes: Mutex<Option<influx::RouteCache>>,
     #[cfg(feature = "server")]
     influx_stats: influx::Stats,
+    #[cfg(feature = "server")]
+    row_counts: Mutex<BTreeMap<String, u64>>,
     #[cfg(feature = "influx-query")]
     influx_proof: Mutex<Option<influx_read::Proof>>,
     compactor: OnceLock<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
@@ -1433,29 +1444,34 @@ impl Store {
             self.wake();
         }
         if op == "append" {
-            // Avoid parsing and preparing a rejected batch. Always recheck
-            // under the writer lock because other appends can race this one.
-            drop(dataset.admit_append(dataset.state.lock().unwrap())?);
-            #[derive(Deserialize)]
-            struct Append {
-                table: String,
-                rows: Vec<Row>,
-            }
-            if bytes.len() > super::MAX_REQUEST_BYTES {
-                return Err("400 invalid batch size".into());
-            }
-            if bytes.starts_with(b"BTC") {
-                let answer = dataset.append_columns(bytes)?;
+            let result = (|| {
+                // Avoid parsing and preparing a rejected batch. Always recheck
+                // under the writer lock because other appends can race this one.
+                drop(dataset.admit_append(dataset.state.lock().unwrap())?);
+                #[derive(Deserialize)]
+                struct Append {
+                    table: String,
+                    rows: Vec<Row>,
+                }
+                if bytes.len() > super::MAX_REQUEST_BYTES {
+                    return Err("400 invalid batch size".into());
+                }
+                if bytes.starts_with(b"BTC") {
+                    let answer = dataset.append_columns(bytes)?;
+                    self.wake();
+                    return Ok(answer);
+                }
+                if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                    return Err("400 expected object".into());
+                }
+                let batch: Append =
+                    serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
+                let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
                 self.wake();
                 return Ok(answer);
-            }
-            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-                return Err("400 expected object".into());
-            }
-            let batch: Append = serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
-            let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
-            self.wake();
-            return Ok(answer);
+            })();
+            dataset.record_rejection(&result);
+            return result;
         }
         if matches!(op, "distinct" | "delete" | "compact") {
             if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {

@@ -83,3 +83,56 @@ pub(super) fn ping(path: &str) -> bool {
             .and_then(|v| v.strip_suffix('s'))
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
+
+// Strip credentials before routing. Never echo a URL or decoded secret in an error.
+pub(super) fn write_credentials<'a>(
+    path: &'a str,
+    auth: Option<&'a str>,
+    allow: bool,
+) -> Result<(std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>), String> {
+    let v1 = path.starts_with("/write?");
+    if v1 && allow {
+        let mut pairs = Vec::new();
+        let mut password = None;
+        let mut user = false;
+        for pair in path[7..].split('&') {
+            match pair.split_once('=') {
+                Some(("u", _)) if !user => user = true,
+                Some(("p", value)) if password.is_none() && !value.is_empty() => {
+                    password = Some(value)
+                }
+                Some(("u" | "p", _)) => return Err("400 ambiguous write credentials".into()),
+                _ => pairs.push(pair),
+            }
+        }
+        if user || password.is_some() {
+            if auth.is_some() {
+                return Err("400 ambiguous write credentials".into());
+            }
+            let mut input = password.ok_or("401 token required")?.bytes();
+            let mut bytes = Vec::new();
+            while let Some(c) = input.next() {
+                bytes.push(match c {
+                    b'+' => b' ',
+                    b'%' => {
+                        let mut hex = || {
+                            input
+                                .next()
+                                .and_then(|b| (b as char).to_digit(16))
+                                .ok_or("400 malformed write credentials")
+                        };
+                        (16 * hex()? + hex()?) as u8
+                    }
+                    _ => c,
+                });
+            }
+            return Ok((
+                format!("/write?{}", pairs.join("&")).into(),
+                String::from_utf8(bytes)
+                    .map_err(|_| "400 malformed write credentials")?
+                    .into(),
+            ));
+        }
+    }
+    Ok((path.into(), token(auth.ok_or("401 token required")?, v1)?))
+}

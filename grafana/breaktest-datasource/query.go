@@ -14,6 +14,7 @@ import (
 
 // Operation and Fields are retained for 0.1.0 dashboard targets.
 type query struct {
+	CalendarZone                                    string
 	Run                                             string
 	TagFilters                                      selections
 	Dataset, Table, Mode, Operation, Separator      string
@@ -148,7 +149,15 @@ func (d *source) aggregate(ctx context.Context, q query, params map[string]any, 
 			params["compare"] = q.Compare
 		}
 	}
-	params["interval"] = width
+	if q.CalendarZone != "" && q.Mode != "gauge" {
+		if q.Origin != nil || q.IntervalMsOverride != 0 || len(q.Compare) > 0 || len(q.Calculate) > 0 || (q.Fill != "" && q.Fill != "none") {
+			return nil, fmt.Errorf("calendar days require no fixed interval, origin, comparison, calculation or fill")
+		}
+		params["calendar"] = "day"
+		params["timezone"] = q.CalendarZone
+	} else {
+		params["interval"] = width
+	}
 	params["aggregates"] = q.Aggregates
 	if q.UseRollups != nil {
 		params["use_rollups"] = *q.UseRollups

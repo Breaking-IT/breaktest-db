@@ -1,5 +1,6 @@
 //! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
 //! by occupied buckets and the selected fields, independent of the time range.
+mod calendar;
 mod distribution;
 mod panels;
 mod samples;
@@ -248,6 +249,8 @@ fn chart_interval(start: i64, end: i64, origin: i64, limit: i64, ticks: i64) -> 
 }
 
 struct Query<'a> {
+    days: Option<Arc<Vec<i64>>>,
+    zone: Option<String>,
     deadline: Option<Instant>,
     budget: Option<Arc<select::parallel::Budget>>,
     retained: Vec<(i64, i64)>,
@@ -299,6 +302,8 @@ impl<'a> Query<'a> {
                     | "end"
                     | "prefer_rollups"
                     | "max_points"
+                    | "calendar"
+                    | "timezone"
                     | "interval"
                     | "origin"
                     | "start_us"
@@ -321,7 +326,30 @@ impl<'a> Query<'a> {
         {
             return Err("400 prefer_rollups requires boolean and max_points".into());
         }
-        let interval = if let Some(budget) = q.get("max_points") {
+        let zone = match (q.get("calendar"), q.get("timezone")) {
+            (None, None) => None,
+            (Some(unit), Some(Value::String(zone)))
+                if unit == "day"
+                    && interval.is_none()
+                    && ["origin", "origin_us", "max_points"]
+                        .iter()
+                        .all(|key| q.get(*key).is_none()) =>
+            {
+                Some(zone.clone())
+            }
+            _ => {
+                return Err(
+                    "400 calendar day requires timezone and conflicts with fixed buckets".into(),
+                );
+            }
+        };
+        let days = zone
+            .as_deref()
+            .map(|z| calendar::boundaries(z, start, end, plan.time.0))
+            .transpose()?;
+        let interval = if days.is_some() {
+            86400 * plan.time.0
+        } else if let Some(budget) = q.get("max_points") {
             if interval.is_some() {
                 return Err("400 max_points conflicts with interval".into());
             }
@@ -389,7 +417,7 @@ impl<'a> Query<'a> {
                 "avg" => Avg,
                 "min" | "delta" | "rate" => Min,
                 "max" => Max,
-                "first" => First,
+                "first" | "counter_delta" => First,
                 "last" => Last,
                 _ => return Err("400 unsupported operation".into()),
             };
@@ -426,7 +454,7 @@ impl<'a> Query<'a> {
                 || (kind == "decimal"
                     && std::env::var("BREAKTEST_DB_APPROXIMATE_DECIMAL").as_deref() == Ok("1"));
             if !matches!(name, "count_if" | "fraction_if")
-                && !matches!(op, Count | First | Last)
+                && (!matches!(op, Count | First | Last) || name == "counter_delta")
                 && !float
                 && !matches!(
                     kind,
@@ -441,7 +469,8 @@ impl<'a> Query<'a> {
             if op != Sample || samples.is_some() {
                 fields[col].push(metrics.len());
             }
-            let spread = matches!(name, "delta" | "rate").then_some(name == "rate");
+            let spread =
+                matches!(name, "delta" | "rate" | "counter_delta").then_some(name == "rate");
             metrics.push(Metric {
                 samples,
                 op,
@@ -453,7 +482,7 @@ impl<'a> Query<'a> {
                 fields[col].push(metrics.len());
                 metrics.push(Metric {
                     samples: None,
-                    op: Max,
+                    op: if op == First { Last } else { Max },
                     float,
                     states: vec![],
                     spread: None,
@@ -461,6 +490,8 @@ impl<'a> Query<'a> {
             }
         }
         Ok(Self {
+            days,
+            zone,
             retained: vec![],
             deadline: None,
             budget: None,
@@ -503,7 +534,7 @@ impl<'a> Query<'a> {
                 continue;
             }
             lower = self.span(t, i, i + 1)?;
-            upper = lower.saturating_add(self.interval);
+            upper = self.upper(lower);
         }
         self.time_metrics(times)
     }
@@ -515,6 +546,12 @@ impl<'a> Query<'a> {
     }
 
     fn lower(&self, t: i64) -> Result<i64> {
+        if let Some(edges) = &self.days {
+            if !(self.start..self.end).contains(&t) {
+                return Err("400 outside calendar range".into());
+            }
+            return Ok(edges[edges.partition_point(|&edge| edge <= t) - 1]);
+        }
         // Compute a nonnegative remainder even for origins after the sample.
         let delta = (t as i128 - self.origin as i128).rem_euclid(self.interval as i128);
         Ok(t - delta as i64)
@@ -552,7 +589,7 @@ impl<'a> Query<'a> {
         while lo < end {
             let time = first + lo as i64 * step;
             let lower = self.span(time, lo, end)?;
-            lo = index(lower.saturating_add(self.interval)).min(end);
+            lo = index(self.upper(lower)).min(end);
             self.spans.last_mut().unwrap().hi = lo;
         }
         self.time_metrics(&[])
@@ -840,7 +877,13 @@ impl<'a> Query<'a> {
 
     // A counter range is two ordinary extrema, so the raw and summary
     // planners share exactly the same null handling and selection rules.
-    fn results(&mut self, slot: usize, row: &mut Row) -> Result<()> {
+    fn results(&mut self, time: i64, slot: usize, row: &mut Row) -> Result<()> {
+        let width = if self.days.is_some() {
+            self.upper(time).abs_diff(time)
+        } else {
+            self.interval as u64
+        };
+        let seconds = width as f64 / self.plan.time.0 as f64;
         let mut metrics = self.metrics.iter_mut();
         while let Some(m) = metrics.next() {
             let low = &mut m.states[slot];
@@ -851,6 +894,29 @@ impl<'a> Query<'a> {
             let high = &metrics.next().unwrap().states[slot];
             if low.count == 0 {
                 row.push(Value::Null);
+                continue;
+            }
+            if m.op == First {
+                let delta = if m.float {
+                    let x = high
+                        .selected
+                        .as_f64()
+                        .ok_or("400 numeric endpoint required")?
+                        - low
+                            .selected
+                            .as_f64()
+                            .ok_or("400 numeric endpoint required")?;
+                    if !x.is_finite() {
+                        return Err("400 counter delta overflow".into());
+                    }
+                    json!(x)
+                } else {
+                    let x = samples::integer(&high.selected)
+                        .ok_or("400 integer endpoint required")?
+                        - samples::integer(&low.selected).ok_or("400 integer endpoint required")?;
+                    serde_json::to_value(x).map_err(|_| "400 counter delta overflow")?
+                };
+                row.push(delta);
                 continue;
             }
             // Subtract before float conversion to preserve small changes in
@@ -867,7 +933,7 @@ impl<'a> Query<'a> {
                 delta as f64
             };
             if rate {
-                value /= self.interval as f64 / self.plan.time.0 as f64;
+                value /= seconds;
             }
             if !value.is_finite() {
                 return Err("400 aggregate result overflow".into());
@@ -927,7 +993,7 @@ impl<'a> Query<'a> {
             };
             predicted = id + 1;
             group_ids.push(Value::from(id));
-            self.results(slot, &mut row)?;
+            self.results(time, slot, &mut row)?;
             for (column, v) in values.iter_mut().zip(row.drain(..)) {
                 column.push(v);
             }
@@ -958,7 +1024,7 @@ impl<'a> Query<'a> {
         for (time, slot) in std::mem::take(&mut self.buckets) {
             let mut row = Vec::with_capacity(self.columns.len());
             row.push(json!(time));
-            self.results(slot, &mut row)?;
+            self.results(time, slot, &mut row)?;
             rows.push(Value::Array(row));
         }
         let mut result = json!({"columns":self.columns});
@@ -969,6 +1035,13 @@ impl<'a> Query<'a> {
 
 impl Dataset {
     pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        if (q.get("calendar").is_some() || q.get("timezone").is_some())
+            && ["fill", "compare", "calculate", "distribution"]
+                .iter()
+                .any(|k| q.get(*k).is_some())
+        {
+            return Err("400 calendar day requires base aggregates".into());
+        }
         if q.get("panels").is_some() {
             return self.panels(q, wire);
         }
@@ -1123,12 +1196,15 @@ impl Dataset {
             profile.as_mut().unwrap().read_us = t.elapsed().as_micros();
             Instant::now()
         });
-        let width = query.interval;
+        let mut report = if explain { json!(report) } else { Value::Null };
+        if explain {
+            report["bucket_interval"] = json!(query.interval);
+            query.describe(&mut report);
+        }
         let mut result = query.finish()?;
 
         if explain {
-            result["plan"] = json!(report);
-            result["plan"]["bucket_interval"] = json!(width);
+            result["plan"] = report;
             if let Some(r) = resolution {
                 result["plan"]["resolution"] = r;
             }

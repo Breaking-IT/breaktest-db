@@ -357,6 +357,7 @@ mod routing;
 use routing::JsonRoute;
 pub(super) use routing::{Stats, Writer, Writers};
 
+#[derive(Clone)]
 pub(super) struct RouteCache {
     bytes: Vec<u8>,
     routes: Arc<Writers>,
@@ -369,7 +370,7 @@ impl Store {
             .map_or(crate::engine::MAX_REQUEST_BYTES, |r| r.limit)
     }
 
-    fn load_routes(&self, path: &Path) -> Result<Arc<Writers>> {
+    pub(super) fn load_routes(&self, path: &Path) -> Result<Arc<Writers>> {
         // Check the actual contents on every request. Revocations can have
         // the same file length and modification time as the previous rules.
         let bytes = fs::read(path).map_err(|_| "503 route file unavailable")?;
@@ -581,10 +582,13 @@ impl Store {
         }
         if !rows.is_empty() {
             let duplicate = if d.effective.durable_writes {
-                d.durable_batch(rows, retry, None)?["duplicate"] == true
+                d.durable_batch(rows, retry, None)
+                    .map(|v| v["duplicate"] == true)
             } else {
-                d.buffered_influx(rows, retry)?
+                d.buffered_influx(rows, retry)
             };
+            d.record_rejection(&duplicate);
+            let duplicate = duplicate?;
             if duplicate {
                 counts.duplicates = counts.points;
             }

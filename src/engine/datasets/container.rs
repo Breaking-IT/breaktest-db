@@ -1729,3 +1729,87 @@ impl Dataset {
 
 #[cfg(test)]
 mod recovery;
+
+#[cfg(feature = "server")]
+impl Index {
+    // Count raw leaves without decoding values. Cache immutable subtree totals
+    // by digest only when there are no deletion masks in the shard.
+    pub(super) fn live_rows(&self, root: &Path, cache: &mut BTreeMap<String, u64>) -> Result<u64> {
+        fn count(
+            f: &mut File,
+            part: &Part,
+            node: &Node,
+            cache: &mut BTreeMap<String, u64>,
+        ) -> Result<u64> {
+            if node.at < HEADER
+                || node.len > MAX_FRAME
+                || node.at.checked_add(node.len).is_none_or(|n| n > part.len)
+                || node.depth > 16
+            {
+                return Err(storage("invalid metrics extent"));
+            }
+            if part.deleted.is_empty()
+                && let Some(n) = cache.get(&node.digest)
+            {
+                return Ok(*n);
+            }
+            f.seek(SeekFrom::Start(node.at)).map_err(storage)?;
+            let n = if node.depth == 0 {
+                if part.deleted.get(&node.at).is_some_and(Vec::is_empty) {
+                    return Ok(0);
+                }
+                let mut header = [0; 8];
+                f.read_exact(&mut header).map_err(storage)?;
+                let n = codec::adaptive::project::verified_rows(&header)?;
+                let hidden: usize = part
+                    .deleted
+                    .get(&node.at)
+                    .into_iter()
+                    .flatten()
+                    .map(|b| b.count_ones() as usize)
+                    .sum();
+                n.checked_sub(hidden).ok_or("503 invalid metrics mask")? as u64
+            } else {
+                let mut data = vec![0; node.len as usize];
+                f.read_exact(&mut data).map_err(storage)?;
+                if hex::encode(Sha256::digest(&data)) != node.digest {
+                    return Err(storage("invalid index checksum"));
+                }
+                let children: Vec<Node> = serde_json::from_slice(&data).map_err(storage)?;
+                if children.len() != FANOUT
+                    || children
+                        .iter()
+                        .any(|c| c.depth != node.depth - 1 || c.at >= node.at)
+                {
+                    return Err(storage("invalid metrics index"));
+                }
+                let mut sum = 0;
+                for child in children {
+                    sum += count(f, part, &child, cache)?;
+                }
+                sum
+            };
+            if part.deleted.is_empty() {
+                if cache.len() >= 65536 {
+                    cache.clear();
+                }
+                cache.insert(node.digest.clone(), n);
+            }
+            Ok(n)
+        }
+        let mut rows = 0;
+        for (&period, parts) in &self.partitions {
+            for (shard, part) in parts.iter().enumerate() {
+                let mut f = File::open(root.join(part.name(period, shard))).map_err(storage)?;
+                for (key, nodes) in &part.trees {
+                    if key.ends_with("/0") {
+                        for node in nodes {
+                            rows += count(&mut f, part, node, cache)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+}

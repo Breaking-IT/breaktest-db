@@ -13,7 +13,7 @@ impl Select {
         if schema.legacy || reader.db.readonly || p.start < 0 || p.start >= p.end {
             return Ok(None);
         }
-        let store = reader.db.datasets.get_or_init(Default::default);
+
         // Recheck the dataset grant and open the catalog on the first read.
         reader.read("status", json!({}))?;
         let hint = self.group.first().or_else(|| {
@@ -22,7 +22,7 @@ impl Select {
                 .find(|c| schema.tags.contains_key(&c.key))
                 .map(|c| &c.key)
         });
-        let Some(scan) = store.influx_scan(
+        let Some(scan) = reader.db.store().influx_scan(
             &reader.id,
             schema,
             &self.measurement,

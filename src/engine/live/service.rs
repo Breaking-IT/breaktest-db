@@ -294,7 +294,7 @@ impl Service {
         }
         runs.clear();
         if let Some(datasets) = self.datasets.get() {
-            datasets.close()?;
+            datasets.read().unwrap().close()?;
         }
         Ok(saved)
     }
@@ -366,6 +366,8 @@ impl Service {
 
     fn dispatch_input(&self, path: &str, h: &HashMap<String, String>, body: &[u8], mut wire: Option<&mut Vec<u8>>, typed: Option<&bt_ingest::Batch>) -> Result<Value> {
         let (token,admin)=self.authorize(h)?;
+        #[cfg(feature = "server")]
+        if matches!(path,"/metrics"|"/admin/reload") { return self.manage(path,admin,body); }
         if path.starts_with("/datasets/") {return self.dataset(path,body,wire,token,admin);}
         #[cfg(feature = "server")]
         if path.starts_with("/monitoring/") || path == "/ingest/batch" || path.starts_with("/upsert/") {

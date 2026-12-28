@@ -14,7 +14,7 @@ struct FileConfig {
     ingestion: Ingestion<Endpoint>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Server {
     pub data_dir: PathBuf,
@@ -48,6 +48,8 @@ struct Ingestion<T> {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
+    #[serde(default)]
+    allow_query_password: bool,
     enabled: bool,
     max_request_size: Option<Quantity>,
 }
@@ -208,6 +210,9 @@ pub(super) struct Runtime {
     pub(super) writers: Option<influx::Writers>,
     pub(super) limit: usize,
     pub(super) connections: Option<usize>,
+    path: Arc<str>,
+    server: Server,
+    query_password: bool,
 }
 
 impl Store {
@@ -230,6 +235,7 @@ impl Store {
         let endpoint = file.ingestion.influxdb;
         let mut writers = endpoint.as_ref().map(|_| BTreeMap::new());
         let enabled = endpoint.as_ref().is_some_and(|e| e.enabled);
+        let query_password = enabled && endpoint.as_ref().is_some_and(|e| e.allow_query_password);
         let limit = endpoint
             .and_then(|e| e.max_request_size)
             .map(|q| {
@@ -275,6 +281,9 @@ impl Store {
             writers,
             limit,
             connections: server.max_connections,
+            path: path.into(),
+            server: server.clone(),
+            query_password,
         };
         let mut store = Self::default();
         store.runtime = Some(runtime);
@@ -389,4 +398,89 @@ pub(super) fn create_profile(bytes: &[u8], policy: Policy) -> Result<Profile> {
         settings.entry("flush_rows").or_insert(json!(50_000));
     }
     serde_json::from_value(body).map_err(|_| "400 dataset profile".into())
+}
+
+impl Store {
+    pub(crate) fn config_path(&self) -> Result<Arc<str>> {
+        self.runtime
+            .as_ref()
+            .map(|r| r.path.clone())
+            .ok_or_else(|| "409 server started without --config".into())
+    }
+
+    pub(crate) fn query_password(&self) -> bool {
+        self.runtime.as_ref().map_or_else(
+            || std::env::var("BREAKTEST_DB_INFLUX_QUERY_PASSWORD").as_deref() == Ok("1"),
+            |r| r.query_password,
+        )
+    }
+
+    // The database holds its exclusive request guard. Keep the existing worker,
+    // locks and buffers. Flush only owners whose storage policy is changing.
+    pub(crate) fn reload(&mut self, mut candidate: Self) -> Result<Value> {
+        let current = self.runtime.as_ref().ok_or("409 no configuration")?;
+        let incoming = candidate.runtime.as_ref().ok_or("409 no candidate")?;
+        if current.server != incoming.server {
+            return Err("409 server settings require restart".into());
+        }
+        if incoming.writers.is_none()
+            && let Some(path) = std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES")
+        {
+            *candidate.routes.get_mut().unwrap() = self.routes.get_mut().unwrap().clone();
+            let routes = candidate
+                .load_routes(Path::new(&path))
+                .map_err(|_| "400 invalid routes")?;
+            candidate
+                .check_writer_tokens(&routes)
+                .map_err(|_| "400 conflicting route credentials")?;
+        }
+        let _scan = self
+            .catalog
+            .maintenance
+            .try_lock()
+            .map_err(|_| "409 maintenance busy")?;
+        let mut catalog = self.catalog.datasets.lock().unwrap();
+        if let Some(writers) = &incoming.writers {
+            for writer in writers.values() {
+                if let Some(db) = catalog.get(&writer.dataset)
+                    && let Some(route) = &writer.route
+                {
+                    route
+                        .validate_schema(&db.profile)
+                        .map_err(|_| "400 incompatible route")?;
+                }
+            }
+        }
+        let mut changes = vec![];
+        for (id, db) in catalog.iter() {
+            let policy = candidate.policy(id).apply(&db.profile.settings)?;
+            if db.effective != policy {
+                if Arc::strong_count(db) != 1 || Arc::weak_count(db) != 0 {
+                    return Err("409 dataset busy".into());
+                }
+                changes.push((id.clone(), policy));
+            }
+        }
+        for (id, _) in &changes {
+            catalog[id].persist(false)?;
+        }
+        let mut next = candidate.runtime.take().unwrap();
+        if let (Some(old), Some(new)) = (&current.writers, &mut next.writers) {
+            for (bucket, writer) in new {
+                if let Some(previous) = old.get(bucket).filter(|v| v.dataset == writer.dataset) {
+                    writer.stats = previous.stats.clone();
+                }
+            }
+        }
+        for (id, policy) in changes {
+            let db = Arc::get_mut(catalog.get_mut(&id).unwrap()).unwrap();
+            db.direct_commit = policy.durable_writes
+                && db.profile.lifecycle == "continuous"
+                && wal::direct_enabled();
+            db.effective = policy;
+        }
+        self.runtime = Some(next);
+        *self.routes.get_mut().unwrap() = candidate.routes.get_mut().unwrap().take();
+        Ok(json!({"reloaded":true}))
+    }
 }

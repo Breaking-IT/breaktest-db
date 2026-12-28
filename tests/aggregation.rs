@@ -2542,3 +2542,61 @@ fn weighted_options_edges_and_overflow() {
         assert!(call(&db, "aggregate", &q).is_err());
     }
 }
+
+#[test]
+fn amsterdam_days_use_civil_midnight_and_exact_counter_endpoints() {
+    let dir = Temp::new("calendar");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[3600]}});
+    call(&db, "create", &spec).unwrap();
+    for (start, end) in [(1743289200i64, 1743372000i64), (1761429600, 1761519600)] {
+        let duration = end - start;
+        let base = 9007199254740993i64;
+        append(
+            &db,
+            json!([
+                [end, 12, "a"],
+                [start, base, "a"],
+                [start + 1, base + duration, "a"],
+                [end - 1, base - 3, "a"],
+                [start - 1, 99, "a"]
+            ]),
+        );
+        let mut q = json!({"table":"points","calendar":"day","timezone":"Europe/Amsterdam","start":start-1,"end":end+1,"explain":true,
+            "aggregates":[["counter_delta","watts"],["delta","watts"],["rate","watts"],["count","*"]]});
+        for persisted in [false, true] {
+            if persisted {
+                call(&db, "flush", &json!({})).unwrap();
+            }
+            let result = call(&db, "aggregate", &q).unwrap();
+            assert_eq!(
+                result["rows"],
+                json!([
+                    [start - 86400, 0, 0, 0.0, 1],
+                    [
+                        start,
+                        -3,
+                        duration + 3,
+                        (duration + 3) as f64 / duration as f64,
+                        3
+                    ],
+                    [end, 0, 0, 0.0, 1]
+                ])
+            );
+            assert_eq!(result["plan"]["interval"], 3600);
+            let mut grouped = q.clone();
+            grouped["group_by"] = json!(["state"]);
+            grouped["format"] = json!("columnar");
+            let result = call(&db, "aggregate", &grouped).unwrap();
+            assert_eq!(result["times"], json!([start - 86400, start, end]));
+            assert_eq!(result["values"][0], json!([0, -3, 0]));
+        }
+        q["interval"] = json!(86400);
+        assert!(call(&db, "aggregate", &q).is_err());
+        q.as_object_mut().unwrap().remove("interval");
+        q["timezone"] = json!("bogus");
+        assert!(call(&db, "aggregate", &q).is_err());
+    }
+}
