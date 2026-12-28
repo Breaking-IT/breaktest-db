@@ -78,6 +78,36 @@ For example, the poller route maps `uap_radios,radio=5G,channel=36 radio="wifi0"
 
 Set `normalize_keys` and `collision` at route level or override them per table. All other settings in the table above belong to individual table objects. Multiple values mapping to the same destination within a line reject the whole batch. The [allow and projection rules](influx-write.md) operate on mapped columns.
 
+## Ignore selected inputs
+
+Writers reject unknown measurements by default. Unmapped tags and fields need an overflow column or an explicit policy. Both JSON and TOML mapped writers support the following options. Start with exact, case-sensitive names so a misspelled metric still fails.
+
+```json
+{
+  "poller": {
+    "dataset": "network",
+    "token_env": "POLLER_WRITE_TOKEN",
+    "ignore_measurements": ["unused_stats"],
+    "tables": {
+      "ports": {"ignore_keys": ["debug_message"]}
+    }
+  }
+}
+```
+
+| Scope | Option | Effect |
+| --- | --- | --- |
+| Writer | `ignore_measurements` | Skip points for listed measurement names only when they have no destination. |
+| Writer | `ignore_unknown_measurements = true` | Skip every measurement without a destination. |
+| Table | `ignore_keys` | Discard listed unmapped wire keys before writing any remaining overflow JSON. |
+| Table | `drop_unknown = true` | Discard all unmapped tags and fields. Incompatible with an explicit or automatic overflow column. |
+
+All switches default to false and lists default to empty. Set the writer options alongside `tables`, with a nonempty table allowlist. In TOML, put writer options above the table sections. A default table takes precedence over skipping. Without a fallback, an existing table outside the allowlist still returns 403. A configured destination missing from the dataset remains an error.
+
+Aliases, normalization and column lookup run before key exclusions. Listed keys that resolve to columns still populate those columns. With `aliases_only`, only aliases resolve. An ignored key removes that value from the stored row and from its retry identity. Points differing only in discarded values can collapse into a single stored point. The writer still validates required columns, types, duplicate keys and allowed column values. Malformed lines reject the whole batch. Skipped points and discarded keys count toward input budgets.
+
+A successful mixed write returns 204 and stores only retained points. A completely skipped request also returns 204. Check the per-writer counters after enabling a policy. Discarded values cannot be recovered from this database.
+
 ## Dynamic measurement names and mixed fields
 
 For [generic InfluxDB queries](influx-compatibility.md), set `capture_measurement` to true with one dynamic table, a `default_table` and a `measurement_column`. This preserves every measurement, including one named after the table itself. Use a nanosecond time column. The overflow tag prefix is reserved for tags. The default remains false for existing routes.
@@ -100,6 +130,7 @@ Inspect `influx_routes` on the administrator-only `/status` response. JSON count
 | `accepted_requests`, `rejected_requests` | Authenticated, decoded batches accepted or rejected by ingestion |
 | `accepted_points`, `duplicate_points` | Input points accepted after retry suppression and input points suppressed. Derived projection rows are excluded. |
 | `rejected_points` | Nonempty, non-comment input lines in rejected batches |
+| `ignored_points`, `dropped_keys` | Points skipped for an unknown measurement and unmapped keys discarded from retained input points. Counted on successful requests before retry suppression. Rejected batches contribute neither. |
 | `unknown_measurements`, `unknown_keys`, `mapping_collisions` | Batches rejected at the first missing or disallowed measurement, unknown or duplicate overflow key, or reserved or duplicate mapped column |
 | `last_write_us` | Unix microseconds of the latest successful request, including an acknowledged retry |
 | `points_per_second` | Mean accepted points per second since the first observed batch, using at least one second of elapsed time |

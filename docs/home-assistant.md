@@ -50,7 +50,9 @@ Add the following bucket to `routes.json`. Set `BREAKTEST_DB_INFLUX_ROUTES` to i
 }
 ```
 
-This keeps units such as `°C`, `kWh`, `%` and `m³` as data. Unlisted attributes, including an attribute named `unit`, go into JSON under their original wire names. Without `tags_attributes: [friendly_name]` in Home Assistant's `configuration.yaml`, Home Assistant sends `friendly_name_str` as a field instead of a `friendly_name` tag; add `"friendly_name_str": "friendly_name"` to `field_aliases` if you use UI-only setup without YAML event options. A numeric `value` can accompany a textual `state`. A quoted `value` uses the state column, so sending both a quoted value and a state rejects the batch. The integration decides which events to send and may skip unavailable entities.
+To store only typed columns in a **new dataset**, omit the nullable `attributes` column above and replace `"extra": "attributes"` with `"drop_unknown": true`. Keep `aliases_only`, the aliases and the string fallback. The route retains the listed tags and values and discards all other attributes. For an existing nullable column, the same route change leaves it null on future writes and preserves historical rows. Compare a representative import before estimating storage savings. See [ignore policies and counters](influx-routes.md#ignore-selected-inputs).
+
+The original mapping keeps units such as `°C`, `kWh`, `%` and `m³` as data. Unlisted attributes, including an attribute named `unit`, go into JSON under their original wire names. Without `tags_attributes: [friendly_name]` in Home Assistant's `configuration.yaml`, Home Assistant sends `friendly_name_str` as a field instead of a `friendly_name` tag; add `"friendly_name_str": "friendly_name"` to `field_aliases` if you use UI-only setup without YAML event options. A numeric `value` can accompany a textual `state`. A quoted `value` uses the state column, so sending both a quoted value and a state rejects the batch. The integration decides which events to send and may skip unavailable entities.
 
 ## Home Assistant
 
@@ -91,3 +93,5 @@ Send the following to `POST /datasets/ha/query` with a reader or administrator B
 ```
 
 For the latest textual state, filter on `state` instead. Recent matches allow the [reverse scan](queries.md) to skip older blocks. Sparse matches or overlapping ranges can require more work.
+
+See the [time-series follow-ups](time-series-follow-ups.md) for proposed rollup verification, schema evolution and calendar days.

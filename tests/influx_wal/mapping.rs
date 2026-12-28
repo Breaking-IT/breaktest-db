@@ -147,3 +147,90 @@ fn ordinary_keys_keep_strict_defaults_and_route_changes_drop_old_plans() {
     }
     assert_eq!(rows(&s), json!([[4, null, 42]]));
 }
+
+#[test]
+fn named_exclusions_only_apply_to_unmapped_inputs() {
+    let s = prepare(
+        json!([["time", "timestamp_us", false], ["value", "int64", false]]),
+        json!({"ignore_measurements":["noise"],"tables":{"wifi":{"ignore_keys":["junk","value"]}}}),
+    );
+    s.post(
+        WRITE,
+        "w",
+        false,
+        b"noise v=3i\nwifi value=4i,junk=1i 1",
+        204,
+    );
+    s.post(WRITE, "w", false, b"other v=3i", 400);
+    s.post(WRITE, "w", false, b"wifi value=4i,typo=1i 2", 400);
+    s.post(WRITE, "w", false, b"wifi value=4i,value=5i 3", 400);
+    assert_eq!(rows(&s), json!([[1, 4]]));
+    routes(
+        &s,
+        json!({"default_table":"wifi","ignore_unknown_measurements":true,"tables":{"wifi":{}}}),
+    );
+    s.post(WRITE, "w", false, b"noise value=8i 4", 204);
+    assert_eq!(rows(&s), json!([[1, 4], [4, 8]]));
+}
+
+#[test]
+fn dynamic_measurements_can_keep_typed_state_without_attributes() {
+    let mut route = json!({"default_table":"wifi","measurement_column":"unit",
+        "tables":{"wifi":{"aliases_only":true,"drop_unknown":true,
+            "tag_aliases":{"entity_id":"entity"},
+            "field_aliases":{"value":"value","state":"state"},
+            "string_fallback":{"value":"state"}}}});
+    let s = prepare(
+        json!([
+            ["time", "timestamp_us", false],
+            ["unit", "text", false],
+            ["entity", "text", false],
+            ["value", "float64", true],
+            ["state", "text", true]
+        ]),
+        route.clone(),
+    );
+    s.post(WRITE, "w", false,
+        b"W,entity_id=meter,room=hall value=2.5,brightness=3i 1\nstate,entity_id=door value=\"open\",friendly_name=\"Door\" 2", 204);
+    s.post(
+        WRITE,
+        "w",
+        false,
+        b"state,entity_id=door value=\"open\",state=\"closed\" 3",
+        400,
+    );
+    assert_eq!(
+        rows(&s),
+        json!([
+            [1, "W", "meter", 2.5, null],
+            [2, "state", "door", null, "open"]
+        ])
+    );
+    route["tables"]["wifi"]["drop_unknown"] = json!(false);
+    routes(&s, route);
+    s.post(
+        WRITE,
+        "w",
+        false,
+        b"W,entity_id=meter value=3.0,brightness=3i 4",
+        400,
+    );
+}
+
+#[test]
+fn selective_ignores_keep_overflow_and_enforce_line_budget() {
+    let s = prepare(
+        json!([
+            ["time", "timestamp_us", false],
+            ["value", "int64", false],
+            ["influx_extra", "json", true]
+        ]),
+        json!({"ignore_unknown_measurements":true,"tables":{"wifi":{"ignore_keys":["junk"]}}}),
+    );
+    s.post(WRITE, "w", false, b"wifi value=1i,junk=2i,keep=3i 1", 204);
+    s.post(WRITE, "w", false, b"other x=1i,x=2i", 400);
+    s.post(WRITE, "w", false, &b"x y=1i\n".repeat(65537), 413);
+    assert_eq!(rows(&s), json!([[1,1,{"keep":3}]]));
+    routes(&s, json!({"tables":{"wifi":{"drop_unknown":true}}}));
+    s.post(WRITE, "w", false, b"wifi value=2i 2", 503);
+}
