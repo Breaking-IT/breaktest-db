@@ -181,12 +181,13 @@ fn deferred_rollups_preserve_exact_float_order_on_restart_flush_and_retention() 
             );
         }
         for start in [t, t + 20] {
-            expected.push(json!([start, "a", 3, 1., 1. / 3., 6]));
+            expected.push(json!([start, "a", 3, 1., 1. / 3., 6, 1e20, 1., 1, 3]));
         }
     }
     let q = json!({"table":"ports","start":0,"end":1400,"interval":10,
         "group_by":["tag.site"],"filters":[["tag.site","eq","a"]],"explain":true,
-        "aggregates":[["count","*"],["sum","watts"],["avg","watts"],["sum","rx"]]});
+        "aggregates":[["count","*"],["sum","watts"],["avg","watts"],["sum","rx"],
+            ["first","watts"],["last","watts"],["first","rx"],["last","rx"]]});
     let mut raw = q.clone();
     raw["use_rollups"] = json!(false);
     assert_eq!(call(&s, "aggregate", raw.clone())["rows"], json!(expected));

@@ -188,13 +188,13 @@ impl Transaction<'_> {
             .as_ref()
             .ok_or("503 missing deferred rollup profile")?;
         if let Some(acc) = d.take_accumulator() {
-            return acc.finish(grouped, &d.table, |stream, rows, columns| {
+            return acc.finish(grouped, &d.table, |stream, rows, columns, edges| {
                 let mut data = Vec::new();
                 codec::adaptive::write_accumulated(&mut data, rows, columns);
                 // Accumulated groups are sorted by tick and dimension tuple.
                 let lo = crate::i64v(rows[0][0].as_ref().unwrap());
                 let hi = crate::i64v(rows.last().unwrap()[0].as_ref().unwrap());
-                self.append_block(d.period, stream, lo, hi, &data)
+                self.append_frame(d.period, stream, lo, hi, &data, &endpoints::pack(edges)?)
             });
         }
         if d.chunks.is_empty() {
@@ -211,7 +211,7 @@ impl Transaction<'_> {
             &d.table,
             &d.chunks,
             dataset.profile.settings.max_block_rows,
-            |stream, rows, columns| self.block(d.period, stream, rows, columns),
+            |stream, rows, columns, edges| self.block(d.period, stream, rows, columns, edges),
         )
     }
 }

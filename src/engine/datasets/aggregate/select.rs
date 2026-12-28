@@ -1,6 +1,6 @@
 //! Select one compatible stream over a snapshot. Fully covered buckets can
 //! use summaries. Raw reads cover the edges and any order-sensitive retries.
-use super::super::rollup::{Levels, Partial, Stats};
+use super::super::rollup::{Levels, Partial, Stats, endpoints};
 use super::*;
 mod grouped;
 pub(super) mod parallel;
@@ -9,6 +9,12 @@ pub(super) mod parallel;
 enum Source {
     Wide,
     Dimension(usize),
+}
+
+enum Order {
+    Global,
+    FullKey,
+    Projected,
 }
 
 struct Choice {
@@ -72,8 +78,15 @@ impl Report {
 }
 
 impl Query<'_> {
+    fn needs_endpoints(&self) -> bool {
+        self.metrics.iter().any(|m| matches!(m.op, First | Last))
+    }
+
     fn choose(&self, dimensions: Option<&[usize]>) -> Option<Choice> {
-        if self.metrics.iter().any(|m| matches!(m.op, First | Last)) {
+        if self.fields[0]
+            .iter()
+            .any(|&id| self.metrics[id].op != Count)
+        {
             return None;
         }
         // Combining floating partial sums changes rounding. Only an exact
@@ -138,6 +151,9 @@ impl Query<'_> {
         {
             consider(Source::Wide, levels.origin, &levels.widths);
         }
+        if self.needs_endpoints() {
+            return best;
+        }
         // Historical dimension summaries contain a non-null count and f64
         // statistics. A nullable count cannot stand in for total row count.
         if let Some((_, col, widths)) = &self.plan.rollup
@@ -174,13 +190,45 @@ impl Query<'_> {
         col: usize,
         (time, slot): (i64, usize),
         partial: &Partial,
-        ordered_group: bool,
+        order: Order,
+        samples: Option<&[u8]>,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
-    ) {
+    ) -> Result<()> {
         for &idx in &self.fields[col] {
             let m = &mut self.metrics[idx];
             let state = &mut m.states[slot];
+            if matches!(m.op, First | Last) {
+                let count = match partial {
+                    Partial::Float(s) => s.count,
+                    Partial::Integer(s) => s.count,
+                };
+                if count == 0 {
+                    continue;
+                }
+                let Some(samples) = samples else {
+                    // A legacy fragment may contain either winning sample.
+                    replay.insert(time);
+                    continue;
+                };
+                let at = if m.op == First { 0 } else { 16 };
+                let t = crate::i64v(&samples[at..at + 8]);
+                // Sorting distinct dimension tuples loses ingestion order
+                // for ties when the query projects away part of the key.
+                if matches!(order, Order::Projected) && state.count != 0 && state.time == t {
+                    replay.insert(time);
+                    continue;
+                }
+                let kind = self.plan.columns[col].1.as_str();
+                let width = match kind {
+                    "smallint" => 2,
+                    "integer" | "uint32" | "real" => 4,
+                    _ => 8,
+                };
+                let value = segments::value(Some(samples[at + 8..at + 8 + width].to_vec()), kind);
+                state.add(m.op, m.float, t, &value, &mut self.bytes)?;
+                continue;
+            }
             match partial {
                 Partial::Float(s) if s.count > 0 => {
                     if matches!(m.op, Sum | Avg) {
@@ -197,7 +245,7 @@ impl Query<'_> {
                                 state.prefix = state.float;
                             }
                             state.float = state.prefix + s.sum;
-                        } else if ordered_group
+                        } else if matches!(order, Order::FullKey)
                             && state.count != s.prior
                             && s.count <= 256
                             && s.min == s.max
@@ -246,6 +294,7 @@ impl Query<'_> {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn wide(
@@ -253,11 +302,13 @@ impl Query<'_> {
         decoder: &mut project::Decoder,
         bytes: &[u8],
         deleted: container::Deleted,
+        edges: &[u8],
         levels: &Levels,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
         memory::admit("/query")?;
+        let samples = endpoints::Samples::read(edges, bytes, levels.fields.len())?;
         let mut mask = if self.fields[0].is_empty() { 1 } else { 3 };
         for (i, &(col, _)) in levels.fields.iter().enumerate() {
             if !self.fields[col].is_empty() {
@@ -296,7 +347,15 @@ impl Query<'_> {
                     } else {
                         let (col, kind) = levels.fields[column - 2];
                         let partial = kind.decode(&bytes)?;
-                        self.combine(col, pair, &partial, false, choice, replay);
+                        self.combine(
+                            col,
+                            pair,
+                            &partial,
+                            Order::Global,
+                            samples.get(i, column - 2),
+                            choice,
+                            replay,
+                        )?;
                     }
                     Ok(())
                 })
@@ -387,6 +446,7 @@ impl Query<'_> {
                     continue;
                 }
                 Partial::Integer(Stats {
+                    endpoints: Default::default(),
                     count: s.count,
                     prior: 0,
                     sum: s.sum as i128,
@@ -394,7 +454,7 @@ impl Query<'_> {
                     max: s.max as i128,
                 })
             };
-            self.combine(col, pair, &value, false, choice, replay);
+            self.combine(col, pair, &value, Order::Global, None, choice, replay)?;
         }
         Ok(())
     }
@@ -433,15 +493,24 @@ impl Query<'_> {
                         .as_ref()
                         .ok_or("503 missing rollup catalog")?;
                     let levels = self.plan.summaries.as_ref().unwrap();
-                    index.blocks(
+                    index.summary_blocks(
                         &dataset.root,
                         &format!("@{table}"),
                         width,
                         lo,
                         hi,
-                        |data, deleted, _| {
+                        self.needs_endpoints(),
+                        |data, deleted, edges| {
                             report.summary_blocks += 1;
-                            self.wide(&mut decoder, data, deleted, levels, &choice, &mut replay)
+                            self.wide(
+                                &mut decoder,
+                                data,
+                                deleted,
+                                edges,
+                                levels,
+                                &choice,
+                                &mut replay,
+                            )
                         },
                     )?;
                 }

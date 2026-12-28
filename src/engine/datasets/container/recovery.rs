@@ -145,6 +145,7 @@ fn buffered_offsets_match_legacy_frames_across_publications() {
                 len: bytes.len() as u64,
                 depth: 0,
                 digest: hex::encode(Sha256::digest(&bytes)),
+                endpoints: None,
             };
             expected.extend(bytes);
             while roots.len() >= FANOUT - 1 && roots[roots.len() + 1 - FANOUT].depth == node.depth {
@@ -158,6 +159,7 @@ fn buffered_offsets_match_legacy_frames_across_publications() {
                     len: page.len() as u64,
                     depth: children[0].depth + 1,
                     digest: hex::encode(Sha256::digest(&page)),
+                    endpoints: None,
                 };
                 expected.extend(page);
             }

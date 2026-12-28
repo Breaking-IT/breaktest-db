@@ -16,6 +16,7 @@ struct Frame {
     lo: i64,
     hi: i64,
     data: Vec<u8>,
+    endpoints: Vec<u8>,
 }
 
 impl Transaction<'_> {
@@ -78,7 +79,14 @@ impl Transaction<'_> {
         }
         for frames in staged.into_iter().flatten() {
             for frame in frames {
-                self.append_block(period, &frame.key, frame.lo, frame.hi, &frame.data)?;
+                self.append_frame(
+                    period,
+                    &frame.key,
+                    frame.lo,
+                    frame.hi,
+                    &frame.data,
+                    &frame.endpoints,
+                )?;
             }
         }
         Ok(true)
@@ -137,6 +145,7 @@ fn encode(
                 lo: chunk.min,
                 hi: chunk.max,
                 data: compress(chunk, &plan.columns),
+                endpoints: vec![],
             });
             continue;
         }
@@ -151,9 +160,10 @@ fn encode(
             schema: grouped.schema.clone(),
         };
         let mut overflow = false;
-        let result = level.write(name, chunks, max_rows, |stream, rows, columns| {
+        let result = level.write(name, chunks, max_rows, |stream, rows, columns, edges| {
             let (lo, hi, data) = Transaction::encode_block(rows, columns);
-            let Some(left) = remaining.checked_sub(data.len()) else {
+            let endpoints = endpoints::pack(edges)?;
+            let Some(left) = remaining.checked_sub(data.len() + endpoints.len()) else {
                 overflow = true;
                 return Err("rollup staging limit".into());
             };
@@ -163,6 +173,7 @@ fn encode(
                 lo,
                 hi,
                 data,
+                endpoints,
             });
             Ok(())
         });
@@ -217,7 +228,7 @@ fn raw_blocks_and_grouped_levels_are_byte_identical_across_task_boundaries() {
         plan.grouped
             .as_ref()
             .unwrap()
-            .write("ports", &chunks, 1024, |key, rows, columns| {
+            .write("ports", &chunks, 1024, |key, rows, columns, _| {
                 let (lo, hi, data) = Transaction::encode_block(rows, columns);
                 expected.push((key.to_owned(), lo, hi, data));
                 Ok(())

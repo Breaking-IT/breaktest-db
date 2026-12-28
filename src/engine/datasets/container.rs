@@ -1,6 +1,7 @@
 //! Append-only payloads with immutable, time-pruned index pages. The catalog
 //! names committed prefixes. Its atomic replacement publishes all streams at once.
 use super::buffer::Chunk;
+use super::rollup::endpoints;
 use super::{Buffer, Dataset, Groups, Plan, Result, Row, segments, storage};
 use crate::engine::codec;
 use crate::platform::{private_options, publish, sync_directory};
@@ -60,6 +61,8 @@ struct Node {
     len: u64,
     depth: u8,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoints: Option<(u64, String)>,
 }
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Part {
@@ -367,8 +370,9 @@ impl Index {
             start,
             end,
             None,
+            false,
             |_, _, _| true,
-            |data, deleted, addr, _| visit(data, deleted, addr),
+            |data, deleted, addr, _, _| visit(data, deleted, addr),
         )
     }
 
@@ -390,12 +394,13 @@ impl Index {
             range.start,
             range.end,
             None,
+            false,
             |_, _, _| {
                 let selected = lanes.contains(&(ordinal % parts));
                 ordinal += 1;
                 selected
             },
-            |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
+            |data, deleted, _, node, _| visit(data, deleted, node.lo, node.hi),
         )
     }
 
@@ -415,13 +420,14 @@ impl Index {
             range.start,
             range.end,
             None,
+            false,
             |_, lo, hi| {
                 let i = spans.partition_point(|&(_, end)| end <= lo.max(range.start));
                 spans
                     .get(i)
                     .is_some_and(|&(start, _)| start <= hi && start < range.end)
             },
-            |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
+            |data, deleted, _, node, _| visit(data, deleted, node.lo, node.hi),
         )
     }
 
@@ -440,8 +446,9 @@ impl Index {
             start,
             end,
             None,
+            false,
             select,
-            |data, deleted, addr, _| visit(data, deleted, addr),
+            |data, deleted, addr, _, _| visit(data, deleted, addr),
         )
     }
 
@@ -460,8 +467,31 @@ impl Index {
             start,
             end,
             Some(page),
+            false,
             |_, _, _| true,
-            |data, deleted, _, _| visit(data, deleted),
+            |data, deleted, _, _, _| visit(data, deleted),
+        )
+    }
+
+    pub(super) fn summary_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        width: i64,
+        start: i64,
+        end: i64,
+        endpoints: bool,
+        mut visit: impl FnMut(&[u8], Deleted, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/{width}"),
+            start,
+            end,
+            None,
+            endpoints,
+            |_, _, _| true,
+            |data, deleted, _, _, extra| visit(data, deleted, extra),
         )
     }
 
@@ -472,8 +502,9 @@ impl Index {
         start: i64,
         end: i64,
         page: Option<&super::raw::TimePage>,
+        endpoints: bool,
         mut select: impl FnMut(Address, i64, i64) -> bool,
-        mut visit: impl FnMut(&[u8], Deleted, Address, &Node) -> Result<()>,
+        mut visit: impl FnMut(&[u8], Deleted, Address, &Node, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let reverse = page.is_some_and(|p| p.reverse);
         let mut periods = self.partitions.iter();
@@ -541,11 +572,24 @@ impl Index {
                             stack.extend(children.into_iter().rev());
                         }
                     } else {
+                        let mut extra = vec![];
+                        if endpoints && let Some((len, digest)) = &node.endpoints {
+                            if *len == 0 || *len > MAX_FRAME || *len > part.len - node.at - node.len
+                            {
+                                return Err(storage("invalid rollup endpoint extent"));
+                            }
+                            extra.resize(*len as usize, 0);
+                            f.read_exact(&mut extra).map_err(storage)?;
+                            if &hex::encode(Sha256::digest(&extra)) != digest {
+                                return Err(storage("rollup endpoint checksum mismatch"));
+                            }
+                        }
                         visit(
                             &data,
                             Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
                             (period, shard, node.at),
                             &node,
+                            &extra,
                         )?;
                     }
                 }
@@ -639,6 +683,7 @@ impl Node {
             len: data.len() as u64,
             depth,
             digest: hex::encode(Sha256::digest(data)),
+            endpoints: None,
         })
     }
 }
@@ -686,7 +731,7 @@ impl Transaction<'_> {
                 .collect::<Result<_>>()?;
             rows.push(row);
         }
-        self.block(period, key, &rows, schema)
+        self.block(period, key, &rows, schema, &[])
     }
     fn close(&mut self) -> Result<()> {
         if let Some((_, mut f)) = self.active.take() {
@@ -701,9 +746,10 @@ impl Transaction<'_> {
         key: &str,
         rows: &[crate::Row],
         columns: &segments::Schema,
+        edges: &[u8],
     ) -> Result<()> {
         let (min, max, data) = Self::encode_block(rows, columns);
-        self.append_block(period, key, min, max, &data)
+        self.append_frame(period, key, min, max, &data, &endpoints::pack(edges)?)
     }
 
     fn encode_block(rows: &[crate::Row], columns: &segments::Schema) -> (i64, i64, Vec<u8>) {
@@ -727,10 +773,22 @@ impl Transaction<'_> {
         max: i64,
         data: &[u8],
     ) -> Result<()> {
+        self.append_frame(period, key, min, max, data, &[])
+    }
+
+    fn append_frame(
+        &mut self,
+        period: u32,
+        key: &str,
+        min: i64,
+        max: i64,
+        data: &[u8],
+        edges: &[u8],
+    ) -> Result<()> {
         let parts = self.next.partitions.entry(period).or_default();
         if parts
             .last()
-            .is_none_or(|p| p.len + data.len() as u64 > self.limit)
+            .is_none_or(|p| p.len + (data.len() + edges.len()) as u64 > self.limit)
         {
             let mut part = Part::default();
             // Reusing a period before purge must not overwrite an old snapshot.
@@ -796,6 +854,11 @@ impl Transaction<'_> {
         };
         let mut node = Node::write(f, part.len, min, max, 0, data)?;
         part.len = node.at + node.len;
+        if !edges.is_empty() {
+            f.write_all(edges).map_err(storage)?;
+            node.endpoints = Some((edges.len() as u64, hex::encode(Sha256::digest(edges))));
+            part.len += edges.len() as u64;
+        }
         while trees.len() >= FANOUT - 1 && trees[trees.len() - (FANOUT - 1)].depth == node.depth {
             let mut children = trees.split_off(trees.len() - (FANOUT - 1));
             children.push(node);
@@ -952,7 +1015,14 @@ fn write_commit(
     };
     let deferred = tx.defer_grouped(dataset, buffer, previous.is_some())?;
     for frame in repairs {
-        tx.append_block(frame.period, &frame.key, frame.lo, frame.hi, &frame.bytes)?;
+        tx.append_frame(
+            frame.period,
+            &frame.key,
+            frame.lo,
+            frame.hi,
+            &frame.bytes,
+            &frame.endpoints,
+        )?;
     }
     let mut tails = std::mem::take(&mut tx.next.tails);
     for (name, chunks) in &buffer.chunks {
@@ -978,13 +1048,16 @@ fn write_commit(
                     section,
                     s.max_block_rows,
                     &mut tails,
-                    |key, rows, columns| tx.block(period, key, rows, columns),
+                    |key, rows, columns, edges| tx.block(period, key, rows, columns, edges),
                 )?;
             }
             if !deferred && let Some(grouped) = &plan.grouped {
-                grouped.write(name, section, s.max_block_rows, |key, rows, columns| {
-                    tx.block(period, key, rows, columns)
-                })?;
+                grouped.write(
+                    name,
+                    section,
+                    s.max_block_rows,
+                    |key, rows, columns, edges| tx.block(period, key, rows, columns, edges),
+                )?;
             }
             if let Some((dim, val, levels)) = &plan.rollup {
                 let schema = summary_columns();
@@ -1203,8 +1276,30 @@ impl Dataset {
                         0,
                         i64::MAX,
                         None,
+                        true,
                         |_, _, _| true,
-                        |data, deleted, _, node| {
+                        |data, deleted, _, node, edges| {
+                            let filtered;
+                            let edges = if !edges.is_empty() && !deleted.is_empty() {
+                                let plan = &self.plans[table.trim_start_matches(['@', '#'])];
+                                let fields = if table.starts_with('#') {
+                                    plan.grouped.as_ref().unwrap().measures.fields.len()
+                                } else {
+                                    plan.summaries.as_ref().unwrap().fields.len()
+                                };
+                                let n = codec::adaptive::project::verified_rows(data)?;
+                                let raw = endpoints::unpack(edges, n, fields)?;
+                                let retained: Vec<_> = raw
+                                    .chunks_exact(fields * endpoints::SIZE)
+                                    .enumerate()
+                                    .filter(|(i, _)| !deleted.has(*i))
+                                    .flat_map(|(_, v)| v.iter().copied())
+                                    .collect();
+                                filtered = endpoints::pack(&retained)?;
+                                &filtered[..]
+                            } else {
+                                edges
+                            };
                             let encoded;
                             let (lo, hi, block) = if deleted.is_empty() {
                                 (node.lo, node.hi, data)
@@ -1235,7 +1330,7 @@ impl Dataset {
                             } else {
                                 block
                             };
-                            tx.append_block(period, key, lo, hi, block)
+                            tx.append_frame(period, key, lo, hi, block, edges)
                         },
                     )?;
                 }

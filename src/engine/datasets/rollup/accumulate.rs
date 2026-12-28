@@ -49,7 +49,7 @@ impl Level {
                     // Match GroupedLevels::write's drain condition.
                     let fields = &levels.measures.fields;
                     let bytes =
-                        128 + 96 * fields.len() + 32 * levels.dimensions.len() + dimension_bytes;
+                        128 + 160 * fields.len() + 32 * levels.dimensions.len() + dimension_bytes;
                     if self.groups.len() + 1 >= max_rows || self.bytes + bytes >= 4 << 20 {
                         return None;
                     }
@@ -153,7 +153,7 @@ impl Accumulator {
                     b.rows += 1;
                     for (&(col, kind), state) in fields.iter().zip(&mut b.states) {
                         if let Some(cell) = chunk.cell(col, i) {
-                            kind.push(state, cell);
+                            kind.push(state, time, cell);
                         }
                     }
                 }
@@ -166,7 +166,7 @@ impl Accumulator {
         self,
         levels: &GroupedLevels,
         name: &str,
-        mut emit: impl FnMut(&str, &[crate::Row], &Schema) -> Result<()>,
+        mut emit: impl FnMut(&str, &[crate::Row], &Schema, &[u8]) -> Result<()>,
     ) -> Result<()> {
         drop(self.ids);
         for Level {
@@ -177,6 +177,7 @@ impl Accumulator {
                 continue;
             }
             groups.sort_unstable_by_key(|g| (g.tick, &self.dimensions[g.id]));
+            let mut edges = Vec::new();
             let rows: Vec<_> = groups
                 .into_iter()
                 .map(|Group { tick, id, bucket }| {
@@ -184,11 +185,16 @@ impl Accumulator {
                     row.push(Some(tick.to_be_bytes().to_vec()));
                     row.push(Some(bucket.rows.to_be_bytes().to_vec()));
                     row.extend(self.dimensions[id].iter().cloned());
-                    row.extend(bucket.states.into_iter().map(|s| Some(s.encode())));
+                    row.extend(
+                        bucket
+                            .states
+                            .into_iter()
+                            .map(|s| Some(s.encode(&mut edges))),
+                    );
                     row
                 })
                 .collect();
-            emit(&format!("#{name}/{width}"), &rows, &levels.schema)?;
+            emit(&format!("#{name}/{width}"), &rows, &levels.schema, &edges)?;
         }
         Ok(())
     }
@@ -233,8 +239,13 @@ fn incremental_matches_streaming_for_nullable_keys_late_buckets_and_exact_sums()
     buffer::append(&mut chunks, buffer::prepare(plan, rows, true).unwrap(), 9);
     let mut expected = Vec::new();
     grouped
-        .write("ports", &chunks, 1024, |stream, rows, schema| {
-            expected.push((stream.to_owned(), rows.to_vec(), schema.clone()));
+        .write("ports", &chunks, 1024, |stream, rows, schema, edges| {
+            expected.push((
+                stream.to_owned(),
+                rows.to_vec(),
+                schema.clone(),
+                edges.to_vec(),
+            ));
             Ok(())
         })
         .unwrap();
@@ -244,8 +255,13 @@ fn incremental_matches_streaming_for_nullable_keys_late_buckets_and_exact_sums()
             assert!(acc.push(grouped, batch, 1024));
         }
         let mut actual = Vec::new();
-        acc.finish(grouped, "ports", |stream, rows, schema| {
-            actual.push((stream.to_owned(), rows.to_vec(), schema.clone()));
+        acc.finish(grouped, "ports", |stream, rows, schema, edges| {
+            actual.push((
+                stream.to_owned(),
+                rows.to_vec(),
+                schema.clone(),
+                edges.to_vec(),
+            ));
             Ok(())
         })
         .unwrap();

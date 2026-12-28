@@ -103,10 +103,14 @@ impl Dataset {
             let mut start = lo - lo % day;
             while start <= hi {
                 let end = start.saturating_add(day);
-                let (samples, summaries) =
-                    repair::rebuild_grouped(self, &view, &table, interval, start..end, |rows| {
-                        tx.block(period, &target, rows, &grouped.schema)
-                    })?;
+                let (samples, summaries) = repair::rebuild_grouped(
+                    self,
+                    &view,
+                    &table,
+                    interval,
+                    start..end,
+                    |rows, edges| tx.block(period, &target, rows, &grouped.schema, edges),
+                )?;
                 covered += samples;
                 summary_rows += summaries;
                 start = end;
@@ -123,12 +127,13 @@ impl Dataset {
                     0,
                     i64::MAX,
                     None,
+                    true,
                     |_, _, _| true,
-                    |data, _, _, node| {
+                    |data, _, _, node, edges| {
                         if key == &raw {
                             raw_rows += codec::adaptive::project::verified_rows(data)? as u64;
                         }
-                        tx.append_block(period, key, node.lo, node.hi, data)
+                        tx.append_frame(period, key, node.lo, node.hi, data, edges)
                     },
                 )?;
             }
