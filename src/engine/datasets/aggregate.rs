@@ -270,12 +270,16 @@ struct Query<'a> {
     bytes: usize,
 }
 
+fn admit_block(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|t| Instant::now() >= t) {
+        return Err("503 dashboard deadline exceeded".into());
+    }
+    memory::admit("/query")
+}
+
 impl<'a> Query<'a> {
     fn admit(&self) -> Result<()> {
-        if self.deadline.is_some_and(|t| Instant::now() >= t) {
-            return Err("503 dashboard deadline exceeded".into());
-        }
-        memory::admit("/query")
+        admit_block(self.deadline)
     }
     fn compile(plan: &'a Plan, q: &Value) -> Result<Self> {
         for key in q.as_object().ok_or("400 aggregate request")?.keys() {
