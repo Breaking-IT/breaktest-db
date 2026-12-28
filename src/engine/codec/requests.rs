@@ -105,6 +105,31 @@ pub(super) fn scan(
     count: usize,
     consume: &mut impl FnMut(&[Option<i64>]),
 ) -> bool {
+    // Scalar chart states contain a timestamp, label, 13 wide counters
+    // and two extrema. Leave other physical layouts on the general decoder.
+    if let Ok(cols) = <&[ColumnCursor; 17]>::try_from(columns)
+        && cols[0].tag == 8
+        && cols[1].tag == 4
+        && cols[2..15].iter().all(|c| c.tag == 9)
+        && cols[15..].iter().all(|c| c.tag == 4)
+    {
+        let mut inputs: [_; 17] = std::array::from_fn(|i| &cols[i].data[cols[i].pos..]);
+        let mut row = [None; 17];
+        let mut previous = cols[0].previous;
+        for _ in 0..count {
+            crate::engine::memory::row();
+            row[0] = number(&mut inputs[0], 8, 0, &mut previous);
+            for i in [1, 15, 16] {
+                row[i] = number(&mut inputs[i], 4, cols[i].base, &mut 0);
+            }
+            for i in 2..15 {
+                row[i] = number(&mut inputs[i], 9, cols[i].base, &mut 0);
+            }
+            consume(&row);
+        }
+        assert!(inputs.iter().all(|input| input.is_empty()));
+        return true;
+    }
     if !matches!(columns.len(), 3 | 4 | 7)
         || columns[0].tag != 8
         || columns[1..].iter().any(|c| c.tag != 4)
@@ -179,6 +204,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chart_projection_matches_scalar_and_declines_other_layouts() {
+        let mut cols: Vec<_> = (0..17)
+            .map(|i| {
+                let tag = match i {
+                    0 => 8,
+                    1 | 15 | 16 => 4,
+                    _ => 9,
+                };
+                let mut data = vec![tag];
+                if tag != 8 {
+                    let base = if tag == 4 {
+                        i64::from(i32::MIN)
+                    } else {
+                        i64::MIN
+                    };
+                    data.extend(base.to_be_bytes());
+                }
+                data.extend([1, 0, 0, 1]);
+                put(
+                    if tag == 4 {
+                        u64::from(u32::MAX)
+                    } else {
+                        u64::MAX
+                    },
+                    &mut data,
+                );
+                ColumnCursor::new(data, 3)
+            })
+            .collect();
+        let mut actual = Vec::new();
+        assert!(scan(&cols, 3, &mut |row| actual.push(row.to_vec())));
+        assert_eq!(actual.len(), 3);
+        for row in actual {
+            for (value, cursor) in row.into_iter().zip(&mut cols) {
+                assert_eq!(value, cursor.next_number());
+            }
+        }
+        cols.swap(1, 2);
+        assert!(!scan(&cols, 3, &mut |_| panic!("unexpected chart")));
     }
 
     #[test]
