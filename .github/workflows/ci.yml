@@ -203,3 +203,83 @@ jobs:
           name: ${{ matrix.check == 'run-performance' && 'native-performance' || 'native-compatibility' }}
           path: results/
           overwrite: true
+
+  product-comparison:
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: candidate
+          path: candidate
+      # Keep the application references independent. See docs/benchmarks/product-ci.md.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref == 'main' && github.event.pull_request.base.sha || 'main' }}
+          path: reference/main
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 80f9786793a4781a848490bdce71ceddb17510d5
+          path: reference/breaktest
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: f5695a0902a8827572cacb7b0a007043b48c3c6d
+          path: reference/platform
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: rustup update stable --no-self-update
+      - name: Build and identify reference binaries
+        run: |
+          set -euo pipefail
+          mkdir results main products
+          cargo +stable -V > results/compiler.txt
+          rustc +stable -vV >> results/compiler.txt
+          diff -u candidate/compiler.txt results/compiler.txt
+          for ref in main breaktest platform; do
+            echo "$ref $(git -C reference/$ref rev-parse HEAD)" >> results/revisions.txt
+          done
+          echo "candidate $GITHUB_SHA" >> results/revisions.txt
+          (cd reference/main && cargo +stable build --release --locked --example schema_bench --bin breaktest-db)
+          (cd reference/breaktest && cargo +stable build --release --locked --example schema_bench)
+          (cd reference/platform && cargo +stable build --release --locked --bin breaktest-db)
+          cp reference/main/target/release/examples/schema_bench main/embedded
+          cp reference/main/target/release/breaktest-db main/server
+          cp reference/breaktest/target/release/examples/schema_bench products/embedded
+          cp reference/platform/target/release/breaktest-db products/server
+          chmod +x candidate/{server,embedded}
+          sha256sum {main,products,candidate}/{server,embedded} > results/binaries.txt
+          python tools/benchmark_profile.py > results/profile.json
+      - name: Compare with main and the two application versions
+        run: |
+          set -euo pipefail
+          cat results/revisions.txt >> "$GITHUB_STEP_SUMMARY"
+          for ref in main products; do
+            echo "## Comparison with $ref" >> "$GITHUB_STEP_SUMMARY"
+            BT_BENCH_BLOCK_SECONDS=10 python tools/run_profile_bench.py "$ref" --candidate candidate \
+              --baseline-profile --profile results/profile.json --rounds 24 --live-repeats 12 \
+              --record-payload-variation > "results/$ref.json"
+            python tools/product_comparison.py "results/$ref.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Measure concurrent ingestion and analytical reads against main
+        run: |
+          set -euo pipefail
+          python tools/sustained_run_bench.py main/server candidate/server main/embedded results/profile.json \
+            --workers 4 --batch-ms 50 --seconds 6 --pairs 16 --probe-every 2 --analytical > results/concurrent.json
+          python tools/product_comparison.py --mixed results/concurrent.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: product-comparison
+          path: results/
+          overwrite: true
