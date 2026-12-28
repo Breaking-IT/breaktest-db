@@ -1977,6 +1977,13 @@ fn integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows() {
         "start":0,"end":2000,"interval":2000,
         "aggregates":[["count","*"],["count","watts"],["sum","watts"]]});
     assert_eq!(compare(q.clone(), 2)[0][1], 1025);
+    // Filters and conditional aggregates must never use whole-block totals.
+    let mut filtered = q.clone();
+    filtered["filters"] = json!([["watts", "gt", 0]]);
+    assert_eq!(compare(filtered, 0), json!([[0, 424, 424, 90100]]));
+    let mut conditional = q.clone();
+    conditional["aggregates"] = json!([["count_if", "*", ["watts", "gt", 0]]]);
+    assert_eq!(compare(conditional, 0), json!([[0, 424]]));
     append(&db, json!([[1100, 7, 42, "a"]]));
     assert_eq!(compare(q.clone(), 2)[0][1], 1026);
     q["start"] = json!(7);

@@ -30,8 +30,8 @@ impl Budget {
 impl<'a> Query<'a> {
     pub(super) fn partial(&self, start: i64, end: i64, budget: Arc<Budget>) -> Self {
         Self {
-            days: None,
-            zone: None,
+            days: self.days.clone(),
+            zone: self.zone.clone(),
             retained: vec![],
             conditions: vec![],
             matched: 0,
@@ -76,7 +76,9 @@ impl<'a> Query<'a> {
         parts: usize,
         report: &mut Report,
     ) -> Result<()> {
+        // Predicated metrics must scan rows. Filtered requests use Grouped.
         let eligible = self.use_block_stats
+            && self.conditions.is_empty()
             && self
                 .metrics
                 .iter()

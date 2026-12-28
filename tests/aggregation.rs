@@ -2600,3 +2600,39 @@ fn amsterdam_days_use_civil_midnight_and_exact_counter_endpoints() {
         assert!(call(&db, "aggregate", &q).is_err());
     }
 }
+
+#[test]
+fn amsterdam_count_and_sum_over_parallel_clipped_fall_day() {
+    let dir = Temp::new("calendar-parallel-fall");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    call(&db, "create", &spec).unwrap();
+    let (start, end) = (1761429600i64, 1761519600i64);
+    let mut rows = vec![json!([start - 1, 999, "a"])];
+    rows.extend((0..200).map(|i| json!([start + 449 * i, i, "a"])));
+    rows.push(json!([end, 999, "a"]));
+    append(&db, Value::Array(rows));
+    let mut q = json!({"table":"points","calendar":"day","timezone":"Europe/Amsterdam",
+        "start":start,"end":end,"explain":true,"use_rollups":false,
+        "aggregates":[["count","*"],["sum","watts"]]});
+    let expected = json!([[start, 200, 19900]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    call(&db, "flush", &json!({})).unwrap();
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(result["rows"], expected);
+    assert!(
+        result["plan"]["scan_workers"].as_u64().unwrap_or(0) > 1,
+        "{result}"
+    );
+    q["aggregates"] = json!([["count", "*"]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[start, 200]])
+    );
+    q["group_by"] = json!(["state"]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[start, "a", 200]])
+    );
+}

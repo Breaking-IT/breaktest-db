@@ -39,6 +39,7 @@ fn additive_schema_preserves_history_and_wal() {
         .find(|p| p.extension().is_some_and(|s| s == "breaktest-db"))
         .unwrap();
     let original = fs::read(&path).unwrap();
+    let original_profile = fs::read(dir.join("profile.json")).unwrap();
     for invalid in [
         r#"{}"#,
         r#"{"drop_tables":["states"]}"#,
@@ -106,6 +107,14 @@ fn additive_schema_preserves_history_and_wal() {
         );
         assert_eq!(s.post("/datasets/demo/aggregate","r",false,br#"{"table":"states","start":0,"end":10,"interval":10,"aggregates":[["count","*"],["count","brightness"],["avg","brightness"],["last","label"]]}"#,200)["rows"],json!([[0,4,1,1.5,"z"]]));
         s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+        assert_eq!(
+            s.post("/datasets/demo/upgrade", "a", false, b"{}", 200)["upgraded"],
+            false
+        );
+        assert_eq!(
+            fs::read(dir.join("profile.json")).unwrap(),
+            original_profile
+        );
         s.reboot_with_direct(true);
     }
 }
@@ -170,9 +179,101 @@ fn closed_month_repacked_and_reopened() {
                 rows["rows"],
                 json!((0..20).map(|i| [i, i]).collect::<Vec<_>>())
             );
+            // The replacement shard must accept late writes in the same month.
+            s.post(
+                "/datasets/demo/append",
+                "a",
+                false,
+                br#"{"table":"states","rows":[[5,500]]}"#,
+                200,
+            );
+            s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+            s.reboot();
+            let rows = s.post(
+                "/datasets/demo/query",
+                "a",
+                false,
+                br#"{"table":"states","start":0,"end":20}"#,
+                200,
+            );
+            assert_eq!(rows["rows"].as_array().unwrap().len(), 21);
+            assert!(rows["rows"].as_array().unwrap().contains(&json!([5, 500])));
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("compactor did not publish");
+}
+
+#[test]
+fn evolved_projected_columns_preserve_nulls_and_integrity() {
+    // Both writer switches are process-wide. Isolate from other tests.
+    if std::env::var("BREAKTEST_DB_BLOCK_STATS").as_deref() != Ok("1")
+        || std::env::var("BREAKTEST_DB_COLUMN_INTEGRITY").as_deref() != Ok("1")
+    {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("BREAKTEST_DB_BLOCK_STATS", "1")
+                .env("BREAKTEST_DB_COLUMN_INTEGRITY", "1")
+                .args([
+                    "--exact",
+                    "evolution::evolved_projected_columns_preserve_nulls_and_integrity"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let mut s = server();
+    let spec = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"partition":"month","flush_ms":60000,"flush_rows":50000,"flush_bytes":8388608,"max_block_rows":512},
+        "tables":{"states":[["time","timestamp_s",false],["watts","int64",false]]}});
+    s.post(
+        "/datasets/demo/create",
+        "a",
+        false,
+        spec.to_string().as_bytes(),
+        200,
+    );
+    let batch = json!({"table":"states","rows":(0..1024).map(|i| [i,i]).collect::<Vec<_>>()});
+    s.post(
+        "/datasets/demo/append",
+        "a",
+        false,
+        batch.to_string().as_bytes(),
+        200,
+    );
+    s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+    let change = br#"{"add_columns":{"states":[["added","int32",true],["active","boolean",true],["label","text",true]]}}"#;
+    s.post("/datasets/demo/alter", "r", false, change, 403);
+    s.post("/datasets/demo/alter", "a", false, change, 200);
+    s.post(
+        "/datasets/demo/append",
+        "a",
+        false,
+        br#"{"table":"states","rows":[[1024,1024,7,true,"new"],[1025,1025,9,false,"new"]]}"#,
+        200,
+    );
+    s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+    s.reboot();
+    let mut q = json!({"table":"states","start":0,"end":2000,"interval":2000,"use_rollups":false,
+        "aggregates":[["count","*"],["count","added"],["sum","added"],["sum","watts"]]});
+    let aggregate = "/datasets/demo/aggregate";
+    assert_eq!(
+        s.post(aggregate, "r", false, q.to_string().as_bytes(), 200)["rows"],
+        json!([[0, 1026, 2, 16, 525825]])
+    );
+    q["filters"] = json!([["active", "eq", true]]);
+    assert_eq!(
+        s.post(aggregate, "r", false, q.to_string().as_bytes(), 200)["rows"],
+        json!([[0, 1, 1, 7, 1024]])
+    );
+    q.as_object_mut().unwrap().remove("filters");
+    q["group_by"] = json!(["label"]);
+    let output = s.post(aggregate, "r", false, q.to_string().as_bytes(), 200);
+    let rows = output["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&json!([0, null, 1024, 0, null, 523776])));
+    assert!(rows.contains(&json!([0, "new", 2, 2, 16, 2049])));
 }

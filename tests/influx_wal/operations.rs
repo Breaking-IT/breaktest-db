@@ -141,3 +141,50 @@ fn reload_rechecks_cached_json_route_credentials_and_preserves_counts() {
     let m = s.post("/metrics", "a", false, b"{}", 200);
     assert_eq!(m["influx_routes"]["metrics"]["accepted_points"], 2);
 }
+
+#[test]
+fn reload_durability_transitions_checkpoint_before_switch_and_recover() {
+    let mut s = dataset(false);
+    s.configure("[storage]\ndurability='buffered'\nflush_interval='2m'\n");
+    let append = "/datasets/demo/append";
+    let flush = "/datasets/demo/flush";
+    let query = "/datasets/demo/query";
+    let q = br#"{"table":"net","start":0,"end":10}"#;
+    s.post(
+        append,
+        "a",
+        false,
+        br#"{"table":"net","rows":[[1,10]]}"#,
+        200,
+    );
+    s.write_config("[storage]\ndurability='sync'\nflush_interval='2m'\n");
+    s.post("/admin/reload", "a", false, b"{}", 200);
+    let ack = s.post(
+        append,
+        "a",
+        false,
+        br#"{"table":"net","rows":[[2,20]]}"#,
+        200,
+    );
+    assert_eq!(ack["durable"], true);
+    s.reboot();
+    assert_eq!(
+        s.post(query, "a", false, q, 200)["rows"],
+        json!([[1, 10], [2, 20]])
+    );
+    s.write_config("[storage]\ndurability='buffered'\nflush_interval='2m'\n");
+    s.post("/admin/reload", "a", false, b"{}", 200);
+    s.post(
+        append,
+        "a",
+        false,
+        br#"{"table":"net","rows":[[3,30]]}"#,
+        200,
+    );
+    s.post(flush, "a", false, b"{}", 200);
+    s.reboot();
+    assert_eq!(
+        s.post(query, "a", false, q, 200)["rows"],
+        json!([[1, 10], [2, 20], [3, 30]])
+    );
+}

@@ -258,11 +258,15 @@ pub(super) fn connection<B: Backend>(
         };
         // Bodies are read before authorization: never size an allocation from
         // an unchecked client header. Producers split work into many batches.
-        let limit = service
-            .database()
-            .datasets
-            .get()
-            .map_or(MAX_REQUEST_BYTES, |s| s.read().unwrap().write_limit());
+        let limit = if influx {
+            service
+                .database()
+                .datasets
+                .get()
+                .map_or(MAX_REQUEST_BYTES, |s| s.read().unwrap().write_limit())
+        } else {
+            MAX_REQUEST_BYTES
+        };
         if influx && len > limit {
             return Err("413 write budget".into());
         }
