@@ -117,6 +117,14 @@ class RunPerformance(unittest.TestCase):
         with self.assertRaises(ValueError):
             mixed_report(samples)
 
+    def test_rounded_overage_is_visible(self):
+        samples = series()
+        for row in samples["embedded_profile"]:
+            row["peak_mib"] = 105.001
+        summary, failures = report(samples)
+        self.assertIn(">5% | 16/16 | review", summary)
+        self.assertEqual(failures, ["embedded.peak_mib"])
+
     def test_bad_samples(self):
         for key, value in [
             ("cpu_ms", 0),

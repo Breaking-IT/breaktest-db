@@ -214,6 +214,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Older references must be outside the candidate Cargo workspace.
+          path: source
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
@@ -259,24 +261,24 @@ jobs:
           cp reference/platform/target/release/breaktest-db products/server
           chmod +x candidate/{server,embedded}
           sha256sum {main,products,candidate}/{server,embedded} > results/binaries.txt
-          python tools/benchmark_profile.py > results/profile.json
+          python source/tools/benchmark_profile.py > results/profile.json
       - name: Compare with main and the two application versions
         run: |
           set -euo pipefail
           cat results/revisions.txt >> "$GITHUB_STEP_SUMMARY"
           for ref in main products; do
             echo "## Comparison with $ref" >> "$GITHUB_STEP_SUMMARY"
-            BT_BENCH_BLOCK_SECONDS=10 python tools/run_profile_bench.py "$ref" --candidate candidate \
+            BT_BENCH_BLOCK_SECONDS=10 python source/tools/run_profile_bench.py "$ref" --candidate candidate \
               --baseline-profile --profile results/profile.json --rounds 24 --live-repeats 12 \
               --record-payload-variation > "results/$ref.json"
-            python tools/product_comparison.py "results/$ref.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            python source/tools/product_comparison.py "results/$ref.json" | tee -a "$GITHUB_STEP_SUMMARY"
           done
       - name: Measure concurrent ingestion and analytical reads against main
         run: |
           set -euo pipefail
-          python tools/sustained_run_bench.py main/server candidate/server main/embedded results/profile.json \
+          python source/tools/sustained_run_bench.py main/server candidate/server main/embedded results/profile.json \
             --workers 4 --batch-ms 50 --seconds 6 --pairs 16 --probe-every 2 --analytical > results/concurrent.json
-          python tools/product_comparison.py --mixed results/concurrent.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python source/tools/product_comparison.py --mixed results/concurrent.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

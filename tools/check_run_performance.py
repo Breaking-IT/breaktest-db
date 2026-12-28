@@ -73,17 +73,21 @@ def report(samples):
                 margin = MEMORY_MARGIN_PCT
             elif key == "bundle_bytes":
                 margin = BUNDLE_MARGIN_PCT
+            change = f"{median(changes):+.2f}%"
             if alert and margin is not None:
                 # Compare ratios directly to include the exact boundary.
                 ratio = median(y / x for x, y in zip(a, b))
                 if ratio <= 1 + margin / 100:
                     alert = False
                     status = "within margin"
+                elif change == f"{margin:+.2f}%":
+                    # Avoid displaying a failed comparison as exactly at the limit.
+                    change = f">{margin:g}%"
             if alert:
                 failures.append(f"{mode}.{key}")
             lines.append(
                 f"| {mode} | {key} | {median(a):,.3f} | {median(b):,.3f} | "
-                f"{median(changes):+.2f}% | {sum(x>0 for x in adverse)}/{len(a)} | "
+                f"{change} | {sum(x>0 for x in adverse)}/{len(a)} | "
                 f"{status} |"
             )
     return "\n".join(lines), failures
