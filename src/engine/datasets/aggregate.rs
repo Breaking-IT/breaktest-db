@@ -1,5 +1,7 @@
 //! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
 //! by occupied buckets and the selected fields, independent of the time range.
+mod distribution;
+mod panels;
 mod samples;
 pub(super) mod select;
 mod series;
@@ -201,7 +203,52 @@ fn widened_sum(values: &[i32]) -> i64 {
     lanes.into_iter().sum::<i64>() + tail.iter().map(|&x| i64::from(x)).sum::<i64>()
 }
 
+// Count occupied *potential* buckets, including both partial edges. A
+// range/limit quotient alone can overrun the budget for an offset origin.
+fn chart_interval(start: i64, end: i64, origin: i64, limit: i64, ticks: i64) -> Result<i64> {
+    let fits = |width: i64| {
+        let bucket = |t: i64| (i128::from(t) - i128::from(origin)).div_euclid(i128::from(width));
+        bucket(end - 1) - bucket(start) < i128::from(limit)
+    };
+    let mut unit = 1;
+    while unit < ticks {
+        for step in [1, 2, 5] {
+            if fits(step * unit) {
+                return Ok(step * unit);
+            }
+        }
+        unit *= 10;
+    }
+    for seconds in [
+        1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200,
+    ] {
+        if fits(seconds * ticks) {
+            return Ok(seconds * ticks);
+        }
+    }
+    let mut day = 86400 * ticks;
+    loop {
+        for step in [1, 2, 5] {
+            if let Some(w) = day.checked_mul(step)
+                && fits(w)
+            {
+                return Ok(w);
+            }
+        }
+        let Some(next) = day.checked_mul(10) else {
+            break;
+        };
+        day = next;
+    }
+    if fits(i64::MAX) {
+        Ok(i64::MAX)
+    } else {
+        Err("400 max_points incompatible with origin".into())
+    }
+}
+
 struct Query<'a> {
+    deadline: Option<Instant>,
     budget: Option<Arc<select::parallel::Budget>>,
     retained: Vec<(i64, i64)>,
     plan: &'a Plan,
@@ -214,6 +261,8 @@ struct Query<'a> {
     columnar: bool,
     fields: Vec<Vec<usize>>,
     metrics: Vec<Metric>,
+    conditions: Vec<(usize, filters::Test)>,
+    matched: u64,
     buckets: BTreeMap<i64, usize>,
     spans: Vec<Span>,
     floats: Vec<f64>,
@@ -221,7 +270,17 @@ struct Query<'a> {
     bytes: usize,
 }
 
+fn admit_block(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|t| Instant::now() >= t) {
+        return Err("503 dashboard deadline exceeded".into());
+    }
+    memory::admit("/query")
+}
+
 impl<'a> Query<'a> {
+    fn admit(&self) -> Result<()> {
+        admit_block(self.deadline)
+    }
     fn compile(plan: &'a Plan, q: &Value) -> Result<Self> {
         for key in q.as_object().ok_or("400 aggregate request")?.keys() {
             if !matches!(
@@ -236,6 +295,8 @@ impl<'a> Query<'a> {
                     | "profile"
                     | "start"
                     | "end"
+                    | "prefer_rollups"
+                    | "max_points"
                     | "interval"
                     | "origin"
                     | "start_us"
@@ -247,14 +308,30 @@ impl<'a> Query<'a> {
             }
         }
         let (start, end, interval) = plan.time.bounds(q)?;
-        let interval = interval
-            .filter(|&x| x > 0)
-            .ok_or("400 positive interval required")?;
         let origin = match (q.get("origin"), q.get("origin_us")) {
             (None, None) => 0,
             (Some(x), None) => x.as_i64().ok_or("400 origin")?,
             (None, Some(x)) => plan.time.micros(x.as_i64().ok_or("400 origin_us")?)?,
             _ => return Err("400 ambiguous origin".into()),
+        };
+        if let Some(prefer) = q.get("prefer_rollups")
+            && (q.get("max_points").is_none() || !prefer.is_boolean())
+        {
+            return Err("400 prefer_rollups requires boolean and max_points".into());
+        }
+        let interval = if let Some(budget) = q.get("max_points") {
+            if interval.is_some() {
+                return Err("400 max_points conflicts with interval".into());
+            }
+            let limit = budget
+                .as_i64()
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or("400 max_points must be 1..100000")?;
+            chart_interval(start, end, origin, limit, plan.time.0)?
+        } else {
+            interval
+                .filter(|&x| x > 0)
+                .ok_or("400 positive interval required")?
         };
         let specs = q["aggregates"]
             .as_array()
@@ -263,15 +340,46 @@ impl<'a> Query<'a> {
         let mut columns = vec!["time".to_string()];
         let mut fields = vec![vec![]; plan.columns.len()];
         let mut metrics = vec![];
+        let mut conditions = vec![];
         let mut mask = 1;
         for spec in specs {
             let pair = spec
                 .as_array()
-                .filter(|v| v.len() == 2 || (v.len() == 3 && v[0] == "percentile"))
+                .filter(|v| (2..=5).contains(&v.len()))
                 .ok_or("400 expected [operation, field]")?;
             let name = pair[0].as_str().ok_or("400 operation")?;
             let field = pair[1].as_str().ok_or("400 field")?;
-            let samples = samples::Samples::parse(name, pair.get(2), metrics.len())?;
+            let condition = name.strip_suffix("_if");
+            let operation = condition.unwrap_or(name);
+            let args = if matches!(operation, "percentile" | "integral" | "time_weighted_avg") {
+                3
+            } else {
+                2
+            };
+            let arity = args + usize::from(condition.is_some());
+            let alias = if condition.is_some() && pair.len() == arity + 1 {
+                Some(
+                    pair[arity]
+                        .as_str()
+                        .filter(|s| valid(s))
+                        .ok_or("400 invalid conditional label")?,
+                )
+            } else if pair.len() == arity {
+                None
+            } else {
+                return Err("400 invalid aggregate arguments".into());
+            };
+            let samples = if condition.is_some() {
+                Some(samples::Samples::conditional(
+                    plan,
+                    operation,
+                    &mut conditions,
+                    &pair[args],
+                    pair.get(2),
+                )?)
+            } else {
+                samples::Samples::parse(name, pair.get(2), metrics.len())?
+            };
             let op = match name {
                 _ if samples.is_some() => Sample,
                 "count" => Count,
@@ -283,28 +391,31 @@ impl<'a> Query<'a> {
                 "last" => Last,
                 _ => return Err("400 unsupported operation".into()),
             };
-            let (col, label) = if field == "*" && op == Count {
-                (0, "count_all".to_owned())
-            } else {
-                let col = plan
-                    .columns
-                    .iter()
-                    .position(|(key, _)| key == field)
-                    .ok_or("400 unknown field")?;
-                (
-                    col,
-                    if name == "percentile" {
-                        format!("p{}_{field}", pair[2])
-                    } else {
-                        format!("{name}_{field}")
-                    },
-                )
-            };
+            let (col, label) =
+                if field == "*" && matches!(name, "count" | "count_if" | "fraction_if") {
+                    (0, format!("{name}_all"))
+                } else {
+                    let col = plan
+                        .columns
+                        .iter()
+                        .position(|(key, _)| key == field)
+                        .ok_or("400 unknown field")?;
+                    (
+                        col,
+                        if operation == "percentile" {
+                            let suffix = if condition.is_some() { "_if" } else { "" };
+                            format!("p{}{suffix}_{field}", pair[2])
+                        } else {
+                            format!("{name}_{field}")
+                        },
+                    )
+                };
+            let label = alias.map(str::to_owned).unwrap_or(label);
             if columns.contains(&label) {
                 return Err("400 duplicate aggregate label".into());
             }
             let kind = plan.columns[col].1.as_str();
-            if op == Sample && kind == "decimal" {
+            if op == Sample && kind == "decimal" && !matches!(name, "count_if" | "fraction_if") {
                 return Err("400 decimal sample measures unsupported".into());
             }
             // Decimal-to-float conversion is lossy and only suitable for
@@ -312,7 +423,8 @@ impl<'a> Query<'a> {
             let float = matches!(kind, "real" | "double precision")
                 || (kind == "decimal"
                     && std::env::var("BREAKTEST_DB_APPROXIMATE_DECIMAL").as_deref() == Ok("1"));
-            if !matches!(op, Count | First | Last)
+            if !matches!(name, "count_if" | "fraction_if")
+                && !matches!(op, Count | First | Last)
                 && !float
                 && !matches!(
                     kind,
@@ -348,6 +460,7 @@ impl<'a> Query<'a> {
         }
         Ok(Self {
             retained: vec![],
+            deadline: None,
             budget: None,
             plan,
             start,
@@ -359,6 +472,8 @@ impl<'a> Query<'a> {
             columnar: columnar(q)?,
             fields,
             metrics,
+            conditions,
+            matched: 0,
             buckets: BTreeMap::new(),
             spans: vec![],
             floats: vec![],
@@ -459,7 +574,15 @@ impl<'a> Query<'a> {
         for &id in &self.fields[col] {
             let m = &mut self.metrics[id];
             if let Some(samples) = &mut m.samples {
-                samples.push(slot, t, v, &mut self.bytes, &mut m.states[slot])?;
+                samples.push(
+                    slot,
+                    t,
+                    v,
+                    &mut self.bytes,
+                    &mut m.states[slot],
+                    m.float,
+                    self.matched,
+                )?;
             } else {
                 m.states[slot].add(m.op, m.float, t, v, &mut self.bytes)?;
             }
@@ -561,7 +684,7 @@ impl<'a> Query<'a> {
         deleted: container::Deleted,
         bounds: Option<(i64, i64)>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         let mut mask = self.mask;
         // Only a verified leaf can prove that every row belongs to one
         // bucket. Its high timestamp is inclusive, the query end exclusive.
@@ -606,6 +729,34 @@ impl<'a> Query<'a> {
                 if self.batch_sum(col, n, data, None) {
                     return Ok(());
                 }
+                // A single fully selected span needs no per-row bucket lookup.
+                // Count non-null integers once and widen before adding, even
+                // for adjacent uint64 values at the top of the range.
+                if let [span] = self.spans.as_slice()
+                    && span.lo == 0
+                    && span.hi == n
+                    && self.fields[col]
+                        .iter()
+                        .all(|&id| matches!(self.metrics[id].op, Count | Sum | Avg))
+                {
+                    let mut sum = 0i128;
+                    let mut count = 0u64;
+                    project::visit_integers(data, n, kind, |_, x| {
+                        if let Some(x) = x {
+                            sum += x;
+                            count += 1;
+                        }
+                    })?;
+                    for &id in &self.fields[col] {
+                        let m = &mut self.metrics[id];
+                        let state = &mut m.states[span.slot];
+                        if m.op != Count {
+                            state.integer += sum;
+                        }
+                        state.count += count;
+                    }
+                    return Ok(());
+                }
                 return project::visit_integers(data, n, kind, |i, x| {
                     let Some(s) = self.spans.get(run).filter(|s| i >= s.lo) else {
                         return;
@@ -645,7 +796,7 @@ impl<'a> Query<'a> {
         times: &[i64],
         mut read: impl FnMut(usize, usize) -> Value,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         self.group(times)?;
         for col in 1..self.fields.len() {
             if self.fields[col].is_empty() {
@@ -793,10 +944,19 @@ impl<'a> Query<'a> {
 
 impl Dataset {
     pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        if q.get("panels").is_some() {
+            return self.panels(q, wire);
+        }
+        if q.get("distribution").is_some() {
+            return self.distribution(q, wire);
+        }
         if ["fill", "calculate", "compare"]
             .iter()
             .any(|k| q.get(*k).is_some())
         {
+            if q["explain"] == "plan" {
+                return Err("400 plan only supports base aggregates".into());
+            }
             return self.series(q, wire);
         }
         self.aggregate_core(q, wire, None)
@@ -808,6 +968,15 @@ impl Dataset {
         wire: Option<&mut Vec<u8>>,
         shared: Option<&Snapshot>,
     ) -> Result<Value> {
+        self.execute(q, wire, shared, None)
+    }
+    fn execute(
+        &self,
+        q: &Value,
+        wire: Option<&mut Vec<u8>>,
+        shared: Option<&Snapshot>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         let started = match q.get("profile") {
             Some(Value::Bool(true)) => Some(Instant::now()),
             None | Some(Value::Bool(false)) => None,
@@ -816,18 +985,33 @@ impl Dataset {
         let table = q["table"].as_str().ok_or("400 table")?;
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let mut query = Query::compile(plan, q)?;
+        query.deadline = deadline;
         let flag = |name: &str, default| {
             q.get(name).map_or(Ok(default), |v| {
                 v.as_bool().ok_or_else(|| format!("400 invalid {name}"))
             })
         };
         let use_rollups = flag("use_rollups", true)?;
-        let explain = flag("explain", false)?;
+        let plan_only = q["explain"] == "plan";
+        let explain = plan_only || flag("explain", false)? || q.get("max_points").is_some();
+        if plan_only && started.is_some() {
+            return Err("400 plan cannot be profiled".into());
+        }
         let owned;
         let snapshot = if let Some(s) = shared {
             s
         } else {
-            owned = self.snapshot(table);
+            owned = if plan_only {
+                Snapshot {
+                    index: self.state.lock().unwrap().index.clone(),
+                    paths: vec![],
+                    frozen: None,
+                    active: vec![],
+                    chunks: vec![],
+                }
+            } else {
+                self.snapshot(table)
+            };
             &owned
         };
         if use_rollups && let Some(index) = &snapshot.index {
@@ -843,6 +1027,7 @@ impl Dataset {
                 .index
                 .as_ref()
                 .is_none_or(|i| i.clean(table, query.start, query.end));
+        let resolution = query.resolve(q, table, snapshot)?;
         let mut profile = started.map(|s| Timings {
             prepare_us: s.elapsed().as_micros(),
             ..Default::default()
@@ -864,8 +1049,18 @@ impl Dataset {
                 names,
                 q.get("filters"),
                 use_rollups && !sampled,
+                plan_only,
+                resolution,
                 explain,
                 profile,
+                wire,
+            );
+        }
+        if plan_only {
+            return finish_response(
+                json!({"columns":query.columns,"plan":query.preview(None, use_rollups,resolution)}),
+                None,
+                None,
                 wire,
             );
         }
@@ -903,10 +1098,15 @@ impl Dataset {
             profile.as_mut().unwrap().read_us = t.elapsed().as_micros();
             Instant::now()
         });
+        let width = query.interval;
         let mut result = query.finish()?;
 
         if explain {
             result["plan"] = json!(report);
+            result["plan"]["bucket_interval"] = json!(width);
+            if let Some(r) = resolution {
+                result["plan"]["resolution"] = r;
+            }
         }
         finish_response(result, profile, finishing, wire)
     }

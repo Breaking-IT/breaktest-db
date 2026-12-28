@@ -303,6 +303,100 @@ impl Index {
         }
         Ok(())
     }
+    // Inspect at most 256 sets of stream roots. A Node length at depth >0
+    // describes an index page, so summing lengths would undercount bytes.
+    pub(super) fn storage_stats(&self) -> crate::StorageStats {
+        let mut streams = vec![];
+        let mut truncated = false;
+        'catalog: for (&period, parts) in &self.partitions {
+            for (shard, part) in parts.iter().enumerate() {
+                for (stream, nodes) in &part.trees {
+                    if streams.len() == 256 {
+                        truncated = true;
+                        break 'catalog;
+                    }
+                    streams.push(crate::StorageStream {
+                        period,
+                        shard,
+                        stream: stream.clone(),
+                        shard_bytes: part.len,
+                        shard_masked_blocks: part.deleted.len(),
+                        blocks: nodes
+                            .iter()
+                            .map(|n| (FANOUT as u64).saturating_pow(n.depth.into()))
+                            .sum(),
+                        first: nodes.iter().map(|n| n.lo).min(),
+                        last: nodes.iter().map(|n| n.hi).max(),
+                    });
+                }
+            }
+        }
+        let mut recommendations = vec![];
+        if self.deferred.is_some() {
+            recommendations.push("Inspect deferred rollup backlog before expiring raw data".into());
+        }
+        if !self.dirty.is_empty() {
+            recommendations.push("Verify rollup repair coverage before retention".into());
+        }
+        if streams.iter().any(|s| s.shard_masked_blocks > 0) {
+            recommendations.push("Preview adaptive maintenance to estimate rewrite cost".into());
+        }
+        if !self.retired.is_empty() {
+            recommendations.push("Check reader lifetimes before reclaiming retired files".into());
+        }
+        crate::StorageStats {
+            partitions: self.partitions.len(),
+            shards: self.files(),
+            committed_bytes: self.bytes(),
+            retired_files: self.retired.len(),
+            dirty_tables: self.dirty.len(),
+            retained_tables: self.retained.len(),
+            streams,
+            truncated,
+            recommendations,
+        }
+    }
+    // A catalog-only preview. Retired files can still be pinned by other
+    // processes, so neither their lengths nor their availability are assumed.
+    pub(super) fn maintenance_plan(&self) -> serde_json::Value {
+        let mut candidates = Vec::new();
+        let mut eligible = 0usize;
+        let mut rewrite = 0u64;
+        let mut drop_bytes = 0u64;
+        let mut waste = 0u64;
+        for (&period, parts) in &self.partitions {
+            let drop = Part::drop_partition(parts);
+            let mut input = 0u64;
+            let mut estimated = 0u64;
+            for part in parts {
+                if drop || part.adaptive_candidate() {
+                    input += part.len;
+                    estimated += part.waste.values().sum::<u64>();
+                }
+            }
+            if input == 0 {
+                continue;
+            }
+            if drop {
+                drop_bytes += input;
+            } else {
+                rewrite += input;
+            }
+            waste += estimated;
+            eligible += 1;
+            if candidates.len() < 128 {
+                candidates.push(
+                    json!({"period":period,"operation":if drop {"retire"} else {"rewrite"},
+                    "shard_bytes":input,"estimated_deleted_bytes":estimated}),
+                );
+            }
+        }
+        json!({"commits":self.commits,"partitions":self.partitions.len(),"retired_files":self.retired.len(),
+            "deferred":self.deferred.as_ref().map(|d|json!({"table":d.table,"rows":d.rows,"blocks":d.blocks,"bytes":d.bytes})),
+            "adaptive":{"eligible_partitions":eligible,"rewrite_input_bytes":rewrite,"retire_only_bytes":drop_bytes,
+            "estimated_deleted_bytes":waste,"truncated":eligible>candidates.len(),"candidates":candidates}})
+    }
+
     pub fn files(&self) -> usize {
         self.partitions.values().map(Vec::len).sum()
     }
@@ -346,6 +440,15 @@ impl Index {
                 result = visit(r);
             });
             result
+        })
+    }
+
+    /// Catalog roots bound the search. An overlap is a planning hint only.
+    pub(super) fn overlaps_stream(&self, key: &str, start: i64, end: i64) -> bool {
+        self.partitions.values().flatten().any(|part| {
+            part.trees
+                .get(key)
+                .is_some_and(|roots| roots.iter().any(|node| node.intersects(start, end)))
         })
     }
 
@@ -613,6 +716,13 @@ impl Index {
     }
 }
 impl Part {
+    fn drop_partition(parts: &[Self]) -> bool {
+        parts.iter().all(|p| p.expired() || p.trees.is_empty())
+    }
+    fn adaptive_candidate(&self) -> bool {
+        !self.deleted.is_empty()
+            && (self.expired() || self.waste.values().sum::<u64>() >= self.len.div_ceil(10))
+    }
     fn expired(&self) -> bool {
         let leaves: u64 = self
             .trees
@@ -1221,7 +1331,7 @@ impl Dataset {
             .map_err(storage)?;
         let mut saved = 0u64;
         for (&period, parts) in &index.partitions {
-            if parts.iter().all(|p| p.expired() || p.trees.is_empty()) {
+            if Part::drop_partition(parts) {
                 for (i, p) in parts.iter().enumerate() {
                     next.retired.push(p.name(period, i));
                     retired += p.len;
@@ -1235,10 +1345,7 @@ impl Dataset {
                 .enumerate()
                 .filter(|(_, part)| !part.deleted.is_empty())
             {
-                if adaptive
-                    && !old.expired()
-                    && old.waste.values().sum::<u64>() < old.len.div_ceil(10)
-                {
+                if adaptive && !old.adaptive_candidate() {
                     skipped += 1;
                     continue;
                 }

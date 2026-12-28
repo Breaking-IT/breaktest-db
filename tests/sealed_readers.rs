@@ -95,6 +95,18 @@ fn stopped_reader_leaves_other_cold_reads_and_live_ingestion_available() {
     }
     let live = create("writing");
     let original = ok("/runs/large/snapshot", json!({}));
+    // A bad query cannot poison the next request or leak its response to a
+    // concurrent reader using the same sealed process.
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                for _ in 0..4 {
+                    assert_eq!(post(address, "/runs/large/query", ADMIN, b"{}", "").0, 400);
+                    assert_eq!(ok("/runs/large/snapshot", json!({}))["sealed"], true);
+                }
+            });
+        }
+    });
     let readers = || {
         ok("/status", json!({}))["sealed_readers"]
             .as_array()

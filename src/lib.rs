@@ -383,3 +383,31 @@ mod tests {
         assert_ne!(f.sum, [0; 32]);
     }
 }
+
+/// Bounded catalog snapshot of committed container data, including masked blocks.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct StorageStats {
+    pub partitions: usize,
+    pub shards: usize,
+    pub committed_bytes: u64,
+    pub retired_files: usize,
+    pub dirty_tables: usize,
+    pub retained_tables: usize,
+    pub truncated: bool,
+    pub streams: Vec<StorageStream>,
+    pub recommendations: Vec<String>,
+}
+
+/// One stream in one shard. Shard totals repeat across its streams.
+/// Bounds are inclusive physical timestamps, not live coverage guarantees.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct StorageStream {
+    pub period: u32,
+    pub shard: usize,
+    pub shard_bytes: u64,
+    pub shard_masked_blocks: usize,
+    pub stream: String,
+    pub blocks: u64,
+    pub first: Option<i64>,
+    pub last: Option<i64>,
+}

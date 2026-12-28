@@ -31,6 +31,8 @@ impl<'a> Query<'a> {
     fn partial(&self, start: i64, end: i64, budget: Arc<Budget>) -> Self {
         Self {
             retained: vec![],
+            conditions: vec![],
+            matched: 0,
             plan: self.plan,
             start,
             end,
@@ -56,6 +58,7 @@ impl<'a> Query<'a> {
             floats: vec![],
             integers: vec![],
             bytes: 0,
+            deadline: self.deadline,
             budget: Some(budget),
         }
     }

@@ -23,17 +23,20 @@ import (
 )
 
 var (
-	routes  = flag.Bool("routes", false, "print PR 36 bucket route and exit")
-	mode    = flag.String("mode", "native", "native or influxql")
-	calls   int
-	baseURL = flag.String("url", "http://127.0.0.1:8099", "BreakTest DB base URL")
-	scale   = flag.Int("scale", 100, "hosts (8 to 10000)")
-	repeats = flag.Int("queries", 5, "timed queries per family")
-	seed    = flag.Int64("seed", 123, "TSBS random seed")
-	rollups = flag.Bool("rollups", false, "maintain minute and hourly summaries")
-	start   = time.Date(2016, 1, 1, 0, 0, 0, 0, time.UTC)
-	end     = start.Add(24 * time.Hour)
-	client  = http.Client{Timeout: 5 * time.Minute}
+	stages        = flag.Bool("stages", false, "report time in HTTP calls and response bytes per timed query")
+	httpElapsed   time.Duration
+	responseBytes int
+	routes        = flag.Bool("routes", false, "print PR 36 bucket route and exit")
+	mode          = flag.String("mode", "native", "native or influxql")
+	calls         int
+	baseURL       = flag.String("url", "http://127.0.0.1:8099", "BreakTest DB base URL")
+	scale         = flag.Int("scale", 100, "hosts (8 to 10000)")
+	repeats       = flag.Int("queries", 5, "timed queries per family")
+	seed          = flag.Int64("seed", 123, "TSBS random seed")
+	rollups       = flag.Bool("rollups", false, "maintain minute and hourly summaries")
+	start         = time.Date(2016, 1, 1, 0, 0, 0, 0, time.UTC)
+	end           = start.Add(24 * time.Hour)
+	client        = http.Client{Timeout: 5 * time.Minute}
 )
 
 const step = 10 * time.Second
@@ -50,6 +53,10 @@ func report(v any)        { fmt.Println(string(encode(v))) }
 
 func post(path string, b []byte) []byte {
 	calls++
+	var before time.Time
+	if *stages {
+		before = time.Now()
+	}
 	token, kind := "BREAKTEST_DB_ADMIN_TOKEN", "application/json"
 	if path == "write" {
 		path = "/write?db=tsbs"
@@ -74,6 +81,10 @@ func post(path string, b []byte) []byte {
 	check(e)
 	if resp.StatusCode/100 != 2 {
 		panic(fmt.Sprintf("%s %s: %s", path, resp.Status, out))
+	}
+	if *stages {
+		httpElapsed += time.Since(before)
+		responseBytes += len(out)
 	}
 	return out
 }
@@ -208,10 +219,13 @@ func run(ref *reference) {
 		var ms []float64
 		var warmup float64
 		var requests int
+		var httpMS []float64
+		var sizes []int
 		for i := 0; i <= *repeats; i++ {
 			q := filler.Fill(g.GenerateEmptyQuery()).(*cpuQuery)
 			fingerprint.Write(encode(q.request))
 			calls = 0
+			httpElapsed, responseBytes = 0, 0
 			t := time.Now()
 			var rows []row
 			if *mode == "influxql" {
@@ -225,13 +239,23 @@ func run(ref *reference) {
 				warmup = elapsed
 			} else {
 				requests += calls
+				if *stages {
+					httpMS = append(httpMS, httpElapsed.Seconds()*1000)
+					sizes = append(sizes, responseBytes)
+				}
 				ms = append(ms, elapsed)
 			}
 			q.Release()
 		}
 		slices.Sort(ms)
 		pct := func(p float64) float64 { return ms[int(math.Ceil(p*float64(len(ms))))-1] }
-		report(object{"query": family.name, "timed_http_calls": requests, "warmup_ms": warmup, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)})
+		result := object{"query": family.name, "timed_http_calls": requests, "warmup_ms": warmup, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)}
+		if *stages {
+			// samples_ms is sorted. Keep these arrays in original request order.
+			result["http_ms"] = httpMS
+			result["response_bytes"] = sizes
+		}
+		report(result)
 	}
 }
 func main() {

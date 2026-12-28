@@ -210,3 +210,18 @@ impl Database {
             .committed_f64(&self.root, id, table, start, end)
     }
 }
+
+impl Database {
+    /// Read committed container statistics without decoding data blocks.
+    /// Returns None when no container catalog exists.
+    pub fn storage_stats(&self, id: &str) -> Result<Option<crate::StorageStats>> {
+        if !datasets::valid(id) {
+            return Err("400 invalid dataset".into());
+        }
+        let mut status = self.admin(
+            &format!("/datasets/{id}/status"),
+            &json!({"storage_stats":true}),
+        )?;
+        serde_json::from_value(status["storage_stats"].take()).map_err(|e| e.to_string())
+    }
+}

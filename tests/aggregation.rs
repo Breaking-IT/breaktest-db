@@ -771,6 +771,10 @@ fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
         &json!({"dry_run":false,"confirmation":p["confirmation"]}),
     )
     .unwrap();
+    let preview = call(&db, "status", &json!({"maintenance_plan":true})).unwrap();
+    let adaptive = &preview["maintenance_plan"]["adaptive"];
+    assert_eq!(adaptive["eligible_partitions"], 1);
+    assert_eq!(adaptive["candidates"][0]["operation"], "rewrite");
     // Only the first block in this disposable shard is dead. Its payload
     // checksum would reject a reader that still touched the obsolete bytes.
     let mut f = fs::OpenOptions::new()
@@ -784,6 +788,7 @@ fn dead_leaf_is_never_read_even_during_adaptive_reclamation() {
     let kept = json!([[2, 3, "keep"], [3, 4, "keep"]]);
     assert_eq!(call(&db, "query", &query).unwrap()["rows"], kept);
     let result = call(&db, "compact", &json!({"confirm":true,"adaptive":true})).unwrap();
+    assert_eq!(result["bytes_retired"], adaptive["rewrite_input_bytes"]);
     assert!(
         result["bytes_retired"].as_u64().unwrap() > result["bytes_published"].as_u64().unwrap()
     );
@@ -1196,6 +1201,17 @@ fn percentiles_share_one_sample_buffer_per_field() {
         .collect();
     let q = json!({"table":"points","start":0,"end":80000,"interval":80000,"aggregates":specs});
     let result = call(&db, "aggregate", &q).unwrap();
+    let mut conditional = q.clone();
+    conditional["aggregates"] = json!(
+        ranks
+            .iter()
+            .map(|p| json!(["percentile_if", "watts", p, ["state", "is_null"]]))
+            .collect::<Vec<_>>()
+    );
+    conditional["explain"] = json!(true);
+    let shared = call(&db, "aggregate", &conditional).unwrap();
+    assert_eq!(shared["plan"]["conditional_distributions"], 1);
+    assert_eq!(shared["rows"], result["rows"]);
     for (i, p) in ranks.iter().enumerate() {
         assert_eq!(
             result["rows"][0][i + 1],
@@ -1688,5 +1704,766 @@ fn dictionary_sorts_and_falls_back_after_256_keys() {
     for (i, &id) in codes.iter().enumerate() {
         assert_eq!(out["data"][0][i], format!("k{}", i / 2));
         assert_eq!(out["data"][1][id as usize], i % 3);
+    }
+}
+
+#[test]
+fn conditional_and_shared_statistics_preserve_groups_and_nulls() {
+    let dir = Temp::new("conditional");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":30,"interval":10,
+        "aggregates":[["count_if","*",["state","eq","on"]],["fraction_if","watts",["watts","gt",1]],
+        ["sum_if","watts",["state","eq","on"]],["avg_if","watts",["state","eq","on"]],
+        ["min_if","watts",["state","eq","on"]],["max_if","watts",["state","eq","on"]],
+        ["percentile_if","watts",90,["state","eq","on"]],["variance_sample","watts"],
+        ["stddev","watts"],["stddev_sample","watts"],["variance","watts"],["p50","watts"]]});
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+    append(
+        &db,
+        json!([[1, 1, "on"], [1, 3, "on"], [10, 2, "off"], [20, null, "on"]]),
+    );
+    let expected = json!([
+        [0, 2, 0.5, 4, 2.0, 1, 3, 3, 2.0, 1.0, 2f64.sqrt(), 1.0, 1],
+        [
+            10, 0, 1.0, null, null, null, null, null, null, 0.0, null, 0.0, 2
+        ],
+        [
+            20, 1, null, null, null, null, null, null, null, null, null, null, null
+        ]
+    ]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    q["group_by"] = json!(["state"]);
+    q["filters"] = json!([["watts", "is_not_null"]]);
+    append(&db, json!([[0, 2, "on"]]));
+    let before = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(before["rows"][0][2], 3);
+    assert_eq!(before["rows"][0][4], 6);
+    call(&db, "flush", &json!({})).unwrap();
+    drop(db);
+    assert_eq!(call(&dir.db(true), "aggregate", &q).unwrap(), before);
+}
+
+#[test]
+fn chart_budget_and_catalog_previews() {
+    let dir = Temp::new("preview");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!((0..100).map(|t| json!([t, t, "on"])).collect::<Vec<_>>()),
+    );
+    let mut q = json!({"table":"points","start":1,"end":99,"max_points":10,"aggregates":[["avg","watts"]],"explain":"plan"});
+    let plan = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(plan["plan"]["candidate_interval"], 10);
+    assert_eq!(plan["plan"]["projected_columns"], json!(["time", "watts"]));
+    assert!(plan.get("rows").is_none());
+    q["aggregates"] = json!([["count_if", "*", ["state", "eq", "on"]]]);
+    let plan = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(plan["plan"]["projected_columns"], json!(["time", "state"]));
+    assert_eq!(plan["plan"]["raw_reason"], "raw_samples_required");
+    q["aggregates"] = json!([["avg", "watts"]]);
+    q["explain"] = json!(true);
+    call(&db, "flush", &json!({})).unwrap();
+    for i in 1..40 {
+        q["origin"] = json!(-i);
+        q["max_points"] = json!(i);
+        let got = call(&db, "aggregate", &q).unwrap();
+        assert!(got["rows"].as_array().unwrap().len() <= i as usize);
+        let mut raw = q.clone();
+        raw.as_object_mut().unwrap().remove("max_points");
+        raw["interval"] = got["plan"]["bucket_interval"].clone();
+        raw["use_rollups"] = json!(false);
+        assert_eq!(got["rows"], call(&db, "aggregate", &raw).unwrap()["rows"]);
+    }
+    for bad in [
+        json!({"max_points":0}),
+        json!({"max_points":true}),
+        json!({"interval":1}),
+        json!({"aggregates":[["sum_if","watts",["missing","gt",1]]]}),
+        json!({"aggregates":[["percentile_if","watts",101,["state","is_null"]]]}),
+        json!({"aggregates":[["count_if","*"]]}),
+        json!({"aggregates":[["variance","watts",1]]}),
+    ] {
+        let mut invalid = q.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        assert!(
+            call(&db, "aggregate", &invalid)
+                .unwrap_err()
+                .starts_with("400")
+        );
+    }
+    let status = call(&db, "status", &json!({"maintenance_plan":true})).unwrap();
+    assert_eq!(
+        status["maintenance_plan"]["adaptive"]["eligible_partitions"],
+        0
+    );
+    assert_eq!(status["maintenance_plan"]["partitions"], 1);
+    assert!(
+        call(&db, "status", &json!({}))
+            .unwrap()
+            .get("maintenance_plan")
+            .is_none()
+    );
+}
+
+#[test]
+fn series_windows_follow_fill_and_restart_per_group() {
+    let dir = Temp::new("windows");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!([
+            [30, 4, "a"],
+            [0, 1, "a"],
+            [10, 2, "a"],
+            [0, 7, "b"],
+            [40, 8, "a"]
+        ]),
+    );
+    let mut q = json!({"table":"points","start":0,"end":50,"max_points":5,
+        "group_by":["state"],"fill":"null","aggregates":[["sum","watts"]],
+        "calculate":[["prior","sum_watts","lag",1],["next","sum_watts","lead",1],
+        ["change","sum_watts","difference",1],["smooth","sum_watts","moving_avg",3],
+        ["total","sum_watts","moving_sum",3]]});
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(result["bucket_interval"], 10);
+    assert_eq!(
+        result["rows"][0],
+        json!([0, "a", 1, null, 2, null, 1.0, 1.0])
+    );
+    assert_eq!(
+        result["rows"][2],
+        json!([10, "a", 2, 1, null, 1.0, 1.5, 3.0])
+    );
+    assert_eq!(
+        result["rows"][6],
+        json!([30, "a", 4, null, 8, null, 3.0, 6.0])
+    );
+    assert_eq!(
+        result["rows"][7],
+        json!([30, "b", null, null, null, null, null, null])
+    );
+    assert_eq!(
+        result["rows"][8],
+        json!([40, "a", 8, 4, null, 4.0, 6.0, 12.0])
+    );
+    q["calculate"][0][3] = json!(0);
+    assert!(call(&db, "aggregate", &q).is_err());
+}
+
+#[test]
+fn conditional_filters_match_independent_scans_across_block_boundaries() {
+    let dir = Temp::new("conditional-float");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &spec).unwrap();
+    let rows: Vec<_> = (0..257)
+        .map(|i| {
+            json!([
+                (i * 79) % 72,
+                if i % 11 == 0 {
+                    Value::Null
+                } else {
+                    json!(i as f64 - 125.5)
+                },
+                if i % 7 == 0 { "a" } else { "b" }
+            ])
+        })
+        .collect();
+    append(&db, json!(rows));
+    let mut q = json!({"table":"points","start":1,"end":69,"interval":9,"group_by":["state"],
+        "aggregates":[["count_if","*",["watts","gte",0.0]],["sum_if","watts",["watts","gte",0.0]],
+        ["percentile_if","watts",95,["watts","gte",0.0]]]});
+    let live = call(&db, "aggregate", &q).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), live);
+    q["aggregates"] = json!([["count", "*"], ["sum", "watts"], ["p95", "watts"]]);
+    q["filters"] = json!([["watts", "gte", 0.0]]);
+    let filtered = call(&db, "aggregate", &q).unwrap();
+    let occupied: Vec<_> = live["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row[2] != 0)
+        .collect();
+    assert_eq!(json!(occupied), filtered["rows"]);
+}
+
+#[test]
+fn conditional_aliases_cover_all_mask_bits_and_validate_before_reading() {
+    let dir = Temp::new("conditional-bits");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0, 1, "a"], [0, 63, "b"], [1, null, "a"]]));
+    let measures: Vec<_> = (0..64)
+        .map(|i| {
+            json!([
+                "count_if",
+                "*",
+                ["watts", "gte", i],
+                format!("threshold_{i}")
+            ])
+        })
+        .collect();
+    let mut q = json!({"table":"points","start":0,"end":2,"interval":2,"aggregates":measures});
+    let live = call(&db, "aggregate", &q).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), live);
+    assert_eq!(live["rows"][0][1], 2);
+    assert_eq!(live["rows"][0][64], 1);
+    for invalid in [json!("time"), json!(null), json!("threshold_1"), json!(42)] {
+        q["aggregates"][0][3] = invalid;
+        assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+    }
+}
+
+#[test]
+fn filtered_keys_match_pending_rows_and_respect_all_conditions() {
+    let dir = Temp::new("fixed-predicates");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false],
+        ["site", "text", true],
+        ["device", "text", true],
+        ["watts", "int64", true],
+        ["floor", "int32", true]
+    ]);
+    spec["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &spec).unwrap();
+    let rows: Vec<_> = (0..257)
+        .map(|i| {
+            json!([
+                i,
+                if i % 3 == 0 { None } else { Some("west") },
+                format!("d{}", i % 7),
+                i % 13,
+                i % 5
+            ])
+        })
+        .collect();
+    append(&db, json!(rows));
+    let mut q = json!({"table":"points","start":5,"end":225,"interval":45,
+        "group_by":["device","site"],"filters":[["site","eq","west"],["site","starts_with","w"],
+        ["floor","gte",2],["floor","lt",4]],"aggregates":[["p95","watts"],["count","*"]]});
+    let live = call(&db, "aggregate", &q).unwrap();
+    assert!(live["rows"].as_array().unwrap().len() > 10);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), live);
+    q["filters"][0] = json!(["site", "in", ["west"]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), live);
+    q["filters"][1] = json!(["site", "ne", "west"]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+}
+
+#[test]
+fn shared_conditions_preserve_typed_targets_and_distinct_ranks() {
+    let dir = Temp::new("share_conditions");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["tables"]["points"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["n", "uint64", true]));
+    call(&db, "create", &spec).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":10,"interval":10,"group_by":["state"],"explain":true,
+        "aggregates":[["count_if","*",["watts","gt",1]],["avg_if","watts",["watts","gt",1.0]],
+        ["percentile_if","watts",50,["watts","gt",1.0],"a"],["percentile_if","watts",90,["watts","gt",1],"b"],
+        ["percentile_if","n",90,["watts","gt",1]],["percentile_if","n",90,["watts","gt",3],"hot"],
+        ["fraction_if","*",["watts","is_null"]]]});
+    append(
+        &db,
+        json!([
+            [0, null, "s", null],
+            [1, 2.0, "s", u64::MAX],
+            [2, 4.0, "s", 9],
+            [3, null, "t", 7]
+        ]),
+    );
+    let before = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(before["plan"]["conditional_predicates"], 3);
+    assert_eq!(before["plan"]["conditional_distributions"], 3);
+    assert_eq!(
+        before["rows"],
+        json!([
+            [0, "s", 2, 3.0, 2.0, 4.0, u64::MAX, 9, 1. / 3.],
+            [0, "t", 0, null, null, null, null, null, 1.0]
+        ])
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    q["filters"] = json!([["state", "eq", "s"]]);
+    let after = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(after["rows"], json!([before["rows"][0]]));
+}
+
+#[test]
+fn prefer_rollups_uses_occupied_stream_and_keeps_budget_and_retention() {
+    let dir = Temp::new("prefer");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][0][1] = json!("timestamp_ms");
+    spec["settings"]["max_block_rows"] = json!(64);
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[30,60]}});
+    spec["grouped_rollups"] =
+        json!({"points":{"dimensions":["state"],"fields":["watts"],"intervals":[30]}});
+    call(&db, "create", &spec).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":120,"max_points":12,"prefer_rollups":true,"aggregates":[["avg","watts"]]});
+    append(
+        &db,
+        json!((0..120).map(|t| json!([t, t, "a"])).collect::<Vec<_>>()),
+    );
+    let initial = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(initial["plan"]["bucket_interval"], 10);
+    call(&db, "flush", &json!({})).unwrap();
+    let got = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(got["plan"]["bucket_interval"], 30);
+    assert_eq!(got["plan"]["raw_blocks"], 0);
+    assert_eq!(got["plan"]["resolution"]["initial_interval"], 10);
+    for budget in [1, 2, 3, 7, 12, 100] {
+        let mut grouped = q.clone();
+        grouped["group_by"] = json!(["state"]);
+        grouped["filters"] = json!([["state", "eq", "a"]]);
+        grouped["start"] = json!(1);
+        grouped["max_points"] = json!(budget);
+        let got = call(&db, "aggregate", &grouped).unwrap();
+        assert!(got["rows"].as_array().unwrap().len() <= budget);
+        if budget == 12 {
+            assert_eq!(got["plan"]["interval"], 30);
+        }
+        for key in ["max_points", "prefer_rollups"] {
+            grouped.as_object_mut().unwrap().remove(key);
+        }
+        grouped["interval"] = got["plan"]["bucket_interval"].clone();
+        grouped["use_rollups"] = json!(false);
+        assert_eq!(
+            got["rows"],
+            call(&db, "aggregate", &grouped).unwrap()["rows"]
+        );
+    }
+    for (field, val) in [
+        ("origin", json!(1)),
+        ("filters", json!([["watts", "gt", 0]])),
+        ("use_rollups", json!(false)),
+        ("aggregates", json!([["count_if", "*", ["watts", "gt", 2]]])),
+    ] {
+        let mut raw = q.clone();
+        raw[field] = val;
+        assert_eq!(
+            call(&db, "aggregate", &raw).unwrap()["plan"]["bucket_interval"],
+            if field == "origin" { 20 } else { 10 }
+        );
+    }
+    let del = call(
+        &db,
+        "delete",
+        &json!({"dry_run":true,"tables":["points"],"end":120,"mode":"raw_only"}),
+    )
+    .unwrap();
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":del["confirmation"]}),
+    )
+    .unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], got["rows"]);
+    q["prefer_rollups"] = json!(false);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("409"));
+}
+
+#[test]
+fn automatic_resolution_validates_inputs_and_falls_back_without_coverage() {
+    let dir = Temp::new("automatic-fallback");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0, 1, "a"], [3, 2, "b"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":i64::MAX,"max_points":1,
+        "aggregates":[["max","watts"]],"prefer_rollups":true});
+    let got = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(got["rows"], json!([[0, 2]]));
+    assert_eq!(
+        got["plan"]["resolution"]["reason"],
+        "no_compatible_coverage"
+    );
+    q["end"] = json!(10);
+    q["max_points"] = json!(3);
+    q["fill"] = json!("null");
+    let filled = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(filled["bucket_interval"], 5);
+    assert_eq!(filled["resolution"]["max_points"], 3);
+    assert_eq!(filled["rows"], json!([[0, 2], [5, null]]));
+    q["prefer_rollups"] = json!("yes");
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+    q["prefer_rollups"] = json!(true);
+    q.as_object_mut().unwrap().remove("max_points");
+    q["interval"] = json!(5);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+}
+
+#[test]
+#[ignore = "million-row conditional sample budget"]
+fn four_conditional_ranks_fit_once_but_four_distinct_distributions_do_not() {
+    let dir = Temp::new("conditional-budget");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(8192);
+    call(&db, "create", &spec).unwrap();
+    // 1,060,000 samples fit once. Four buffers would need 33,920,000 bytes.
+    for block in 0..53 {
+        append(
+            &db,
+            Value::Array(
+                (0..20000)
+                    .map(|i| {
+                        let t = block * 20000 + i;
+                        json!([t, t - 530000, null])
+                    })
+                    .collect(),
+            ),
+        );
+        if block % 5 == 4 {
+            call(&db, "flush", &json!({})).unwrap();
+        }
+    }
+    call(&db, "flush", &json!({})).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":1060000,"interval":1060000,"aggregates":
+        ([50,90,95,99]).map(|p|json!(["percentile_if","watts",p,["watts","gte",-530000]]))});
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, -1, 423999, 476999, 519399]])
+    );
+    for i in 0..4 {
+        q["aggregates"][i][3][2] = json!(-530000 - i as i64);
+    }
+    assert!(
+        call(&db, "aggregate", &q)
+            .unwrap_err()
+            .contains("narrow dataset aggregation")
+    );
+}
+
+#[test]
+fn historical_frequency_merge() {
+    let dir = Temp::new("frequencies");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["grouped_rollups"] =
+        json!({"points":{"dimensions":["state","watts"],"fields":["watts"],"intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":20,"interval":20,"group_by":["state"],"distribution":{"field":"watts","max_bins":3,"percentiles":[0,50,95,100],"histogram":true},"explain":true});
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+    append(
+        &db,
+        json!([[0, -5, "a"], [3, null, "a"], [11, 7, "a"], [14, null, "b"]]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    append(
+        &db,
+        json!([[1, -5, "a"], [10, 100, "a"], [5, 88, "delete"]]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    let delete = |body: Value| {
+        let p = call(&db, "delete", &body).unwrap();
+        call(
+            &db,
+            "delete",
+            &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+        )
+        .unwrap();
+    };
+    delete(json!({"tables":["points"],"dry_run":true,"filters":[["state","eq","delete"]]}));
+    let expected = json!([
+        [
+            0,
+            "a",
+            4,
+            1,
+            3,
+            12,
+            -5,
+            -5,
+            100,
+            100,
+            [[-5, 2], [7, 1], [100, 1]]
+        ],
+        [0, "b", 0, 1, 0, null, null, null, null, null, []]
+    ]);
+    let r = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(r["rows"], expected);
+    assert_eq!(r["plan"]["raw_blocks"], 0);
+    assert!(r["plan"]["summary_blocks"].as_u64().unwrap() > 0);
+    for start in 0..20 {
+        let mut x = q.clone();
+        x["start"] = json!(start);
+        let got = call(&db, "aggregate", &x).unwrap();
+        x["use_rollups"] = json!(false);
+        assert_eq!(got["rows"], call(&db, "aggregate", &x).unwrap()["rows"]);
+    }
+    q["distribution"]["max_bins"] = json!(2);
+    assert!(call(&db, "aggregate", &q).unwrap_err().contains("max_bins"));
+    q["distribution"]["max_bins"] = json!(3);
+    delete(json!({"dry_run":true,"tables":["points"],"end":20,"mode":"raw_only"}));
+    drop(db);
+    let db = dir.db(true);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    q["start"] = json!(1);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("409"));
+}
+#[test]
+fn frequency_extremes_and_limits() {
+    let dir = Temp::new("freq_u64");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("uint64");
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([[0, 0, null], [1, u64::MAX, null], [2, null, null]]),
+    );
+    let mut q = json!({"table":"points","start":0,"end":10,"interval":10,"distribution":{"field":"watts","max_bins":2,"percentiles":[25,75]}});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&db, "aggregate", &q).unwrap()["rows"],
+            json!([[0, 2, 1, 2, u64::MAX, 0, u64::MAX]])
+        );
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    for bad in [json!([101]), json!([50, 50]), json!("50")] {
+        q["distribution"]["percentiles"] = bad;
+        assert!(call(&db, "aggregate", &q).is_err());
+    }
+}
+
+#[test]
+fn irregular_energy_and_sparse_derivatives() {
+    let dir = Temp::new("weight");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][0][1] = json!("timestamp_ms");
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([
+            [1500, 6, "a"],
+            [0, 2, "a"],
+            [500, 4, "a"],
+            [500, 4, "a"],
+            [1800, null, "a"],
+            [1900, 10, "a"],
+            [4000, 20, "a"],
+            [5100, 3, "a"]
+        ]),
+    );
+    let mut q = json!({"table":"points","start":0,"end":10000,"interval":5000,"aggregates":[["time_weighted_avg","watts",{"interpolation":"linear","max_gap":1000}],["integral","watts",{"interpolation":"linear","max_gap":1000}]]});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&db, "aggregate", &q).unwrap()["rows"],
+            json!([[0, 6.5 / 1.5, 6.5], [5000, null, null]])
+        );
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    q["aggregates"][1][2]["interpolation"] = json!("step");
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"][0][2], 5.);
+    append(&db, json!([[500, 8, "a"]]));
+    assert!(
+        call(&db, "aggregate", &q)
+            .unwrap_err()
+            .contains("conflicting")
+    );
+    q["aggregates"] = json!([["max", "watts"]]);
+    q["interval"] = json!(1000);
+    q["calculate"] = json!([
+        ["speed", "max_watts", "derivative", 1],
+        ["positive", "max_watts", "non_negative_derivative", 1]
+    ]);
+    let r = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(r["rows"][2], json!([4000, 20, 10. / 3., 10. / 3.]));
+    assert_eq!(r["rows"][3], json!([5000, 3, -17., null]));
+}
+
+#[test]
+fn dashboard_views_match_independent_queries() {
+    let dir = Temp::new("dashboard");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0, 1, "a"], [3, 3, "a"], [12, null, "b"]]));
+    let mut q = json!({"table":"points","start":0,"end":20,"interval":10,"group_by":["state"],"panels":[[["avg","watts"],["max","watts"]],[["max","watts"],["p95","watts"]]]});
+    let r = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(r["panels"], json!([[0, 1, 2, 3], [0, 1, 3, 4]]));
+    for i in 0..2 {
+        let mut base = q.clone();
+        base.as_object_mut().unwrap().remove("panels");
+        base["aggregates"] = q["panels"][i].clone();
+        let single = call(&db, "aggregate", &base).unwrap();
+        for (row, want) in r["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(single["rows"].as_array().unwrap())
+        {
+            let got: Vec<_> = r["panels"][i]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|idx| row[idx.as_u64().unwrap() as usize].clone())
+                .collect();
+            assert_eq!(&json!(got), want);
+        }
+    }
+    q["timeout_ms"] = json!(0);
+    assert!(call(&db, "aggregate", &q).is_err());
+    q["timeout_ms"] = json!(1000);
+    q["panels"] = json!(vec![json!([["avg", "watts"]]); 9]);
+    assert!(call(&db, "aggregate", &q).is_err());
+}
+
+#[test]
+fn catalog_stream_counts_include_indexed_subtrees() {
+    let dir = Temp::new("catalog_stats");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!((0..40).map(|i| json!([i, i, "a"])).collect::<Vec<_>>()),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    let plain = call(&db, "status", &json!({})).unwrap();
+    assert!(plain.get("storage_stats").is_none());
+    assert!(call(&db, "status", &json!({"storage_stats":1})).is_err());
+    drop(db);
+    let db = dir.db(true);
+    let stats = db.storage_stats("test").unwrap().unwrap();
+    assert_eq!(
+        stats.committed_bytes,
+        plain["container_bytes"].as_u64().unwrap()
+    );
+    assert!(!stats.truncated);
+    let raw = stats
+        .streams
+        .iter()
+        .find(|s| s.stream == "points/0")
+        .unwrap();
+    assert_eq!((raw.blocks, raw.first, raw.last), (20, Some(0), Some(39)));
+    assert!(db.storage_stats("test/status").is_err());
+}
+
+#[test]
+fn frequency_backfill_consolidation_matches_raw_order_statistics() {
+    let dir = Temp::new("rebuild_frequency");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    spec["settings"]["max_block_rows"] = json!(64);
+    spec["grouped_rollups"] =
+        json!({"points":{"dimensions":["watts","state"],"fields":["watts"],"intervals":[60]}});
+    call(&db, "create", &spec).unwrap();
+    let mut seed = 741u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed >> 32
+    };
+    for _ in 0..3 {
+        let rows = (0..400)
+            .map(|_| {
+                let value = (next() % 23) as i64 - 11;
+                json!([
+                    next() % 600,
+                    (value != 0).then_some(value),
+                    format!("s{}", next() % 5)
+                ])
+            })
+            .collect::<Vec<_>>();
+        append(&db, json!(rows));
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    let raw = json!({"table":"points","start":0,"end":600,"interval":120,"group_by":["state"],"aggregates":[["count","watts"],["p50","watts"],["p95","watts"]],"use_rollups":false});
+    let verify = |db: &Embedded, start: u64, end: u64| {
+        let mut q = raw.clone();
+        q["start"] = json!(start);
+        q["end"] = json!(end);
+        let reference = call(db, "aggregate", &q).unwrap();
+        q.as_object_mut().unwrap().remove("aggregates");
+        q["use_rollups"] = json!(true);
+        q["distribution"] = json!({"field":"watts","max_bins":23,"percentiles":[50,95]});
+        let got = call(db, "aggregate", &q).unwrap();
+        let projected: Vec<_> = got["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| json!([r[0], r[1], r[2], r[6], r[7]]))
+            .collect();
+        assert_eq!(json!(projected), reference["rows"]);
+    };
+    verify(&db, 0, 600);
+    call(&db,"compact",&json!({"confirm":true,"consolidate_grouped":{"table":"points","period":197001,"interval":60}})).unwrap();
+    drop(db);
+    let db = dir.db(true);
+    verify(&db, 0, 600);
+    for _ in 0..16 {
+        verify(&db, next() % 300, 300 + next() % 301);
+    }
+}
+
+#[test]
+fn shared_panels_observe_one_prefix_during_flushes() {
+    let dir = Temp::new("panel_prefix");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0, 1, "a"]]));
+    let q = json!({"table":"points","start":0,"end":1000,"interval":1000,"panels":[[["sum","watts"]],[["count","*"],["max","watts"]]]});
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 2..=40 {
+                append(&db, json!([[i, i, "a"]]));
+                if i % 10 == 0 {
+                    call(&db, "flush", &json!({})).unwrap();
+                }
+            }
+        });
+        for _ in 0..60 {
+            let r = call(&db, "aggregate", &q).unwrap();
+            let row = &r["rows"][0];
+            let n = row[2].as_u64().unwrap();
+            assert_eq!(row[3], n);
+            assert_eq!(row[1], n * (n + 1) / 2);
+        }
+    });
+}
+
+#[test]
+fn weighted_options_edges_and_overflow() {
+    let dir = Temp::new("weight_overflow");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[0, f64::MAX, "a"], [2, f64::MAX, "a"]]));
+    let mut q = json!({"table":"points","start":0,"end":3,"interval":10,"aggregates":[["integral","watts",{"interpolation":"linear","max_gap":2}]]});
+    assert!(call(&db, "aggregate", &q).unwrap_err().contains("overflow"));
+    q["start"] = json!(1);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, null]])
+    );
+    for options in [
+        json!({"interpolation":"linear","max_gap":0}),
+        json!({"interpolation":"step"}),
+        json!({"interpolation":"nearest","max_gap":1}),
+        json!({"interpolation":"step","max_gap":1,"ignore_nulls":true}),
+    ] {
+        q["aggregates"][0][2] = options;
+        assert!(call(&db, "aggregate", &q).is_err());
     }
 }

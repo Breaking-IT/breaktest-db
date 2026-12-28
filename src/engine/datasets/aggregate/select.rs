@@ -82,6 +82,175 @@ impl Query<'_> {
         self.metrics.iter().any(|m| matches!(m.op, First | Last))
     }
 
+    pub(super) fn resolve(
+        &mut self,
+        q: &Value,
+        table: &str,
+        snapshot: &Snapshot,
+    ) -> Result<Option<Value>> {
+        if q["prefer_rollups"] != true {
+            return Ok(None);
+        }
+        let initial = self.interval;
+        let budget = q["max_points"].as_i64().ok_or("400 max_points")?;
+        let (width, source, reason) = self.resolution(q, table, snapshot, budget)?;
+        self.interval = width;
+        Ok(Some(
+            json!({"max_points":budget,"initial_interval":initial,"bucket_interval":width,
+            "rollup_interval":source,"reason":reason}),
+        ))
+    }
+
+    fn resolution(
+        &mut self,
+        q: &Value,
+        table: &str,
+        snapshot: &Snapshot,
+        budget: i64,
+    ) -> Result<(i64, Option<i64>, &'static str)> {
+        let initial = self.interval;
+        let fallback = |reason| Ok((initial, None, reason));
+        if q["use_rollups"] == false {
+            return fallback("rollups_disabled");
+        }
+        if self.metrics.iter().any(|m| m.op == Sample) {
+            return fallback("raw_samples_required");
+        }
+        let Some(index) = &snapshot.index else {
+            return fallback("no_calendar_index");
+        };
+        if !index.clean(table, self.start, self.end) {
+            return fallback("modified_range");
+        }
+        let grouped = q.get("group_by").is_some() || q.get("filters").is_some();
+        let mut dims = vec![];
+        let mut widths = vec![];
+        if grouped {
+            if let Some(keys) = q.get("group_by") {
+                let names: Vec<String> =
+                    serde_json::from_value(keys.clone()).map_err(|_| "400 group_by")?;
+                dims = rollup::dimensions(&names, &self.plan.columns)?;
+            }
+            filters::filters(self.plan, q.get("filters"), &mut dims, false)?;
+            if let Some(g) = &self.plan.grouped {
+                widths.extend_from_slice(&g.measures.widths);
+            }
+        } else {
+            if let Some(levels) = &self.plan.summaries {
+                widths.extend_from_slice(&levels.widths);
+            }
+            if let Some((_, _, levels)) = &self.plan.rollup {
+                widths.extend_from_slice(levels);
+            }
+        }
+        let retained = index.retained(table, self.start, self.end);
+        let mut candidates = BTreeSet::from([initial]);
+        let span = self.end - self.start;
+        for level in widths {
+            // At most eight widths per stream. Include the level itself for
+            // order-sensitive float sums, and multiples for mergeable states.
+            candidates.insert(level);
+            for target in [1 + (span - 1) / budget, initial] {
+                let n = 1 + (target - 1) / level;
+                for k in [n, n.saturating_add(1)] {
+                    if let Some(w) = k.checked_mul(level) {
+                        candidates.insert(w);
+                    }
+                }
+            }
+        }
+        for width in candidates {
+            if !retained && width > initial.saturating_mul(4) {
+                break;
+            }
+            self.interval = width;
+            if (i128::from(self.lower(self.end - 1)?) - i128::from(self.lower(self.start)?))
+                / i128::from(width)
+                >= i128::from(budget)
+            {
+                continue;
+            }
+            let Some(mut choice) = self.choose(grouped.then_some(&dims)) else {
+                continue;
+            };
+            if grouped
+                && let Some(d) = &index.deferred
+                && d.table == table
+                && d.lo < choice.hi
+                && d.hi >= choice.lo
+            {
+                let phase = self.origin.rem_euclid(choice.width);
+                choice.hi = (d.lo - (d.lo - phase).rem_euclid(choice.width)).max(choice.lo);
+            }
+            if choice.lo >= choice.hi
+                || index.retained(table, self.start, choice.lo) && self.start < choice.lo
+                || index.retained(table, choice.hi, self.end) && choice.hi < self.end
+            {
+                continue;
+            }
+            let prefix = match choice.source {
+                Source::Wide if grouped => "#",
+                Source::Wide => "@",
+                Source::Dimension(_) => "",
+            };
+            if index.overlaps_stream(
+                &format!("{prefix}{table}/{}", choice.width),
+                choice.lo,
+                choice.hi,
+            ) {
+                return Ok((
+                    width,
+                    Some(choice.width),
+                    if width == initial {
+                        "automatic_compatible"
+                    } else if retained {
+                        "retained_history"
+                    } else {
+                        "compatible_rollup"
+                    },
+                ));
+            }
+        }
+        fallback("no_compatible_coverage")
+    }
+
+    pub(super) fn preview(
+        &self,
+        dims: Option<&[usize]>,
+        enabled: bool,
+        resolution: Option<Value>,
+    ) -> Value {
+        let candidate = if enabled { self.choose(dims) } else { None };
+        let mask = dims
+            .unwrap_or_default()
+            .iter()
+            .fold(self.mask, |m, &col| m | (1 << col));
+        let projected: Vec<_> = self
+            .plan
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(col, _)| mask & (1 << col) != 0)
+            .map(|(_, (name, _))| name)
+            .collect();
+        let reason = if self.metrics.iter().any(|m| m.op == Sample) {
+            Some("raw_samples_required")
+        } else if !enabled {
+            Some("disabled_or_modified_range")
+        } else if candidate.is_none() {
+            Some("no_compatible_complete_bucket")
+        } else {
+            None
+        };
+        let mut result = json!({"executed":false,"bucket_interval":self.interval,"projected_columns":projected,
+            "candidate_interval":candidate.map(|c|c.width),"raw_reason":reason,
+            "retained_ranges":self.retained.len()});
+        if let Some(r) = resolution {
+            result["resolution"] = r;
+        }
+        result
+    }
+
     fn choose(&self, dimensions: Option<&[usize]>) -> Option<Choice> {
         if self.fields[0]
             .iter()
@@ -307,7 +476,7 @@ impl Query<'_> {
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         let samples = endpoints::Samples::read(edges, bytes, levels.fields.len())?;
         let mut mask = if self.fields[0].is_empty() { 1 } else { 3 };
         for (i, &(col, _)) in levels.fields.iter().enumerate() {
@@ -374,7 +543,7 @@ impl Query<'_> {
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         let counts = self.fields[col]
             .iter()
             .all(|&id| self.metrics[id].op == Count);

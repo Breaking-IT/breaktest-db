@@ -1,5 +1,7 @@
 # Query methods
 
+See [Discrete and irregular telemetry](telemetry.md) for historical frequencies, time-weighted queries, shared dashboards and storage inspection.
+
 Use the [checkout dataset](first-dataset.md) for the examples below. In a new shell, restore the [admin helper](install.md#check-readiness), set `dataset_id` to your saved ID and define `dataset() { admin "datasets/$dataset_id/$1" "$2"; }`.
 
 The filtered pages, new measures and comparisons below require 0.4.0 or later. Check your [container version](docker.md#run-directly-from-docker-hub) if a request reports an unknown option.
@@ -221,3 +223,138 @@ admin "monitoring/${customer:?Set customer first}/records" '{
 ```
 
 See [monitoring ingestion](api.md#long-running-data) and [registering a custom gauge](api.md#runtime-monitoring-schemas).
+
+## Conditional measurements and chart budgets
+
+These additions are unreleased. HTTP and Rust callers use the same
+`POST /datasets/{id}/aggregate` body. For example, on a millisecond
+table with a numeric temperature and a text mode, count samples while
+heating, measure the share of readings above 25, and compare variability.
+
+```json
+{
+  "table": "sensors", "start": 0, "end": 3600000, "max_points": 120,
+  "group_by": ["device"],
+  "aggregates": [
+    ["count_if", "*", ["mode", "eq", "heat"]],
+    ["fraction_if", "temperature", ["temperature", "gt", 25]],
+    ["avg_if", "temperature", ["mode", "eq", "heat"]],
+    ["percentile_if", "temperature", 95, ["mode", "eq", "heat"]],
+    ["variance_sample", "temperature"], ["stddev", "temperature"]
+  ],
+  "calculate": [
+    ["trend", "avg_if_temperature", "moving_avg", 5],
+    ["change", "trend", "difference", 1]
+  ]
+}
+```
+
+- Use `max_points` (1–100,000) **instead of** an explicit interval. The
+  engine chooses a fixed tick width from a seconds, minutes, hours and days
+  ladder including subsecond ticks where supported. The budget counts
+  possible buckets per group, including partial edges at the requested
+  origin. A budget of one can be impossible across the origin. Existing
+  overall group, cell and memory limits still apply. Empty slots stay
+  absent unless filled. No interpolation or sample thinning is implicit.
+  Read `plan.bucket_interval` for ordinary queries or `bucket_interval`
+  for calculated, filled and comparison results. `plan.interval` still
+  refers to the source rollup. Explicit widths remain available to match
+  a particular rollup or avoid a raw read on retained history.
+- Append one normal filter tuple to `count_if`, `fraction_if`, `sum_if`,
+  `avg_if`, `min_if`, `max_if` or `percentile_if`. The latter takes an
+  integer percentile 0–100 **before** the predicate and produces a label
+  such as `p95_if_temperature`. Use physical column names. Outer filters
+  apply first. Conditions do not remove buckets. Only non-null target
+  values participate. Use `*` with count or fraction for all rows, with
+  labels `count_if_all` and `fraction_if_all`. Fraction is matches divided
+  by eligible rows, from zero to one. No eligible rows gives zero for
+  counts and null for other measures. Append a unique alias after a
+  conditional predicate to reuse the same operation on a field, for
+  example `["count_if","*",["temperature","gt",30],"hot"]` and
+  `["count_if","*",["temperature","lt",0],"freezing"]`. Duplicate
+  labels are rejected.
+- `variance` and `stddev` use the population denominator. The
+  `variance_sample` and `stddev_sample` variants require two non-null
+  observations and divide by n minus one. Conditional and statistical
+  queries require raw input. Default retention checks apply. No stored
+  distributions or approximate results are introduced.
+- In `calculate`, use `[alias, numeric_label, operation, n]` with n from
+  1 to 100,000. `lag` and `lead` shift by n output rows, returning null
+  beyond the range. `difference` subtracts the lagged value, returning
+  null for a missing operand. `moving_sum` and `moving_avg` include the
+  current and up to n−1 previous rows, ignore nulls and return null for
+  all-null windows. Arithmetic returns floating point. Each group and
+  comparison side starts fresh after fill. Gaps without fill consume no
+  rows. Use `"fill":"null"` for a regular grid. These are sample counts
+  over ordered buckets, with no interpolation across raw observations.
+
+### Preview a base aggregate
+
+Send `"explain":"plan"` without profile, fill, calculate or compare. This
+validates the base request and reports projected raw columns, candidate
+rollup width, output width, retained range count and a machine-readable
+raw fallback reason. The preview does not decode blocks or copy pending
+rows. A candidate is provisional. Deferred summaries, retention, late
+writes and floating-point replay can affect execution. For actual block
+counts use `"explain":true`, adding `"profile":true` for timings.
+
+```rust
+let plan = db.admin("/datasets/home/aggregate", &serde_json::json!({
+    "table":"sensors", "start":0, "end":3600000, "max_points":120,
+    "aggregates":[["avg","temperature"]], "explain":"plan"
+}))?;
+```
+
+### Reuse a condition across measures
+
+```json
+{
+  "table": "sensors", "start": 0, "end": 3600000, "interval": 60000,
+  "aggregates": [
+    ["count_if", "*", ["mode", "eq", "heat"]],
+    ["avg_if", "temperature", ["mode", "eq", "heat"]],
+    ["percentile_if", "temperature", 50, ["mode", "eq", "heat"]],
+    ["percentile_if", "temperature", 95, ["mode", "eq", "heat"]]
+  ],
+  "explain": true
+}
+```
+
+The plan reports one `conditional_predicates` entry and one
+`conditional_distributions` entry by count. A single predicate test
+feeds all four measures. Target nulls do not affect the row count.
+Different aliases and ranks share a distribution for the same field
+and condition. Four such ranks need eight sample bytes per matching
+non-null value instead of 32. The 64-measure and 32 MiB limits still
+apply. Distinct predicate columns and thresholds remain independent.
+
+### Prefer a rollup-backed chart
+
+```json
+{
+  "table": "sensors", "start": 0, "end": 86400000,
+  "max_points": 1000, "prefer_rollups": true,
+  "aggregates": [["avg", "temperature"], ["max", "temperature"]]
+}
+```
+
+On a millisecond table this can select 300,000 ticks (five minutes)
+instead of 120,000 ticks (two minutes). Inspect `plan.resolution` or
+the top-level `resolution` for calculated results. It records
+`max_points`, `initial_interval`, `bucket_interval`, `rollup_interval`
+and `reason`. The output interval can differ from the stored interval.
+The point limit applies separately to each group, including partial edges.
+Use an explicit interval without these options when resolution is fixed.
+
+The opt-in search tests configured widths and nearby multiples around
+the budget and default width in ascending order. It uses the normal
+selector for measures, dimensions, filter columns, origin and numeric
+exactness. It checks catalog overlap, excludes known deferred suffixes
+and avoids raw edges crossing expired history. It limits coarsening to
+four times the automatic width unless raw history has expired. This is
+a bounded candidate search, not an exhaustive search over every multiple.
+Without a match it retains normal automatic resolution. Metadata overlap
+is a hint. Execution still validates coverage and can replay raw data
+or return 409 for missing history. Use the actual raw and summary block
+counts to confirm the plan. A comparison uses the current window to
+choose one width and applies that width to both windows.

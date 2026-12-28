@@ -51,3 +51,11 @@ The client creates the dataset `tsbs` and leaves it in place. Use a fresh store 
 - Percentiles use nearest ranks. With 20 samples P99 is the maximum. Use more repetitions for tail analysis. This is a serial, warm local benchmark and does not measure saturation throughput.
 
 See the [0.5.3 candidate and ClickHouse comparison](../../docs/benchmarks/tsbs-053.md) for per-family measurements and product checks.
+
+Pass `-stages` to include `http_ms` and `response_bytes` arrays per family.
+Each entry covers one timed request, summing all its HTTP calls. These arrays
+retain request order. The existing `samples_ms` is sorted for percentiles.
+Divide the sum of HTTP times by the sum of sample times for the family share.
+The timer covers request construction through reading the complete body.
+Client JSON encoding, decoding and row assembly sit outside this timer.
+Bytes count the bodies returned by the Go HTTP client after transport decoding.

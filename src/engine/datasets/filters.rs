@@ -12,6 +12,24 @@ pub(super) enum Test {
 }
 
 impl Test {
+    // Compare normalized literals once at compile time. In particular,
+    // equality and singleton membership can compile to the same test.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        use Test::*;
+        match (self, other) {
+            (Eq(a), Eq(b))
+            | (Ne(a), Ne(b))
+            | (Prefix(a), Prefix(b))
+            | (Suffix(a), Suffix(b))
+            | (Exclude(a), Exclude(b)) => a == b,
+            (List(a, x), List(b, y)) => x == y && a == b,
+            (Null(a), Null(b)) => a == b,
+            (Pattern(a), Pattern(b)) => a.as_str() == b.as_str(),
+            (Compare(a, x, y), Compare(b, u, v)) => x == u && y == v && a == b,
+            _ => false,
+        }
+    }
+
     pub(super) fn matches(&self, value: Option<&[u8]>) -> bool {
         if let Self::Null(want) = self {
             return value.is_none() == *want;
@@ -148,6 +166,7 @@ fn literal(value: &Value, kind: &str) -> Result<Vec<u8>> {
 
 // Compare in the declared type. Routing uint64 or fixed-point thresholds
 // through f64 would silently round large identifiers and precise decimals.
+#[derive(PartialEq)]
 pub(super) enum Numeric {
     Integer(i128),
     Unsigned(u64),

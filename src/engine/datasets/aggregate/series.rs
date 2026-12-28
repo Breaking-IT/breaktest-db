@@ -97,8 +97,36 @@ fn formulas(input: Option<&Value>, labels: &mut Vec<String>) -> Result<Vec<Formu
             .ok_or("400 invalid calculated label")?;
         let op = a[2]
             .as_str()
-            .filter(|s| matches!(*s, "+" | "-" | "*" | "/" | "%"))
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "+" | "-"
+                        | "*"
+                        | "/"
+                        | "%"
+                        | "lag"
+                        | "lead"
+                        | "difference"
+                        | "moving_avg"
+                        | "moving_sum"
+                        | "derivative"
+                        | "non_negative_derivative"
+                )
+            })
             .ok_or("400 invalid arithmetic operator")?;
+        if matches!(
+            op,
+            "lag"
+                | "lead"
+                | "difference"
+                | "moving_avg"
+                | "moving_sum"
+                | "derivative"
+                | "non_negative_derivative"
+        ) && (!a[1].is_string() || !a[3].as_u64().is_some_and(|n| (1..=100_000).contains(&n)))
+        {
+            return Err("400 expected numeric series and window of 1..100000".into());
+        }
         let operand = |v: &Value| {
             v.is_number()
                 .then(|| Operand::Constant(v.clone()))
@@ -120,6 +148,81 @@ fn formulas(input: Option<&Value>, labels: &mut Vec<String>) -> Result<Vec<Formu
     Ok(out)
 }
 
+// Use a prefix of the current block and a suffix of the previous one.
+// Each point is added at most twice. No subtraction of expired readings
+// from a running total, which could lose a small value after a large spike.
+fn window(b: &mut Buckets, col: usize, op: &str, n: usize, ticks: f64) -> Result<()> {
+    let values: Vec<_> = b
+        .values()
+        .map(|row| &row[col])
+        .map(|v| {
+            if v.is_null() || v.is_number() {
+                Ok(v.clone())
+            } else {
+                Err("400 window requires numeric input".to_owned())
+            }
+        })
+        .collect::<Result<_>>()?;
+    let times: Vec<_> = if op.ends_with("derivative") {
+        b.keys().copied().collect()
+    } else {
+        vec![]
+    };
+    let mut suffix = Vec::new();
+    let mut prefix = (0., 0usize);
+    for (i, row) in b.values_mut().enumerate() {
+        let prev = i.checked_sub(n).map(|k| &values[k]);
+        let result = match op {
+            "lag" => prev.cloned().unwrap_or_default(),
+            "lead" => values.get(i + n).cloned().unwrap_or_default(),
+            "derivative" | "non_negative_derivative" => {
+                match (values[i].as_f64(), prev.and_then(Value::as_f64)) {
+                    (Some(a), Some(z)) => {
+                        let delta = difference(&values[i], prev.unwrap(), a, z);
+                        if delta < 0. && op == "non_negative_derivative" {
+                            Value::Null
+                        } else {
+                            number(delta / (times[i].abs_diff(times[i - n]) as f64 / ticks))?
+                        }
+                    }
+                    _ => Value::Null,
+                }
+            }
+            "difference" => match (values[i].as_f64(), prev.and_then(Value::as_f64)) {
+                (Some(a), Some(z)) => number(difference(&values[i], prev.unwrap(), a, z))?,
+                _ => Value::Null,
+            },
+            _ => {
+                if i % n == 0 {
+                    prefix = (0., 0);
+                    suffix.clear();
+                    let mut acc = (0., 0usize);
+                    for x in values[i.saturating_sub(n - 1)..i].iter().rev() {
+                        if let Some(v) = x.as_f64() {
+                            acc.0 += v;
+                            acc.1 += 1;
+                        }
+                        suffix.push(acc);
+                    }
+                }
+                if let Some(v) = values[i].as_f64() {
+                    prefix.0 += v;
+                    prefix.1 += 1;
+                }
+                let (sum, count) = suffix.pop().unwrap_or_default();
+                let count = count + prefix.1;
+                if count == 0 {
+                    Value::Null
+                } else {
+                    number((sum + prefix.0) / if op == "moving_avg" { count as f64 } else { 1. })?
+                }
+            }
+        };
+        row.push(result);
+    }
+    Ok(())
+}
+
 fn transform(
     b: &mut Buckets,
     fill: &str,
@@ -127,6 +230,7 @@ fn transform(
     end: i64,
     width: i64,
     n: usize,
+    ticks: f64,
     calcs: &[Formula],
     bytes: &mut usize,
 ) -> Result<()> {
@@ -167,8 +271,23 @@ fn transform(
             t = next;
         }
     }
-    for row in b.values_mut() {
-        for c in calcs {
+    for c in calcs {
+        if let (Operand::Column(col), Operand::Constant(n)) = (&c.left, &c.right)
+            && matches!(
+                c.op.as_str(),
+                "lag"
+                    | "lead"
+                    | "difference"
+                    | "moving_avg"
+                    | "moving_sum"
+                    | "derivative"
+                    | "non_negative_derivative"
+            )
+        {
+            window(b, *col, &c.op, n.as_u64().unwrap() as usize, ticks)?;
+            continue;
+        }
+        for row in b.values_mut() {
             let (left, right) = (c.left.get(row), c.right.get(row));
             let v = match (left.as_f64(), right.as_f64()) {
                 (Some(a), Some(b)) => match c.op.as_str() {
@@ -204,8 +323,14 @@ impl Dataset {
         for k in ["compare", "fill", "calculate", "format"] {
             obj.remove(k);
         }
-        let query = Query::compile(plan, &base)?;
+        let mut query = Query::compile(plan, &base)?;
+        let snapshot = self.snapshot(table);
+        let resolution = query.resolve(&base, table, &snapshot)?;
+        base.as_object_mut().unwrap().remove("prefer_rollups");
         let (start, end, width) = (query.start, query.end, query.interval);
+        if base.as_object_mut().unwrap().remove("max_points").is_some() {
+            base["interval"] = json!(width);
+        }
         let delta = q
             .get("compare")
             .map(|c| shift(c, start, end, plan.time.0))
@@ -228,7 +353,12 @@ impl Dataset {
         let cells = dims + labels.len();
         let mut groups = BTreeMap::<crate::Row, Series>::new();
         let mut result = json!({});
-        let snapshot = self.snapshot(table);
+        if q.get("max_points").is_some() {
+            result["bucket_interval"] = json!(width);
+        }
+        if let Some(r) = resolution {
+            result["resolution"] = r;
+        }
         let mut columns = vec![json!("time")];
         if let Some(names) = q["group_by"].as_array() {
             columns.extend(names.iter().cloned());
@@ -317,6 +447,7 @@ impl Dataset {
                 end,
                 width,
                 n,
+                plan.time.0 as f64,
                 &calc,
                 &mut bytes,
             )?;
@@ -328,6 +459,7 @@ impl Dataset {
                     end,
                     width,
                     n,
+                    plan.time.0 as f64,
                     &calc,
                     &mut bytes,
                 )?;
