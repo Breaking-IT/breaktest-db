@@ -1765,8 +1765,23 @@ fn historical_rebuild_staging_failure_leaves_previous_catalog_readable() {
     assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
     fs::remove_dir(&pending).unwrap();
     drop(db);
+    let replacements = || {
+        fs::read_dir(&root)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("new-")
+            })
+            .count()
+    };
+    assert_eq!(replacements(), 1);
     let db = dir.db(false);
     assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    // Opening the dataset reclaims the unpublished shard, never a published one.
+    assert_eq!(replacements(), 0);
     call(&db, "compact", &req).unwrap();
     assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    drop(db);
+    assert_eq!(call(&dir.db(false), "aggregate", &q).unwrap(), expected);
+    assert_eq!(replacements(), 1);
 }

@@ -82,6 +82,44 @@ fn interrupted_rotation_reclaims_only_unpublished_files_after_validation() {
 }
 
 #[test]
+fn reopen_keeps_live_and_retired_replacements_and_reclaims_orphans() {
+    let dir = Temp::new("replacements");
+    let root = &dir.0;
+    let profile = profile();
+    Index::init(root, &profile).unwrap();
+    let mut next = Index::open(root, &profile, false).unwrap();
+    let retired = replacement_name(1, 202500, 0);
+    next.commits = 2;
+    next.retired = vec![file_name(202500, 0), retired.clone()];
+    let mut tx = Transaction {
+        root,
+        limit: 1 << 20,
+        next,
+        active: None,
+        parked: None,
+        new_shard: false,
+    };
+    tx.append_block(202500, "check/0", 0, 1, b"live").unwrap();
+    tx.close().unwrap();
+    tx.next.publish(root).unwrap();
+    let live = tx.next.partitions[&202500][0].name(202500, 0);
+    assert_eq!(live, replacement_name(2, 202500, 0));
+    let orphan = replacement_name(3, 202500, 0);
+    // Not a name that a transaction can produce.
+    let other = "new-03-202500-0.breaktest-db".to_owned();
+    for name in [&retired, &orphan, &other] {
+        fs::write(root.join(name), b"data").unwrap();
+    }
+    Index::open(root, &profile, true).unwrap();
+    assert!(root.join(&orphan).exists());
+    Index::open(root, &profile, false).unwrap();
+    assert!(!root.join(&orphan).exists());
+    for name in [&live, &retired, &other] {
+        assert!(root.join(name).exists(), "{name}");
+    }
+}
+
+#[test]
 fn retry_after_rename_reuses_published_checkpoint() {
     let dir = Temp::new("retry");
     let root = &dir.0;

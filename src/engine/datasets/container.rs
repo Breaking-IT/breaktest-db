@@ -100,6 +100,32 @@ fn file_name(period: u32, shard: usize) -> String {
     format!("period-{period:06}-{shard:04}.breaktest-db")
 }
 
+fn replacement_name(commits: u64, period: u32, shard: usize) -> String {
+    format!("new-{commits}-{period}-{shard}.breaktest-db")
+}
+
+// Recognize only the exact names a transaction creates.
+fn is_transaction_shard(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".breaktest-db") else {
+        return false;
+    };
+    let parts: Vec<_> = stem.split('-').collect();
+    match parts[..] {
+        ["period", period, shard] => period
+            .parse()
+            .ok()
+            .zip(shard.parse().ok())
+            .is_some_and(|(p, s)| name == file_name(p, s)),
+        ["new", commits, period, shard] => commits
+            .parse()
+            .ok()
+            .zip(period.parse().ok())
+            .zip(shard.parse().ok())
+            .is_some_and(|((c, p), s)| name == replacement_name(c, p, s)),
+        _ => false,
+    }
+}
+
 fn fingerprint(profile: &super::Profile) -> Result<String> {
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(profile).map_err(storage)?,
@@ -260,21 +286,9 @@ impl Index {
             let item = item.map_err(storage)?;
             let name = item.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name != PENDING {
-                let Some((period, shard)) = name
-                    .strip_prefix("period-")
-                    .and_then(|s| s.strip_suffix(".breaktest-db"))
-                    .and_then(|s| s.split_once('-'))
-                else {
-                    continue;
-                };
-                let (Ok(period), Ok(shard)) = (period.parse::<u32>(), shard.parse::<usize>())
-                else {
-                    continue;
-                };
-                if name != file_name(period, shard) || names.contains(name) {
-                    continue;
-                }
+            // The names include every referenced and retired shard.
+            if name != PENDING && (!is_transaction_shard(name) || names.contains(name)) {
+                continue;
             }
             if item.file_type().map_err(storage)?.is_file() {
                 fs::remove_file(item.path()).map_err(storage)?;
@@ -735,11 +749,7 @@ impl Transaction<'_> {
             let mut part = Part::default();
             // Reusing a period before purge must not overwrite an old snapshot.
             if self.next.retired.contains(&file_name(period, parts.len())) {
-                part.replacement = Some(format!(
-                    "new-{}-{period}-{}.breaktest-db",
-                    self.next.commits,
-                    parts.len()
-                ));
+                part.replacement = Some(replacement_name(self.next.commits, period, parts.len()));
             }
             parts.push(part);
         }
