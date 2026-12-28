@@ -267,3 +267,57 @@ fn explicit_destination_works_without_global_bucket_and_rejects_reused_reader() 
     s.post(path, "w", false, b"wifi tx_rate=9i 8", 204);
     assert_eq!(rows(&s, "devices", "wifi", 1), json!([[8, 9]]));
 }
+
+#[test]
+fn toml_unknown_inputs_are_opt_in_atomic_and_counted() {
+    let mut s = server();
+    create(&s, "demo", &["wifi", "private"]);
+    s.configure(
+        r#"
+[ingestion.influxdb]
+enabled = true
+[databases.demo.ingestion.influxdb]
+enabled = true
+token_env = "BREAKTEST_DB_INFLUX_TOKEN"
+ignore_unknown_measurements = true
+[databases.demo.ingestion.influxdb.tables.wifi]
+drop_unknown = true
+field_aliases = { speed = "tx_rate" }
+"#,
+    );
+    let path = "/write?db=demo&precision=us";
+    s.post(path, "s", false, b"other x=1i", 403);
+    s.post(path, "w", false, b"other x=1i", 204);
+    let mixed = b"other x=2i\nwifi,unmapped=tag speed=4i,junk=2i 1";
+    let mut gzip = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+    gzip.write_all(mixed).unwrap();
+    s.post(path, "w", true, &gzip.finish().unwrap(), 204);
+    s.post(path, "w", false, mixed, 204);
+    for (bad, status) in [
+        ("other malformed", 400),
+        ("other x=3i -1", 400),
+        ("private tx_rate=2i 2", 403),
+        ("wifi speed=4i,tx_rate=1i 3", 400),
+        ("wifi speed=4i,z=1i,z=2i 3", 400),
+        ("wifi speed=\"invalid\" 3", 400),
+        ("wifi missing=2i 3", 400),
+    ] {
+        s.post(
+            path,
+            "w",
+            false,
+            format!("wifi speed=5i,x=0i 2\nother x=2i\n{bad}").as_bytes(),
+            status,
+        );
+    }
+    assert_eq!(rows(&s, "demo", "wifi", 0), json!([[1, 4]]));
+    let status = s.post("/status", "a", false, b"{}", 200);
+    let stats = &status["influx_routes"]["demo"];
+    assert_eq!(stats["accepted_points"], 1);
+    assert_eq!(stats["duplicate_points"], 1);
+    assert_eq!(stats["ignored_points"], 3);
+    assert_eq!(stats["dropped_keys"], 4);
+    assert_eq!(stats["rejected_requests"], 7);
+    s.reboot();
+    assert_eq!(rows(&s, "demo", "wifi", 0), json!([[1, 4]]));
+}

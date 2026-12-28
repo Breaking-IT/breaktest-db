@@ -1,5 +1,5 @@
 //! Schema-bound Influx line protocol. Only an explicitly configured bucket
-//! can receive writes. Unmapped keys require a JSON overflow column.
+//! can receive writes. Unmapped inputs are rejected unless explicitly handled.
 use super::*;
 use influxdb_line_protocol::{FieldValue, parse_lines};
 use std::io::Read;
@@ -48,6 +48,10 @@ fn options(path: &str) -> Result<(&str, i64)> {
 pub(super) struct Route {
     #[serde(default)]
     capture_measurement: bool,
+    #[serde(default)]
+    ignore_unknown_measurements: bool,
+    #[serde(default)]
+    ignore_measurements: BTreeSet<String>,
     default_table: Option<String>,
     measurement_column: Option<String>,
     #[serde(default)]
@@ -145,12 +149,44 @@ impl Recent {
     }
 }
 
+#[derive(Default)]
+struct WriteCounts {
+    points: usize,
+    duplicates: usize,
+    ignored_points: usize,
+    dropped_keys: usize,
+}
+
+// Skipping an unknown measurement must not turn malformed input into a
+// successful write. Tags and fields have separate line-protocol namespaces.
+fn check_ignored(line: &influxdb_line_protocol::ParsedLine<'_>) -> Result<()> {
+    if line.timestamp.is_some_and(|t| t < 0) {
+        return Err("400 negative timestamp".into());
+    }
+    let mut keys = BTreeSet::new();
+    for (key, _) in line.series.tag_set.iter().flatten() {
+        if !keys.insert(key.as_str()) {
+            return Err("400 unknown or duplicate key".into());
+        }
+    }
+    keys.clear();
+    for (key, value) in &line.field_set {
+        if matches!(value, influxdb_line_protocol::FieldValue::F64(v) if !v.is_finite()) {
+            return Err("400 non-finite value".into());
+        }
+        if !keys.insert(key.as_str()) {
+            return Err("400 unknown or duplicate key".into());
+        }
+    }
+    Ok(())
+}
+
 fn batch(
     dataset: &Dataset,
     body: &[u8],
     precision: i64,
     route: Option<&Route>,
-) -> Result<(Batch, bool, usize)> {
+) -> Result<(Batch, bool, WriteCounts)> {
     let text = std::str::from_utf8(body).map_err(|_| "400 expected UTF-8")?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -159,7 +195,7 @@ fn batch(
     let mut rows = Batch::new();
     let mut retry = true;
     let mut cells = 0;
-    let mut count = 0;
+    let mut counts = WriteCounts::default();
     let mut mappers = BTreeMap::new();
     let default = route.and_then(|r| r.default_table.as_deref().map(|name| (r, name)));
     if let Some((_, target)) = default {
@@ -175,14 +211,23 @@ fn batch(
         let fallback =
             default.filter(|(r, _)| r.capture_measurement || !r.tables.contains_key(measurement));
         let target = fallback.map_or(measurement, |(_, name)| name);
-        let (name, plan) = dataset
-            .plans
-            .get_key_value(target)
-            .ok_or("400 unknown measurement")?;
-        cells += plan.columns.len();
+        let destination = dataset.plans.get_key_value(target);
+        // Keep both budgets effective even for a request made entirely of skips.
+        cells += destination.map_or_else(|| line.column_count(), |(_, p)| p.columns.len());
         if i >= 65536 || cells > 1_000_000 {
             return Err("413 too many cells".into());
         }
+        let Some((name, plan)) = destination else {
+            if route.is_some_and(|r| {
+                !r.tables.contains_key(target)
+                    && (r.ignore_unknown_measurements || r.ignore_measurements.contains(target))
+            }) {
+                check_ignored(&line)?;
+                counts.ignored_points += 1;
+                continue;
+            }
+            return Err("400 unknown measurement".into());
+        };
         let ns = match line.timestamp {
             Some(t) if t >= 0 => i128::from(t) * (1_000_000_000 / precision) as i128,
             Some(_) => return Err("400 negative timestamp".into()),
@@ -201,8 +246,13 @@ fn batch(
             }
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
         };
-        mapper.fill(&mut row, line, fallback.is_some())?;
-        count += 1;
+        let dropped = mapper.fill(&mut row, &line, fallback.is_some())?;
+        cells += dropped;
+        if cells > 1_000_000 {
+            return Err("413 too many cells".into());
+        }
+        counts.dropped_keys += dropped;
+        counts.points += 1;
         if let Some(r) = route {
             let get = |key: &str| {
                 plan.columns
@@ -246,7 +296,7 @@ fn batch(
         }
         rows.entry(name.to_owned()).or_default().push(row);
     }
-    Ok((rows, retry, count))
+    Ok((rows, retry, counts))
 }
 
 impl Dataset {
@@ -483,7 +533,7 @@ impl Store {
         }
         let route = spec.route.checked(false)?;
         self.ingest_points(root, dataset, body, precision, route.as_ref(), true)
-            .map(|(count, _)| count)
+            .map(|counts| counts.points)
     }
 
     fn ingest_points(
@@ -494,7 +544,7 @@ impl Store {
         precision: i64,
         route: Option<&Route>,
         importing: bool,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<WriteCounts> {
         let d = {
             let mut catalog = self.catalog.datasets.lock().unwrap();
             if let Some(d) = catalog.get(id) {
@@ -510,11 +560,10 @@ impl Store {
             }
         };
         self.wake();
-        let (mut rows, retry, count) = batch(&d, body, precision, route)?;
+        let (mut rows, retry, mut counts) = batch(&d, body, precision, route)?;
         let retry = retry && !importing;
         let mut recent = None;
         let mut pending = std::collections::HashSet::new();
-        let mut duplicates = 0;
         if let Some(route) = route.filter(|_| !importing) {
             let mut cache = d.points.lock().unwrap();
             cache.warm(&d, route)?;
@@ -526,7 +575,7 @@ impl Store {
                     !cache.seen.contains(&key) && pending.insert(key)
                 });
                 if route.tables.contains_key(name) {
-                    duplicates += before - data.len();
+                    counts.duplicates += before - data.len();
                 }
             }
             rows.retain(|_, data| !data.is_empty());
@@ -539,7 +588,7 @@ impl Store {
                 d.buffered_influx(rows, retry)?
             };
             if duplicate {
-                duplicates = count;
+                counts.duplicates = counts.points;
             }
             if let Some(mut cache) = recent {
                 for key in pending {
@@ -548,6 +597,6 @@ impl Store {
             }
             self.wake();
         }
-        Ok((count, duplicates))
+        Ok(counts)
     }
 }

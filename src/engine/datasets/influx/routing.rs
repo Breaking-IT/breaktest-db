@@ -68,6 +68,8 @@ impl Route {
         }
         if self.tables.is_empty()
             && allow_plain
+            && !self.ignore_unknown_measurements
+            && self.ignore_measurements.is_empty()
             && self.allow.is_empty()
             && self.projections.is_empty()
             && self.normalize_keys == NormalizeKeys::default()
@@ -77,6 +79,7 @@ impl Route {
             return Ok(None);
         }
         if self.tables.is_empty()
+            || self.ignore_measurements.iter().any(String::is_empty)
             || self.tables.keys().any(|table| !valid(table))
             || self
                 .allow
@@ -192,6 +195,8 @@ struct Counters {
     accepted_points: u64,
     rejected_points: u64,
     duplicate_points: u64,
+    dropped_keys: u64,
+    ignored_points: u64,
     unknown_measurements: u64,
     unknown_keys: u64,
     mapping_collisions: u64,
@@ -201,7 +206,7 @@ struct Counters {
 }
 
 impl Stats {
-    pub(super) fn record(&self, body: &[u8], result: &Result<(usize, usize)>) {
+    pub(super) fn record(&self, body: &[u8], result: &Result<WriteCounts>) {
         // Count input lines only on rejection. No raw LP values, keys, or credentials
         // are retained, and the set of counters is bounded by the configuration.
         let rejected = if result.is_err() {
@@ -215,11 +220,12 @@ impl Stats {
         let mut c = self.0.lock().unwrap();
         c.first.get_or_insert_with(Instant::now);
         match result {
-            Ok(pair) => {
-                let (n, duplicates) = *pair;
+            Ok(counts) => {
                 c.accepted_requests += 1;
-                c.accepted_points += (n - duplicates) as u64;
-                c.duplicate_points += duplicates as u64;
+                c.accepted_points += (counts.points - counts.duplicates) as u64;
+                c.duplicate_points += counts.duplicates as u64;
+                c.dropped_keys += counts.dropped_keys as u64;
+                c.ignored_points += counts.ignored_points as u64;
                 c.last_write_us = Some(derived::now_us());
             }
             Err(error) => {

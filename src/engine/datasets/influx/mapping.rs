@@ -63,6 +63,8 @@ pub(in crate::engine::datasets) struct Mapping {
     field_aliases: BTreeMap<String, String>,
     string_fallback: BTreeMap<String, String>,
     aliases_only: bool,
+    drop_unknown: bool,
+    ignore_keys: BTreeSet<String>,
     normalize_keys: Option<NormalizeKeys>,
     collision: Option<Collision>,
     extra: Option<String>,
@@ -95,6 +97,12 @@ impl Mapping {
             .get(self.extra.as_deref().unwrap_or("influx_extra"))
             .copied()
             .filter(|&i| plan.columns[i].1 == "json");
+        if self.drop_unknown && extra.is_some() {
+            return Err("503 drop_unknown conflicts with overflow column".into());
+        }
+        if self.ignore_keys.iter().any(String::is_empty) {
+            return Err("503 empty ignored key".into());
+        }
         if (self.extra.is_some() || self.extra_tag_prefix.is_some()) && extra.is_none() {
             return Err("503 invalid overflow column".into());
         }
@@ -254,18 +262,19 @@ impl<'a> Mapper<'a> {
         Some(j)
     }
 
-    pub(super) fn fill(
+    pub(super) fn fill<'b>(
         &mut self,
         row: &mut Row,
-        line: influxdb_line_protocol::ParsedLine<'_>,
+        line: &'b influxdb_line_protocol::ParsedLine<'_>,
         catch_all: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // Reserve the original measurement before resolving any user keys.
         if catch_all && let Some(j) = self.mapping.and_then(|(_, c)| c.measurement) {
             row[j] = Value::from(line.series.measurement.as_str());
         }
         let mut other = serde_json::Map::new();
-        let mut put = |tag: bool, k: &str, mut v: Value| -> Result<()> {
+        let mut dropped = BTreeSet::new();
+        let mut put = |tag: bool, k: &'b str, mut v: Value| -> Result<()> {
             let role = usize::from(!tag);
             if let Some(mut j) = self.lookup(role, k) {
                 // A quoted field is distinct from a tag and from an integer
@@ -301,6 +310,15 @@ impl<'a> Mapper<'a> {
                 {
                     return Err("400 field uses reserved tag prefix".into());
                 }
+                if self
+                    .mapping
+                    .is_some_and(|(m, _)| m.drop_unknown || m.ignore_keys.contains(k))
+                {
+                    if !dropped.insert((tag, k)) {
+                        return Err("400 unknown or duplicate key".into());
+                    }
+                    return Ok(());
+                }
                 let prefix = self
                     .mapping
                     .and_then(|(m, _)| m.extra_tag_prefix.as_deref())
@@ -318,16 +336,16 @@ impl<'a> Mapper<'a> {
             }
             Ok(())
         };
-        for (k, v) in line.series.tag_set.into_iter().flatten() {
+        for (k, v) in line.series.tag_set.iter().flatten() {
             put(true, k.as_str(), Value::from(v.as_str()))?;
         }
-        for (k, v) in line.field_set {
+        for (k, v) in &line.field_set {
             let value = match v {
-                FieldValue::I64(x) => Value::from(x),
-                FieldValue::U64(x) => Value::from(x),
-                FieldValue::F64(x) if x.is_finite() => Value::from(x),
+                FieldValue::I64(x) => Value::from(*x),
+                FieldValue::U64(x) => Value::from(*x),
+                FieldValue::F64(x) if x.is_finite() => Value::from(*x),
                 FieldValue::F64(_) => return Err("400 non-finite value".into()),
-                FieldValue::Boolean(x) => Value::from(x),
+                FieldValue::Boolean(x) => Value::from(*x),
                 FieldValue::String(x) => Value::from(x.as_str()),
             };
             put(false, k.as_str(), value)?;
@@ -337,7 +355,7 @@ impl<'a> Mapper<'a> {
         {
             row[j] = Value::Object(other);
         }
-        Ok(())
+        Ok(dropped.len())
     }
 }
 
@@ -409,7 +427,7 @@ mod tests {
         let mut mapper = Mapper::new(&plan, "events", Some(&route)).unwrap();
         let mut read = |s: &str| -> Result<Value> {
             let mut row = vec![Value::Null; plan.columns.len()];
-            mapper.fill(&mut row, parse_lines(s).next().unwrap().unwrap(), true)?;
+            mapper.fill(&mut row, &parse_lines(s).next().unwrap().unwrap(), true)?;
             Ok(Value::Array(row))
         };
         assert_eq!(
