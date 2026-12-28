@@ -199,15 +199,15 @@ fn read_grants(readers: Vec<Reader>) -> Result<ReadGrants> {
 }
 
 pub(super) struct Runtime {
-    path: Arc<str>,
-    server: Server,
-    query_password: bool,
     readers: Option<ReadGrants>,
     pub(super) defaults: Policy,
     pub(super) policies: BTreeMap<String, Policy>,
     pub(super) writers: Option<influx::Writers>,
     pub(super) limit: usize,
     pub(super) connections: Option<usize>,
+    path: Arc<str>,
+    server: Server,
+    query_password: bool,
 }
 
 impl Store {
@@ -268,15 +268,15 @@ impl Store {
         }
         let readers = file.readers.map(read_grants).transpose()?;
         let runtime = Runtime {
-            path: path.into(),
-            server: server.clone(),
-            query_password,
             readers,
             defaults,
             policies,
             writers,
             limit,
             connections: server.max_connections,
+            path: path.into(),
+            server: server.clone(),
+            query_password,
         };
         let mut store = Self::default();
         store.runtime = Some(runtime);
