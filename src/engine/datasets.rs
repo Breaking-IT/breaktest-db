@@ -674,7 +674,7 @@ impl Dataset {
         bytes: usize,
     ) -> Result<Value> {
         let mut state = self.state.lock().unwrap();
-        self.check_append(&state)?;
+        state = self.admit_append(state)?;
         self.push_table(&mut state.active, table, rows, prepared, count, bytes);
         Ok(json!({"accepted":count}))
     }

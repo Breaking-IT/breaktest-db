@@ -295,7 +295,11 @@ pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut 
                 .iter()
                 .map(|&v| base + u16::from_le_bytes(v) as i32),
         ),
-        _ => out.extend(packed.values()),
+        _ => {
+            out.reserve(n);
+            let start = packed.unpack(|group| out.extend_from_slice(&group));
+            out.extend((start..n).map(|i| packed.at(i)));
+        }
     }
     true
 }
@@ -309,9 +313,42 @@ struct Packed<'a> {
 }
 
 impl Packed<'_> {
-    fn values(&self) -> impl Iterator<Item = i32> + '_ {
-        // A 32-bit delta and a bit offset of at most seven fit one word.
-        (0..self.n).map(|i| self.at(i))
+    // Eight W-bit deltas occupy W whole bytes. Decode a group from one
+    // word, keeping individual indexed loads only for the final 0..7 rows.
+    fn groups<const W: usize>(&self, mut emit: impl FnMut([i32; 8])) {
+        debug_assert_eq!(W, self.width);
+        let full = self.n / 8;
+        for chunk in self.src[..full * W].as_chunks::<W>().0 {
+            let mut word = [0; 16];
+            word[..W].copy_from_slice(chunk);
+            let word = u128::from_le_bytes(word);
+            emit(std::array::from_fn(|i| {
+                self.base + ((word >> (i * W)) & ((1 << W) - 1)) as i32
+            }));
+        }
+    }
+
+    fn unpack(&self, mut emit: impl FnMut([i32; 8])) -> usize {
+        match self.width {
+            1 => self.groups::<1>(&mut emit),
+            2 => self.groups::<2>(&mut emit),
+            3 => self.groups::<3>(&mut emit),
+            4 => self.groups::<4>(&mut emit),
+            5 => self.groups::<5>(&mut emit),
+            6 => self.groups::<6>(&mut emit),
+            7 => self.groups::<7>(&mut emit),
+            8 => self.groups::<8>(&mut emit),
+            9 => self.groups::<9>(&mut emit),
+            10 => self.groups::<10>(&mut emit),
+            11 => self.groups::<11>(&mut emit),
+            12 => self.groups::<12>(&mut emit),
+            13 => self.groups::<13>(&mut emit),
+            14 => self.groups::<14>(&mut emit),
+            15 => self.groups::<15>(&mut emit),
+            16 => self.groups::<16>(&mut emit),
+            _ => return 0,
+        }
+        self.n / 8 * 8
     }
 
     fn at(&self, i: usize) -> i32 {
@@ -410,8 +447,13 @@ pub(in crate::engine) fn packed_histogram(
     if packed.width == 0 {
         counts[packed.base as usize] += n as u64;
     } else {
-        for x in packed.values() {
-            counts[x as usize] += 1;
+        let start = packed.unpack(|group| {
+            for x in group {
+                counts[x as usize] += 1;
+            }
+        });
+        for i in start..n {
+            counts[packed.at(i) as usize] += 1;
         }
     }
     true
@@ -676,6 +718,35 @@ mod tests {
                         assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
                     }
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn packed_histogram_matches_scalar_for_partial_groups() {
+        for width in 0..=16 {
+            let max = (1u32 << width) - 1;
+            for n in 16..24 {
+                let mut values: Vec<_> = (0..n).map(|i| (i * 3719) & max).collect();
+                values[1] = max;
+                let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+                let cells: Vec<_> = bytes.iter().map(|x| Some(&x[..])).collect();
+                let mut checked = false;
+                numbers::candidates(&cells, "integer", |data| {
+                    if data[0] != numbers::PACKED {
+                        return;
+                    }
+                    let mut counts = vec![1];
+                    assert!(packed_histogram(&data, cells.len(), "integer", &mut counts));
+                    let mut expected = vec![0; counts.len()];
+                    expected[0] = 1;
+                    for &x in &values {
+                        expected[x as usize] += 1;
+                    }
+                    assert_eq!(counts, expected);
+                    checked = true;
+                });
+                assert!(checked);
             }
         }
     }
