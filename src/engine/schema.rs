@@ -34,7 +34,7 @@ pub struct Dataset {
     pub(crate) rules: Vec<WireRule>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WireRule {
     pub required: bool,
     pub run_id: bool,
