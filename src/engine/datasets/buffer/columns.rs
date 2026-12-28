@@ -110,14 +110,15 @@ pub(in super::super) fn columns(
     let mut scratch = Vec::new();
     for (i, (_, kind)) in plan.columns.iter().enumerate().skip(1) {
         let width = width(kind)?;
-        let mut ends = Vec::with_capacity(n);
+        let stride = if plan.required[i] { width } else { 0 };
+        let mut ends = Vec::new();
         let mut nulls = 0;
-        let size = if width > 0 && plan.required[i] {
-            ends.extend((1..=n as u32).map(|j| j * width as u32));
+        let size = if stride != 0 {
             n * width
         } else {
             // The same layout is used by WAL v2. Reject a malformed cell
             // before we let the original compressed frame reach the log.
+            ends.reserve(n);
             let sizes = take(&mut src, n * 4)?.as_chunks::<4>().0;
             let mut total = 0;
             for (row, size) in rows.iter_mut().zip(sizes) {
@@ -169,6 +170,7 @@ pub(in super::super) fn columns(
             _ => unreachable!("checked column kind"),
         };
         cols.push(Column {
+            stride,
             data: data.to_vec(),
             ends,
         });
@@ -323,7 +325,9 @@ fn nullable_columns_match_normalized_json_and_validate_before_append() {
         super::prepare(&plans["u"], serde_json::from_value(rows).unwrap(), true).unwrap();
     assert_eq!(parsed.rows, expected.rows);
     for (col, want) in parsed.columns.iter().zip(&expected.columns) {
-        assert_eq!(col.ends, want.ends);
+        for i in 0..3 {
+            assert_eq!(col.get(i), want.get(i));
+        }
         assert_eq!(col.data, want.data);
     }
     for i in 0..body.len() {
@@ -338,5 +342,33 @@ fn nullable_columns_match_normalized_json_and_validate_before_append() {
         let mut bad = body.clone();
         bad[power + 12..power + 20].copy_from_slice(&v.to_be_bytes());
         assert!(columns(&plans, &bad, true).is_err());
+    }
+}
+
+#[test]
+fn fixed_and_offset_columns_mix_in_either_order() {
+    for stride in [4, 8] {
+        let data = (0..(5 * stride) as u8).collect::<Vec<_>>();
+        let fixed = Column {
+            stride,
+            data: data.clone(),
+            ends: vec![],
+        };
+        let indexed = Column {
+            stride: 0,
+            data,
+            ends: (1..=5).map(|i| (i * stride) as u32).collect(),
+        };
+        for (left, right) in [(&fixed, &indexed), (&indexed, &fixed), (&fixed, &fixed)] {
+            let mut chunk = Column::default();
+            chunk.extend(left, 1, 4);
+            chunk.extend(right, 2, 5);
+            for (i, j) in [1, 2, 3, 2, 3, 4].into_iter().enumerate() {
+                assert_eq!(chunk.get(i), indexed.get(j));
+            }
+            if left.stride != 0 && right.stride != 0 {
+                assert!(chunk.ends.is_empty());
+            }
+        }
     }
 }
