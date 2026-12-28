@@ -409,6 +409,15 @@ fn projected_reads_verify_headers_and_selected_columns_after_reopen() {
     file.write_all(&bytes).unwrap();
     scan(1).unwrap();
     assert!(scan(2).unwrap_err().contains("column checksum mismatch"));
+    let replay = |mask| {
+        let mut decoder = project::Decoder::new().unwrap();
+        index.replay_blocks(root, "check", 0..2, &[(0, 2)], |block, _, _, _| {
+            assert!(matches!(block, project::Block::VerifiedHeaders(_)));
+            decoder.scan(block, 2, mask, |_, _, _| Ok(()))
+        })
+    };
+    replay(1).unwrap();
+    assert!(replay(2).unwrap_err().contains("column checksum mismatch"));
     assert!(legacy.verify(&bytes, true).is_err());
     assert!(
         index

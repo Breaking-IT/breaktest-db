@@ -156,6 +156,23 @@ pub(super) fn checkpoint(dataset: &Dataset, index: &Index) -> Result<Index> {
     Ok(next)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Full,
+    Grouped,
+    Striped,
+}
+
+impl Node {
+    fn projection<'a>(&self, data: &'a [u8]) -> project::Block<'a> {
+        if self.header.is_some() {
+            project::Block::VerifiedHeaders(data)
+        } else {
+            project::Block::VerifiedContainer(data)
+        }
+    }
+}
+
 impl Index {
     pub fn needs_checkpoint(&self) -> bool {
         self.link.is_some() || self.deferred.is_some()
@@ -495,7 +512,7 @@ impl Index {
             end,
             None,
             false,
-            false,
+            ReadMode::Full,
             None,
             |_, _, _| true,
             |data, deleted, addr, _, _| visit(data, deleted, addr),
@@ -522,21 +539,14 @@ impl Index {
             range.end,
             None,
             false,
-            true,
+            ReadMode::Striped,
             consume,
             |_, _, _| {
                 let selected = lanes.contains(&(ordinal % parts));
                 ordinal += 1;
                 selected
             },
-            |data, deleted, _, node, _| {
-                let block = if node.header.is_some() {
-                    project::Block::VerifiedHeaders(data)
-                } else {
-                    project::Block::VerifiedContainer(data)
-                };
-                visit(block, deleted, node.lo, node.hi)
-            },
+            |data, deleted, _, node, _| visit(node.projection(data), deleted, node.lo, node.hi),
         )
     }
 
@@ -548,7 +558,7 @@ impl Index {
         table: &str,
         range: std::ops::Range<i64>,
         spans: &[(i64, i64)],
-        mut visit: impl FnMut(&[u8], Deleted, i64, i64) -> Result<()>,
+        mut visit: impl FnMut(project::Block<'_>, Deleted, i64, i64) -> Result<()>,
     ) -> Result<()> {
         self.walk(
             root,
@@ -557,7 +567,7 @@ impl Index {
             range.end,
             None,
             false,
-            false,
+            ReadMode::Grouped,
             None,
             |_, lo, hi| {
                 let i = spans.partition_point(|&(_, end)| end <= lo.max(range.start));
@@ -565,7 +575,7 @@ impl Index {
                     .get(i)
                     .is_some_and(|&(start, _)| start <= hi && start < range.end)
             },
-            |data, deleted, _, node, _| visit(data, deleted, node.lo, node.hi),
+            |data, deleted, _, node, _| visit(node.projection(data), deleted, node.lo, node.hi),
         )
     }
 
@@ -585,7 +595,7 @@ impl Index {
             end,
             None,
             false,
-            false,
+            ReadMode::Full,
             None,
             select,
             |data, deleted, addr, _, _| visit(data, deleted, addr),
@@ -608,7 +618,7 @@ impl Index {
             end,
             Some(page),
             false,
-            false,
+            ReadMode::Full,
             None,
             |_, _, _| true,
             |data, deleted, _, _, _| visit(data, deleted),
@@ -632,7 +642,7 @@ impl Index {
             end,
             None,
             endpoints,
-            false,
+            ReadMode::Full,
             None,
             |_, _, _| true,
             |data, deleted, _, _, extra| visit(data, deleted, extra),
@@ -647,7 +657,7 @@ impl Index {
         end: i64,
         page: Option<&super::raw::TimePage>,
         endpoints: bool,
-        projection: bool,
+        mode: ReadMode,
         mut consume: Option<&mut dyn FnMut(&str) -> Result<bool>>,
         mut select: impl FnMut(Address, i64, i64) -> bool,
         mut visit: impl FnMut(&[u8], Deleted, Address, &Node, &[u8]) -> Result<()>,
@@ -679,10 +689,12 @@ impl Index {
                 if !reverse {
                     stack.reverse();
                 }
-                // Each projected scan uses select solely for distributing work.
+                // Only striped scans assign whole pages. Grouped replay must
+                // still test individual leaves against disjoint time spans.
                 // A depth-one page contains exactly FANOUT contiguous leaves on
                 // the stack. Its owner decodes it once and owns every child,
                 // including pruned and deleted ones. Loose leaves stripe singly.
+                let mut buffer = Vec::new();
                 let mut owned = 0usize;
                 while let Some(node) = stack.pop() {
                     let assigned = owned != 0;
@@ -701,7 +713,8 @@ impl Index {
                     if node.depth == 0 && part.deleted.get(&node.at).is_some_and(Vec::is_empty) {
                         continue;
                     }
-                    if !assigned && (node.depth == 0 || (projection && node.depth == 1))
+                    if !assigned
+                        && (node.depth == 0 || (mode == ReadMode::Striped && node.depth == 1))
                         && !select((period, shard, node.at), node.lo, node.hi)
                     {
                         continue;
@@ -719,11 +732,23 @@ impl Index {
                         continue;
                     }
                     f.seek(SeekFrom::Start(node.at)).map_err(storage)?;
-                    let mut data = vec![0; node.len as usize];
-                    f.read_exact(&mut data).map_err(storage)?;
-                    node.verify(&data, projection)?;
+                    // Reuse ordinary leaf storage within this shard, without
+                    // retaining exceptional allocations for the rest of a scan.
+                    let len = node.len as usize;
+                    let mut large;
+                    let data = if len > 1024 * 1024 {
+                        large = vec![0; len];
+                        large.as_mut_slice()
+                    } else {
+                        if buffer.len() < len {
+                            buffer.resize(len, 0);
+                        }
+                        &mut buffer[..len]
+                    };
+                    f.read_exact(data).map_err(storage)?;
+                    node.verify(data, mode != ReadMode::Full)?;
                     if node.depth > 0 {
-                        let children: Vec<Node> = serde_json::from_slice(&data).map_err(storage)?;
+                        let children: Vec<Node> = serde_json::from_slice(data).map_err(storage)?;
                         if children.len() != FANOUT
                             || children
                                 .iter()
@@ -731,7 +756,7 @@ impl Index {
                         {
                             return Err(storage("invalid container index page"));
                         }
-                        if projection && node.depth == 1 {
+                        if mode == ReadMode::Striped && node.depth == 1 {
                             owned = children.len();
                         }
                         if reverse {
@@ -753,7 +778,7 @@ impl Index {
                             }
                         }
                         visit(
-                            &data,
+                            data,
                             Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
                             (period, shard, node.at),
                             &node,
@@ -1495,7 +1520,7 @@ impl Dataset {
                         i64::MAX,
                         None,
                         true,
-                        false,
+                        ReadMode::Full,
                         None,
                         |_, _, _| true,
                         |data, deleted, _, node, edges| {
