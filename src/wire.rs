@@ -80,7 +80,11 @@ pub(crate) fn decode_window(
 /// The hot sampler path can retain numeric fields and dictionary IDs directly.
 /// `limit` and `window_log` bound what a small compressed body can expand to.
 pub(crate) fn visit(encoded:&[u8],boundary:&str,run:&str,limit:usize,window_log:u32,mut visit:impl FnMut(&str,&[Option<&[u8]>])) {
-    let mut decoded=vec![];let mut decoder=zstd::stream::read::Decoder::new(encoded).unwrap();decoder.window_log_max(window_log).unwrap();
+    // The request body is already buffered. Decode directly from the slice
+    // and cap the initial reservation independently of untrusted frame sizes.
+    let mut decoded = Vec::with_capacity(encoded.len().min(limit).min(64 * 1024));
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(encoded).unwrap();
+    decoder.window_log_max(window_log).unwrap();
     decoder.take((limit+1) as u64).read_to_end(&mut decoded).unwrap();assert!(decoded.len()<=limit);
     let marker=format!("--{boundary}");let mut b=decoded.as_slice();
     loop {
@@ -102,7 +106,7 @@ pub(crate) fn visit(encoded:&[u8],boundary:&str,run:&str,limit:usize,window_log:
                 let len=i32v(take(&mut b,4));assert!(len>= -1);
                 let v=if len== -1 {None}else{Some(take(&mut b,len as usize))};
                 if required{assert!(v.is_some());}if is_run{assert_eq!(v,Some(run.as_bytes()));}
-                if let Some(v)=v {if text{std::str::from_utf8(v).unwrap();}if boolean{assert!(v==[0]||v==[1]);}if let Some(n)=width{assert_eq!(v.len(),n);}}
+                if let Some(v)=v {if text && !is_run {std::str::from_utf8(v).unwrap();}if boolean{assert!(v==[0]||v==[1]);}if let Some(n)=width{assert_eq!(v.len(),n);}}
                 *slot = v;
             }
             visit(table,&row);
