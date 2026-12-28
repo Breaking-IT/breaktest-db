@@ -50,7 +50,8 @@ def chart(post, end):
     return elapsed, count, digest
 
 
-def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_reads=True, saved_passes=1):
+def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0,
+            live_reads=True, saved_passes=1, analytical=False):
     period = batch_ms / 1000
     seconds = len(batches) * batch_ms // 1000
     rows_per_second = ROWS * workers * (1000 // batch_ms)
@@ -68,6 +69,19 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_
             probes = set()
             if probe_every:
                 post(MONITOR + "/initialize")
+            analytics = []
+            extra = {}
+            if analytical:
+                from bench_fixed_groups import populate, HOUR, PREFIX
+
+                populate(post, 4)
+                query = dict(table="requests", start=0, end=4 * HOUR, interval=HOUR,
+                             group_by=["scenario", "sampler"], use_rollups=False,
+                             filters=[["scenario", "eq", "scenario-2"]],
+                             aggregates=[["avg", "duration_ms"], ["count", "*"]])
+                expected = post(PREFIX + "aggregate", query)
+                assert sum(row[-1] for row in expected["rows"]) == 4 * 36000 // 5
+
             initial_cpu = post(RUN + "/snapshot")["usage"]["cpu_seconds"]
             live, memory, windows = [], [], {}
             start = clock() + 0.05
@@ -100,7 +114,17 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_
                     wait_until(start + second + 0.125)
                     probes.add(synthetic_probe(post))
 
-            with ThreadPoolExecutor(max_workers=workers + bool(probe_every)) as pool:
+            def analyze():
+                # Keep the offered query rate identical across builds.
+                for tick in range(seconds * 10):
+                    wait_until(start + tick / 10)
+                    then = clock()
+                    result = post(PREFIX + "aggregate", query)
+                    analytics.append((clock() - then) * 1000)
+                    assert result == expected
+
+            with ThreadPoolExecutor(max_workers=workers + bool(probe_every) + analytical) as pool:
+                analytical_job = pool.submit(analyze) if analytical else None
                 monitor_job = pool.submit(monitor) if probe_every else None
                 producers = [pool.submit(produce, token) for token in tokens]
                 for second in range(2, seconds):
@@ -124,6 +148,8 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_
                 results = [job.result() for job in producers]
                 if monitor_job:
                     monitor_job.result()
+                if analytical_job:
+                    analytical_job.result()
             end = max(t for t, _, _ in results)
             status = post("/status")
             snapshot = post(RUN + "/snapshot")
@@ -186,7 +212,13 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_
         size = marker.stat().st_size + sum(
             f["bytes"] for f in json.loads(marker.read_text())["files"]
         )
+        if analytical:
+            extra["analytical_p95_ms"] = p95(analytics)
+            extra["analytical_sha256"] = hashlib.sha256(
+                json.dumps(expected, sort_keys=True).encode()
+            ).hexdigest()
         return dict(
+            **extra,
             synthetic_runs=len(probes),
             rss_series_mib=memory,
             create_ms=create_ms,
@@ -219,6 +251,8 @@ def main():
         "fixture_builder", type=Path, help="release example schema_bench"
     )
     parser.add_argument("profile", type=Path)
+    parser.add_argument("--analytical", action="store_true",
+                        help="Run ten filtered grouping queries per second alongside ingestion")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument(
@@ -287,12 +321,16 @@ def main():
                 probe_every=args.probe_every,
                 live_reads=not args.no_live_reads,
                 saved_passes=args.saved_passes,
+                analytical=args.analytical,
             )
             if (
                 samples["baseline"]
                 and row["chart_sha256"] != samples["baseline"][0]["chart_sha256"]
             ):
                 raise SystemExit("saved chart digest differs")
+            if (args.analytical and samples["baseline"]
+                    and row["analytical_sha256"] != samples["baseline"][0]["analytical_sha256"]):
+                raise SystemExit("analytical result digest differs")
             samples[name].append(row)
             summary = {k: v for k, v in row.items() if k not in ("rss_series_mib", "scopes")}
             print(
@@ -302,7 +340,7 @@ def main():
         k: {
             field: statistics.median(s[field] for s in rows)
             for field in rows[0]
-            if field not in ("chart_sha256", "rss_series_mib", "scopes") and rows[0][field] is not None
+            if field not in ("chart_sha256", "analytical_sha256", "rss_series_mib", "scopes") and rows[0][field] is not None
         }
         for k, rows in samples.items()
     }
@@ -313,6 +351,7 @@ def main():
                 workers=args.workers,
                 batch_ms=args.batch_ms,
                 saved_passes=args.saved_passes,
+                analytical=args.analytical,
                 sha256=hashes,
                 medians=medians,
                 samples=samples,

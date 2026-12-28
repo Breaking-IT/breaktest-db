@@ -42,3 +42,22 @@ python3 tools/ha_grouped_bench.py target/release/breaktest-db --hours 720
 ```
 
 The fixture writes 1,200 entities with four readings per hour, flushes hourly and reopens the store. Each case warms both plans, alternates their order for five measured pairs, checks the plan and compares every result against a forced raw scan.
+
+## Compare fixed and independent grouping keys
+
+Run these commands from the checkout containing the benchmark tools. Set `BASE` and `CANDIDATE` to directories containing the release server named `server` and the release `schema_bench` example named `embedded`. Build each revision in a separate target directory. Set `ENGINE` and `PLATFORM` to the corresponding run-profile JSON files.
+
+```sh
+python3 tools/bench_fixed_groups.py "$BASE/server" --rounds 10 > base.jsonl
+python3 tools/bench_fixed_groups.py "$CANDIDATE/server" --rounds 10 > candidate.jsonl
+python3 tools/check_product_profiles.py "$CANDIDATE/server" "$ENGINE" "$PLATFORM"
+python3 tools/run_profile_bench.py "$BASE" --candidate "$CANDIDATE" --baseline-profile \
+  --profile "$ENGINE" --http-profile "$PLATFORM" --rounds 48 --live-repeats 12 > paired.json
+python3 tools/check_run_performance.py paired.json
+python3 tools/sustained_run_bench.py "$BASE/server" "$CANDIDATE/server" "$BASE/embedded" \
+  "$PLATFORM" --workers 4 --batch-ms 50 --seconds 6 --pairs 6 --probe-every 2 --analytical
+```
+
+The dense fixture has 864,000 rows over 24 hours. Every query selects one of five scenarios. It groups by sampler alone, by the fixed scenario and sampler, or by sampler and an independent group. The client alternates raw and automatic execution, compares complete rows and columns, and reports warm-up and timed HTTP durations separately. Compare the SHA-256 digests for each shape between builds. Use `--sparse` to cover 1 hour, 24 hours, 7 days, 30 days and 365 days at one reading per minute. Use `--endpoints` to measure FIRST and LAST together.
+
+The optional `--analytical` workload submits ten forced raw grouped reads per second against 144,000 additional rows on the same server as the live run. It verifies the aggregate on every request and compares its digest across builds. The regular ingestion, live chart, monitoring, finalization and reopen checks remain in effect. Check batch and live chart p95 separately from total process CPU. A faster background scan can still coincide with slower foreground requests.

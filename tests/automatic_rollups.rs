@@ -1306,6 +1306,68 @@ fn filtered_numeric_partitions_match_generic_scan_and_prune_empty_frames() {
 }
 
 #[test]
+fn fixed_group_dimensions_keep_order_nulls_and_filters() {
+    let dir = Temp::new("fixed-group-keys");
+    let db = dir.db(false);
+    let mut schema = grouped_profile("float64");
+    schema["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &schema).unwrap();
+    for offset in [1, 0] {
+        let rows: Vec<_> = (0..196)
+            .map(|i| {
+                let x = [Some(1e20), Some(-1e20), None, Some(-0.125)][i % 4];
+                let zone = [Some("a"), None, Some("b")][i % 3];
+                let meter = if i % 7 == 0 { "drop" } else { "keep" };
+                json!([2 * i + offset, x, null, meter, zone, true, i % 2])
+            })
+            .collect();
+        append(&db, json!(rows));
+        flush(&db);
+    }
+    append(&db, json!([[21, 0.5, null, "keep", null, true, 1]]));
+    for (dims, filters) in [
+        (json!(["meter", "zone"]), json!([["meter", "eq", "keep"]])),
+        (json!(["zone", "meter"]), json!([["meter", "in", ["keep"]]])),
+        (
+            json!(["zone", "meter", "id"]),
+            json!([["zone", "is_null"], ["id", "eq", 1]]),
+        ),
+        (
+            json!(["zone", "id"]),
+            json!([["zone", "is_null"], ["id", "eq", 1]]),
+        ),
+        (
+            json!(["zone", "meter"]),
+            json!([["meter", "eq", "keep"], ["meter", "eq", "drop"]]),
+        ),
+        (
+            json!(["zone", "meter"]),
+            json!([["meter", "in", ["keep", "drop"]]]),
+        ),
+    ] {
+        let mut q = json!({"table":"points","group_by":dims,"start":1,"end":390,
+            "origin":5,"interval":17,"explain":true,"use_rollups":false,
+            "aggregates":[["avg","watts"],["min","watts"],["count","*"],["sum","watts"]],
+            "filters":filters});
+        let fast = call(&db, "aggregate", &q).unwrap();
+        // Force row decoding without changing the requested numeric states.
+        q["aggregates"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["count", "meter"]));
+        let mut reference = call(&db, "aggregate", &q).unwrap();
+        for row in reference["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().pop();
+        }
+        assert_eq!(fast["rows"], reference["rows"], "{q}");
+        if filters[0][0] == "meter" && filters.as_array().unwrap().len() == 2 {
+            assert_eq!(fast["rows"], json!([]));
+            assert!(fast["plan"]["pruned_blocks"].as_u64().unwrap() > 0);
+        }
+    }
+}
+
+#[test]
 fn raw_numeric_and_histogram_scans_respect_deletions_and_null_keys() {
     let dir = Temp::new("masked-projections");
     let db = dir.db(false);
@@ -1347,6 +1409,13 @@ fn raw_numeric_and_histogram_scans_respect_deletions_and_null_keys() {
     assert_eq!(
         call(&db, "aggregate", &q).unwrap()["rows"],
         json!([[0, "a", 0.25, 1, 1], [0, "b", 1.75, 3, 2]])
+    );
+    // Both deleted rows satisfy the fixed boolean dimension.
+    q["group_by"] = json!(["ok", "zone"]);
+    q["filters"] = json!([["ok", "eq", true]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, true, "a", 0.25, 1, 1], [0, true, "b", 1.75, 3, 2]])
     );
 }
 
