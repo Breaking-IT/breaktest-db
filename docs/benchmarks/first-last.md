@@ -22,3 +22,9 @@ The ten measures were FIRST, LAST, AVG, SUM, COUNT(value), COUNT(*), MIN, MAX, D
 - Ordered columns and rows matched across timed runs. Both readers also matched with rollups disabled for the ten measures. Additional one-day comparisons covered a projected group, fixed and visible filters, and a prefix matching multiple entities.
 - With profiling and explain disabled, the full HTTP response bodies were byte-identical for all four 30-day cases and for FIRST + LAST over a two-day window clipped by half an hour at each end.
 - The original 0.5.2 reader also returned matching FIRST + LAST and AVG results on the rebuilt files.
+
+## Filtered endpoint comparison
+
+Run `python3 tools/bench_fixed_groups.py "$BUILD/server" --endpoints --rounds 4` against each release binary. The [grouped fixture](grouped-replay.md#compare-fixed-and-independent-grouping-keys) checks FIRST, LAST and the row count against forced raw results for every query. The two-key query fixes the scenario by equality and groups the remaining samples by sampler. The integration test also covers a singleton inclusion list, numeric and boolean filters on hidden columns, null keys, a zero endpoint, reordered keys and pending writes.
+
+On Linux ARM64 with four CPUs and 3 GiB, the two-key automatic plan took 66.59 ms on the parent PR (#40, `04eb73e`) and 2.03 ms on `ca2b204`. Raw blocks dropped from 120 to zero. With two independent grouping columns the same comparison was 86.65 ms versus 2.48 ms. These are warm medians over four HTTP requests against newly written stores. All compared output digests matched. The short run measures the query path and cannot establish ingestion or tail latency performance.

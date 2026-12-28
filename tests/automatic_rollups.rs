@@ -1879,3 +1879,38 @@ fn legacy_endpoint_replay_and_independent_checksum() {
         "[[3,-0.0,0.0]]"
     );
 }
+
+#[test]
+fn filtered_endpoints_preserve_fixed_dimensions_and_hidden_predicates() {
+    let dir = Temp::new("filtered-endpoints");
+    let db = dir.db(false);
+    call(&db, "create", &grouped_profile("int32")).unwrap();
+    append(
+        &db,
+        json!([
+            [3, 900, null, "other", "x", true, 1],
+            [4, null, null, "a", "x", true, 1],
+            [5, -4, null, "a", "x", true, 1],
+            [6, 12, null, "a", null, true, 1],
+            [7, 90, null, "a", "x", false, 1],
+            [8, 0, null, "a", "x", true, 1],
+            [9, 901, null, "a", "x", true, 2]
+        ]),
+    );
+    flush(&db);
+    let mut q = json!({"table":"points","start":3,"end":23,"interval":20,"origin":3,
+        "group_by":["zone","meter"],"explain":true,
+        "filters":[["meter","in",["a"]],["ok","eq",true],["id","eq",1]],
+        "aggregates":[["first","watts"],["last","watts"],["count","*"]]});
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, null, "a", 12, 12, 1], [3, "x", "a", -4, 0, 3]])
+    );
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["plan"]["raw_blocks"], 0);
+    append(&db, json!([[10, 7, null, "a", "x", true, 1]]));
+    q["group_by"] = json!(["meter", "zone"]);
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, "a", null, 12, 12, 1], [3, "a", "x", -4, 7, 4]])
+    );
+}
