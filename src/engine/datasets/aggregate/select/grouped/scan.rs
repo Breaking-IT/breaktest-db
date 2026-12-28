@@ -171,7 +171,7 @@ impl Grouped<'_> {
             .collect();
         let mut tuples = Vec::new();
         index.replay_blocks(root, table, a..b, spans, |bytes, deleted, lo, hi| {
-            memory::admit("/query")?;
+            self.query.admit()?;
             report.raw_blocks += 1;
             let block = || project::Block::VerifiedContainer(bytes);
             keep.clear();

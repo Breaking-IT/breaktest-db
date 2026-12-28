@@ -2292,3 +2292,39 @@ fn irregular_energy_and_sparse_derivatives() {
     assert_eq!(r["rows"][2], json!([4000, 20, 10. / 3., 10. / 3.]));
     assert_eq!(r["rows"][3], json!([5000, 3, -17., null]));
 }
+
+#[test]
+fn dashboard_views_match_independent_queries() {
+    let dir = Temp::new("dashboard");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0, 1, "a"], [3, 3, "a"], [12, null, "b"]]));
+    let mut q = json!({"table":"points","start":0,"end":20,"interval":10,"group_by":["state"],"panels":[[["avg","watts"],["max","watts"]],[["max","watts"],["p95","watts"]]]});
+    let r = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(r["panels"], json!([[0, 1, 2, 3], [0, 1, 3, 4]]));
+    for i in 0..2 {
+        let mut base = q.clone();
+        base.as_object_mut().unwrap().remove("panels");
+        base["aggregates"] = q["panels"][i].clone();
+        let single = call(&db, "aggregate", &base).unwrap();
+        for (row, want) in r["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(single["rows"].as_array().unwrap())
+        {
+            let got: Vec<_> = r["panels"][i]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|idx| row[idx.as_u64().unwrap() as usize].clone())
+                .collect();
+            assert_eq!(&json!(got), want);
+        }
+    }
+    q["timeout_ms"] = json!(0);
+    assert!(call(&db, "aggregate", &q).is_err());
+    q["timeout_ms"] = json!(1000);
+    q["panels"] = json!(vec![json!([["avg", "watts"]]); 9]);
+    assert!(call(&db, "aggregate", &q).is_err());
+}

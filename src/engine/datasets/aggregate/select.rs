@@ -476,7 +476,7 @@ impl Query<'_> {
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         let samples = endpoints::Samples::read(edges, bytes, levels.fields.len())?;
         let mut mask = if self.fields[0].is_empty() { 1 } else { 3 };
         for (i, &(col, _)) in levels.fields.iter().enumerate() {
@@ -543,7 +543,7 @@ impl Query<'_> {
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         let counts = self.fields[col]
             .iter()
             .all(|&id| self.metrics[id].op == Count);

@@ -58,6 +58,7 @@ impl<'a> Query<'a> {
             floats: vec![],
             integers: vec![],
             bytes: 0,
+            deadline: self.deadline,
             budget: Some(budget),
         }
     }
