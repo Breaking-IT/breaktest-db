@@ -1931,3 +1931,76 @@ fn filtered_endpoints_preserve_fixed_dimensions_and_hidden_predicates() {
         json!([[3, "a", null, 12, 12, 1], [3, "a", "x", -4, 7, 4]])
     );
 }
+
+#[test]
+fn integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows() {
+    // The writer switch is process-wide. Isolate it from concurrent tests.
+    if std::env::var("BREAKTEST_DB_BLOCK_STATS").as_deref() != Ok("1") {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("BREAKTEST_DB_BLOCK_STATS", "1")
+                .args([
+                    "--exact",
+                    "integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let dir = Temp::new("integer-stats");
+    let db = dir.db(false);
+    let mut spec = profile("int64");
+    spec.as_object_mut().unwrap().remove("aggregate_rollups");
+    spec["settings"] = json!({"flush_ms":60000,"flush_rows":50000,"flush_bytes":8388608,
+        "max_block_rows":512, "partition":"year"});
+    call(&db, "create", &spec).unwrap();
+    // Two indexed blocks and a short final block without statistics.
+    let rows = (0..1025)
+        .map(|i| json!([i, i - 600, (i != 1).then_some(i), "a"]))
+        .collect();
+    append(&db, Value::Array(rows));
+    flush(&db);
+    drop(db);
+    let db = dir.db(false);
+    let compare = |mut q: Value, hits: u64| {
+        let fast = call(&db, "aggregate", &q).unwrap();
+        assert_eq!(fast["plan"]["stats_blocks"], hits, "{fast}");
+        q["use_block_stats"] = json!(false);
+        let full = call(&db, "aggregate", &q).unwrap();
+        assert_eq!(full["plan"]["stats_blocks"], 0);
+        assert_eq!(full["rows"], fast["rows"]);
+        fast["rows"].clone()
+    };
+    let mut q = json!({"table":"points","explain":true,"use_rollups":false,
+        "start":0,"end":2000,"interval":2000,
+        "aggregates":[["count","*"],["count","watts"],["sum","watts"]]});
+    assert_eq!(compare(q.clone(), 2)[0][1], 1025);
+    append(&db, json!([[1100, 7, 42, "a"]]));
+    assert_eq!(compare(q.clone(), 2)[0][1], 1026);
+    q["start"] = json!(7);
+    compare(q.clone(), 1);
+    q["start"] = json!(0);
+    q["aggregates"] = json!([["sum", "other"], ["count", "other"]]);
+    compare(q.clone(), 1);
+    q["aggregates"] = json!([["min", "watts"]]);
+    compare(q.clone(), 0);
+    flush(&db);
+    confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"start":10,"end":11}),
+    );
+    q["aggregates"] = json!([["count", "*"], ["sum", "watts"]]);
+    assert_eq!(compare(q, 1)[0][1], 1025);
+    // Force several complete index pages plus loose leaves with clipped
+    // endpoints. Every lane must count its selected children exactly once.
+    let rows = (0..(512 * 81)).map(|i| json!([3000+i, i, 0, "b"])).collect();
+    append(&db, Value::Array(rows));
+    flush(&db);
+    let span = json!({"table":"points","explain":true,"use_rollups":false,
+        "start":3001,"end":3000+512*81-1,"interval":100000,
+        "aggregates":[["count","*"],["sum","watts"]]});
+    let n = 512i64 * 81 - 2;
+    assert_eq!(compare(span, 79), json!([[0, n, n*(n+1)/2]]));
+}

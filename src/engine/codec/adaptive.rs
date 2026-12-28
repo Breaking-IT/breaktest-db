@@ -270,7 +270,7 @@ fn encode_projected_block<'a>(
         };
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
-        f.write_all(&Sha256::digest(&b)).unwrap();
+        f.write_all(&frame_digest(&b)).unwrap();
         f.write_all(&z).unwrap();
     }
 }

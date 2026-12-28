@@ -9,9 +9,20 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
     match kind {
         "timestamp with time zone" => {
             let mut out = Vec::with_capacity(rows.len() * 2 + 10);
-            out.push(timestamps::SECOND);
+            // For clustered events, second differences tend to encode the
+            // same gap twice (positive then negative). Unit-scale deltas
+            // preserve the zeros using the existing BTC4 representation.
+            let clustered = rows[..65].windows(2).filter(|w| w[0] == w[1]).count() >= 24;
+            out.push(if clustered {
+                timestamps::SCALED
+            } else {
+                timestamps::SECOND
+            });
             let mut last = i64v(rows[0].unwrap());
             put(last as u64, &mut out);
+            if clustered {
+                put(1, &mut out);
+            }
             let first = last;
             let stride = i64v(rows[1].unwrap()) - first;
             let mut regular = true;
@@ -21,7 +32,9 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
                 let d = t - last;
                 put(zig(d.wrapping_sub(step)), &mut out);
                 regular &= d == stride;
-                step = d;
+                if !clustered {
+                    step = d;
+                }
                 last = t;
             }
             if regular {
@@ -147,6 +160,35 @@ mod tests {
             super::super::PLAIN
         );
         round_trip("bigint", data);
+    }
+
+    #[test]
+    fn clustered_timestamp_deltas_keep_regular_and_out_of_order_ticks() {
+        let kind = "timestamp with time zone";
+        for constant in [false, true] {
+            let ticks: Vec<_> = (0..8192i64)
+                .map(|i| {
+                    let t = if constant {
+                        5
+                    } else if i == 8000 {
+                        1
+                    } else {
+                        (i / 2) * 1579
+                    };
+                    t.to_be_bytes()
+                })
+                .collect();
+            let cells: Vec<_> = ticks.iter().map(|x| Some(x.as_slice())).collect();
+            assert_eq!(
+                encode(&cells, kind, true).unwrap()[0],
+                if constant {
+                    timestamps::REGULAR
+                } else {
+                    timestamps::SCALED
+                }
+            );
+            round_trip(kind, ticks);
+        }
     }
 
     #[test]
