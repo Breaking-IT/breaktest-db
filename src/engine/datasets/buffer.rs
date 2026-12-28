@@ -112,6 +112,12 @@ impl Chunk {
     pub(super) fn times(&self) -> &[i64] {
         &self.times
     }
+    // Validated bigint cells contribute exactly eight bytes or zero for
+    // null. A full payload therefore proves every row is present.
+    pub(super) fn bigint_words(&self, column: usize) -> Option<&[[u8; 8]]> {
+        let data = &self.columns[column - 1].data;
+        (data.len() == self.len() * 8).then(|| data.as_chunks::<8>().0)
+    }
     pub(super) fn cell(&self, column: usize, row: usize) -> Option<&[u8]> {
         self.columns[column - 1].get(row)
     }
