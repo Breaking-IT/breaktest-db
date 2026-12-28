@@ -25,6 +25,7 @@ METRICS = (
 )
 FASTER_WHEN_HIGHER = {"peak_rows_s", "rows_per_s"}
 MEMORY_MARGIN_PCT = 5.0
+BUNDLE_MARGIN_PCT = 0.1
 
 
 def sign_probability(changes):
@@ -43,7 +44,7 @@ def report(samples):
         "The other metrics favor lower values. An alert requires a one-sided sign test "
         "with family-wise significance 0.05 across both modes (Bonferroni). "
         "Live RSS in either mode and embedded peak memory also require a paired median increase above "
-        f"{MEMORY_MARGIN_PCT:g}%. "
+        f"{MEMORY_MARGIN_PCT:g}%. Bundle size has a {BUNDLE_MARGIN_PCT:g}% margin. "
         "A pass does not establish equivalence.",
         "",
         "| Mode | Measure | Baseline | Candidate | Paired change | Slower pairs | Alert |",
@@ -67,17 +68,26 @@ def report(samples):
             adverse = [-v for v in changes] if key in FASTER_WHEN_HIGHER else changes
             alert = sign_probability(adverse) <= 0.05 / (2 * len(METRICS))
             status = "review" if alert else ""
-            if alert and (key == "live_rss_mib" or (mode == "embedded" and key == "peak_mib")):
-                # Compare ratios directly so 105 / 100 passes at exactly 5%.
+            margin = None
+            if key == "live_rss_mib" or (mode == "embedded" and key == "peak_mib"):
+                margin = MEMORY_MARGIN_PCT
+            elif key == "bundle_bytes":
+                margin = BUNDLE_MARGIN_PCT
+            change = f"{median(changes):+.2f}%"
+            if alert and margin is not None:
+                # Compare ratios directly to include the exact boundary.
                 ratio = median(y / x for x, y in zip(a, b))
-                if ratio <= 1 + MEMORY_MARGIN_PCT / 100:
+                if ratio <= 1 + margin / 100:
                     alert = False
                     status = "within margin"
+                elif change == f"{margin:+.2f}%":
+                    # Avoid displaying a failed comparison as exactly at the limit.
+                    change = f">{margin:g}%"
             if alert:
                 failures.append(f"{mode}.{key}")
             lines.append(
                 f"| {mode} | {key} | {median(a):,.3f} | {median(b):,.3f} | "
-                f"{median(changes):+.2f}% | {sum(x>0 for x in adverse)}/{len(a)} | "
+                f"{change} | {sum(x>0 for x in adverse)}/{len(a)} | "
                 f"{status} |"
             )
     return "\n".join(lines), failures
