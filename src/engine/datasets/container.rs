@@ -17,6 +17,7 @@ use std::{
 };
 
 mod delta;
+mod historical;
 const INCREMENTAL: &[u8; 8] = b"BTCONT04";
 const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
@@ -393,6 +394,32 @@ impl Index {
                 let selected = lanes.contains(&(ordinal % parts));
                 ordinal += 1;
                 selected
+            },
+            |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
+        )
+    }
+
+    // A replay can contain thousands of disjoint time spans. Select leaves
+    // before payload I/O and visit each once, even if it crosses many gaps.
+    pub(super) fn replay_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        range: std::ops::Range<i64>,
+        spans: &[(i64, i64)],
+        mut visit: impl FnMut(&[u8], Deleted, i64, i64) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            range.start,
+            range.end,
+            None,
+            |_, lo, hi| {
+                let i = spans.partition_point(|&(_, end)| end <= lo.max(range.start));
+                spans
+                    .get(i)
+                    .is_some_and(|&(start, _)| start <= hi && start < range.end)
             },
             |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
         )
@@ -1073,6 +1100,9 @@ mod tests {
 impl Dataset {
     pub(super) fn compact(&self, index: &Index, bytes: &[u8]) -> Result<serde_json::Value> {
         let q: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
+        if q.get("consolidate_grouped").is_some() {
+            return self.consolidate_grouped(index, bytes);
+        }
         if q == json!({"purge_retired":true,"readers_stopped":true}) {
             if index.retired.is_empty() {
                 return Ok(json!({"unlinked_bytes":0}));

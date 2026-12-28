@@ -38,6 +38,7 @@ impl Report {
         lo: i64,
         hi: i64,
         replay: &BTreeSet<i64>,
+        sparse_scan: bool,
     ) -> Vec<(i64, i64)> {
         self.replayed_buckets = replay.len();
         let mut ranges: Vec<(i64, i64)> = Vec::new();
@@ -61,7 +62,7 @@ impl Report {
             );
         }
         add(hi, q.end);
-        if ranges.len() > 64 || ranges.as_slice() == [(q.start, q.end)] {
+        if (!sparse_scan && ranges.len() > 64) || ranges.as_slice() == [(q.start, q.end)] {
             self.full_raw_fallback = true;
             self.interval = None;
             return vec![(q.start, q.end)];
@@ -173,6 +174,7 @@ impl Query<'_> {
         col: usize,
         (time, slot): (i64, usize),
         partial: &Partial,
+        ordered_group: bool,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) {
@@ -195,6 +197,17 @@ impl Query<'_> {
                                 state.prefix = state.float;
                             }
                             state.float = state.prefix + s.sum;
+                        } else if ordered_group
+                            && state.count != s.prior
+                            && s.count <= 256
+                            && s.min == s.max
+                        {
+                            // A constant fragment exposes every non-null input.
+                            // Continue the exact sequence of additions, never
+                            // add a rounded subtotal. Bound work per fragment.
+                            for _ in 0..s.count {
+                                state.float += s.min;
+                            }
                         } else {
                             if state.count != s.prior {
                                 replay.insert(time);
@@ -283,7 +296,7 @@ impl Query<'_> {
                     } else {
                         let (col, kind) = levels.fields[column - 2];
                         let partial = kind.decode(&bytes)?;
-                        self.combine(col, pair, &partial, choice, replay);
+                        self.combine(col, pair, &partial, false, choice, replay);
                     }
                     Ok(())
                 })
@@ -381,7 +394,7 @@ impl Query<'_> {
                     max: s.max as i128,
                 })
             };
-            self.combine(col, pair, &value, choice, replay);
+            self.combine(col, pair, &value, false, choice, replay);
         }
         Ok(())
     }
@@ -467,7 +480,7 @@ impl Query<'_> {
                     }
                 }
             }
-            ranges = report.raw_ranges(self, lo, hi, &replay);
+            ranges = report.raw_ranges(self, lo, hi, &replay, false);
             if report.full_raw_fallback {
                 self.buckets.clear();
                 for m in &mut self.metrics {

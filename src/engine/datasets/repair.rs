@@ -330,7 +330,7 @@ impl Stream<'_> {
         if groups.is_empty() {
             return Ok(());
         }
-        self.reduce(db, index, table, p, &mut groups)?;
+        self.reduce(db, index, table, &p.masks, &mut groups)?;
         let mut rows = vec![];
         let mut period = 0;
         let mut size = 0;
@@ -391,7 +391,7 @@ impl Stream<'_> {
         db: &Dataset,
         index: &Index,
         table: &str,
-        p: &Preview,
+        masks: &BTreeMap<container::Address, Vec<u8>>,
         groups: &mut BTreeMap<Key, Group>,
     ) -> Result<()> {
         let plan = &db.plans[table];
@@ -424,7 +424,7 @@ impl Stream<'_> {
             self.end(*needed.last().unwrap()),
             |_, a, b| needed.range(self.tick(a)..=self.tick(b)).next().is_some(),
             |data, deleted, addr| {
-                let bits = p.masks.get(&addr);
+                let bits = masks.get(&addr);
                 slots.clear();
                 decoder.scan(
                     project::Block::VerifiedContainer(data),
@@ -501,4 +501,102 @@ impl Stream<'_> {
             },
         )
     }
+}
+
+/// Reuse the deletion repair reducer with no new masks. Discover tuples
+/// from the original summaries, then replay their samples in storage order.
+/// Each window must contain whole buckets and fit the repair budget.
+pub(super) fn rebuild_grouped(
+    db: &Dataset,
+    index: &Index,
+    table: &str,
+    width: i64,
+    range: std::ops::Range<i64>,
+    mut emit: impl FnMut(&[crate::Row]) -> Result<()>,
+) -> Result<(u64, u64)> {
+    let grouped = db.plans[table].grouped.as_ref().unwrap();
+    let stream = Stream {
+        name: format!("#{table}"),
+        width,
+        phase: 0,
+        dims: &grouped.dimensions,
+        fields: &grouped.measures.fields,
+        legacy: None,
+    };
+    let mut groups = BTreeMap::<Key, Group>::new();
+    let cols: Vec<_> = (1..2 + stream.dims.len()).collect();
+    let mut decoder = project::Decoder::new().map_err(storage)?;
+    let mut budget = LIMIT;
+    index.blocks(
+        &db.root,
+        &stream.name,
+        width,
+        range.start,
+        range.end,
+        |data, _, _| {
+            project_rows(
+                &mut decoder,
+                data,
+                grouped.schema.len(),
+                &cols,
+                |_, t| range.contains(&t),
+                |_, t, row| {
+                    let key = (
+                        t,
+                        row[2..2 + stream.dims.len()]
+                            .iter_mut()
+                            .map(Option::take)
+                            .collect(),
+                    );
+                    let entry = groups.entry(key);
+                    if let std::collections::btree_map::Entry::Vacant(e) = &entry {
+                        let bytes = 256
+                            + stream.fields.len() * 96
+                            + stream.dims.len() * 32
+                            + e.key().1.iter().flatten().map(Vec::len).sum::<usize>();
+                        budget = budget
+                            .checked_sub(bytes)
+                            .ok_or("413 grouped consolidation budget")?;
+                    }
+                    let count = crate::i64v(row[1].as_deref().ok_or("503 missing grouped count")?);
+                    if count <= 0 || t % width != 0 {
+                        return Err("503 invalid grouped summary".into());
+                    }
+                    let g = entry.or_default();
+                    g.prior = g
+                        .prior
+                        .checked_add(count)
+                        .ok_or("503 invalid grouped count")?;
+                    Ok(())
+                },
+            )?;
+            Ok(())
+        },
+    )?;
+    if groups.is_empty() {
+        return Ok((0, 0));
+    }
+    stream.reduce(db, index, table, &BTreeMap::new(), &mut groups)?;
+    let mut rows = vec![];
+    let mut size = 0;
+    let mut samples = 0;
+    let count = groups.len() as u64;
+    for (key, g) in groups {
+        if g.prior != g.rows {
+            return Err("503 incomplete grouped coverage".into());
+        }
+        samples += g.rows as u64;
+        let row = stream.row(key, g);
+        size += row.iter().flatten().map(Vec::len).sum::<usize>();
+        rows.push(row);
+        if rows.len() == db.profile.settings.max_block_rows || size >= 4 << 20 {
+            emit(&rows)?;
+            rows.clear();
+            size = 0;
+        }
+    }
+    if !rows.is_empty() {
+        emit(&rows)?;
+    }
+    Ok((samples, count))
 }
