@@ -39,6 +39,8 @@ opt-level = 3
 [features]
 # Featureless builds remain compatible with existing embedded clients.
 default = ["server", "breaktest", "influx-query"]
+# Dedicated dataset readers can opt in to multi-key raw scans.
+multi-key-scan = []
 generic = []
 breaktest = []
 server = ["dep:toml", "dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]

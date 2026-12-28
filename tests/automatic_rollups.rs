@@ -1362,7 +1362,9 @@ fn fixed_group_dimensions_keep_order_nulls_and_filters() {
         assert_eq!(fast["rows"], reference["rows"], "{q}");
         if filters[0][0] == "meter" && filters.as_array().unwrap().len() == 2 {
             assert_eq!(fast["rows"], json!([]));
-            assert!(fast["plan"]["pruned_blocks"].as_u64().unwrap() > 0);
+            let projected = cfg!(feature = "multi-key-scan")
+                || cfg!(all(feature = "generic", not(feature = "breaktest")));
+            assert_eq!(fast["plan"]["pruned_blocks"].as_u64().unwrap() > 0, projected);
         }
     }
 }

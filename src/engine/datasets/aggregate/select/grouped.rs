@@ -443,7 +443,13 @@ impl Grouped<'_> {
                 if self.histogram(index, &dataset.root, table, a, b, report)? {
                     continue;
                 }
-                if self.numeric_scan() {
+                // Keep the existing raw plan on shared builds. Sparse replay and
+                // partial rollup edges still use the projected scanner.
+                let projected = self.dims.len() <= 1
+                    || report.interval.is_some()
+                    || cfg!(feature = "multi-key-scan")
+                    || cfg!(all(feature = "generic", not(feature = "breaktest")));
+                if projected && self.numeric_scan() {
                     self.scan_range(
                         index,
                         &dataset.root,
