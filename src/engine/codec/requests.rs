@@ -1,5 +1,5 @@
-//! Numeric projection for raw request timings and trends. Keep the three or
-//! four input slices in the scan loop and dispatch on encoding once per block.
+//! Numeric projection for raw request timings and trends. Keep the fixed-width
+//! input slices in the scan loop and dispatch on encoding once per block.
 use super::{ColumnCursor, DENSE_I32, get, skip_varint, take, unzig};
 
 #[inline]
@@ -105,7 +105,7 @@ pub(super) fn scan(
     count: usize,
     consume: &mut impl FnMut(&[Option<i64>]),
 ) -> bool {
-    if !matches!(columns.len(), 3 | 4)
+    if !matches!(columns.len(), 3 | 4 | 7)
         || columns[0].tag != 8
         || columns[1..].iter().any(|c| c.tag != 4)
     {
@@ -132,6 +132,9 @@ pub(super) fn scan(
     }
     if columns.len() == 3 {
         reduce::<3>(columns.try_into().unwrap(), count, consume);
+    } else if columns.len() == 7 {
+        // Full request rows project time, series ID and five nullable integers.
+        reduce::<7>(columns.try_into().unwrap(), count, consume);
     } else {
         reduce::<4>(columns.try_into().unwrap(), count, consume);
     }
@@ -161,7 +164,7 @@ mod tests {
                 put([0, 1, 128, u32::MAX as u64][i % 4], &mut ints);
             }
         }
-        for width in [2, 3, 4] {
+        for width in [2, 3, 4, 7] {
             let mut columns = vec![ColumnCursor::new(times.clone(), 521)];
             columns.extend((1..width).map(|_| ColumnCursor::new(ints.clone(), 521)));
             let mut rows = Vec::new();
