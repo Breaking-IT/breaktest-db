@@ -216,6 +216,16 @@ in seconds, including at clipped edges. Both return null without a non-null
 sample and zero for one sample. A reset inside a bucket can overstate traffic.
 For reset-aware totals use ordered samples with a preceding sample and sum positive changes.
 
+### Dictionary responses for raw queries
+
+The 0.5.3 candidate accepts `"format":"dictionary"` for raw `query` requests. This option is useful for repeated tags and integer values. It preserves the same rows as the ordinary projection, including nulls, time ordering and hidden filter columns. Filter-only values are excluded from the response.
+
+```json
+{"columns":["time","state"],"data":[[1,2,3,4],["a",null]],"codes":[null,"AAEBAA=="]}
+```
+
+For each column `i`, if `codes[i]` is null, use `data[i]` directly. Otherwise decode standard Base64 into unsigned bytes. Each byte gives the zero-based index into that column's `data[i]`. Here the codes are 0, 1, 1, 0, giving `["a",null,null,"a"]`. Dictionary IDs only apply within one response. A column can switch between plain and dictionary encoding from one response to the next. Preserve integer precision when decoding both forms.
+
 ### Columnar responses
 
 Both `query` and `aggregate` accept `"format":"columnar"`. Omitting the option

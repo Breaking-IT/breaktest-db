@@ -1541,3 +1541,152 @@ fn sparse_histogram_merges_repeated_outliers_across_workers() {
         assert_eq!(row, &json!([0, 70000 + i, 2]));
     }
 }
+
+#[test]
+fn latest_by_preserves_complete_rows_and_snapshot_boundaries() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(&format!("latest-by-{mode}"));
+        let db = dir.db(false);
+        call(&db, "create", &profile(mode)).unwrap();
+        append(
+            &db,
+            json!([
+                [7, 1, "a"],
+                [3, 4, "b"],
+                [6, 12, "a"],
+                [7, null, "a"],
+                [5, 9, null]
+            ]),
+        );
+        let q = json!({"table":"points","start":0,"end":10,"latest_by":["state"],"columns":["watts","time"]});
+        for _ in 0..3 {
+            assert_eq!(
+                call(&db, "query", &q).unwrap()["rows"],
+                json!([[9, 5], [null, 7], [4, 3]])
+            );
+            call(&db, "flush", &json!({})).unwrap();
+        }
+        let mut cut = q.clone();
+        cut["end"] = json!(7);
+        assert_eq!(
+            call(&db, "query", &cut).unwrap()["rows"],
+            json!([[9, 5], [12, 6], [4, 3]])
+        );
+        let mut filtered = q.clone();
+        filtered["filters"] = json!([["watts", "gt", 10]]);
+        filtered["format"] = json!("columnar");
+        assert_eq!(
+            call(&db, "query", &filtered).unwrap()["data"],
+            json!([[12], [6]])
+        );
+        append(&db, json!([[1, 17, "c"], [8, 19, "b"]]));
+        for _ in 0..2 {
+            assert_eq!(
+                call(&db, "query", &q).unwrap()["rows"],
+                json!([[9, 5], [null, 7], [19, 8], [17, 1]])
+            );
+            call(&db, "flush", &json!({})).unwrap();
+        }
+        for (k, v) in [
+            ("latest_by", json!([])),
+            ("latest_by", json!(["watts"])),
+            ("order", json!("desc")),
+            ("limit", json!(2)),
+        ] {
+            let mut bad = q.clone();
+            bad[k] = v;
+            assert!(call(&db, "query", &bad).is_err());
+        }
+    }
+}
+
+#[test]
+fn projected_predicates_and_sparse_max_match_pending_rows() {
+    let dir = Temp::new("sparse-max");
+    let db = dir.db(false);
+    let mut p = profile("continuous");
+    p["settings"]["max_block_rows"] = json!(2048);
+    call(&db, "create", &p).unwrap();
+    let rows: Vec<_> = (0..8192i64)
+        .map(|i| json!([i, (i * 71) % 99 - 70, format!("k{}", i % 37)]))
+        .collect();
+    append(&db, Value::Array(rows));
+    let raw = json!({"table":"points","start":19,"end":7831,"columns":["watts","state","time"],"filters":[["state","in",["k0","k21"]],["watts","gte",-2]]});
+    let agg = json!({"table":"points","start":19,"end":7831,"interval":413,"filters":[["state","eq","k13"]],"aggregates":[["max","watts"],["count","*"]]});
+    let expected = call(&db, "query", &raw).unwrap();
+    let maxima = call(&db, "aggregate", &agg).unwrap();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "query", &raw).unwrap(), expected);
+    assert_eq!(call(&db, "aggregate", &agg).unwrap(), maxima);
+}
+
+#[test]
+fn raw_dictionary_has_exact_codes_nulls_and_plain_fallback() {
+    let dir = Temp::new("dict-rows");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!([[4, 4, "a"], [3, 3, null], [2, 2, null], [1, 1, "a"]]),
+    );
+    let q = json!({"table":"points","columns":["time","state"],"start":0,"end":10,"format":"dictionary"});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&db, "query", &q).unwrap(),
+            json!({"columns":["time","state"],"codes":[null,"AAEBAA=="],"data":[[1,2,3,4],["a",null]]})
+        );
+        call(&db, "flush", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn latest_by_invalidates_tail_after_deleting_winner() {
+    let dir = Temp::new("latest-by-delete");
+    let db = dir.db(false);
+    let mut p = profile("continuous");
+    p["settings"]["partition"] = json!("month");
+    p["settings"]["durable_writes"] = json!(true);
+    call(&db, "create", &p).unwrap();
+    append(&db, json!([[1, 1, "a"], [3, 3, "a"], [4, 4, "b"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    let q = json!({"table":"points","start":0,"end":10,"latest_by":["state"],"columns":["watts"]});
+    assert_eq!(call(&db, "query", &q).unwrap()["rows"], json!([[3], [4]]));
+    let preview = call(
+        &db,
+        "delete",
+        &json!({"tables":["points"],"start":3,"end":4,"dry_run":true}),
+    )
+    .unwrap();
+    call(
+        &db,
+        "delete",
+        &json!({"dry_run":false,"confirmation":preview["confirmation"]}),
+    )
+    .unwrap();
+    assert_eq!(call(&db, "query", &q).unwrap()["rows"], json!([[1], [4]]));
+}
+
+#[test]
+fn dictionary_sorts_and_falls_back_after_256_keys() {
+    let dir = Temp::new("dict-wide");
+    let db = dir.db(false);
+    let mut p = profile("continuous");
+    p["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &p).unwrap();
+    let rows: Vec<_> = (0..514)
+        .rev()
+        .map(|i| json!([i, i % 3, format!("k{}", i / 2)]))
+        .collect();
+    append(&db, Value::Array(rows));
+    call(&db, "flush", &json!({})).unwrap();
+    let q = json!({"table":"points","columns":["state","watts"],"start":0,"end":514,"format":"dictionary"});
+    let out = call(&db, "query", &q).unwrap();
+    assert!(out["codes"][0].is_null());
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let codes = STANDARD.decode(out["codes"][1].as_str().unwrap()).unwrap();
+    assert_eq!(codes.len(), 514);
+    for (i, &id) in codes.iter().enumerate() {
+        assert_eq!(out["data"][0][i], format!("k{}", i / 2));
+        assert_eq!(out["data"][1][id as usize], i % 3);
+    }
+}

@@ -35,6 +35,17 @@ pub(super) fn projected_value(v: Option<&[u8]>, kind: &str) -> Result<Value> {
     })
 }
 
+// One suffix hint per dataset. A new published index invalidates it. The
+// suffix contains a winner for every key, even when some series end early.
+pub(super) struct Tail {
+    index: std::sync::Weak<Index>,
+    table: String,
+    col: usize,
+    end: i64,
+    start: i64,
+    oldest: i64,
+}
+
 struct PageOrder {
     pos: usize,
     desc: bool,
@@ -57,6 +68,21 @@ fn scan_order<T>(
     })
 }
 
+mod dictionary;
+mod latest;
+use dictionary::Columns;
+
+fn raw_result(q: &Value, names: Value, rows: Vec<Row>, transpose: bool) -> Value {
+    if q.get("format").and_then(Value::as_str) != Some("dictionary") {
+        return query_result(names, rows, transpose);
+    }
+    let mut result = Columns::new(names.as_array().unwrap().len());
+    for row in rows {
+        result.push(row)
+    }
+    result.finish(names)
+}
+
 impl Dataset {
     pub(super) fn projected(
         &self,
@@ -69,9 +95,29 @@ impl Dataset {
         page: &TimePage,
         mut emit: impl FnMut(bool, Row) -> Result<()>,
     ) -> Result<()> {
+        self.project_into(
+            table, plan, snapshot, range, cols, conditions, page, None, &mut emit,
+        )
+    }
+
+    // Keep a single copy of the block decoder for row pages, latest rows,
+    // dictionaries and Influx reads. Dispatch once per emitted row, never
+    // per column or predicate.
+    fn project_into(
+        &self,
+        table: &str,
+        plan: &Plan,
+        snapshot: &Snapshot,
+        range: std::ops::Range<i64>,
+        cols: &[usize],
+        conditions: Option<&Value>,
+        page: &TimePage,
+        mut compact: Option<&mut Columns>,
+        emit: &mut dyn FnMut(bool, Row) -> Result<()>,
+    ) -> Result<()> {
         let mut projection = cols.to_vec();
         let tests = filters::filters(plan, conditions, &mut projection, false)?;
-        let mask = projection.iter().fold(1u64, |m, c| m | (1 << c));
+        let mask = cols.iter().fold(0u64, |m, c| m | (1 << c));
         let width = plan.columns.len();
         let mut by_col: Vec<Vec<_>> = (0..width).map(|_| vec![]).collect();
         for (pos, test) in &tests {
@@ -142,54 +188,116 @@ impl Dataset {
             Ok(())
         };
         if page.reverse {
-            pending(&mut emit)?;
+            pending(emit)?;
         }
         let mut decoder = project::Decoder::new().map_err(storage)?;
+        let mut lanes = Vec::new();
         let mut block = |source: project::Block<'_>, deleted: container::Deleted| {
             memory::admit("/query")?;
             let mut keep = vec![];
-            let mut fields = vec![vec![]; width];
             let mut times = vec![];
-            decoder.scan(source, width, mask, |c, n, data| {
+            // Evaluate predicates, including projected columns, before owning
+            // any output values. Dictionary conditions run once per code.
+            let predicates = tests
+                .iter()
+                .fold(1u64, |m, (p, _)| m | (1 << projection[*p]));
+            decoder.scan(source, width, predicates, |c, n, data| {
                 if c == 0 {
                     times = project::times(data, n);
                     keep = times
                         .iter()
                         .enumerate()
                         .map(|(i, t)| range.contains(t) && page.accepts(*t, *t) && !deleted.has(i))
-                        .collect();
-                } else if cols.contains(&c) {
-                    fields[c].resize(n, Value::Null);
-                    project::visit_bytes(data, n, |i, v| {
-                        if keep[i] {
-                            keep[i] = by_col[c].iter().all(|test| test.matches(v));
-                            if keep[i] {
-                                fields[c][i] = projected_value(v, &plan.columns[c].1)?;
-                            }
+                        .collect::<Vec<_>>();
+                } else if keep.contains(&true) {
+                    if let [filters::Test::Compare(filters::Numeric::Integer(rhs), gt, eq)] =
+                        by_col[c].as_slice()
+                        && project::dense_i32(data, n, &plan.columns[c].1, &mut lanes)
+                    {
+                        for (ok, &v) in keep.iter_mut().zip(&lanes) {
+                            let ord = i128::from(v).cmp(rhs);
+                            *ok &= if ord.is_eq() { *eq } else { ord.is_gt() == *gt };
                         }
-                        Ok(())
-                    })?;
-                } else {
+                        return Ok(());
+                    }
                     project::filter_bytes(data, &mut keep, |v| {
                         by_col[c].iter().all(|test| test.matches(v))
                     })?;
                 }
                 Ok(())
             })?;
-            for i in scan_order(0..keep.len(), page.reverse) {
-                if keep[i] && page.accepts(times[i], times[i]) {
-                    emit(
-                        page.reverse,
-                        cols.iter()
-                            .map(|&c| {
-                                if c == 0 {
-                                    Value::from(times[i])
-                                } else {
-                                    fields[c][i].take()
-                                }
-                            })
-                            .collect(),
-                    )?;
+            let selected: Vec<_> = keep
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &ok)| ok.then_some(i))
+                .collect();
+            if selected.is_empty() {
+                return Ok(());
+            }
+            if let Some(out) = compact.as_deref_mut() {
+                if out.times.len() + selected.len() > 100_000 {
+                    return Err("400 narrow dataset query".into());
+                }
+                out.times.extend(selected.iter().map(|&i| times[i]));
+                if let Some(pos) = cols.iter().position(|&c| c == 0) {
+                    for &i in &selected {
+                        out.fields[pos].push(Value::from(times[i]));
+                    }
+                }
+            }
+            let mut rows: Vec<_> = if compact.is_some() {
+                vec![]
+            } else {
+                selected
+                    .iter()
+                    .map(|_| vec![Value::Null; cols.len()])
+                    .collect()
+            };
+            if let Some(pos) = cols.iter().position(|&c| c == 0) {
+                for (row, &i) in rows.iter_mut().zip(&selected) {
+                    row[pos] = Value::from(times[i]);
+                }
+            }
+            decoder.scan(source, width, mask & !1, |c, n, data| {
+                let pos = cols.iter().position(|&x| x == c).unwrap();
+                let kind = &plan.columns[c].1;
+                if let Some((dict, ids)) = project::byte_dictionary(data, n) {
+                    if let Some(out) = compact.as_deref_mut() {
+                        return out.fields[pos].gather(&dict, ids, &selected, kind);
+                    }
+                    for (row, &i) in rows.iter_mut().zip(&selected) {
+                        row[pos] = projected_value(dict[ids[i] as usize], kind)?;
+                    }
+                    return Ok(());
+                }
+                if project::gather_i32(data, n, kind, &selected, &mut lanes) {
+                    if let Some(out) = compact.as_deref_mut() {
+                        for &v in &lanes {
+                            out.fields[pos].push(Value::from(v));
+                        }
+                        return Ok(());
+                    }
+                    for (row, &v) in rows.iter_mut().zip(&lanes) {
+                        row[pos] = Value::from(v);
+                    }
+                    return Ok(());
+                }
+                let mut out = rows.iter_mut();
+                project::visit_bytes(data, n, |i, v| {
+                    if keep[i] {
+                        let cell = projected_value(v, kind)?;
+                        if let Some(columns) = compact.as_deref_mut() {
+                            columns.fields[pos].push(cell);
+                        } else {
+                            out.next().unwrap()[pos] = cell;
+                        }
+                    }
+                    Ok(())
+                })
+            })?;
+            for (row, i) in scan_order(rows.into_iter().zip(selected), page.reverse) {
+                if page.accepts(times[i], times[i]) {
+                    emit(page.reverse, row)?
                 }
             }
             Ok(())
@@ -237,7 +345,7 @@ impl Dataset {
             }
         }
         if !page.reverse {
-            pending(&mut emit)?;
+            pending(emit)?;
         }
         Ok(())
     }
@@ -271,6 +379,47 @@ impl Dataset {
             return Err("400 duplicate column".into());
         }
         let names: Vec<_> = cols.iter().map(|&i| &plan.columns[i].0).collect();
+        if let Some(keys) = q.get("latest_by") {
+            let keys = keys
+                .as_array()
+                .filter(|v| v.len() == 1)
+                .ok_or("400 latest_by requires one text column")?;
+            let col = find(&keys[0])?;
+            if plan.columns[col].1 != "text"
+                || ["limit", "offset", "order", "order_by"]
+                    .iter()
+                    .any(|k| q.get(*k).is_some())
+            {
+                return Err(
+                    "400 latest_by requires a text column and no ordering or paging".into(),
+                );
+            }
+            let rows =
+                self.latest_rows(table, plan, start..end, &mut cols, col, q.get("filters"))?;
+            return Ok(raw_result(q, json!(names), rows, transpose));
+        }
+        if q["format"] == "dictionary"
+            && ["limit", "offset", "order", "order_by"]
+                .iter()
+                .all(|k| q.get(*k).is_none())
+        {
+            let snap = self.snapshot(table);
+            if snap.active.is_empty() && snap.chunks.is_empty() && snap.frozen.is_none() {
+                let mut out = Columns::new(cols.len());
+                self.project_into(
+                    table,
+                    plan,
+                    &snap,
+                    start..end,
+                    &cols,
+                    q.get("filters"),
+                    &TimePage::default(),
+                    Some(&mut out),
+                    &mut |_, _| Err("503 unexpected pending row".into()),
+                )?;
+                return Ok(out.finish(json!(names)));
+            }
+        }
         let descending = |value: &Value| match value.as_str() {
             Some("asc") => Ok(false),
             Some("desc") => Ok(true),
@@ -349,7 +498,7 @@ impl Dataset {
                 row.truncate(names.len());
             }
         }
-        Ok(query_result(json!(names), rows, transpose))
+        Ok(raw_result(q, json!(names), rows, transpose))
     }
 
     fn ordered_rows<K>(

@@ -56,6 +56,22 @@ The [same typed filters](selective-delete.md) apply to raw rows, aggregate input
 - Offset skips matching rows after sorting. Use a positive limit with offset plus limit at most 100,000. Without an explicit limit the existing 100,000 matching row guard applies. For a limited time sort the reader skips blocks whose time bounds cannot improve the page. Overlapping ranges and equal timestamps remain eligible. Sorting by another field can still require a full scan. Each page takes a new snapshot, so page through a stationary range for consistent results.
 - These options cannot be combined with a stored rollup interval on query. Use aggregate for filtered buckets.
 
+### Read the latest row per key
+
+The 0.5.3 candidate adds `latest_by` to raw dataset queries. For example, return the whole most recent observation per route in a half-open range.
+
+```sh
+dataset query '{
+  "table":"checkout","start":1000,"end":2000,
+  "columns":["route","time","duration_ms"],
+  "latest_by":["route"]
+}'
+```
+
+Specify one text column or declared text tag (for example `tag.route`). Filters run before selection. The result contains one physical row per distinct matching key, including a null key if present. A null field on the winning row stays null. For equal timestamps the last row in forward scan order wins. Output is sorted by key, null first. The key and time may be omitted from `columns`.
+
+Omit `interval`, `order`, `order_by`, `limit` and `offset`. Narrow the query if it exceeds 100,000 keys or the 32 MiB retained-row budget. The persisted index scan also bounds key bytes at 8 MiB. Older servers may ignore `latest_by`. Use a matching server before relying on this option.
+
 ### Find the latest non-null observation
 
 On builds with the Influx routing update, `"order":"desc"` is shorthand for `"order_by":["time","desc"]`. For example, find the most recent recorded payment duration at or before tick 1500.
