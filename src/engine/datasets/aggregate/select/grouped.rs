@@ -165,6 +165,7 @@ impl Grouped<'_> {
         &mut self,
         decoder: &mut project::Decoder,
         bytes: &[u8],
+        edges: &[u8],
         deleted: container::Deleted,
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
@@ -232,6 +233,7 @@ impl Grouped<'_> {
         let mut keys = vec![];
         let mut slots = vec![];
         if keep.is_empty() || keep.contains(&true) {
+            let samples = endpoints::Samples::read(edges, bytes, grouped.measures.fields.len())?;
             let last_key = (2..offset)
                 .rfind(|col| mask & (1u64 << col) != 0)
                 .unwrap_or(1);
@@ -291,8 +293,19 @@ impl Grouped<'_> {
                     project::visit_bytes(data, n, |i, v| {
                         if let Some(pair) = slots[i] {
                             let partial = kind.decode(v.ok_or("503 missing grouped state")?)?;
-                            self.query
-                                .combine(c, pair, &partial, ordered_group, choice, replay);
+                            self.query.combine(
+                                c,
+                                pair,
+                                &partial,
+                                if ordered_group {
+                                    Order::FullKey
+                                } else {
+                                    Order::Projected
+                                },
+                                samples.get(i, col - offset),
+                                choice,
+                                replay,
+                            )?;
                         }
                         Ok(())
                     })
@@ -345,15 +358,16 @@ impl Grouped<'_> {
             }
             let mut replay = BTreeSet::new();
             let scanning = self.profile.as_ref().map(|_| Instant::now());
-            index.blocks(
+            index.summary_blocks(
                 &dataset.root,
                 &format!("#{table}"),
                 choice.width,
                 choice.lo,
                 choice.hi,
-                |block, deleted, _| {
+                self.query.needs_endpoints(),
+                |block, deleted, edges| {
                     report.summary_blocks += 1;
-                    self.summary(&mut decoder, block, deleted, &choice, &mut replay)
+                    self.summary(&mut decoder, block, edges, deleted, &choice, &mut replay)
                 },
             )?;
             if let Some(t) = scanning {

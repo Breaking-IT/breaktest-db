@@ -20,6 +20,7 @@ pub(super) struct Frame {
     pub lo: i64,
     pub hi: i64,
     pub bytes: Vec<u8>,
+    pub endpoints: Vec<u8>,
 }
 
 pub(super) fn schema(plan: &Plan, key: &str) -> Result<segments::Schema> {
@@ -69,7 +70,7 @@ impl Stream<'_> {
             t.saturating_add(self.width)
         }
     }
-    fn row(&self, (t, dims): Key, g: Group) -> crate::Row {
+    fn row(&self, (t, dims): Key, g: Group, edges: &mut Vec<u8>) -> crate::Row {
         let mut row = vec![Some(t.to_be_bytes().to_vec())];
         if self.legacy.is_some() {
             let a = g.legacy;
@@ -83,7 +84,7 @@ impl Stream<'_> {
         } else {
             row.push(Some(g.rows.to_be_bytes().to_vec()));
             row.extend(dims);
-            row.extend(g.states.into_iter().map(|s| Some(s.encode())));
+            row.extend(g.states.into_iter().map(|s| Some(s.encode(edges))));
         }
         row
     }
@@ -251,7 +252,7 @@ impl Stream<'_> {
                             if let std::collections::btree_map::Entry::Vacant(e) = &entry {
                                 budget = budget
                                     .checked_sub(
-                                        256 + self.fields.len() * 96
+                                        256 + self.fields.len() * 160
                                             + e.key()
                                                 .1
                                                 .iter()
@@ -332,12 +333,15 @@ impl Stream<'_> {
         }
         self.reduce(db, index, table, &p.masks, &mut groups)?;
         let mut rows = vec![];
+        let mut edges = vec![];
         let mut period = 0;
         let mut size = 0;
-        let mut flush = |period, rows: &mut Vec<crate::Row>| -> Result<()> {
+        let mut flush = |period, rows: &mut Vec<crate::Row>, edges: &mut Vec<u8>| -> Result<()> {
             let mut bytes = vec![];
             adaptive::write_block(&mut bytes, rows, &schema, 3, true);
-            p.repair.bytes += bytes.len();
+            let endpoints = rollup::endpoints::pack(edges)?;
+            edges.clear();
+            p.repair.bytes += bytes.len() + endpoints.len();
             if p.repair.bytes > LIMIT {
                 return Err("400 narrow rollup repair".into());
             }
@@ -348,6 +352,7 @@ impl Stream<'_> {
                 lo: crate::i64v(rows[0][0].as_ref().unwrap()),
                 hi: crate::i64v(rows.last().unwrap()[0].as_ref().unwrap()),
                 bytes,
+                endpoints,
             });
             rows.clear();
             Ok(())
@@ -368,16 +373,16 @@ impl Stream<'_> {
                     || rows.len() >= db.profile.settings.max_block_rows
                     || size >= 4 << 20)
             {
-                flush(period, &mut rows)?;
+                flush(period, &mut rows, &mut edges)?;
                 size = 0;
             }
             period = next;
-            let row = self.row(k, g);
+            let row = self.row(k, g, &mut edges);
             size += row.iter().flatten().map(Vec::len).sum::<usize>();
             rows.push(row);
         }
         if !rows.is_empty() {
-            flush(period, &mut rows)?;
+            flush(period, &mut rows, &mut edges)?;
         }
         Ok(())
     }
@@ -417,6 +422,7 @@ impl Stream<'_> {
         let fields = self.fields.iter().fold(0u64, |m, (c, _)| m | (1 << c))
             | self.legacy.map_or(0, |c| 1 << c);
         let mut slots = vec![];
+        let mut times = vec![];
         index.selected_blocks(
             &db.root,
             table,
@@ -434,7 +440,8 @@ impl Stream<'_> {
                         if col == 0 {
                             let mut last = None;
                             let mut bounds = (0, 0);
-                            for (i, t) in project::times(bytes, n).into_iter().enumerate() {
+                            times = project::times(bytes, n);
+                            for (i, &t) in times.iter().enumerate() {
                                 if deleted.has(i) || bits.is_some_and(|b| selected(b, i)) {
                                     slots.push((0, 0));
                                     continue;
@@ -487,7 +494,7 @@ impl Stream<'_> {
                             if let Some(v) = v.filter(|_| a < b) {
                                 let g = &mut entries[a].1;
                                 if let Some(f) = field {
-                                    self.fields[f].1.push(&mut g.states[f], v)
+                                    self.fields[f].1.push(&mut g.states[f], times[i], v)
                                 } else if let Some(x) =
                                     segments::value(Some(v.to_vec()), &plan.columns[col].1).as_f64()
                                 {
@@ -512,7 +519,7 @@ pub(super) fn rebuild_grouped(
     table: &str,
     width: i64,
     range: std::ops::Range<i64>,
-    mut emit: impl FnMut(&[crate::Row]) -> Result<()>,
+    mut emit: impl FnMut(&[crate::Row], &[u8]) -> Result<()>,
 ) -> Result<(u64, u64)> {
     let grouped = db.plans[table].grouped.as_ref().unwrap();
     let stream = Stream {
@@ -551,7 +558,7 @@ pub(super) fn rebuild_grouped(
                     let entry = groups.entry(key);
                     if let std::collections::btree_map::Entry::Vacant(e) = &entry {
                         let bytes = 256
-                            + stream.fields.len() * 96
+                            + stream.fields.len() * 160
                             + stream.dims.len() * 32
                             + e.key().1.iter().flatten().map(Vec::len).sum::<usize>();
                         budget = budget
@@ -579,6 +586,7 @@ pub(super) fn rebuild_grouped(
     stream.reduce(db, index, table, &BTreeMap::new(), &mut groups)?;
     let mut rows = vec![];
     let mut size = 0;
+    let mut edges = vec![];
     let mut samples = 0;
     let count = groups.len() as u64;
     for (key, g) in groups {
@@ -586,17 +594,19 @@ pub(super) fn rebuild_grouped(
             return Err("503 incomplete grouped coverage".into());
         }
         samples += g.rows as u64;
-        let row = stream.row(key, g);
+        let row = stream.row(key, g, &mut edges);
         size += row.iter().flatten().map(Vec::len).sum::<usize>();
         rows.push(row);
         if rows.len() == db.profile.settings.max_block_rows || size >= 4 << 20 {
-            emit(&rows)?;
+            emit(&rows, &edges)?;
+            edges.clear();
             rows.clear();
             size = 0;
         }
     }
     if !rows.is_empty() {
-        emit(&rows)?;
+        emit(&rows, &edges)?;
+        edges.clear();
     }
     Ok((samples, count))
 }

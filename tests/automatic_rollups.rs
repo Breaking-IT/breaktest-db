@@ -121,6 +121,9 @@ fn aligned_levels_merge_late_data_null_buckets_and_clipped_edges() {
         q["interval"] = json!(width);
         q["origin"] = json!(origin);
         compare(&db, &q, level);
+        let mut endpoints = q.clone();
+        endpoints["aggregates"] = json!([["first","watts"],["last","other"],["count","*"]]);
+        compare(&db, &endpoints, level);
     }
     // The bucket that straddles the epoch must stay distinct from the first full bucket.
     q["start"] = json!(0);
@@ -289,7 +292,7 @@ fn complete_buckets_skip_raw_reads_and_unsupported_metrics_use_raw() {
         json!(["sum", "other"]),
     ] {
         q["aggregates"] = json!([["sum", "watts"], field]);
-        compare(&db, &q, None);
+        compare(&db, &q, (field[1] == "watts").then_some(20));
     }
     drop(db);
 
@@ -1094,6 +1097,8 @@ fn maintenance_repairs_exact_keys_and_retains_independent_levels() {
     assert_eq!(p["total"], 1);
     assert_eq!(p["summary_rows_written"], 4);
     assert_eq!(compare(&db, &q, Some(10))[0], json!([3, 3, 20, 2, 11]));
+    q["aggregates"] = json!([["first","watts"],["last","watts"],["sum","watts"]]);
+    compare(&db, &q, Some(10));
     q["group_by"] = json!(["meter", "zone"]);
     compare(&db, &q, Some(10));
     q["interval"] = json!(20);
@@ -1658,7 +1663,8 @@ fn historical_grouped_consolidation_keeps_exact_order_and_other_levels() {
     let mut q = json!({"table":"points","group_by":["meter","zone","id","ok"],
         "start":0,"end":feb+20,"interval":20,"explain":true,
         "aggregates":[["count","*"],["count","watts"],["avg","watts"],["sum","watts"],
-            ["min","watts"],["max","watts"],["delta","watts"],["rate","watts"]]});
+            ["min","watts"],["max","watts"],["delta","watts"],["rate","watts"],
+            ["first","watts"],["last","watts"]]});
     let before = call(&db, "aggregate", &q).unwrap();
     assert!(before["plan"]["raw_blocks"].as_u64().unwrap() > 0);
     let req = json!({"confirm":true,"consolidate_grouped":{"table":"points","interval":20,"period":197001}});
@@ -1784,4 +1790,144 @@ fn historical_rebuild_staging_failure_leaves_previous_catalog_readable() {
     drop(db);
     assert_eq!(call(&dir.db(false), "aggregate", &q).unwrap(), expected);
     assert_eq!(replacements(), 1);
+}
+
+#[test]
+fn endpoints_preserve_raw_ties_nulls_and_projected_groups() {
+    let dir = Temp::new("endpoint-ties");
+    let db = dir.db(false);
+    call(&db, "create", &grouped_profile("uint64")).unwrap();
+    let big = u64::MAX;
+    append(
+        &db,
+        json!([
+            [12, 7, 10, "a", "z", true, 1],
+            [4, big, -5, "a", "z", true, 1],
+            [4, 2, 1, "a", "b", true, 1],
+            [3, null, null, "a", "b", true, 1],
+            [23, null, null, "a", "b", true, 1]
+        ]),
+    );
+    flush(&db);
+    append(
+        &db,
+        json!([
+            [4, 3, null, "a", "z", true, 1],
+            [12, 8, 2, "a", "z", true, 1]
+        ]),
+    );
+    flush(&db);
+    let mut q = json!({"table":"points","start":3,"end":43,"interval":20,"origin":3,"explain":true,
+        "aggregates":[["first","watts"],["last","watts"],["first","other"],["last","other"]]});
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, big, 8, -5, 2], [23, null, null, null, null]])
+    );
+    q["aggregates"] = json!([["first", "watts"], ["last", "watts"], ["count", "*"]]);
+    q["group_by"] = json!(["meter", "zone", "ok", "id"]);
+    compare(&db, &q, Some(20));
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["plan"]["raw_blocks"], 0);
+    q["group_by"] = json!(["meter"]);
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, "a", big, 8, 6], [23, "a", null, null, 1]])
+    );
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["plan"]["replayed_buckets"],
+        1
+    );
+    append(&db, json!([[12, 9, null, "a", "b", true, 1]]));
+    q["start"] = json!(4);
+    assert_eq!(compare(&db, &q, Some(20))[0][3], 9);
+    q["aggregates"] = json!([["first", "time"], ["last", "time"]]);
+    compare(&db, &q, None);
+}
+
+#[test]
+fn legacy_endpoint_replay_and_independent_checksum() {
+    use sha2::{Digest, Sha256};
+    let dir = Temp::new("legacy-endpoints");
+    let db = dir.db(false);
+    call(&db, "create", &profile("float64")).unwrap();
+    append(&db, json!([[5, -0., null, "a"], [9, 0., null, "a"]]));
+    flush(&db);
+    drop(db);
+    let root = dir.0.join(".datasets/dataset-test");
+    let catalog = root.join("catalog.bt");
+    let mut bytes = fs::read(&catalog).unwrap();
+    assert_eq!(&bytes[..8], b"BTCONT01");
+    let mut index: Value = serde_json::from_slice(&bytes[40..]).unwrap();
+    let part = &mut index["partitions"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap()[0];
+    let node = &mut part["trees"]["@points/20"][0];
+    let at = (node["at"].as_u64().unwrap() + node["len"].as_u64().unwrap()) as usize;
+    let q = json!({"table":"points","start":3,"end":23,"interval":20,"origin":3,
+        "aggregates":[["first","watts"],["last","watts"]]});
+    assert_eq!(
+        compare(&dir.db(true), &q, Some(20)).to_string(),
+        "[[3,-0.0,0.0]]"
+    );
+    let path = fs::read_dir(root)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|f| f.extension().is_some_and(|s| s == "breaktest-db"))
+        .unwrap();
+    let mut data = fs::read(&path).unwrap();
+    data[at] ^= 1;
+    fs::write(path, data).unwrap();
+    let db = dir.db(true);
+    assert!(call(&db, "aggregate", &q).unwrap_err().contains("checksum"));
+    let mut avg = q.clone();
+    avg["aggregates"] = json!([["avg", "watts"]]);
+    compare(&db, &avg, Some(20));
+    drop(db);
+    node.as_object_mut().unwrap().remove("endpoints").unwrap();
+    let json = serde_json::to_vec(&index).unwrap();
+    bytes.truncate(8);
+    bytes.extend(Sha256::digest(&json));
+    bytes.extend(json);
+    fs::write(catalog, bytes).unwrap();
+    assert_eq!(
+        compare(&dir.db(true), &q, None).to_string(),
+        "[[3,-0.0,0.0]]"
+    );
+}
+
+#[test]
+fn filtered_endpoints_preserve_fixed_dimensions_and_hidden_predicates() {
+    let dir = Temp::new("filtered-endpoints");
+    let db = dir.db(false);
+    call(&db, "create", &grouped_profile("int32")).unwrap();
+    append(
+        &db,
+        json!([
+            [3, 900, null, "other", "x", true, 1],
+            [4, null, null, "a", "x", true, 1],
+            [5, -4, null, "a", "x", true, 1],
+            [6, 12, null, "a", null, true, 1],
+            [7, 90, null, "a", "x", false, 1],
+            [8, 0, null, "a", "x", true, 1],
+            [9, 901, null, "a", "x", true, 2]
+        ]),
+    );
+    flush(&db);
+    let mut q = json!({"table":"points","start":3,"end":23,"interval":20,"origin":3,
+        "group_by":["zone","meter"],"explain":true,
+        "filters":[["meter","in",["a"]],["ok","eq",true],["id","eq",1]],
+        "aggregates":[["first","watts"],["last","watts"],["count","*"]]});
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, null, "a", 12, 12, 1], [3, "x", "a", -4, 0, 3]])
+    );
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["plan"]["raw_blocks"], 0);
+    append(&db, json!([[10, 7, null, "a", "x", true, 1]]));
+    q["group_by"] = json!(["meter", "zone"]);
+    assert_eq!(
+        compare(&db, &q, Some(20)),
+        json!([[3, "a", null, 12, 12, 1], [3, "a", "x", -4, 7, 4]])
+    );
 }
