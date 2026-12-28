@@ -258,6 +258,8 @@ struct Query<'a> {
     columnar: bool,
     fields: Vec<Vec<usize>>,
     metrics: Vec<Metric>,
+    conditions: Vec<(usize, filters::Test)>,
+    matched: u64,
     buckets: BTreeMap<i64, usize>,
     spans: Vec<Span>,
     floats: Vec<f64>,
@@ -280,6 +282,7 @@ impl<'a> Query<'a> {
                     | "profile"
                     | "start"
                     | "end"
+                    | "prefer_rollups"
                     | "max_points"
                     | "interval"
                     | "origin"
@@ -298,6 +301,11 @@ impl<'a> Query<'a> {
             (None, Some(x)) => plan.time.micros(x.as_i64().ok_or("400 origin_us")?)?,
             _ => return Err("400 ambiguous origin".into()),
         };
+        if let Some(prefer) = q.get("prefer_rollups")
+            && (q.get("max_points").is_none() || !prefer.is_boolean())
+        {
+            return Err("400 prefer_rollups requires boolean and max_points".into());
+        }
         let interval = if let Some(budget) = q.get("max_points") {
             if interval.is_some() {
                 return Err("400 max_points conflicts with interval".into());
@@ -319,6 +327,7 @@ impl<'a> Query<'a> {
         let mut columns = vec!["time".to_string()];
         let mut fields = vec![vec![]; plan.columns.len()];
         let mut metrics = vec![];
+        let mut conditions = vec![];
         let mut mask = 1;
         for spec in specs {
             let pair = spec
@@ -347,6 +356,7 @@ impl<'a> Query<'a> {
                 Some(samples::Samples::conditional(
                     plan,
                     operation,
+                    &mut conditions,
                     &pair[args],
                     pair.get(2),
                 )?)
@@ -444,6 +454,8 @@ impl<'a> Query<'a> {
             columnar: columnar(q)?,
             fields,
             metrics,
+            conditions,
+            matched: 0,
             buckets: BTreeMap::new(),
             spans: vec![],
             floats: vec![],
@@ -544,7 +556,15 @@ impl<'a> Query<'a> {
         for &id in &self.fields[col] {
             let m = &mut self.metrics[id];
             if let Some(samples) = &mut m.samples {
-                samples.push(slot, t, v, &mut self.bytes, &mut m.states[slot], m.float)?;
+                samples.push(
+                    slot,
+                    t,
+                    v,
+                    &mut self.bytes,
+                    &mut m.states[slot],
+                    m.float,
+                    self.matched,
+                )?;
             } else {
                 m.states[slot].add(m.op, m.float, t, v, &mut self.bytes)?;
             }
@@ -973,6 +993,7 @@ impl Dataset {
                 .index
                 .as_ref()
                 .is_none_or(|i| i.clean(table, query.start, query.end));
+        let resolution = query.resolve(q, table, snapshot)?;
         let mut profile = started.map(|s| Timings {
             prepare_us: s.elapsed().as_micros(),
             ..Default::default()
@@ -995,6 +1016,7 @@ impl Dataset {
                 q.get("filters"),
                 use_rollups && !sampled,
                 plan_only,
+                resolution,
                 explain,
                 profile,
                 wire,
@@ -1002,7 +1024,7 @@ impl Dataset {
         }
         if plan_only {
             return finish_response(
-                json!({"columns":query.columns,"plan":query.preview(None, use_rollups)}),
+                json!({"columns":query.columns,"plan":query.preview(None, use_rollups,resolution)}),
                 None,
                 None,
                 wire,
@@ -1048,6 +1070,9 @@ impl Dataset {
         if explain {
             result["plan"] = json!(report);
             result["plan"]["bucket_interval"] = json!(width);
+            if let Some(r) = resolution {
+                result["plan"]["resolution"] = r;
+            }
         }
         finish_response(result, profile, finishing, wire)
     }

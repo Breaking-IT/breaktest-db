@@ -302,3 +302,57 @@ let plan = db.admin("/datasets/home/aggregate", &serde_json::json!({
     "aggregates":[["avg","temperature"]], "explain":"plan"
 }))?;
 ```
+
+### Reuse a condition across measures
+
+```json
+{
+  "table": "sensors", "start": 0, "end": 3600000, "interval": 60000,
+  "aggregates": [
+    ["count_if", "*", ["mode", "eq", "heat"]],
+    ["avg_if", "temperature", ["mode", "eq", "heat"]],
+    ["percentile_if", "temperature", 50, ["mode", "eq", "heat"]],
+    ["percentile_if", "temperature", 95, ["mode", "eq", "heat"]]
+  ],
+  "explain": true
+}
+```
+
+The plan reports one `conditional_predicates` entry and one
+`conditional_distributions` entry by count. A single predicate test
+feeds all four measures. Target nulls do not affect the row count.
+Different aliases and ranks share a distribution for the same field
+and condition. Four such ranks need eight sample bytes per matching
+non-null value instead of 32. The 64-measure and 32 MiB limits still
+apply. Distinct predicate columns and thresholds remain independent.
+
+### Prefer a rollup-backed chart
+
+```json
+{
+  "table": "sensors", "start": 0, "end": 86400000,
+  "max_points": 1000, "prefer_rollups": true,
+  "aggregates": [["avg", "temperature"], ["max", "temperature"]]
+}
+```
+
+On a millisecond table this can select 300,000 ticks (five minutes)
+instead of 120,000 ticks (two minutes). Inspect `plan.resolution` or
+the top-level `resolution` for calculated results. It records
+`max_points`, `initial_interval`, `bucket_interval`, `rollup_interval`
+and `reason`. The output interval can differ from the stored interval.
+The point limit applies separately to each group, including partial edges.
+Use an explicit interval without these options when resolution is fixed.
+
+The opt-in search tests configured widths and nearby multiples around
+the budget and default width in ascending order. It uses the normal
+selector for measures, dimensions, filter columns, origin and numeric
+exactness. It checks catalog overlap, excludes known deferred suffixes
+and avoids raw edges crossing expired history. It limits coarsening to
+four times the automatic width unless raw history has expired. This is
+a bounded candidate search, not an exhaustive search over every multiple.
+Without a match it retains normal automatic resolution. Metadata overlap
+is a hint. Execution still validates coverage and can replay raw data
+or return 409 for missing history. Use the actual raw and summary block
+counts to confirm the plan. A comparison uses the current window to
+choose one width and applies that width to both windows.

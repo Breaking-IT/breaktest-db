@@ -9,7 +9,6 @@ struct Grouped<'a> {
     query: Query<'a>,
     dims: Vec<usize>,
     project: Vec<usize>,
-    conditional: Vec<usize>,
     filters: Arc<[(usize, Test)]>,
     profile: Option<Timings>,
     ordered: Vec<((i64, crate::Row), usize)>,
@@ -26,6 +25,7 @@ impl Query<'_> {
         conditions: Option<&Value>,
         use_rollups: bool,
         plan_only: bool,
+        resolution: Option<Value>,
         explain: bool,
         profile: Option<Timings>,
         mut wire: Option<&mut Vec<u8>>,
@@ -37,12 +37,8 @@ impl Query<'_> {
         };
         let mut project = dims.clone();
         let filters = filters(self.plan, conditions, &mut project, false)?;
-        let mut conditional = vec![];
-        for (id, m) in self.metrics.iter().enumerate() {
-            if let Some(samples::Samples::Conditional { col, .. }) = m.samples.as_deref() {
-                conditional.push(id);
-                self.mask |= 1 << col;
-            }
+        for (col, _) in &self.conditions {
+            self.mask |= 1 << col;
         }
         if names.iter().any(|n| self.columns.contains(n)) {
             return Err("400 ambiguous group label".into());
@@ -50,7 +46,7 @@ impl Query<'_> {
         self.columns.splice(1..1, names);
         if plan_only {
             return finish_response(
-                json!({"columns":self.columns,"plan":self.preview(Some(&project),use_rollups)}),
+                json!({"columns":self.columns,"plan":self.preview(Some(&project),use_rollups,resolution)}),
                 None,
                 None,
                 wire,
@@ -58,7 +54,6 @@ impl Query<'_> {
         }
         let mut grouped = Grouped {
             query: self,
-            conditional,
             dims,
             project,
             filters: filters.into(),
@@ -78,6 +73,26 @@ impl Query<'_> {
         if explain {
             result["plan"] = json!(report);
             result["plan"]["bucket_interval"] = json!(grouped.query.interval);
+            if let Some(r) = resolution {
+                result["plan"]["resolution"] = r;
+            }
+            if !grouped.query.conditions.is_empty() {
+                result["plan"]["conditional_predicates"] = json!(grouped.query.conditions.len());
+                result["plan"]["conditional_distributions"] = json!(
+                    grouped
+                        .query
+                        .metrics
+                        .iter()
+                        .filter(|m| matches!(
+                            m.samples.as_deref(),
+                            Some(samples::Samples::Conditional {
+                                percentile: Some(_),
+                                ..
+                            })
+                        ))
+                        .count()
+                );
+            }
         }
         grouped.finish(&mut result, wire.as_deref_mut())?;
         finish_response(result, profile, finishing, wire)
@@ -156,14 +171,11 @@ impl Grouped<'_> {
             .map(|&i| segments::cell(&row[i], &self.query.plan.columns[i].1))
             .collect::<Result<_>>()?;
         let (_, slot) = self.slot(t, key)?;
-        for &id in &self.conditional {
-            let m = &mut self.query.metrics[id];
-            if let Some(samples::Samples::Conditional {
-                col, test, matched, ..
-            }) = m.samples.as_deref_mut()
-            {
-                let v = segments::cell(&row[*col], &self.query.plan.columns[*col].1)?;
-                *matched = test.matches(v.as_deref());
+        self.query.matched = 0;
+        for (bit, (col, test)) in self.query.conditions.iter().enumerate() {
+            let v = segments::cell(&row[*col], &self.query.plan.columns[*col].1)?;
+            if test.matches(v.as_deref()) {
+                self.query.matched |= 1u64 << bit;
             }
         }
         for (i, v) in row.iter().enumerate() {
@@ -557,17 +569,11 @@ impl Grouped<'_> {
                 return Ok(());
             }
             let predicates: Vec<_> = self
-                .conditional
+                .query
+                .conditions
                 .iter()
                 .enumerate()
-                .filter_map(
-                    |(bit, &id)| match self.query.metrics[id].samples.as_deref() {
-                        Some(samples::Samples::Conditional { col: c, test, .. }) if *c == col => {
-                            Some((1u64 << bit, test))
-                        }
-                        _ => None,
-                    },
-                )
+                .filter_map(|(bit, (c, test))| (*c == col).then_some((1u64 << bit, test)))
                 .collect();
             if !predicates.is_empty() {
                 matches.resize(n, 0);
@@ -649,13 +655,7 @@ impl Grouped<'_> {
             }) {
                 continue;
             }
-            for (bit, &id) in self.conditional.iter().enumerate() {
-                if let Some(samples::Samples::Conditional { matched, .. }) =
-                    self.query.metrics[id].samples.as_deref_mut()
-                {
-                    *matched = matches[i] & (1u64 << bit) != 0;
-                }
-            }
+            self.query.matched = matches.get(i).copied().unwrap_or_default();
             let key = self
                 .dims
                 .iter()

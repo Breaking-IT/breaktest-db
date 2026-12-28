@@ -290,7 +290,10 @@ impl Dataset {
         for k in ["compare", "fill", "calculate", "format"] {
             obj.remove(k);
         }
-        let query = Query::compile(plan, &base)?;
+        let mut query = Query::compile(plan, &base)?;
+        let snapshot = self.snapshot(table);
+        let resolution = query.resolve(&base, table, &snapshot)?;
+        base.as_object_mut().unwrap().remove("prefer_rollups");
         let (start, end, width) = (query.start, query.end, query.interval);
         if base.as_object_mut().unwrap().remove("max_points").is_some() {
             base["interval"] = json!(width);
@@ -320,7 +323,9 @@ impl Dataset {
         if q.get("max_points").is_some() {
             result["bucket_interval"] = json!(width);
         }
-        let snapshot = self.snapshot(table);
+        if let Some(r) = resolution {
+            result["resolution"] = r;
+        }
         let mut columns = vec![json!("time")];
         if let Some(names) = q["group_by"].as_array() {
             columns.extend(names.iter().cloned());

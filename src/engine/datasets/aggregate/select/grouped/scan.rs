@@ -99,7 +99,6 @@ impl Grouped<'_> {
                 |query, stats| {
                     let (start, end) = (query.start, query.end);
                     let mut part = Grouped {
-                        conditional: vec![],
                         query,
                         dims: self.dims.clone(),
                         project: self.project.clone(),

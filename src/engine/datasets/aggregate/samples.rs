@@ -14,9 +14,7 @@ pub(super) enum Samples {
         float: bool,
     },
     Conditional {
-        col: usize,
-        test: filters::Test,
-        matched: bool,
+        bit: u64,
         op: Op,
         fraction: bool,
         percentile: Option<Box<Samples>>,
@@ -94,6 +92,7 @@ impl Samples {
     pub(super) fn conditional(
         plan: &Plan,
         name: &str,
+        conditions: &mut Vec<(usize, filters::Test)>,
         predicate: &Value,
         rank: Option<&Value>,
     ) -> Result<Self> {
@@ -109,11 +108,16 @@ impl Samples {
         let mut cols = vec![];
         let (_, test) =
             filters::filters(plan, Some(&json!([predicate])), &mut cols, false)?.remove(0);
+        let id = conditions
+            .iter()
+            .position(|(col, other)| *col == cols[0] && other.same(&test))
+            .unwrap_or_else(|| {
+                conditions.push((cols[0], test));
+                conditions.len() - 1
+            });
         Ok(Self::Conditional {
-            col: cols[0],
-            test,
+            bit: 1u64 << id,
             op,
-            matched: false,
             fraction: name == "fraction",
             percentile: if op == Sample {
                 Self::parse(name, rank, 0)?.map(Box::new)
@@ -182,6 +186,28 @@ impl Samples {
         }
         for &id in fields {
             match (metrics[id].samples.as_deref_mut(), &self) {
+                (
+                    Some(Self::Conditional {
+                        bit: a,
+                        percentile: Some(owner),
+                        ..
+                    }),
+                    Self::Conditional {
+                        bit: b,
+                        percentile: Some(next),
+                        ..
+                    },
+                ) if a == b => {
+                    if let (
+                        Self::Percentiles { ranks, .. },
+                        Self::Percentiles { ranks: extra, .. },
+                    ) = (owner.as_mut(), next.as_ref())
+                    {
+                        ranks.extend(extra);
+                        ranks.sort_unstable();
+                        return None;
+                    }
+                }
                 (Some(Self::Percentiles { ranks, .. }), Self::Percentiles { ranks: extra, .. }) => {
                     ranks.extend(extra);
                     ranks.sort_unstable();
@@ -209,13 +235,14 @@ impl Samples {
         bytes: &mut usize,
         state: &mut State,
         float: bool,
+        matches: u64,
     ) -> Result<()> {
         if v.is_null() {
             return Ok(());
         }
         match self {
             Self::Conditional {
-                matched,
+                bit,
                 op,
                 fraction,
                 percentile,
@@ -224,11 +251,11 @@ impl Samples {
                 if *fraction {
                     state.time += 1;
                 }
-                if !*matched {
+                if matches & *bit == 0 {
                     return Ok(());
                 }
                 if let Some(inner) = percentile {
-                    return inner.push(slot, t, v, bytes, state, float);
+                    return inner.push(slot, t, v, bytes, state, float, matches);
                 }
                 state.add(*op, float, t, v, bytes)
             }

@@ -390,6 +390,15 @@ impl Index {
         })
     }
 
+    /// Catalog roots bound the search. An overlap is a planning hint only.
+    pub(super) fn overlaps_stream(&self, key: &str, start: i64, end: i64) -> bool {
+        self.partitions.values().flatten().any(|part| {
+            part.trees
+                .get(key)
+                .is_some_and(|roots| roots.iter().any(|node| node.intersects(start, end)))
+        })
+    }
+
     /// Approximate the number of blocks and time span for parallel scans.
     pub(super) fn scan_size(&self, table: &str, start: i64, end: i64) -> (i64, i64, usize) {
         let key = format!("{table}/0");
