@@ -1916,3 +1916,42 @@ fn conditional_aliases_cover_all_mask_bits_and_validate_before_reading() {
         assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
     }
 }
+
+#[test]
+fn filtered_keys_match_pending_rows_and_respect_all_conditions() {
+    let dir = Temp::new("fixed-predicates");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false],
+        ["site", "text", true],
+        ["device", "text", true],
+        ["watts", "int64", true],
+        ["floor", "int32", true]
+    ]);
+    spec["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &spec).unwrap();
+    let rows: Vec<_> = (0..257)
+        .map(|i| {
+            json!([
+                i,
+                if i % 3 == 0 { None } else { Some("west") },
+                format!("d{}", i % 7),
+                i % 13,
+                i % 5
+            ])
+        })
+        .collect();
+    append(&db, json!(rows));
+    let mut q = json!({"table":"points","start":5,"end":225,"interval":45,
+        "group_by":["device","site"],"filters":[["site","eq","west"],["site","starts_with","w"],
+        ["floor","gte",2],["floor","lt",4]],"aggregates":[["p95","watts"],["count","*"]]});
+    let live = call(&db, "aggregate", &q).unwrap();
+    assert!(live["rows"].as_array().unwrap().len() > 10);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), live);
+    q["filters"][0] = json!(["site", "in", ["west"]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), live);
+    q["filters"][1] = json!(["site", "ne", "west"]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+}
