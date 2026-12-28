@@ -1036,3 +1036,21 @@ token_env="BREAKTEST_DB_INFLUX_TOKEN"
         123
     );
 }
+
+#[test]
+fn reload_rechecks_cached_json_route_credentials_and_preserves_counts() {
+    let mut s = dataset(false);
+    let routes = json!({"metrics":{"token":"s".repeat(48),"tables":{"net":{}}}});
+    fs::write(s.root.join("routes.json"), routes.to_string()).unwrap();
+    s.configure("");
+    let path = "/api/v2/write?bucket=metrics&precision=us";
+    s.post(path, "s", false, b"net bytes=42u 100", 204);
+    s.write_config("[[readers]]\ntoken_env='SECOND_WRITER'\ndatasets=['demo']");
+    s.post("/admin/reload", "a", false, b"{}", 400);
+    s.post("/datasets/demo/status", "s", false, b"{}", 403);
+    s.write_config("");
+    s.post("/admin/reload", "a", false, b"{}", 200);
+    s.post(path, "s", false, b"net bytes=43u 101", 204);
+    let m = s.post("/metrics", "a", false, b"{}", 200);
+    assert_eq!(m["influx_routes"]["metrics"]["accepted_points"], 2);
+}

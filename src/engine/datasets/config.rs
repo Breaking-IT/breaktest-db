@@ -199,7 +199,7 @@ fn read_grants(readers: Vec<Reader>) -> Result<ReadGrants> {
 }
 
 pub(super) struct Runtime {
-    path: String,
+    path: Arc<str>,
     server: Server,
     query_password: bool,
     readers: Option<ReadGrants>,
@@ -393,7 +393,7 @@ pub(super) fn create_profile(bytes: &[u8], policy: Policy) -> Result<Profile> {
 }
 
 impl Store {
-    pub(crate) fn config_path(&self) -> Result<String> {
+    pub(crate) fn config_path(&self) -> Result<Arc<str>> {
         self.runtime
             .as_ref()
             .map(|r| r.path.clone())
@@ -415,8 +415,34 @@ impl Store {
         if current.server != incoming.server {
             return Err("409 server settings require restart".into());
         }
-        let _scan = self.catalog.maintenance.lock().unwrap();
+        if incoming.writers.is_none()
+            && let Some(path) = std::env::var_os("BREAKTEST_DB_INFLUX_ROUTES")
+        {
+            *candidate.routes.get_mut().unwrap() = self.routes.get_mut().unwrap().clone();
+            let routes = candidate
+                .load_routes(Path::new(&path))
+                .map_err(|_| "400 invalid routes")?;
+            candidate
+                .check_writer_tokens(&routes)
+                .map_err(|_| "400 conflicting route credentials")?;
+        }
+        let _scan = self
+            .catalog
+            .maintenance
+            .try_lock()
+            .map_err(|_| "409 maintenance busy")?;
         let mut catalog = self.catalog.datasets.lock().unwrap();
+        if let Some(writers) = &incoming.writers {
+            for writer in writers.values() {
+                if let Some(db) = catalog.get(&writer.dataset)
+                    && let Some(route) = &writer.route
+                {
+                    route
+                        .validate_schema(&db.profile)
+                        .map_err(|_| "400 incompatible route")?;
+                }
+            }
+        }
         let mut changes = vec![];
         for (id, db) in catalog.iter() {
             let policy = candidate.policy(id).apply(&db.profile.settings)?;
@@ -424,9 +450,11 @@ impl Store {
                 if Arc::strong_count(db) != 1 || Arc::weak_count(db) != 0 {
                     return Err("409 dataset busy".into());
                 }
-                db.persist(false)?;
                 changes.push((id.clone(), policy));
             }
+        }
+        for (id, _) in &changes {
+            catalog[id].persist(false)?;
         }
         let mut next = candidate.runtime.take().unwrap();
         if let (Some(old), Some(new)) = (&current.writers, &mut next.writers) {
@@ -438,11 +466,13 @@ impl Store {
         }
         for (id, policy) in changes {
             let db = Arc::get_mut(catalog.get_mut(&id).unwrap()).unwrap();
-            db.direct_commit = policy.durable_writes && wal::direct_enabled();
+            db.direct_commit = policy.durable_writes
+                && db.profile.lifecycle == "continuous"
+                && wal::direct_enabled();
             db.effective = policy;
         }
         self.runtime = Some(next);
-        self.routes.get_mut().unwrap().take();
+        *self.routes.get_mut().unwrap() = candidate.routes.get_mut().unwrap().take();
         Ok(json!({"reloaded":true}))
     }
 }

@@ -6,7 +6,7 @@ pub(super) fn boundaries(name: &str, start: i64, end: i64, ticks: i64) -> Result
     let tz = name
         .parse::<chrono_tz::Tz>()
         .map_err(|_| "400 invalid IANA timezone")?;
-    let mut date = chrono::DateTime::from_timestamp(start / ticks, 0)
+    let mut date = chrono::DateTime::from_timestamp(start.div_euclid(ticks), 0)
         .ok_or("400 calendar start out of range")?
         .with_timezone(&tz)
         .date_naive();
@@ -46,4 +46,12 @@ impl Query<'_> {
             plan.as_object_mut().unwrap().remove("bucket_interval");
         }
     }
+}
+
+#[test]
+fn negative_fractional_second_starts_on_previous_day() {
+    assert_eq!(
+        &**boundaries("UTC", -1, 1, 1000).unwrap(),
+        &[-86_400_000, 0, 86_400_000]
+    );
 }

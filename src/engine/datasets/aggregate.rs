@@ -853,7 +853,12 @@ impl<'a> Query<'a> {
     // A counter range is two ordinary extrema, so the raw and summary
     // planners share exactly the same null handling and selection rules.
     fn results(&mut self, time: i64, slot: usize, row: &mut Row) -> Result<()> {
-        let seconds = self.upper(time).abs_diff(time) as f64 / self.plan.time.0 as f64;
+        let width = if self.days.is_some() {
+            self.upper(time).abs_diff(time)
+        } else {
+            self.interval as u64
+        };
+        let seconds = width as f64 / self.plan.time.0 as f64;
         let mut metrics = self.metrics.iter_mut();
         while let Some(m) = metrics.next() {
             let low = &mut m.states[slot];

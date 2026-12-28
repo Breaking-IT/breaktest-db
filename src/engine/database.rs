@@ -40,6 +40,7 @@ pub(super) fn dataset_reader(store: &datasets::Store, path: &str, token: &str) -
 }
 
 impl Database {
+    // Drop this guard before re-entering Database dispatch.
     pub(super) fn store(&self) -> std::sync::RwLockReadGuard<'_, datasets::Store> {
         self.datasets.get_or_init(Default::default).read().unwrap()
     }
@@ -61,12 +62,19 @@ impl Database {
         let path = self.store().config_path()?;
         let (_, candidate) =
             datasets::Store::configured(&path).map_err(|_| "400 invalid configuration")?;
-        self.datasets
-            .get()
-            .unwrap()
-            .write()
-            .unwrap()
-            .reload(candidate)
+        // Never queue an exclusive waiter behind a backpressured append.
+        // Leave the read path open while looking for a quiet moment.
+        let store = self.datasets.get().unwrap();
+        for _ in 0..100 {
+            if let Ok(mut active) = store.try_write() {
+                if !std::sync::Arc::ptr_eq(&path, &active.config_path()?) {
+                    return Err("409 configuration changed during reload".into());
+                }
+                return active.reload(candidate);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Err("409 server busy, retry reload".into())
     }
 
     /// Open a dataset directory. Writable handles create it on first use.
