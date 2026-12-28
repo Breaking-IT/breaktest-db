@@ -313,42 +313,25 @@ struct Packed<'a> {
 }
 
 impl Packed<'_> {
-    // Eight W-bit deltas occupy W whole bytes. Decode a group from one
-    // word, keeping individual indexed loads only for the final 0..7 rows.
-    fn groups<const W: usize>(&self, mut emit: impl FnMut([i32; 8])) {
-        debug_assert_eq!(W, self.width);
-        let full = self.n / 8;
-        for chunk in self.src[..full * W].as_chunks::<W>().0 {
-            let mut word = [0; 16];
-            word[..W].copy_from_slice(chunk);
-            let word = u128::from_le_bytes(word);
-            emit(std::array::from_fn(|i| {
-                self.base + ((word >> (i * W)) & ((1 << W) - 1)) as i32
+    // Groups of four start on a byte or half-byte boundary. Through
+    // width 16 the last bit fits in one word (15 * 4 + 4 or 16 * 4).
+    fn unpack(&self, mut emit: impl FnMut([i32; 4])) -> usize {
+        if self.width > 16 {
+            return 0;
+        }
+        let mut i = 0;
+        while i + 4 <= self.n {
+            let bit = i * self.width;
+            let Some(bytes) = self.src[bit / 8..].first_chunk::<8>() else {
+                break;
+            };
+            let word = u64::from_le_bytes(*bytes) >> (bit % 8);
+            emit(std::array::from_fn(|lane| {
+                self.base + ((word >> (lane * self.width)) & self.mask) as i32
             }));
+            i += 4;
         }
-    }
-
-    fn unpack(&self, mut emit: impl FnMut([i32; 8])) -> usize {
-        match self.width {
-            1 => self.groups::<1>(&mut emit),
-            2 => self.groups::<2>(&mut emit),
-            3 => self.groups::<3>(&mut emit),
-            4 => self.groups::<4>(&mut emit),
-            5 => self.groups::<5>(&mut emit),
-            6 => self.groups::<6>(&mut emit),
-            7 => self.groups::<7>(&mut emit),
-            8 => self.groups::<8>(&mut emit),
-            9 => self.groups::<9>(&mut emit),
-            10 => self.groups::<10>(&mut emit),
-            11 => self.groups::<11>(&mut emit),
-            12 => self.groups::<12>(&mut emit),
-            13 => self.groups::<13>(&mut emit),
-            14 => self.groups::<14>(&mut emit),
-            15 => self.groups::<15>(&mut emit),
-            16 => self.groups::<16>(&mut emit),
-            _ => return 0,
-        }
-        self.n / 8 * 8
+        i
     }
 
     fn at(&self, i: usize) -> i32 {
@@ -726,7 +709,7 @@ mod tests {
     fn packed_histogram_matches_scalar_for_partial_groups() {
         for width in 0..=16 {
             let max = (1u32 << width) - 1;
-            for n in 16..24 {
+            for n in 64..72 {
                 let mut values: Vec<_> = (0..n).map(|i| (i * 3719) & max).collect();
                 values[1] = max;
                 let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
