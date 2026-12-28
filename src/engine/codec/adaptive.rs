@@ -535,3 +535,37 @@ mod tests {
 
 #[cfg(test)]
 mod study;
+
+// Synthesize a single null run per missing column without decoding any existing frame.
+pub(in crate::engine) fn pad_nulls(
+    block: &mut Vec<u8>,
+    width: u32,
+    target: u32,
+) -> Result<(), String> {
+    let n = project::verified_rows(block)?;
+    // Most scans see many full blocks of the same size. Cache only the
+    // last short encoded run, independently of column type or dataset.
+    thread_local! {
+        static NULL_RUN: std::cell::RefCell<(usize,Vec<u8>)> = const { std::cell::RefCell::new((0,Vec::new())) };
+    }
+    NULL_RUN.with_borrow_mut(|(count, encoded)| -> Result<(), String> {
+        if *count != n {
+            let mut raw = vec![RUNS];
+            put(n as u64, &mut raw);
+            put(0, &mut raw);
+            let frame = zstd::bulk::compress(&raw, 1).map_err(|_| "503 null frame")?;
+            encoded.clear();
+            encoded.extend(u32b(raw.len()));
+            encoded.extend(u32b(frame.len()));
+            encoded.extend_from_slice(&Sha256::digest(&raw));
+            encoded.extend_from_slice(&frame);
+            *count = n;
+        }
+        for _ in width..target {
+            block.extend_from_slice(encoded);
+        }
+        Ok(())
+    })?;
+    block[8..12].copy_from_slice(&target.to_be_bytes());
+    Ok(())
+}

@@ -186,12 +186,10 @@ impl Dataset {
         self.commit_batch(prepared, count, logical, key, recovery, payload)
     }
 
-    // A validated column batch has the binary WAL layout, including nullable
-    // cell lengths, so durable writes can reuse its compressed bytes.
-    pub(super) fn append_columns(&self, body: &[u8]) -> Result<Value> {
-        let _producer = self
-            .wal_queue
-            .producer(!self.direct_commit && self.effective.durable_writes);
+    pub(super) fn parse_columns(
+        &self,
+        body: &[u8],
+    ) -> Result<((String, buffer::Prepared, usize), bool)> {
         let settings = &self.profile.settings;
         let partition = settings
             .partition
@@ -208,6 +206,16 @@ impl Dataset {
         if logical > MAX_ROWS_BYTES {
             return Err("413 expanded batch too large".into());
         }
+        Ok(((table, data, logical), encoded))
+    }
+
+    // A validated column batch has the binary WAL layout, including nullable
+    // cell lengths, so durable writes can reuse its compressed bytes.
+    pub(super) fn append_columns(&self, body: &[u8]) -> Result<Value> {
+        let _producer = self
+            .wal_queue
+            .producer(!self.direct_commit && self.effective.durable_writes);
+        let ((table, data, logical), encoded) = self.parse_columns(body)?;
         let count = data.ticks().len();
         if !self.effective.durable_writes {
             return self.accept(&table, Vec::new(), Some(data), count, logical);

@@ -11,6 +11,8 @@ mod codec;
 #[cfg(feature = "server")]
 pub(crate) mod host_metrics;
 mod datasets;
+#[cfg(feature="server")]
+pub(crate) use datasets::bulk_import;
 mod database;
 mod operations;
 #[cfg(feature = "server")]

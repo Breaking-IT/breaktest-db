@@ -23,6 +23,8 @@ pub(super) struct Link {
 
 #[derive(Serialize, Deserialize)]
 struct Patch {
+    #[serde(default)]
+    publications: BTreeMap<u32, u64>,
     prev: Link,
     commits: u64,
     // Preserve this many of the most recent retry keys and add the suffix.
@@ -106,6 +108,12 @@ fn patch(old: &Index, next: &Index, prev: &Link) -> Option<Patch> {
         (m.seq, keep, m.recent[keep..].to_vec())
     });
     Some(Patch {
+        publications: next
+            .publications
+            .iter()
+            .filter(|(k, v)| old.publications.get(k) != Some(*v))
+            .map(|(&k, &v)| (k, v))
+            .collect(),
         prev: prev.clone(),
         commits: next.commits,
         mark,
@@ -172,6 +180,7 @@ fn apply(mut patch: Patch, index: &mut Index) -> Result<()> {
     if index.commits.checked_add(1) != Some(patch.commits) {
         return Err(invalid());
     }
+    index.publications.extend(patch.publications);
     for Change(period, shard, len, roots) in patch.parts {
         let parts = index.partitions.entry(period).or_default();
         if shard == parts.len() {

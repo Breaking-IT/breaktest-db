@@ -200,7 +200,16 @@ pub fn run_cli() {
         return;
     }
     match args.get(1).map(String::as_str) {
-        Some("--help") | Some("-h") => println!("{usage}\n       breaktest-db influx inspect|import FILE [options]"),
+        Some("--help") | Some("-h") => println!("{usage}\n       breaktest-db influx inspect|import FILE [options]\n       breaktest-db bulk-import ROOT DATASET PERIOD < batches"),
+        Some("bulk-import") => {
+            match engine::bulk_import(&args[2..], std::io::stdin().lock()) {
+                Ok(result) => println!("{result}"),
+                Err(error) => {
+                    eprintln!("bulk-import: {error}");
+                    std::process::exit(2);
+                }
+            }
+        }
         Some("influx") => {
             if let Err(message) = engine::influx_cli::run(&args[2..]) {
                 eprintln!("influx: {message}");

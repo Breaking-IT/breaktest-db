@@ -80,6 +80,7 @@ impl Dataset {
         }
         let view = Index {
             partitions: BTreeMap::from([(period, parts.clone())]),
+            widths: index.widths.clone(),
             ..Default::default()
         };
         let mut next = index.clone();
