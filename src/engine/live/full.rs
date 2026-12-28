@@ -96,6 +96,11 @@ impl Decoded {
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
         let mut labels=HashMap::default();let mut series=HashMap::default();
+        // A sampler often recurs hundreds of times within one COPY batch.
+        // Use it as a hint only. Check the entire series before reusing its
+        // ID and retain the original dictionary for collisions and misses.
+        const SERIES: [usize; 6] = [4, 3, 5, 8, 2, 1];
+        let mut recent = [u32::MAX; 256];
         let mut current = CurrentGroups::default();
         let mut expanded_bytes = 0;
         crate::wire::visit(body,boundary,run_id,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
@@ -113,7 +118,14 @@ impl Decoded {
                 return;
             }
             if table!="requests_raw" {d.tables.entry(table.into()).or_default().push(r.iter().map(|v|v.map(<[u8]>::to_vec)).collect());return;}
-            let series=id(r,&[4,3,5,8,2,1],&mut d.series,Some(&mut d.series_hash),&mut series);
+            let hint = std::hash::BuildHasher::hash_one(&crate::engine::FxBuild::default(), r[4]);
+            let entry = &mut recent[(hint >> 56) as usize];
+            if !d.series.get(*entry as usize).is_some_and(|key| {
+                key.iter().zip(SERIES).all(|(value, i)| value.as_deref() == r[i])
+            }) {
+                *entry = id(r, &SERIES, &mut d.series, Some(&mut d.series_hash), &mut series);
+            }
+            let series = *entry;
             if series as usize == series_labels.len() {
                 series_labels.push(id(r,&[4,3],&mut d.labels,None,&mut labels));
             }
@@ -868,4 +880,34 @@ mod prepared_tests {
             assert_eq!(s.pending.values().sum::<usize>(),rows);
         }
     }
+}
+
+#[test]
+fn copy_sampler_hint_never_aliases_distinct_series() {
+    let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    for variant in [0, 0, 1, 0, 2, 3, 4, 4, 0] {
+        let mut cells: [Option<&[u8]>; 12] = [
+            Some(&[0; 8]), Some(b"demo"), None, None, Some(b"same"), Some(&[1]),
+            None, None, Some(b"200"), None, None, None,
+        ];
+        match variant {
+            1 => cells[2] = Some(b""),
+            2 => cells[3] = Some(b"transaction"),
+            3 => cells[5] = Some(&[0]),
+            4 => cells[8] = Some(b"500"),
+            _ => {}
+        }
+        body.extend(12i16.to_be_bytes());
+        for v in cells {
+            body.extend(v.map_or(-1, |b| b.len() as i32).to_be_bytes());
+            body.extend(v.unwrap_or_default());
+        }
+    }
+    body.extend(b"\xff\xff\r\n--b--\r\n");
+    let compressed = zstd::bulk::compress(&body, 1).unwrap();
+    let d = decode_full("demo", "b", &compressed).unwrap();
+    assert_eq!(d.series.len(), 5);
+    assert_eq!(d.labels.len(), 2);
+    let ids: Vec<_> = d.packed.iter().map(|r| r.series).collect();
+    assert_eq!(ids, [0, 0, 1, 0, 2, 3, 4, 4, 0]);
 }
