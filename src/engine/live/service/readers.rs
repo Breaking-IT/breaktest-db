@@ -112,7 +112,7 @@ impl Reader {
                 _reader: self.clone(),
             }));
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(length.min(256 * 1024) as usize);
         socket.take(length).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != length {
             return Err(io::Error::other("incomplete reader response"));
@@ -245,38 +245,47 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
         open_gates: Default::default(),
         sealed_answers: Default::default(),
     });
+    // Each run already has an isolated reader process. Reuse its idle
+    // threads across chart windows. Zero-capacity handoff keeps a slow
+    // response from blocking a new request on a busy worker.
+    let mut workers = crate::engine::http::Workers::default();
     for socket in listener.incoming() {
-        let mut socket = socket?;
+        let socket = socket?;
         widen(&socket, libc::SO_SNDBUF);
         let service = service.clone();
         let id = id.clone();
-        std::thread::spawn(move || -> io::Result<()> {
-            let mut opcode = [0];
-            socket.read_exact(&mut opcode)?;
-            let op = OPS
-                .get(opcode[0] as usize)
-                .ok_or_else(|| io::Error::other("reader opcode"))?;
-            let mut body = Vec::new();
-            (&mut socket)
-                .take(full::FULL_WIRE as u64 + 1)
-                .read_to_end(&mut body)?;
-            let mut wire = Vec::new();
-            let result = if body.len() > full::FULL_WIRE {
-                Err("413 body budget".into())
-            } else {
-                let headers = HashMap::from([("authorization".into(), "Bearer internal".into())]);
-                service.dispatch_into(&format!("/runs/{id}/{op}"), &headers, &body, Some(&mut wire))
-            };
-            let (flag, bytes) = match result {
-                Ok(_) if !wire.is_empty() => (0, wire),
-                Ok(value) => (0, serde_json::to_vec(&value)?),
-                Err(message) => (1, message.into_bytes()),
-            };
-            let mut header = [flag; 9];
-            header[1..].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
-            socket.write_all(&header)?;
-            socket.write_all(&bytes)
+        workers.dispatch(move || {
+            // A disconnected supervisor only invalidates this socket.
+            let _ = respond(socket, &service, &id);
         });
     }
     Ok(())
+}
+
+fn respond(mut socket: UnixStream, service: &Service, id: &str) -> io::Result<()> {
+    let mut opcode = [0];
+    socket.read_exact(&mut opcode)?;
+    let op = OPS
+        .get(opcode[0] as usize)
+        .ok_or_else(|| io::Error::other("reader opcode"))?;
+    let mut body = Vec::new();
+    (&mut socket)
+        .take(full::FULL_WIRE as u64 + 1)
+        .read_to_end(&mut body)?;
+    let mut wire = Vec::new();
+    let result = if body.len() > full::FULL_WIRE {
+        Err("413 body budget".into())
+    } else {
+        let headers = HashMap::from([("authorization".into(), "Bearer internal".into())]);
+        service.dispatch_into(&format!("/runs/{id}/{op}"), &headers, &body, Some(&mut wire))
+    };
+    let (flag, bytes) = match result {
+        Ok(_) if !wire.is_empty() => (0, wire),
+        Ok(value) => (0, serde_json::to_vec(&value)?),
+        Err(message) => (1, message.into_bytes()),
+    };
+    let mut header = [flag; 9];
+    header[1..].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+    socket.write_all(&header)?;
+    socket.write_all(&bytes)
 }

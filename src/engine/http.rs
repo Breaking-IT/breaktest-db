@@ -483,10 +483,10 @@ fn reserved_read_ready<B: Backend>(reader: &BufReader<TcpStream>, admin: &str) -
 // handoff can only succeed when a worker is waiting. Never enqueue behind
 // a slow upload, or change the independent read and health admission limits.
 #[derive(Default)]
-struct Workers(Vec<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>);
+pub(super) struct Workers(Vec<std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send>>>);
 
 impl Workers {
-    fn dispatch(&mut self, work: impl FnOnce() + Send + 'static) {
+    pub(super) fn dispatch(&mut self, work: impl FnOnce() + Send + 'static) {
         let mut job: Box<dyn FnOnce() + Send> = Box::new(work);
         for worker in &self.0 {
             match worker.try_send(job) {

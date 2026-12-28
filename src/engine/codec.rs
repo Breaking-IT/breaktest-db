@@ -294,6 +294,18 @@ impl ColumnCursor {
     }
 }
 
+// A BTC3 column already has its decoded length and checksum in the header.
+// Size the compression workspace from the input instead of reserving a full
+// streaming window on each writer. Stream large frames to bound scratch.
+fn compress_column(bytes: &[u8], level: i32) -> Vec<u8> {
+    if bytes.len() > 1 << 20 {
+        return zstd::encode_all(bytes, level).unwrap();
+    }
+    let mut encoder = zstd::bulk::Compressor::new(level).unwrap();
+    encoder.include_contentsize(false).unwrap();
+    encoder.compress(bytes).unwrap()
+}
+
 // Same BTC3 numeric encoding, directly from the packed canonical fields.
 #[cfg(test)]
 pub(super) fn write_numeric(f:&mut File,n:usize,columns:&[(String,String)],level:i32,value:impl Fn(usize,usize)->Option<i64> + Sync) {
@@ -337,7 +349,7 @@ pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:
                 }
             }
         }
-        let z=zstd::encode_all(b.as_slice(),level).unwrap();
+        let z=compress_column(&b, level);
         (b.len(),Sha256::digest(&b),z)
     };
     let mut emit=|(len,hash,z):(usize,_,Vec<u8>)| {out.extend(u32b(len));out.extend(u32b(z.len()));out.extend(hash);out.extend(z);};
@@ -378,7 +390,7 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
     f.write_all(&u32b(columns.len())).unwrap();
     for (i, (_, kind)) in columns.iter().enumerate() {
         let b = encode(rows, i, kind);
-        let z = zstd::encode_all(b.as_slice(), level).unwrap();
+        let z = compress_column(&b, level);
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
@@ -1929,6 +1941,18 @@ mod tests {
         );
         fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn column_workspace_boundary_preserves_legacy_and_projected_reads() {
+        let mut decoder = None;
+        for size in [1, 4096, 1 << 20, (1 << 20) + 1] {
+            let raw: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            for frame in [compress_column(&raw, 3), zstd::encode_all(&raw[..], 3).unwrap()] {
+                assert_eq!(zstd::decode_all(&frame[..]).unwrap(), raw);
+                assert_eq!(decompress_exact(&frame, size, &mut decoder), raw);
+            }
+        }
+    }
+
     #[test]
     fn direct_numeric_writer_preserves_btc3_bytes() {
         let columns=vec![("time".into(),"timestamp with time zone".into()),("value".into(),"integer".into()),("big".into(),"bigint".into())];
