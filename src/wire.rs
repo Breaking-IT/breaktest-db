@@ -89,6 +89,45 @@ fn initial_capacity(encoded: &[u8], limit: usize) -> usize {
         .min(limit)
 }
 
+use crate::schema::WireRule;
+
+// Specialize the common COPY layout only when every catalog rule matches.
+// Both paths use the same validation, including nullable cells and run identity.
+const TEXT: WireRule = WireRule {
+    required: false, run_id: false, text: true, boolean: false, width: None,
+};
+const INT: WireRule = WireRule { text: false, width: Some(4), ..TEXT };
+const REQUEST_RULES: [WireRule; 12] = [
+    WireRule { required: true, width: Some(8), ..INT },
+    WireRule { required: true, run_id: true, ..TEXT },
+    TEXT, TEXT, WireRule { required: true, ..TEXT },
+    WireRule { required: true, boolean: true, width: Some(1), ..INT },
+    INT, INT, TEXT, INT, INT, INT,
+];
+
+#[inline(always)]
+fn cell<'a>(input: &mut &'a [u8], run: &str, rule: WireRule) -> Option<&'a [u8]> {
+    let len = i32v(take(input, 4));
+    if len == -1 {
+        assert!(!rule.required && !rule.run_id);
+        return None;
+    }
+    assert!(len >= 0);
+    if let Some(width) = rule.width {
+        assert_eq!(len as usize, width);
+    }
+    let bytes = take(input, len as usize);
+    if rule.run_id {
+        assert_eq!(bytes, run.as_bytes());
+    } else if rule.text {
+        std::str::from_utf8(bytes).unwrap();
+    }
+    if rule.boolean {
+        assert!(bytes == [0] || bytes == [1]);
+    }
+    Some(bytes)
+}
+
 /// Validate COPY cells while borrowed from the bounded decompression buffer.
 /// The hot sampler path can retain numeric fields and dictionary IDs directly.
 /// `limit` and `window_log` bound what a small compressed body can expand to.
@@ -112,22 +151,25 @@ pub(crate) fn visit(encoded:&[u8],boundary:&str,run:&str,limit:usize,window_log:
         let rules = &dataset.rules;
         assert_eq!(take(&mut b,19),b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
         let mut row=vec![None;rules.len()];
+        let requests = rules.as_slice() == REQUEST_RULES;
         loop {
             crate::engine::memory::row();let n=i16::from_be_bytes(take(&mut b,2).try_into().unwrap());if n== -1 {break;}
             assert!((1..128).contains(&n));assert_eq!(n as usize,rules.len());
-            for (slot, &crate::schema::WireRule {required,run_id:is_run,text,boolean,width}) in row.iter_mut().zip(rules) {
-                let len=i32v(take(&mut b,4));assert!(len>= -1);
-                let v=if len== -1 {None}else{Some(take(&mut b,len as usize))};
-                if required{assert!(v.is_some());}if is_run{assert_eq!(v,Some(run.as_bytes()));}
-                if let Some(v) = v {
-                    // Run IDs already matched the UTF-8 bytes of the supplied run.
-                    if text && !is_run { std::str::from_utf8(v).unwrap(); }
-                    if boolean { assert!(v == [0] || v == [1]); }
-                    if let Some(n) = width { assert_eq!(v.len(), n); }
+            if requests {
+                // Keep each rule constant even on targets that leave array
+                // initialization as a loop.
+                let mut read = |i: usize| cell(&mut b, run, REQUEST_RULES[i]);
+                let cells = [
+                    read(0), read(1), read(2), read(3), read(4), read(5),
+                    read(6), read(7), read(8), read(9), read(10), read(11),
+                ];
+                visit(table, &cells);
+            } else {
+                for (slot, &rule) in row.iter_mut().zip(rules) {
+                    *slot = cell(&mut b, run, rule);
                 }
-                *slot = v;
+                visit(table, &row);
             }
-            visit(table,&row);
         }
         assert_eq!(take(&mut b,2),b"\r\n");
     }
@@ -144,6 +186,40 @@ mod tests {
         let panic=std::panic::catch_unwind(|| visit(encoded,"b","demo",limit,18,|_,_|{})).unwrap_err();
         panic.downcast_ref::<String>().cloned().or_else(||panic.downcast_ref::<&str>().map(|m|m.to_string())).unwrap()
     }
+    #[test]
+    fn request_layout_checks_nulls_widths_text_and_identity() {
+        let dataset = crate::schema::builtins().get("requests_raw").unwrap();
+        assert_eq!(dataset.rules, REQUEST_RULES);
+        let valid: [Option<&[u8]>; 12] = [
+            Some(&[0; 8]), Some(b"demo"), None, None, Some("café".as_bytes()),
+            Some(&[1]), None, Some(&[0; 4]), None, None, None, None,
+        ];
+        let encode = |cells: [Option<&[u8]>; 12]| {
+            let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+            body.extend(12i16.to_be_bytes());
+            for value in cells {
+                body.extend(value.map_or(-1, |v| v.len() as i32).to_be_bytes());
+                body.extend(value.unwrap_or_default());
+            }
+            body.extend(b"\xff\xff\r\n--b--\r\n");
+            compress(&body, 17)
+        };
+        let mut seen = 0;
+        visit(&encode(valid), "b", "demo", 1024, 18, |_, row| {
+            assert_eq!(row, valid);
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
+        for (i, value) in [
+            (0, None), (1, Some(&b"other"[..])), (2, Some(&[255][..])),
+            (4, None), (5, Some(&[2][..])), (7, Some(&[0; 3][..])),
+        ] {
+            let mut invalid = valid;
+            invalid[i] = value;
+            panic_message(&encode(invalid), 1024);
+        }
+    }
+
     #[test]
     fn frame_length_is_only_a_bounded_reservation_hint() {
         let block = zstd::bulk::compress(&vec![0; 160_000], 1).unwrap();
