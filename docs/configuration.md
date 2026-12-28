@@ -24,6 +24,7 @@ For example, the sample gives both databases a 100,000-row threshold. The metric
 | --- | --- |
 | `durability` | `"buffered"` or `"sync"` |
 | `flush_interval` or `flush_ms` | 100 ms through seven days. Use integer milliseconds or a whole number followed by `ms`, `s`, `m`, `h` or `d`. |
+| `auto_compact_after` | [Closed-month compaction](schema-bulk.md#compact-closed-months) above this publication count. Zero disables it by default. |
 | `flush_rows` | 1 through 1,000,000 |
 | `flush_bytes` | 1 KiB through 64 MiB. Size settings accept integer bytes or whole numbers with `B`, `KiB`, `MiB` or `GiB`. |
 

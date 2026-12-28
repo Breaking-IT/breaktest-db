@@ -425,3 +425,45 @@ fn projected_reads_verify_headers_and_selected_columns_after_reopen() {
             .is_err()
     );
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn historical_repack_rechecks_the_pinned_period_before_publish() {
+    let dir = Temp::new("reblock");
+    let mut profile = profile();
+    profile.settings.partition = Some("month".into());
+    profile.settings.durable_writes = false;
+    profile.stamp();
+    fs::write(
+        dir.0.join("profile.json"),
+        serde_json::to_vec(&profile).unwrap(),
+    )
+    .unwrap();
+    Index::init(&dir.0, &profile).unwrap();
+    let dataset = Dataset::open_with_direct(dir.0.clone(), false, false).unwrap();
+    let append = |t: i64| {
+        dataset
+            .append("check", vec![vec![json!(t), json!(17)]], 32)
+            .unwrap();
+        dataset.persist(false).unwrap();
+    };
+    for t in 0..18 {
+        append(t)
+    }
+    let view = dataset.snapshot("check").index.unwrap();
+    append(19);
+    let stage = dir.0.join("stage");
+    fs::create_dir(&stage).unwrap();
+    dataset.reblock(&view, 197001, &stage).unwrap();
+    let current = Index::open(&dir.0, &profile, true).unwrap();
+    assert_eq!(current.publications(197001), 19);
+    assert!(current.retired.is_empty());
+    let mut count = 0;
+    current
+        .scan(&dir.0, "check", 0, &dataset.plans["check"], 0, 21, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count, 19);
+}
