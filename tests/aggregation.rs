@@ -2328,3 +2328,33 @@ fn dashboard_views_match_independent_queries() {
     q["panels"] = json!(vec![json!([["avg", "watts"]]); 9]);
     assert!(call(&db, "aggregate", &q).is_err());
 }
+
+#[test]
+fn catalog_stream_counts_include_indexed_subtrees() {
+    let dir = Temp::new("catalog_stats");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(
+        &db,
+        json!((0..40).map(|i| json!([i, i, "a"])).collect::<Vec<_>>()),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    let plain = call(&db, "status", &json!({})).unwrap();
+    assert!(plain.get("storage_stats").is_none());
+    assert!(call(&db, "status", &json!({"storage_stats":1})).is_err());
+    drop(db);
+    let db = dir.db(true);
+    let stats = db.storage_stats("test").unwrap().unwrap();
+    assert_eq!(
+        stats.committed_bytes,
+        plain["container_bytes"].as_u64().unwrap()
+    );
+    assert!(!stats.truncated);
+    let raw = stats
+        .streams
+        .iter()
+        .find(|s| s.stream == "points/0")
+        .unwrap();
+    assert_eq!((raw.blocks, raw.first, raw.last), (20, Some(0), Some(39)));
+    assert!(db.storage_stats("test/status").is_err());
+}

@@ -1436,6 +1436,11 @@ impl Store {
                     "pending_rows":state.active.count+state.frozen.as_ref().map_or(0,|f|f.count),"error":state.error});
                 let index = state.index.clone();
                 drop(state);
+                if let Some(request) = body.get("storage_stats")
+                    && request.as_bool().ok_or("400 invalid storage_stats")?
+                {
+                    status["storage_stats"] = json!(index.as_ref().map(|i| i.storage_stats()));
+                }
                 if let Some(request) = body.get("maintenance_plan")
                     && request.as_bool().ok_or("400 invalid maintenance_plan")?
                 {

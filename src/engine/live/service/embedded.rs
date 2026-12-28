@@ -730,3 +730,10 @@ mod compatibility {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+impl Embedded {
+    /// See [Database::storage_stats].
+    pub fn storage_stats(&self, id: &str) -> Result<Option<crate::StorageStats>> {
+        self.0.db.storage_stats(id)
+    }
+}
