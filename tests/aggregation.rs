@@ -2153,3 +2153,95 @@ fn four_conditional_ranks_fit_once_but_four_distinct_distributions_do_not() {
             .contains("narrow dataset aggregation")
     );
 }
+
+#[test]
+fn historical_frequency_merge() {
+    let dir = Temp::new("frequencies");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["grouped_rollups"] =
+        json!({"points":{"dimensions":["state","watts"],"fields":["watts"],"intervals":[10]}});
+    call(&db, "create", &spec).unwrap();
+    let mut q = json!({"table":"points","start":0,"end":20,"interval":20,"group_by":["state"],"distribution":{"field":"watts","max_bins":3,"percentiles":[0,50,95,100],"histogram":true},"explain":true});
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+    append(
+        &db,
+        json!([[0, -5, "a"], [3, null, "a"], [11, 7, "a"], [14, null, "b"]]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    append(
+        &db,
+        json!([[1, -5, "a"], [10, 100, "a"], [5, 88, "delete"]]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    let delete = |body: Value| {
+        let p = call(&db, "delete", &body).unwrap();
+        call(
+            &db,
+            "delete",
+            &json!({"dry_run":false,"confirmation":p["confirmation"]}),
+        )
+        .unwrap();
+    };
+    delete(json!({"tables":["points"],"dry_run":true,"filters":[["state","eq","delete"]]}));
+    let expected = json!([
+        [
+            0,
+            "a",
+            4,
+            1,
+            3,
+            12,
+            -5,
+            -5,
+            100,
+            100,
+            [[-5, 2], [7, 1], [100, 1]]
+        ],
+        [0, "b", 0, 1, 0, null, null, null, null, null, []]
+    ]);
+    let r = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(r["rows"], expected);
+    assert_eq!(r["plan"]["raw_blocks"], 0);
+    assert!(r["plan"]["summary_blocks"].as_u64().unwrap() > 0);
+    for start in 0..20 {
+        let mut x = q.clone();
+        x["start"] = json!(start);
+        let got = call(&db, "aggregate", &x).unwrap();
+        x["use_rollups"] = json!(false);
+        assert_eq!(got["rows"], call(&db, "aggregate", &x).unwrap()["rows"]);
+    }
+    q["distribution"]["max_bins"] = json!(2);
+    assert!(call(&db, "aggregate", &q).unwrap_err().contains("max_bins"));
+    q["distribution"]["max_bins"] = json!(3);
+    delete(json!({"dry_run":true,"tables":["points"],"end":20,"mode":"raw_only"}));
+    drop(db);
+    let db = dir.db(true);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+    q["start"] = json!(1);
+    assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("409"));
+}
+#[test]
+fn frequency_extremes_and_limits() {
+    let dir = Temp::new("freq_u64");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("uint64");
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([[0, 0, null], [1, u64::MAX, null], [2, null, null]]),
+    );
+    let mut q = json!({"table":"points","start":0,"end":10,"interval":10,"distribution":{"field":"watts","max_bins":2,"percentiles":[25,75]}});
+    for _ in 0..2 {
+        assert_eq!(
+            call(&db, "aggregate", &q).unwrap()["rows"],
+            json!([[0, 2, 1, 2, u64::MAX, 0, u64::MAX]])
+        );
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    for bad in [json!([101]), json!([50, 50]), json!("50")] {
+        q["distribution"]["percentiles"] = bad;
+        assert!(call(&db, "aggregate", &q).is_err());
+    }
+}

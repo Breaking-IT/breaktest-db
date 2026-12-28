@@ -1,5 +1,6 @@
 //! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
 //! by occupied buckets and the selected fields, independent of the time range.
+mod distribution;
 mod samples;
 pub(super) mod select;
 mod series;
@@ -926,6 +927,9 @@ impl<'a> Query<'a> {
 
 impl Dataset {
     pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        if q.get("distribution").is_some() {
+            return self.distribution(q, wire);
+        }
         if ["fill", "calculate", "compare"]
             .iter()
             .any(|k| q.get(*k).is_some())
