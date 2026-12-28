@@ -1429,14 +1429,21 @@ impl Store {
                 );
                 #[cfg(not(feature = "server"))]
                 let windows = Value::Null;
-                let status = json!({"windows":windows,"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
+                let mut status = json!({"windows":windows,"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
                     "legacy_generations":state.generations.len(),
                     "container_files":state.index.as_ref().map_or(0,|i|i.files()),
                     "container_bytes":state.index.as_ref().map_or(0,|i|i.bytes()),
                     "pending_rows":state.active.count+state.frozen.as_ref().map_or(0,|f|f.count),"error":state.error});
+                let index = state.index.clone();
+                drop(state);
+                if let Some(request) = body.get("maintenance_plan")
+                    && request.as_bool().ok_or("400 invalid maintenance_plan")?
+                {
+                    status["maintenance_plan"] =
+                        index.as_ref().map_or(Value::Null, |i| i.maintenance_plan());
+                }
                 #[cfg(feature = "server")]
                 if self.runtime.is_some() {
-                    let mut status = status;
                     status["effective_settings"] = json!(&dataset.effective);
                     return Ok(status);
                 }

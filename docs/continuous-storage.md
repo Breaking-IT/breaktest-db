@@ -195,3 +195,26 @@ The normal 10-second configuration was repeated across 24 alternating pairs with
 In 12 further pairs with four parallel millisecond producers, throughput moved from 5.94 to 5.86 million rows/s, decode and ingest CPU from 623.67 to 624.05 ms, live dashboard p95 from 0.920 to 0.910 ms and live RSS from 45.23 to 42.87 MiB. The sealed query took 0.828 → 0.796 ms. An earlier concurrent replay under background load saw throughput change from 5.39 to 5.24 million rows/s. The benchmark replays simulated time in short bursts. Sustained wall-clock runs remain unmeasured. The HTTP client and other processes affect timings.
 
 **Release decision.** Keep application pins unchanged. The native write and query paths do not invoke the new container writer. The measurements still show small adverse changes in some cases, especially embedded peak RSS and parallel throughput. Confirm the performance budget on dedicated release hardware with real workloads before migrating applications. This build does not move existing Enterprise synthetic tenants into generic storage.
+
+## Preview adaptive compaction
+
+Send `{"maintenance_plan":true}` to `POST /datasets/{id}/status` or the
+same operation via `Database::admin`. The opt-in report is null without a
+calendar index. It uses a pinned published catalog after releasing the
+writer state lock. It does not flush, open data blocks, rewrite files or
+change a deletion preview. The catalog scan scales with partitions,
+shards and deletion metadata. The first 128 eligible periods appear in
+`maintenance_plan.adaptive.candidates`. Totals include all periods even
+when `truncated` is true.
+
+The report shares the adaptive compactor's rules. Entire expired periods
+can be retired. Other shards need deletion masks and either complete
+expiration or at least 10% estimated waste. `rewrite_input_bytes` sums
+selected shard lengths. `retire_only_bytes` needs no rewrite.
+`estimated_deleted_bytes` weights compressed block bytes by the deleted
+row fraction. Savings and temporary space depend on recompression.
+Check the catalog commit count, deferred backlog and retired file count
+again after writes. Retired files can still be in use by another process
+or a backup. Existing readers have no cross-process leases. Keep the
+offline purge procedure, even for files that have been retired for days.
+There are no new on-disk records, lifecycle defaults or migration steps.

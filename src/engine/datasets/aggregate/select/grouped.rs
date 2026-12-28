@@ -24,6 +24,8 @@ impl Query<'_> {
         names: Vec<String>,
         conditions: Option<&Value>,
         use_rollups: bool,
+        plan_only: bool,
+        resolution: Option<Value>,
         explain: bool,
         profile: Option<Timings>,
         mut wire: Option<&mut Vec<u8>>,
@@ -35,10 +37,21 @@ impl Query<'_> {
         };
         let mut project = dims.clone();
         let filters = filters(self.plan, conditions, &mut project, false)?;
+        for (col, _) in &self.conditions {
+            self.mask |= 1 << col;
+        }
         if names.iter().any(|n| self.columns.contains(n)) {
             return Err("400 ambiguous group label".into());
         }
         self.columns.splice(1..1, names);
+        if plan_only {
+            return finish_response(
+                json!({"columns":self.columns,"plan":self.preview(Some(&project),use_rollups,resolution)}),
+                None,
+                None,
+                wire,
+            );
+        }
         let mut grouped = Grouped {
             query: self,
             dims,
@@ -59,6 +72,27 @@ impl Query<'_> {
         let mut result = json!({"columns":grouped.query.columns});
         if explain {
             result["plan"] = json!(report);
+            result["plan"]["bucket_interval"] = json!(grouped.query.interval);
+            if let Some(r) = resolution {
+                result["plan"]["resolution"] = r;
+            }
+            if !grouped.query.conditions.is_empty() {
+                result["plan"]["conditional_predicates"] = json!(grouped.query.conditions.len());
+                result["plan"]["conditional_distributions"] = json!(
+                    grouped
+                        .query
+                        .metrics
+                        .iter()
+                        .filter(|m| matches!(
+                            m.samples.as_deref(),
+                            Some(samples::Samples::Conditional {
+                                percentile: Some(_),
+                                ..
+                            })
+                        ))
+                        .count()
+                );
+            }
         }
         grouped.finish(&mut result, wire.as_deref_mut())?;
         finish_response(result, profile, finishing, wire)
@@ -137,6 +171,13 @@ impl Grouped<'_> {
             .map(|&i| segments::cell(&row[i], &self.query.plan.columns[i].1))
             .collect::<Result<_>>()?;
         let (_, slot) = self.slot(t, key)?;
+        self.query.matched = 0;
+        for (bit, (col, test)) in self.query.conditions.iter().enumerate() {
+            let v = segments::cell(&row[*col], &self.query.plan.columns[*col].1)?;
+            if test.matches(v.as_deref()) {
+                self.query.matched |= 1u64 << bit;
+            }
+        }
         for (i, v) in row.iter().enumerate() {
             self.query.value(i, slot, t, v)?;
         }
@@ -517,12 +558,52 @@ impl Grouped<'_> {
             .filter(|&c| !self.query.fields[c].is_empty())
             .collect();
         let mut floats = vec![Vec::new(); width];
-        let mut integers = vec![Vec::new(); width];
+        let mut values = vec![Vec::new(); width];
+        // At most 64 public measures. Use their conditional ordinal, not the
+        // internal metric id (delta and rate have an extra hidden state).
+        let mut matches: Vec<u64> = vec![];
         decoder.scan(block, width, mask, |col, n, data| {
             if col == 0 {
                 times = project::times(data, n);
                 deleted.hide(&mut times);
                 return Ok(());
+            }
+            let predicates: Vec<_> = self
+                .query
+                .conditions
+                .iter()
+                .enumerate()
+                .filter_map(|(bit, (c, test))| (*c == col).then_some((1u64 << bit, test)))
+                .collect();
+            if !predicates.is_empty() {
+                matches.resize(n, 0);
+                let kind = &self.query.plan.columns[col].1;
+                let measured = !self.query.fields[col].is_empty();
+                let projected = self.project.contains(&col);
+                if projected {
+                    columns[col].resize(n, None);
+                } else if measured {
+                    values[col].reserve(n);
+                }
+                return project::visit_bytes(data, n, |i, v| {
+                    if !(lo..hi).contains(&times[i]) {
+                        if measured && !projected {
+                            values[col].push(Value::Null);
+                        }
+                        return Ok(());
+                    }
+                    for &(bit, test) in &predicates {
+                        if test.matches(v) {
+                            matches[i] |= bit;
+                        }
+                    }
+                    if projected {
+                        columns[col][i] = v.map(<[u8]>::to_vec);
+                    } else if measured {
+                        values[col].push(raw::projected_value(v, kind)?);
+                    }
+                    Ok(())
+                });
             }
             // A replay often needs only a few rows of the two neighboring
             // blocks. Decode doubles in bulk and own only selected keys.
@@ -545,9 +626,9 @@ impl Grouped<'_> {
                 "smallint" | "integer" | "bigint" | "uint32" | "uint64"
             ) && !self.project.contains(&col)
             {
-                integers[col].reserve(n);
+                values[col].reserve(n);
                 return project::visit_bytes(data, n, |_, v| {
-                    integers[col].push(raw::projected_value(v, kind)?);
+                    values[col].push(raw::projected_value(v, kind)?);
                     Ok(())
                 });
             }
@@ -557,6 +638,7 @@ impl Grouped<'_> {
                 Ok(())
             })
         })?;
+        let mut previous = None;
         for (i, t) in times.into_iter().enumerate() {
             if !(lo..hi).contains(&t) {
                 continue;
@@ -573,6 +655,7 @@ impl Grouped<'_> {
             }) {
                 continue;
             }
+            self.query.matched = matches.get(i).copied().unwrap_or_default();
             let key = self
                 .dims
                 .iter()
@@ -584,11 +667,26 @@ impl Grouped<'_> {
                     }
                 })
                 .collect();
-            let (_, slot) = self.slot(t, key)?;
-            self.query.value(0, slot, t, &Value::from(t))?;
+            // Ungrouped sample queries often have thousands of consecutive
+            // rows in one bucket. Reuse its slot even for disordered input.
+            let slot = if let Some((lo, hi, slot)) = previous
+                && t >= lo
+                && t < hi
+            {
+                slot
+            } else {
+                let (lower, slot) = self.slot(t, key)?;
+                if self.dims.is_empty() {
+                    previous = Some((lower, lower.saturating_add(self.query.interval), slot));
+                }
+                slot
+            };
+            if !self.query.fields[0].is_empty() {
+                self.query.value(0, slot, t, &Value::from(t))?;
+            }
             for &col in &measures {
-                let v = if !integers[col].is_empty() {
-                    integers[col][i].take()
+                let v = if !values[col].is_empty() {
+                    values[col][i].take()
                 } else if floats[col].is_empty() {
                     segments::value(columns[col][i].take(), &self.query.plan.columns[col].1)
                 } else {

@@ -243,3 +243,35 @@ Run identical timestamped input and dashboard queries against both stores on equ
 Record CPU time, peak and idle resident memory, physical bytes per sample including indexes and temporary merge space, ingest lag and query P50/P95/P99 over one hour, one day and 30 days. Include high-cardinality churn, retention, concurrent load tests, recovery and restore. Verify raw counts, missing values and weighted averages against the input. The [standard backup](operations.md) currently excludes host data, so include offline host backup and restore in the pilot.
 
 Agree on acceptable data loss, resource budgets and dashboard latency from the existing deployment before declaring success. Keep TimescaleDB available during shadow writes. Move one workload at a time only after correctness, resource use and rollback have been demonstrated. SQL compatibility and a general-purpose database are outside the first milestone.
+
+## Generic analytical execution (unreleased)
+
+The [aggregate API](queries.md#conditional-measurements-and-chart-budgets)
+uses one compiler and one snapshot. Base plan previews pin only the
+published index. They validate dimensions, predicates and measures and
+call the existing rollup selector without scanning payloads. Normal
+execution still makes the final coverage and replay decisions.
+
+For a fully selected integer block in one bucket, nullable count, sum
+and average can share a widened reduction. Other spans retain their
+row selection. Ungrouped sample scans remember the last bucket bounds
+within a block, rechecking timestamps before reuse. Conditional measures
+reuse the filter parser. A projected block needs at most one 64-bit
+predicate mask per row, allocated only for conditional queries. Pending
+rows use the same predicates directly. The compiler interns typed conditions by physical column and normalized
+test. Each conditional measure references a single bit, so the row loop
+does no hashing or expression comparison. Ranks on the same target and
+predicate share one exact vector and one ordered selection pass. Different
+targets can share the condition without sharing null handling. All sample
+vectors are charged to the same 32 MiB payload budget. Ordinary percentiles continue sharing one vector per
+field. Variance and standard deviation share an integer-centered Welford
+state per field and bucket.
+
+Window formulas run after aggregation and gap filling. The existing
+100,000 row and 500,000 cell limits bound the series. One formula at a
+time holds a numeric column for one group. Trailing sums and averages
+combine a prefix with a suffix from the preceding window-sized block,
+so work is linear and old spikes are never subtracted from a running sum.
+The reader processes the two sides of a comparison separately on the
+same snapshot. No new writer state, file version, background task or
+runtime dependency is required.
