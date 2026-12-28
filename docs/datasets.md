@@ -197,6 +197,34 @@ The example combines both transactions. The result columns are `time`, `scenario
 - A query can return at most 100,000 occupied bucket/tuple pairs and 500,000 dimension and measure cells. Keys and variable-length first/last selections share a 32 MiB budget. Split large dashboards by time or use fewer dimensions. A dimension such as a unique request ID can produce nearly one summary per sample.
 - A nonempty grouped profile selects [dataset storage version 4](operations.md#compatibility-matrix). Adding a materialized level to existing data requires a new dataset and replay. Reading with `group_by` leaves storage unchanged.
 
+### Reading fragmented grouped rollups
+
+With `explain` enabled, `replayed_buckets` counts output buckets needing raw input for exact aggregation. For grouped calendar queries on supported integer and float64 measures, the reader selects blocks intersecting those buckets and any incomplete edges in one traversal per worker. A block can span gaps, so the reader also checks each selected timestamp. The 64-range fallback remains for paths that require separate seeks. If every bucket needs replay, `full_raw_fallback` can still be true.
+
+Workers split eligible scans at output bucket boundaries and preserve storage order within each bucket. A dimension fixed by equality stays in the output at its requested position. Its value is known after filtering, so the key reader can omit that column. The plan reports `scan_workers`, `raw_blocks` and `pruned_blocks`. Parallel workers can visit the same physical block at a partition boundary.
+
+Grouped writes can reduce multiple physical blocks together within the existing 4 MiB grouping budget. On reads, a short constant-valued fragment of a fully identified series can continue the running sum by adding its original value repeatedly. Mixed fragments still require replay when the exact prior sum cannot be established. This optimization does not rewrite existing files.
+
+### Consolidating a historical grouped level
+
+After a fragmented backfill, inspect `explain` for repeated raw replay on otherwise aligned sums and averages. An administrator can rebuild a single configured grouped interval from the published raw samples in one calendar period. This example uses hourly buckets on a microsecond table for November 2026.
+
+```http
+POST /datasets/homeassistant/compact
+Content-Type: application/json
+Authorization: Bearer <admin-token>
+
+{"confirm":true,"consolidate_grouped":{"table":"states","period":202611,"interval":3600000000}}
+```
+
+- Specify `YYYYMM` for a month or `YYYY00` for a year as an integer. The interval is in table ticks, must divide one UTC day and must align with midnight. The grouped level must already exist.
+- Flush the backfill first. Schedule a quiet period and allow space for a second copy of the entire partition. The operation holds the flush lock, so ingestion can experience backpressure. Readers keep using their pinned snapshots. Each request rewrites that period, even when repeated.
+- The server refuses unresolved deferred summaries, shards with deletion masks, and incomplete raw coverage. Each UTC day is reduced separately with a 128 MiB group budget. A budget or coverage failure aborts publication.
+- The reducer processes samples in storage order, preserving floating-point addition order and null counts. Other streams, including other grouped intervals, retain their original compressed payloads. The response includes `raw_rows`, `summary_rows`, `bytes_published` and `bytes_retired`.
+- Check results against `use_rollups:false` on an unchanged window. For best coverage, group by all dimensions or fix omitted dimensions with equality filters. Late writes may fragment a bucket again. Reclaim old files only through the [offline purge procedure](selective-delete.md) after stopping readers.
+
+The same summaries support `sum`, `avg`, `min`, `max`, `count` of a field, `count` of `*`, `delta` and `rate`. A field count excludes nulls. A row count includes them. See the [benchmark and correctness checks](benchmarks/grouped-replay.md).
+
 ### Aggregate predicates and counter ranges
 
 An aggregate may supply 1–32 ANDed `filters` with or without `group_by`.
@@ -218,7 +246,7 @@ For reset-aware totals use ordered samples with a preceding sample and sum posit
 
 ### Dictionary responses for raw queries
 
-The 0.5.3 candidate accepts `"format":"dictionary"` for raw `query` requests. This option is useful for repeated tags and integer values. It preserves the same rows as the ordinary projection, including nulls, time ordering and hidden filter columns. Filter-only values are excluded from the response.
+The server accepts `"format":"dictionary"` for raw `query` requests. This option is useful for repeated tags and integer values. It preserves the same rows as the ordinary projection, including nulls, time ordering and hidden filter columns. Filter-only values are excluded from the response.
 
 ```json
 {"columns":["time","state"],"data":[[1,2,3,4],["a",null]],"codes":[null,"AAEBAA=="]}

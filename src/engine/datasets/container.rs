@@ -17,6 +17,7 @@ use std::{
 };
 
 mod delta;
+mod historical;
 const INCREMENTAL: &[u8; 8] = b"BTCONT04";
 const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
@@ -97,6 +98,32 @@ pub(super) struct Index {
 
 fn file_name(period: u32, shard: usize) -> String {
     format!("period-{period:06}-{shard:04}.breaktest-db")
+}
+
+fn replacement_name(commits: u64, period: u32, shard: usize) -> String {
+    format!("new-{commits}-{period}-{shard}.breaktest-db")
+}
+
+// Recognize only the exact names a transaction creates.
+fn is_transaction_shard(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".breaktest-db") else {
+        return false;
+    };
+    let parts: Vec<_> = stem.split('-').collect();
+    match parts[..] {
+        ["period", period, shard] => period
+            .parse()
+            .ok()
+            .zip(shard.parse().ok())
+            .is_some_and(|(p, s)| name == file_name(p, s)),
+        ["new", commits, period, shard] => commits
+            .parse()
+            .ok()
+            .zip(period.parse().ok())
+            .zip(shard.parse().ok())
+            .is_some_and(|((c, p), s)| name == replacement_name(c, p, s)),
+        _ => false,
+    }
 }
 
 fn fingerprint(profile: &super::Profile) -> Result<String> {
@@ -259,21 +286,9 @@ impl Index {
             let item = item.map_err(storage)?;
             let name = item.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name != PENDING {
-                let Some((period, shard)) = name
-                    .strip_prefix("period-")
-                    .and_then(|s| s.strip_suffix(".breaktest-db"))
-                    .and_then(|s| s.split_once('-'))
-                else {
-                    continue;
-                };
-                let (Ok(period), Ok(shard)) = (period.parse::<u32>(), shard.parse::<usize>())
-                else {
-                    continue;
-                };
-                if name != file_name(period, shard) || names.contains(name) {
-                    continue;
-                }
+            // The names include every referenced and retired shard.
+            if name != PENDING && (!is_transaction_shard(name) || names.contains(name)) {
+                continue;
             }
             if item.file_type().map_err(storage)?.is_file() {
                 fs::remove_file(item.path()).map_err(storage)?;
@@ -393,6 +408,32 @@ impl Index {
                 let selected = lanes.contains(&(ordinal % parts));
                 ordinal += 1;
                 selected
+            },
+            |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
+        )
+    }
+
+    // A replay can contain thousands of disjoint time spans. Select leaves
+    // before payload I/O and visit each once, even if it crosses many gaps.
+    pub(super) fn replay_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        range: std::ops::Range<i64>,
+        spans: &[(i64, i64)],
+        mut visit: impl FnMut(&[u8], Deleted, i64, i64) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            range.start,
+            range.end,
+            None,
+            |_, lo, hi| {
+                let i = spans.partition_point(|&(_, end)| end <= lo.max(range.start));
+                spans
+                    .get(i)
+                    .is_some_and(|&(start, _)| start <= hi && start < range.end)
             },
             |data, deleted, _, node| visit(data, deleted, node.lo, node.hi),
         )
@@ -708,11 +749,7 @@ impl Transaction<'_> {
             let mut part = Part::default();
             // Reusing a period before purge must not overwrite an old snapshot.
             if self.next.retired.contains(&file_name(period, parts.len())) {
-                part.replacement = Some(format!(
-                    "new-{}-{period}-{}.breaktest-db",
-                    self.next.commits,
-                    parts.len()
-                ));
+                part.replacement = Some(replacement_name(self.next.commits, period, parts.len()));
             }
             parts.push(part);
         }
@@ -1073,6 +1110,9 @@ mod tests {
 impl Dataset {
     pub(super) fn compact(&self, index: &Index, bytes: &[u8]) -> Result<serde_json::Value> {
         let q: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
+        if q.get("consolidate_grouped").is_some() {
+            return self.consolidate_grouped(index, bytes);
+        }
         if q == json!({"purge_retired":true,"readers_stopped":true}) {
             if index.retired.is_empty() {
                 return Ok(json!({"unlinked_bytes":0}));

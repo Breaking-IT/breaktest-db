@@ -1301,6 +1301,70 @@ fn filtered_numeric_partitions_match_generic_scan_and_prune_empty_frames() {
 }
 
 #[test]
+fn fixed_group_dimensions_keep_order_nulls_and_filters() {
+    let dir = Temp::new("fixed-group-keys");
+    let db = dir.db(false);
+    let mut schema = grouped_profile("float64");
+    schema["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &schema).unwrap();
+    for offset in [1, 0] {
+        let rows: Vec<_> = (0..196)
+            .map(|i| {
+                let x = [Some(1e20), Some(-1e20), None, Some(-0.125)][i % 4];
+                let zone = [Some("a"), None, Some("b")][i % 3];
+                let meter = if i % 7 == 0 { "drop" } else { "keep" };
+                json!([2 * i + offset, x, null, meter, zone, true, i % 2])
+            })
+            .collect();
+        append(&db, json!(rows));
+        flush(&db);
+    }
+    append(&db, json!([[21, 0.5, null, "keep", null, true, 1]]));
+    for (dims, filters) in [
+        (json!(["meter", "zone"]), json!([["meter", "eq", "keep"]])),
+        (json!(["zone", "meter"]), json!([["meter", "in", ["keep"]]])),
+        (
+            json!(["zone", "meter", "id"]),
+            json!([["zone", "is_null"], ["id", "eq", 1]]),
+        ),
+        (
+            json!(["zone", "id"]),
+            json!([["zone", "is_null"], ["id", "eq", 1]]),
+        ),
+        (
+            json!(["zone", "meter"]),
+            json!([["meter", "eq", "keep"], ["meter", "eq", "drop"]]),
+        ),
+        (
+            json!(["zone", "meter"]),
+            json!([["meter", "in", ["keep", "drop"]]]),
+        ),
+    ] {
+        let mut q = json!({"table":"points","group_by":dims,"start":1,"end":390,
+            "origin":5,"interval":17,"explain":true,"use_rollups":false,
+            "aggregates":[["avg","watts"],["min","watts"],["count","*"],["sum","watts"]],
+            "filters":filters});
+        let fast = call(&db, "aggregate", &q).unwrap();
+        // Force row decoding without changing the requested numeric states.
+        q["aggregates"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["count", "meter"]));
+        let mut reference = call(&db, "aggregate", &q).unwrap();
+        for row in reference["rows"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().pop();
+        }
+        assert_eq!(fast["rows"], reference["rows"], "{q}");
+        if filters[0][0] == "meter" && filters.as_array().unwrap().len() == 2 {
+            assert_eq!(fast["rows"], json!([]));
+            let projected = cfg!(feature = "multi-key-scan")
+                || cfg!(all(feature = "generic", not(feature = "breaktest")));
+            assert_eq!(fast["plan"]["pruned_blocks"].as_u64().unwrap() > 0, projected);
+        }
+    }
+}
+
+#[test]
 fn raw_numeric_and_histogram_scans_respect_deletions_and_null_keys() {
     let dir = Temp::new("masked-projections");
     let db = dir.db(false);
@@ -1342,6 +1406,13 @@ fn raw_numeric_and_histogram_scans_respect_deletions_and_null_keys() {
     assert_eq!(
         call(&db, "aggregate", &q).unwrap()["rows"],
         json!([[0, "a", 0.25, 1, 1], [0, "b", 1.75, 3, 2]])
+    );
+    // Both deleted rows satisfy the fixed boolean dimension.
+    q["group_by"] = json!(["ok", "zone"]);
+    q["filters"] = json!([["ok", "eq", true]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, true, "a", 0.25, 1, 1], [0, true, "b", 1.75, 3, 2]])
     );
 }
 
@@ -1427,4 +1498,290 @@ fn raw_integer_total_merges_overlapping_blocks_masks_and_pending_rows() {
         call(&db, "aggregate", &q).unwrap()["rows"],
         json!([[7, -999, 1048]])
     );
+}
+
+#[test]
+fn selective_grouped_summaries_match_raw_for_visible_and_hidden_filters() {
+    let dir = Temp::new("grouped-selective");
+    let db = dir.db(false);
+    call(&db, "create", &grouped_profile("int64")).unwrap();
+    for i in 0..4 {
+        append(
+            &db,
+            json!([
+                [3 + i, 4, 0, "a", null, true, 1],
+                [4 + i, 6, 1, "b", "hall", false, 2],
+                [5 + i, 8, 1, "a", "hall", true, 3]
+            ]),
+        );
+        flush(&db);
+    }
+    let base = json!({"table":"points","start":3,"end":23,"interval":20,"origin":3,
+        "aggregates":[["count","*"],["sum","watts"]]});
+    for filters in [
+        json!([["meter", "eq", "a"], ["zone", "is_null"]]),
+        json!([["zone", "eq", "hall"], ["meter", "eq", "a"]]),
+        json!([["meter", "eq", "a"], ["meter", "eq", "b"]]),
+        json!([["zone", "starts_with", "h"], ["id", "gt", 1]]),
+        json!([["meter", "eq", "absent"]]),
+    ] {
+        for dims in [json!(null), json!(["meter"]), json!(["zone", "meter"])] {
+            let mut query = base.clone();
+            query["filters"] = filters.clone();
+            if !dims.is_null() {
+                query["group_by"] = dims;
+            }
+            compare(&db, &query, Some(20));
+        }
+    }
+}
+
+#[test]
+fn sparse_replay_scans_only_split_hours_and_restores_fixed_keys() {
+    let dir = Temp::new("sparse-hours");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("float64");
+    spec["settings"]["max_block_rows"] = json!(2);
+    call(&db, "create", &spec).unwrap();
+    // Alternate clean and split buckets. The two samples in each late
+    // fragment must be added individually after the large earlier value.
+    let mut original = vec![];
+    let mut late = vec![];
+    for i in 0..140 {
+        let t = 3 + 20 * i;
+        original.push(json!([t, 1e20, 1, "x", "north", true, 7]));
+        original.push(json!([t, 4.0, 1, "other", null, false, 8]));
+        if i % 2 == 0 {
+            late.push(json!([t + 1, -1e20, 1, "x", "north", true, 7]));
+            late.push(json!([t + 2, 1.0, 1, "x", "north", true, 7]));
+        }
+    }
+    append(&db, json!(original));
+    flush(&db);
+    append(&db, json!(late));
+    flush(&db);
+    let mut q = json!({"table":"points","group_by":["zone","meter","id"],"start":3,
+        "end":2803,"interval":20,"origin":3,"explain":true,
+        "aggregates":[["avg","watts"],["sum","watts"],["count","*"]],
+        "filters":[["meter","eq","x"],["id","eq",7],["zone","eq","north"]]});
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(
+        result["rows"][0],
+        json!([3, "north", "x", 7, 1. / 3., 1., 3])
+    );
+    assert_eq!(result["plan"]["replayed_buckets"], 70);
+    assert_eq!(result["plan"]["full_raw_fallback"], false);
+    q["use_rollups"] = json!(false);
+    let raw = call(&db, "aggregate", &q).unwrap();
+    assert!(result["plan"]["raw_blocks"].as_u64() < raw["plan"]["raw_blocks"].as_u64());
+    assert_eq!(result["rows"].to_string(), raw["rows"].to_string());
+    // Exercise two genuinely variable keys, nonaligned edges and nulls.
+    q["filters"] = json!([["meter", "ne", "absent"]]);
+    q["start"] = json!(4);
+    q["end"] = json!(2798);
+    q["group_by"] = json!(["zone", "meter"]);
+    let fast = call(&db, "aggregate", &q).unwrap();
+    q["aggregates"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["count", "meter"]));
+    let mut generic = call(&db, "aggregate", &q).unwrap();
+    for row in generic["rows"].as_array_mut().unwrap() {
+        row.as_array_mut().unwrap().pop();
+    }
+    assert_eq!(fast["rows"].to_string(), generic["rows"].to_string());
+}
+
+#[test]
+fn grouped_float_consolidation_preserves_order_across_blocks_and_flushes() {
+    let dir = Temp::new("grouped-continuation");
+    let db = dir.db(false);
+    call(&db, "create", &grouped_profile("float64")).unwrap();
+    append(
+        &db,
+        json!([
+            [3, 1e20, 0, "a", "Z", true, 1],
+            [3, 7., 0, "b", "Z", true, 1],
+            [4, -1e20, 0, "a", "Z", true, 1],
+            [5, 1., 0, "a", "Z", true, 1],
+            [6, 9007199254740992.0, 0, "c", "Z", true, 1]
+        ]),
+    );
+    flush(&db);
+    append(
+        &db,
+        json!([[7, 1., 0, "c", "Z", true, 1], [8, 1., 0, "c", "Z", true, 1]]),
+    );
+    flush(&db);
+    drop(db);
+    let db = dir.db(true);
+    let mut q = json!({"table":"points","group_by":["meter","zone","ok","id"],
+        "start":3,"end":23,"interval":20,"origin":3,"explain":true,
+        "aggregates":[["sum","watts"],["avg","watts"]]});
+    let rows = compare(&db, &q, Some(20));
+    assert_eq!(rows[0][5], 1.);
+    assert_eq!(rows[2][5], 9007199254740992.0);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["plan"]["raw_blocks"], 0);
+    // Projected tuples can interleave and cannot use constant continuation.
+    q["group_by"] = json!(["zone"]);
+    compare(&db, &q, None);
+}
+
+#[test]
+fn historical_grouped_consolidation_keeps_exact_order_and_other_levels() {
+    let dir = Temp::new("historical-grouped");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("float64");
+    spec["settings"]["partition"] = json!("month");
+    spec["grouped_rollups"]["points"]["origin"] = json!(0);
+    call(&db, "create", &spec).unwrap();
+    let feb = 31 * 86400;
+    append(
+        &db,
+        json!([
+            [1, 1e20, 0, "a", null, true, 1],
+            [2, null, 0, "a", null, true, 1],
+            [86402, -0., 0, "b", "", false, 2],
+            [feb, 5., 0, "a", null, true, 1]
+        ]),
+    );
+    flush(&db);
+    append(
+        &db,
+        json!([
+            [4, -1e20, 0, "a", null, true, 1],
+            [3, 1., 0, "a", null, true, 1],
+            [86401, 2., 0, "b", "", false, 2]
+        ]),
+    );
+    flush(&db);
+    let mut q = json!({"table":"points","group_by":["meter","zone","id","ok"],
+        "start":0,"end":feb+20,"interval":20,"explain":true,
+        "aggregates":[["count","*"],["count","watts"],["avg","watts"],["sum","watts"],
+            ["min","watts"],["max","watts"],["delta","watts"],["rate","watts"]]});
+    let before = call(&db, "aggregate", &q).unwrap();
+    assert!(before["plan"]["raw_blocks"].as_u64().unwrap() > 0);
+    let req = json!({"confirm":true,"consolidate_grouped":{"table":"points","interval":20,"period":197001}});
+    for invalid in [
+        json!({"confirm":false,"consolidate_grouped":req["consolidate_grouped"]}),
+        json!({"confirm":true,"consolidate_grouped":{"table":"points","interval":19,"period":197001}}),
+        json!({"confirm":true,"consolidate_grouped":{"table":"points","interval":20,"period":197003}}),
+        json!({"confirm":true,"adaptive":true,"consolidate_grouped":req["consolidate_grouped"]}),
+    ] {
+        assert!(call(&db, "compact", &invalid).is_err());
+    }
+    let report = call(&db, "compact", &req).unwrap();
+    assert_eq!(report["raw_rows"], 6);
+    assert_eq!(report["summary_rows"], 2);
+    drop(db);
+    let db = dir.db(false);
+    let result = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(result["plan"]["raw_blocks"], 0);
+    assert_eq!(result["rows"].to_string(), before["rows"].to_string());
+    assert_eq!(compare(&db, &q, Some(20))[0][5], 4);
+    q["interval"] = json!(10);
+    compare(&db, &q, Some(10));
+    q["interval"] = json!(20);
+    append(
+        &db,
+        json!([
+            [8, 7., 0, "a", null, true, 1],
+            [7, 2., 0, "a", null, true, 1]
+        ]),
+    );
+    flush(&db);
+    let expected = compare(&db, &q, Some(20));
+    call(&db, "compact", &req).unwrap();
+    assert_eq!(compare(&db, &q, Some(20)), expected);
+    drop(db);
+    let db = dir.db(false);
+    call(
+        &db,
+        "compact",
+        &json!({"purge_retired":true,"readers_stopped":true}),
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(compare(&dir.db(true), &q, Some(20)), expected);
+}
+
+#[test]
+fn historical_rebuild_rejects_retained_history_after_mask_compaction() {
+    let dir = Temp::new("historical-retained");
+    let db = dir.db(false);
+    let mut spec = grouped_profile("float64");
+    spec["settings"]["partition"] = json!("month");
+    spec["grouped_rollups"]["points"]["origin"] = json!(0);
+    spec.as_object_mut().unwrap().remove("aggregate_rollups");
+    call(&db, "create", &spec).unwrap();
+    for time in [2, 86402] {
+        append(&db, json!([[time, 1.25, 0, "a", null, true, 1]]));
+        flush(&db);
+    }
+    let q = json!({"table":"points","group_by":["meter"],"start":0,"end":86420,"interval":20,
+        "aggregates":[["avg","watts"],["count","*"]]});
+    let expected = call(&db, "aggregate", &q).unwrap();
+    confirmed(
+        &db,
+        json!({"dry_run":true,"tables":["points"],"mode":"raw_only","end":20}),
+    );
+    let req = json!({"confirm":true,"consolidate_grouped":{"table":"points","interval":20,"period":197001}});
+    for pass in 0..2 {
+        if pass == 1 {
+            call(&db, "compact", &json!({"confirm":true})).unwrap();
+        }
+        let status = call(&db, "status", &json!({})).unwrap();
+        assert!(call(&db, "compact", &req).unwrap_err().starts_with("409"));
+        assert_eq!(
+            call(&db, "status", &json!({})).unwrap()["generations"],
+            status["generations"]
+        );
+        assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    }
+}
+
+#[test]
+fn historical_rebuild_staging_failure_leaves_previous_catalog_readable() {
+    let dir = Temp::new("historical-fail");
+    let mut spec = grouped_profile("float64");
+    spec["settings"]["partition"] = json!("month");
+    spec["grouped_rollups"]["points"]["origin"] = json!(0);
+    let db = dir.db(false);
+    call(&db, "create", &spec).unwrap();
+    for x in [1.25, 2.5] {
+        append(&db, json!([[2, x, 0, "a", null, true, 1]]));
+        flush(&db);
+    }
+    let req = json!({"confirm":true,"consolidate_grouped":{"table":"points","interval":20,"period":197001}});
+    let q = json!({"table":"points","group_by":["meter"],"start":0,"end":20,"interval":20,
+        "aggregates":[["sum","watts"],["count","*"]]});
+    let expected = call(&db, "aggregate", &q).unwrap();
+    let root = dir.0.join(".datasets/dataset-test");
+    let pending = root.join(".catalog.pending");
+    let old = fs::read(root.join("catalog.bt")).unwrap();
+    fs::create_dir(&pending).unwrap();
+    assert!(call(&db, "compact", &req).is_err());
+    assert_eq!(fs::read(root.join("catalog.bt")).unwrap(), old);
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    fs::remove_dir(&pending).unwrap();
+    drop(db);
+    let replacements = || {
+        fs::read_dir(&root)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("new-")
+            })
+            .count()
+    };
+    assert_eq!(replacements(), 1);
+    let db = dir.db(false);
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    // Opening the dataset reclaims the unpublished shard, never a published one.
+    assert_eq!(replacements(), 0);
+    call(&db, "compact", &req).unwrap();
+    assert_eq!(call(&db, "aggregate", &q).unwrap(), expected);
+    drop(db);
+    assert_eq!(call(&dir.db(false), "aggregate", &q).unwrap(), expected);
+    assert_eq!(replacements(), 1);
 }

@@ -143,6 +143,24 @@ impl Grouped<'_> {
         Ok(())
     }
 
+    // Equality predicates have already checked these bytes on every selected
+    // row. Keep the output positions, but omit the fixed columns from key reads.
+    fn key_template(&self) -> crate::Row {
+        let mut key = vec![None; self.dims.len()];
+        for (pos, test) in self.filters.iter() {
+            if *pos < key.len() {
+                match test {
+                    Test::Eq(text) => key[*pos] = Some(text.as_bytes().to_vec()),
+                    Test::List(set, true) if set.len() == 1 => {
+                        key[*pos] = set.iter().next().cloned()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        key
+    }
+
     fn summary(
         &mut self,
         decoder: &mut project::Decoder,
@@ -166,83 +184,104 @@ impl Grouped<'_> {
                 mask |= 1 << (offset + i);
             }
         }
+        let block = project::Block::VerifiedContainer(bytes);
+        let width = offset + grouped.measures.fields.len();
+        // Different tuples in one summary frame are sorted, not in raw
+        // order. Only continue sums when each output key fixes a full tuple.
+        let ordered_group = grouped.dimensions.iter().all(|col| {
+            self.dims.contains(col)
+                || self
+                    .filters
+                    .iter()
+                    .any(|(pos, test)| self.project[*pos] == *col && matches!(test, Test::Eq(_)))
+        });
+        let mut merge = Duration::ZERO;
+        let scan = self.profile.as_ref().map(|_| Instant::now());
+        // Probe predicate columns first. Empty blocks need no timestamps,
+        // counts, grouping keys or measure frames. Hidden predicates need
+        // no second projection.
+        let mut keep = Vec::new();
+        let template = self.key_template();
+        if !self.filters.is_empty() {
+            let mut predicates = 0;
+            for (col, &pos) in mapping.iter().enumerate() {
+                if let Some(pos) = pos {
+                    if self.filters.iter().any(|(i, _)| *i == pos) {
+                        predicates |= 1u64 << col;
+                    }
+                    if pos >= self.dims.len() || template[pos].is_some() {
+                        mask &= !(1u64 << col);
+                    }
+                }
+            }
+            decoder.scan(block, width, predicates, |col, n, data| {
+                let processing = scan.map(|_| Instant::now());
+                keep.resize(n, true);
+                let pos = mapping[col].unwrap();
+                for (_, test) in self.filters.iter().filter(|(i, _)| *i == pos) {
+                    project::filter_bytes(data, &mut keep, |v| test.matches(v))?;
+                }
+                if let Some(t) = processing {
+                    merge += t.elapsed();
+                }
+                Ok(())
+            })?;
+        }
         let mut ticks = vec![];
         let mut counts = vec![];
         let mut keys = vec![];
         let mut slots = vec![];
-        let mut merge = Duration::ZERO;
-        let scan = self.profile.as_ref().map(|_| Instant::now());
-        decoder.scan(
-            project::Block::VerifiedContainer(bytes),
-            offset + grouped.measures.fields.len(),
-            mask,
-            |col, n, data| {
+        if keep.is_empty() || keep.contains(&true) {
+            let last_key = (2..offset)
+                .rfind(|col| mask & (1u64 << col) != 0)
+                .unwrap_or(1);
+            decoder.scan(block, width, mask, |col, n, data| {
                 let processing = scan.map(|_| Instant::now());
                 let result = (|| {
                     if col == 0 {
-                        counts.reserve(n);
-                        slots.reserve(n);
                         ticks = project::times(data, n);
                         deleted.hide(&mut ticks);
-                        if self.project.len() > 1 {
-                            keys = vec![vec![None; self.project.len()]; n];
+                        keep.resize(n, true);
+                        slots.resize(n, None);
+                        for (hit, &t) in keep.iter_mut().zip(&ticks) {
+                            *hit &= (choice.lo..choice.hi).contains(&t);
+                            if *hit {
+                                keys.push(template.clone());
+                            }
                         }
                         return Ok(());
                     }
                     if col == 1 {
-                        return project::visit_bytes(data, n, |_, cell| {
+                        counts.reserve(keys.len());
+                        project::visit_bytes(data, n, |i, cell| {
                             let count = crate::i64v(cell.ok_or("503 missing grouped count")?);
                             if count <= 0 {
                                 return Err(storage("invalid grouped count"));
                             }
-                            counts.push(count as u64);
-                            Ok(())
-                        });
-                    }
-                    if col < offset {
-                        // One dimension needs no intermediate key matrix.
-                        // Test borrowed bytes before owning the output key.
-                        if self.project.len() == 1 {
-                            return project::visit_bytes(data, n, |i, v| {
-                                let t = ticks[i];
-                                if (choice.lo..choice.hi).contains(&t)
-                                    && self.filters.iter().all(|(_, test)| test.matches(v))
-                                {
-                                    let key = if self.dims.is_empty() {
-                                        vec![]
-                                    } else {
-                                        vec![v.map(<[u8]>::to_vec)]
-                                    };
-                                    let pair = self.slot(t, key)?;
-                                    self.query.row_count(pair.1, counts[i]);
-                                    slots.push(Some(pair));
-                                } else {
-                                    slots.push(None);
-                                }
-                                Ok(())
-                            });
-                        }
-                        let pos = mapping[col].unwrap();
-                        project::cells(data, n, |i, v| {
-                            keys[i][pos] = v;
+                            if keep[i] {
+                                counts.push(count as u64);
+                            }
                             Ok(())
                         })?;
-                        if mapping[col + 1..].iter().all(Option::is_none) {
-                            for ((&t, mut key), &count) in
-                                ticks.iter().zip(keys.drain(..)).zip(&counts)
-                            {
-                                if (choice.lo..choice.hi).contains(&t)
-                                    && self
-                                        .filters
-                                        .iter()
-                                        .all(|(pos, test)| test.matches(key[*pos].as_deref()))
-                                {
-                                    key.truncate(self.dims.len());
+                    } else if col < offset {
+                        let pos = mapping[col].unwrap();
+                        let mut selected = keys.iter_mut();
+                        project::visit_bytes(data, n, |i, v| {
+                            if keep[i] {
+                                selected.next().unwrap()[pos] = v.map(<[u8]>::to_vec);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    if col < offset {
+                        if col == last_key {
+                            let mut rows = keys.drain(..).zip(counts.drain(..));
+                            for (i, &t) in ticks.iter().enumerate() {
+                                if keep[i] {
+                                    let (key, count) = rows.next().unwrap();
                                     let pair = self.slot(t, key)?;
                                     self.query.row_count(pair.1, count);
-                                    slots.push(Some(pair));
-                                } else {
-                                    slots.push(None);
+                                    slots[i] = Some(pair);
                                 }
                             }
                         }
@@ -252,7 +291,8 @@ impl Grouped<'_> {
                     project::visit_bytes(data, n, |i, v| {
                         if let Some(pair) = slots[i] {
                             let partial = kind.decode(v.ok_or("503 missing grouped state")?)?;
-                            self.query.combine(c, pair, &partial, choice, replay);
+                            self.query
+                                .combine(c, pair, &partial, ordered_group, choice, replay);
                         }
                         Ok(())
                     })
@@ -261,8 +301,8 @@ impl Grouped<'_> {
                     merge += t.elapsed();
                 }
                 result
-            },
-        )?;
+            })?;
+        }
         if let Some(t) = scan {
             let elapsed = t.elapsed();
             let p = self.profile.as_mut().unwrap();
@@ -283,6 +323,7 @@ impl Grouped<'_> {
         let q = &self.query;
         let (start, end, plan) = (q.start, q.end, q.plan);
         let mut ranges = vec![(start, end)];
+        let sparse = snapshot.paths.is_empty() && self.numeric_scan();
         let mut decoder = project::Decoder::new().map_err(storage)?;
         if use_rollups && let Some(mut choice) = q.choose(Some(&self.project)) {
             let index = snapshot
@@ -319,7 +360,7 @@ impl Grouped<'_> {
                 self.profile.as_mut().unwrap().summary_scan_us = t.elapsed().as_micros();
             }
             report.interval = Some(choice.width);
-            ranges = report.raw_ranges(&self.query, choice.lo, choice.hi, &replay);
+            ranges = report.raw_ranges(&self.query, choice.lo, choice.hi, &replay, sparse);
             if report.full_raw_fallback {
                 self.slots.clear();
                 self.ordered.clear();
@@ -354,6 +395,14 @@ impl Grouped<'_> {
         {
             return Err("409 requested aggregate requires expired raw data".into());
         }
+        if sparse && ranges.len() > 1 {
+            let index = snapshot
+                .index
+                .as_ref()
+                .ok_or("503 missing grouped catalog")?;
+            self.scan_range(index, &dataset.root, table, &ranges, true, report)?;
+            ranges.clear();
+        }
         for (a, b) in ranges {
             if a >= b {
                 continue;
@@ -380,13 +429,18 @@ impl Grouped<'_> {
                 if self.histogram(index, &dataset.root, table, a, b, report)? {
                     continue;
                 }
-                if self.numeric_scan() {
+                // Keep the existing raw plan on shared builds. Sparse replay and
+                // partial rollup edges still use the projected scanner.
+                let projected = self.dims.len() <= 1
+                    || report.interval.is_some()
+                    || cfg!(feature = "multi-key-scan")
+                    || cfg!(all(feature = "generic", not(feature = "breaktest")));
+                if projected && self.numeric_scan() {
                     self.scan_range(
                         index,
                         &dataset.root,
                         table,
-                        a,
-                        b,
+                        &[(a, b)],
                         snapshot.paths.is_empty(),
                         report,
                     )?;

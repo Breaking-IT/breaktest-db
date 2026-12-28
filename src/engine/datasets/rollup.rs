@@ -415,7 +415,10 @@ impl GroupedLevels {
                         row
                     })
                     .collect();
-                emit(&stream, &rows, &self.schema)
+                for block in rows.chunks(max_rows) {
+                    emit(&stream, block, &self.schema)?;
+                }
+                Ok::<_, String>(())
             };
             // Borrow the dimension bytes from the frozen buffer. Allocate keys
             // and accumulators once per distinct tuple, not once per sample.
@@ -453,7 +456,11 @@ impl GroupedLevels {
                             kind.push(state, cell);
                         }
                     }
-                    if groups.len() >= max_rows || bytes >= 4 << 20 {
+                    // A small physical block size should not split one
+                    // reduction into independent floating point sums. Keep
+                    // borrowing keys until the existing memory bound, then
+                    // emit sorted blocks respecting the physical row limit.
+                    if bytes >= 4 << 20 {
                         drain(&mut groups)?;
                         bytes = 0;
                     }
