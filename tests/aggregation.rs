@@ -2636,3 +2636,26 @@ fn amsterdam_count_and_sum_over_parallel_clipped_fall_day() {
         json!([[start, "a", 200]])
     );
 }
+#[test]
+fn clipped_calendar_counts_reuse_aligned_hourly_rollups_and_panels() {
+    let dir = Temp::new("calendar-rollup-clips");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[3600]}});
+    call(&db, "create", &spec).unwrap();
+    let (start, end) = (1761429600i64, 1761519600i64);
+    let rows = (0..100).map(|i| json!([start + i * 899, 1, "a"])).collect();
+    append(&db, Value::Array(rows));
+    call(&db, "flush", &json!({})).unwrap();
+    let mut q = json!({"table":"points","start":start+1,"end":end-100,"calendar":"day",
+        "timezone":"Europe/Amsterdam","explain":true,"aggregates":[["count","*"],["sum","watts"]]});
+    let roll = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(roll["plan"]["interval"], 3600, "{roll}");
+    assert_eq!(roll["rows"], json!([[start, 99, 99]]));
+    q["use_rollups"] = json!(false);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], roll["rows"]);
+    q.as_object_mut().unwrap().remove("aggregates");
+    q["panels"] = json!([[["count", "*"]], [["sum", "watts"]]]);
+    assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], roll["rows"]);
+}

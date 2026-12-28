@@ -1990,7 +1990,7 @@ fn integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows() {
     compare(q.clone(), 1);
     q["start"] = json!(0);
     q["aggregates"] = json!([["sum", "other"], ["count", "other"]]);
-    compare(q.clone(), 1);
+    assert_eq!(compare(q.clone(), 1), json!([[0, 524841, 1025]]));
     q["aggregates"] = json!([["min", "watts"]]);
     compare(q.clone(), 0);
     flush(&db);

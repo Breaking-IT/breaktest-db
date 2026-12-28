@@ -276,4 +276,82 @@ fn evolved_projected_columns_preserve_nulls_and_integrity() {
     assert_eq!(rows.len(), 2);
     assert!(rows.contains(&json!([0, null, 1024, 0, null, 523776])));
     assert!(rows.contains(&json!([0, "new", 2, 2, 16, 2049])));
+    q["group_by"] = json!(["added"]);
+    q["aggregates"] = json!([["count", "*"]]);
+    let output = s.post(aggregate, "r", false, q.to_string().as_bytes(), 200);
+    let rows = output["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for expected in [json!([0, null, 1024]), json!([0, 7, 1]), json!([0, 9, 1])] {
+        assert!(rows.contains(&expected), "{rows:?}");
+    }
+    q["group_by"] = json!(["active"]);
+    let output = s.post(aggregate, "r", false, q.to_string().as_bytes(), 200);
+    let rows = output["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for expected in [
+        json!([0, null, 1024]),
+        json!([0, true, 1]),
+        json!([0, false, 1]),
+    ] {
+        assert!(rows.contains(&expected), "{rows:?}");
+    }
+}
+
+#[test]
+fn alter_replaces_existing_direct_delta_catalog() {
+    if std::env::var("BREAKTEST_DB_DIRECT_DELTA").as_deref() != Ok("1") {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("BREAKTEST_DB_DIRECT_DELTA", "1")
+                .args([
+                    "--exact",
+                    "evolution::alter_replaces_existing_direct_delta_catalog"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let mut s = server();
+    monthly(&s);
+    s.reboot_with_direct(true);
+    let path = s.root.join(".datasets/dataset-demo/catalog.bt");
+    let append = "/datasets/demo/append";
+    s.post(
+        append,
+        "a",
+        false,
+        br#"{"table":"states","rows":[[1,10],[2,20]]}"#,
+        200,
+    );
+    assert_eq!(&fs::read(&path).unwrap()[..8], b"BTCONT04");
+    s.post(
+        "/datasets/demo/alter",
+        "a",
+        false,
+        br#"{"add_columns":{"states":[["extra","int64",true]]}}"#,
+        200,
+    );
+    assert_eq!(&fs::read(&path).unwrap()[..8], b"BTCONT06");
+    s.reboot_with_direct(true);
+    s.post(
+        append,
+        "a",
+        false,
+        br#"{"table":"states","rows":[[3,30,7]]}"#,
+        200,
+    );
+    assert_eq!(&fs::read(&path).unwrap()[..8], b"BTCONT06");
+    s.reboot_with_direct(true);
+    assert_eq!(
+        s.post(
+            "/datasets/demo/query",
+            "a",
+            false,
+            br#"{"table":"states","start":0,"end":10}"#,
+            200
+        )["rows"],
+        json!([[1, 10, null], [2, 20, null], [3, 30, 7]])
+    );
 }
