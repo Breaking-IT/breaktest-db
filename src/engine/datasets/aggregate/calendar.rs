@@ -1,24 +1,35 @@
 //! One UTC boundary per civil midnight. All scans share this bounded table.
 use super::*;
-use chrono::TimeZone;
+use jiff::{
+    Timestamp,
+    tz::{AmbiguousOffset, TimeZoneDatabase},
+};
+use std::sync::LazyLock;
+
+// A bundled IANA database decodes only the requested zone, without eagerly
+// relocating every IANA zone's static transition table into each DB process.
+static ZONES: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
 
 pub(super) fn boundaries(name: &str, start: i64, end: i64, ticks: i64) -> Result<Arc<Vec<i64>>> {
-    let tz = name
-        .parse::<chrono_tz::Tz>()
-        .map_err(|_| "400 invalid IANA timezone")?;
-    let mut date = chrono::DateTime::from_timestamp(start.div_euclid(ticks), 0)
-        .ok_or("400 calendar start out of range")?
-        .with_timezone(&tz)
-        .date_naive();
+    let tz = ZONES.get(name).map_err(|_| "400 invalid IANA timezone")?;
+    if tz.is_unknown() {
+        return Err("400 invalid IANA timezone".into());
+    }
+    let mut date = Timestamp::from_second(start.div_euclid(ticks))
+        .map_err(|_| "400 calendar start out of range")?
+        .to_zoned(tz.clone())
+        .date();
     let mut edges = Vec::new();
     loop {
-        let local = date.and_hms_opt(0, 0, 0).unwrap();
-        let midnight = tz
-            .from_local_datetime(&local)
-            .earliest()
-            .ok_or("400 timezone has nonexistent midnight")?;
+        let local = date.at(0, 0, 0, 0);
+        let midnight = tz.to_ambiguous_timestamp(local);
+        if matches!(midnight.offset(), AmbiguousOffset::Gap { .. }) {
+            return Err("400 timezone has nonexistent midnight".into());
+        }
         let tick = midnight
-            .timestamp()
+            .earlier()
+            .map_err(|_| "400 calendar boundary out of range")?
+            .as_second()
             .checked_mul(ticks)
             .ok_or("400 calendar boundary overflow")?;
         edges.push(tick);
@@ -28,7 +39,9 @@ pub(super) fn boundaries(name: &str, start: i64, end: i64, ticks: i64) -> Result
         if edges.len() > 100_000 {
             return Err(LIMIT.into());
         }
-        date = date.succ_opt().ok_or("400 calendar end out of range")?;
+        date = date
+            .tomorrow()
+            .map_err(|_| "400 calendar end out of range")?;
     }
 }
 
@@ -54,4 +67,31 @@ fn negative_fractional_second_starts_on_previous_day() {
         &**boundaries("UTC", -1, 1, 1000).unwrap(),
         &[-86_400_000, 0, 86_400_000]
     );
+}
+
+#[test]
+fn folded_midnight_uses_earliest_instant() {
+    assert_eq!(
+        &**boundaries("America/Havana", 1_730_606_400, 1_730_696_400, 1).unwrap(),
+        &[1_730_606_400, 1_730_696_400]
+    );
+    // Starting at the later copy of midnight still uses the first boundary.
+    assert_eq!(
+        &**boundaries("America/Havana", 1_730_610_000, 1_730_696_400, 1).unwrap(),
+        &[1_730_606_400, 1_730_696_400]
+    );
+}
+
+#[test]
+fn skipped_civil_day_does_not_silently_shift() {
+    assert!(boundaries("Pacific/Apia", 1_325_152_800, 1_325_239_200, 1).is_err());
+}
+
+#[test]
+fn fractional_utc_offset_preserves_exact_boundary() {
+    assert_eq!(
+        &**boundaries("Asia/Kathmandu", 1_704_046_500, 1_704_132_900, 1).unwrap(),
+        &[1_704_046_500, 1_704_132_900]
+    );
+    assert!(boundaries("Invalid/Nonexistent", 0, 1, 1).is_err());
 }
