@@ -130,7 +130,7 @@ pub(super) fn scan(
         assert!(inputs.iter().all(|input| input.is_empty()));
         return true;
     }
-    if !matches!(columns.len(), 3 | 4 | 7)
+    if !matches!(columns.len(), 3 | 4 | 5 | 7)
         || columns[0].tag != 8
         || columns[1..].iter().any(|c| c.tag != 4)
     {
@@ -157,6 +157,9 @@ pub(super) fn scan(
     }
     if columns.len() == 3 {
         reduce::<3>(columns.try_into().unwrap(), count, consume);
+    } else if columns.len() == 5 {
+        // Embedded raw timings project time, series, sent, received and elapsed.
+        reduce::<5>(columns.try_into().unwrap(), count, consume);
     } else if columns.len() == 7 {
         // Full request rows project time, series ID and five nullable integers.
         reduce::<7>(columns.try_into().unwrap(), count, consume);
@@ -189,7 +192,7 @@ mod tests {
                 put([0, 1, 128, u32::MAX as u64][i % 4], &mut ints);
             }
         }
-        for width in [2, 3, 4, 7] {
+        for width in [2, 3, 4, 5, 7] {
             let mut columns = vec![ColumnCursor::new(times.clone(), 521)];
             columns.extend((1..width).map(|_| ColumnCursor::new(ints.clone(), 521)));
             let mut rows = Vec::new();

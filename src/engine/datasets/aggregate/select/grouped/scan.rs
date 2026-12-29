@@ -12,11 +12,36 @@ struct Codes {
 
 impl Codes {
     fn accumulate(&self, q: &mut Query<'_>, col: usize, n: usize, data: &[u8]) -> bool {
-        if self.ids.is_empty()
-            || !q.plan.required[col]
-            || !q.fields[col]
-                .iter()
-                .all(|&id| matches!(q.metrics[id].op, Count | Sum | Avg))
+        if self.ids.is_empty() || !q.plan.required[col] {
+            return false;
+        }
+        // Every code reported in groups appears at least once. Reduce
+        // locally before updating a (possibly already populated) bucket.
+        if let [id] = q.fields[col][..]
+            && matches!(q.metrics[id].op, Min | Max)
+            && project::dense_i32(data, n, &q.plan.columns[col].1, &mut q.integers)
+        {
+            let m = &mut q.metrics[id];
+            let mut extrema = [if m.op == Min { i32::MAX } else { i32::MIN }; 128];
+            for (&code, &x) in self.ids.iter().zip(&q.integers) {
+                let v = &mut extrema[code as usize];
+                *v = if m.op == Min { x.min(*v) } else { x.max(*v) };
+            }
+            for &(code, slot, count) in &self.groups {
+                let state = &mut m.states[slot];
+                State::number(
+                    m.op,
+                    state.count,
+                    &mut state.integer,
+                    i128::from(extrema[code]),
+                );
+                state.count += count;
+            }
+            return true;
+        }
+        if !q.fields[col]
+            .iter()
+            .all(|&id| matches!(q.metrics[id].op, Count | Sum | Avg))
             || !project::dense_i32(data, n, &q.plan.columns[col].1, &mut q.integers)
         {
             return false;
@@ -197,7 +222,7 @@ impl Grouped<'_> {
             cache.clear();
             codes.ids.clear();
             codes.groups.clear();
-            let covered = !dynamic.is_empty()
+            let covered = (!dynamic.is_empty() || mask != 0)
                 && deleted.is_empty()
                 && lo >= a
                 && hi < b
@@ -209,6 +234,12 @@ impl Grouped<'_> {
                 .iter()
                 .fold(u64::from(!covered), |m, &(_, c)| m | (1 << c));
             let last = dynamic.iter().map(|&(_, c)| c).max();
+            // With fixed grouping keys and a nonempty filter result, a
+            // verified, fully covered block has one known output slot.
+            if covered && dynamic.is_empty() {
+                let (_, slot) = self.slot(lo, template.clone())?;
+                slots.extend(keep.iter().map(|&hit| if hit { slot } else { usize::MAX }));
+            }
             tuples.clear();
             decoder.scan(block(), width, keys, |c, n, data| {
                 if c == 0 {
@@ -326,7 +357,7 @@ impl Grouped<'_> {
             // Compact them once for all measures, then reduce consecutive
             // bucket runs with a vectorizable max on contiguous i32 slices.
             selected.clear();
-            if self.dims.is_empty() && mask != 0 {
+            if dynamic.is_empty() && mask != 0 {
                 selected.extend(
                     slots
                         .iter()
@@ -342,7 +373,9 @@ impl Grouped<'_> {
                 let kind = &q.plan.columns[c].1;
                 if kind != "double precision" {
                     if !selected.is_empty()
-                        && q.fields[c].iter().all(|&idx| q.metrics[idx].op == Max)
+                        && q.fields[c]
+                            .iter()
+                            .all(|&idx| matches!(q.metrics[idx].op, Min | Max))
                         && project::gather_i32(data, n, kind, &selected, &mut q.integers)
                     {
                         let mut first = 0;
@@ -352,10 +385,22 @@ impl Grouped<'_> {
                             while end < selected.len() && slots[selected[end]] == slot {
                                 end += 1;
                             }
-                            let x = *q.integers[first..end].iter().max().unwrap();
+                            let xs = &q.integers[first..end];
                             for &id in &q.fields[c] {
-                                let state = &mut q.metrics[id].states[slot];
-                                State::number(Max, state.count, &mut state.integer, i128::from(x));
+                                let m = &mut q.metrics[id];
+                                let x = if m.op == Min {
+                                    xs.iter().min()
+                                } else {
+                                    xs.iter().max()
+                                }
+                                .unwrap();
+                                let state = &mut m.states[slot];
+                                State::number(
+                                    m.op,
+                                    state.count,
+                                    &mut state.integer,
+                                    i128::from(*x),
+                                );
                                 state.count += (end - first) as u64;
                             }
                             first = end;
