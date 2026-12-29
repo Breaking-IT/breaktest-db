@@ -98,24 +98,15 @@ pub(super) struct Recent {
     queue: std::collections::VecDeque<[u8; 32]>,
     warmed: BTreeSet<String>,
 }
-fn fingerprint(name: &str, row: &Row) -> [u8; 32] {
+// Reuse a single row buffer per batch. Feeding SHA-256 once per JSON
+// token is particularly costly on the many short fields in telemetry.
+fn fingerprint(name: &str, row: &Row, scratch: &mut Vec<u8>) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    digest.update(name);
-    digest.update([0]);
-    // digest 0.11 hashers no longer implement io::Write.
-    struct Feed<'a>(&'a mut Sha256);
-    impl std::io::Write for Feed<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Feed(&mut digest), row).expect("serializable row");
-    digest.finalize().into()
+    scratch.clear();
+    scratch.extend_from_slice(name.as_bytes());
+    scratch.push(0);
+    serde_json::to_writer(&mut *scratch, row).expect("serializable row");
+    Sha256::digest(scratch.as_slice()).into()
 }
 impl Recent {
     fn record(&mut self, key: [u8; 32]) {
@@ -140,8 +131,9 @@ impl Recent {
             let now = derived::now_us();
             let unit = db.plans.get(name).ok_or("503 unknown route table")?.time.0;
             let tick = |us: i64| ((us as i128 * unit as i128) / 1_000_000) as i64;
+            let mut scratch = Vec::new();
             for row in db.range(name, tick(now - 120_000_000), tick(now + 1_000_000))? {
-                self.record(fingerprint(name, &row));
+                self.record(fingerprint(name, &row, &mut scratch));
             }
             self.warmed.insert(name.clone());
         }
@@ -340,7 +332,12 @@ impl Dataset {
         if key.is_some_and(|k| state.influx_retries.contains(&k)) {
             return Ok(true);
         }
-        self.check_append(&state)?;
+        state = self.admit_append(state)?;
+        // A space wait releases the mutex. A concurrent retry may have
+        // committed while this request waited for a buffer swap.
+        if key.is_some_and(|k| state.influx_retries.contains(&k)) {
+            return Ok(true);
+        }
         for (name, batch, prepared, count, bytes) in tables {
             self.push_table(&mut state.active, &name, batch, prepared, count, bytes);
         }
@@ -568,11 +565,12 @@ impl Store {
         if let Some(route) = route.filter(|_| !importing) {
             let mut cache = d.points.lock().unwrap();
             cache.warm(&d, route)?;
+            let mut scratch = Vec::new();
             for (name, data) in &mut rows {
                 d.validate(name, data)?;
                 let before = data.len();
                 data.retain(|row| {
-                    let key = fingerprint(name, row);
+                    let key = fingerprint(name, row, &mut scratch);
                     !cache.seen.contains(&key) && pending.insert(key)
                 });
                 if route.tables.contains_key(name) {

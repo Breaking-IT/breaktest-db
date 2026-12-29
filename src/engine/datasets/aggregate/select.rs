@@ -29,6 +29,7 @@ pub(super) struct Report {
     interval: Option<i64>,
     summary_blocks: usize,
     raw_blocks: usize,
+    stats_blocks: usize,
     scan_workers: usize,
     pruned_blocks: usize,
     replayed_buckets: usize,

@@ -28,7 +28,7 @@ impl Budget {
 }
 
 impl<'a> Query<'a> {
-    fn partial(&self, start: i64, end: i64, budget: Arc<Budget>) -> Self {
+    pub(super) fn partial(&self, start: i64, end: i64, budget: Arc<Budget>) -> Self {
         Self {
             days: None,
             zone: None,
@@ -41,6 +41,7 @@ impl<'a> Query<'a> {
             interval: self.interval,
             origin: self.origin,
             mask: self.mask,
+            use_block_stats: self.use_block_stats,
             columns: vec![],
             columnar: false,
             fields: self.fields.clone(),
@@ -75,22 +76,56 @@ impl<'a> Query<'a> {
         parts: usize,
         report: &mut Report,
     ) -> Result<()> {
+        let eligible = self.use_block_stats
+            && self
+                .metrics
+                .iter()
+                .all(|m| m.op == Count || (m.op == Sum && !m.float))
+            && self.fields[0]
+                .iter()
+                .all(|&id| self.metrics[id].op == Count)
+            && self.lower(self.start)? == self.lower(self.end - 1)?;
+        let mask = self.mask;
+        let deadline = self.deadline;
+        let mut rows = 0;
+        let mut sums = [0i128; 64];
+        let mut consume = |encoded: &str| {
+            let Some(stats) = container::totals::Totals::read(encoded, mask) else {
+                return Ok(false);
+            };
+            admit_block(deadline)?;
+            report.stats_blocks += 1;
+            rows += stats.rows;
+            for (dst, src) in sums.iter_mut().zip(stats.sums) {
+                *dst += src;
+            }
+            Ok(true)
+        };
         index.aggregate_blocks(
             root,
             table,
             self.start..self.end,
             lanes,
             parts,
-            |data, deleted, lo, hi| {
+            if eligible { Some(&mut consume) } else { None },
+            |block, deleted, lo, hi| {
                 report.raw_blocks += 1;
-                self.block(
-                    decoder,
-                    project::Block::VerifiedContainer(data),
-                    deleted,
-                    Some((lo, hi)),
-                )
+                self.block(decoder, block, deleted, Some((lo, hi)))
             },
-        )
+        )?;
+        if rows > 0 {
+            let (_, slot) = self.slot(self.start)?;
+            for (ids, sum) in self.fields.iter().zip(sums) {
+                for &id in ids {
+                    let metric = &mut self.metrics[id];
+                    metric.states[slot].count += rows;
+                    if metric.op == Sum {
+                        metric.states[slot].integer += sum;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Integer totals can be reduced exactly across disjoint sets of leaves.
@@ -116,10 +151,7 @@ impl<'a> Query<'a> {
             return Ok(false);
         }
         let budget = Arc::new(Budget::default());
-        let results = crate::engine::codec::parallel_chunks(parts, 1, |begin, end| {
-            if begin == end {
-                return Ok(None);
-            }
+        let results = crate::engine::codec::parallel_stripes(parts, |lane, workers| {
             let mut q = self.partial(self.start, self.end, budget.clone());
             let mut stats = Report::default();
             let mut decoder = project::Decoder::new().map_err(storage)?;
@@ -128,19 +160,18 @@ impl<'a> Query<'a> {
                 root,
                 table,
                 &mut decoder,
-                begin..end,
-                parts,
+                lane..lane + 1,
+                workers,
                 &mut stats,
             )?;
-            Ok::<_, String>(Some((q, stats.raw_blocks)))
+            Ok::<_, String>((q, stats))
         });
         let mut workers = 0;
         for result in results {
-            let Some((part, blocks)) = result? else {
-                continue;
-            };
+            let (part, stats) = result?;
             workers += 1;
-            report.raw_blocks += blocks;
+            report.raw_blocks += stats.raw_blocks;
+            report.stats_blocks += stats.stats_blocks;
             if part.buckets.is_empty() {
                 continue;
             }
@@ -201,6 +232,7 @@ impl<'a> Query<'a> {
         for result in results {
             if let Some((state, stats)) = result? {
                 report.raw_blocks += stats.raw_blocks;
+                report.stats_blocks += stats.stats_blocks;
                 report.pruned_blocks += stats.pruned_blocks;
                 out.push(state);
             }

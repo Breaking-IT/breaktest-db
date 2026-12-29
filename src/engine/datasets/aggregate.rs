@@ -260,6 +260,7 @@ struct Query<'a> {
     interval: i64,
     origin: i64,
     mask: u64,
+    use_block_stats: bool,
     columns: Vec<String>,
     columnar: bool,
     fields: Vec<Vec<usize>>,
@@ -294,6 +295,7 @@ impl<'a> Query<'a> {
                     | "filters"
                     | "format"
                     | "use_rollups"
+                    | "use_block_stats"
                     | "explain"
                     | "profile"
                     | "start"
@@ -499,6 +501,9 @@ impl<'a> Query<'a> {
             interval,
             origin,
             mask,
+            use_block_stats: q.get("use_block_stats").map_or(Ok(true), |v| {
+                v.as_bool().ok_or("400 invalid use_block_stats")
+            })?,
             columns,
             columnar: columnar(q)?,
             fields,
@@ -663,8 +668,27 @@ impl<'a> Query<'a> {
             || !self.fields[col]
                 .iter()
                 .all(|&id| matches!(self.metrics[id].op, Count | Sum | Avg))
-            || !project::dense_i32(data, n, &self.plan.columns[col].1, &mut self.integers)
         {
+            return false;
+        }
+        let kind = &self.plan.columns[col].1;
+        if slots.is_none()
+            && let [span] = self.spans.as_slice()
+            && span.lo == 0
+            && span.hi == n
+            && let Some(sum) = project::packed_sum(data, n, kind)
+        {
+            for &idx in &self.fields[col] {
+                let m = &mut self.metrics[idx];
+                let state = &mut m.states[span.slot];
+                if m.op != Count {
+                    state.integer += i128::from(sum);
+                }
+                state.count += n as u64;
+            }
+            return true;
+        }
+        if !project::dense_i32(data, n, kind, &mut self.integers) {
             return false;
         }
         for &idx in &self.fields[col] {
@@ -734,7 +758,8 @@ impl<'a> Query<'a> {
                 .all(|&id| self.metrics[id].op == Count)
             && !self.metrics.iter().any(|m| matches!(m.op, First | Last))
             && self.lower(lo)? == self.lower(hi)?
-            && let project::Block::VerifiedContainer(data) = &block
+            && let project::Block::VerifiedContainer(data) | project::Block::VerifiedHeaders(data) =
+                &block
         {
             let n = project::verified_rows(data)?;
             self.spans.clear();

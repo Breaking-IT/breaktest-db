@@ -17,8 +17,10 @@ use std::{
     thread,
 };
 
+use codec::adaptive::project;
 mod delta;
 mod historical;
+pub(super) mod totals;
 const INCREMENTAL: &[u8; 8] = b"BTCONT04";
 const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
@@ -61,6 +63,11 @@ struct Node {
     len: u64,
     depth: u8,
     digest: String,
+    // Optional raw leaf metadata. Legacy readers still check the full digest.
+    #[serde(default, rename = "h", skip_serializing_if = "Option::is_none")]
+    header: Option<String>,
+    #[serde(default, rename = "s", skip_serializing_if = "Option::is_none")]
+    totals: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoints: Option<(u64, String)>,
 }
@@ -147,6 +154,23 @@ pub(super) fn checkpoint(dataset: &Dataset, index: &Index) -> Result<Index> {
     next.link = None;
     next.publish(&dataset.root)?;
     Ok(next)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Full,
+    Grouped,
+    Striped,
+}
+
+impl Node {
+    fn projection<'a>(&self, data: &'a [u8]) -> project::Block<'a> {
+        if self.header.is_some() {
+            project::Block::VerifiedHeaders(data)
+        } else {
+            project::Block::VerifiedContainer(data)
+        }
+    }
 }
 
 impl Index {
@@ -488,13 +512,15 @@ impl Index {
             end,
             None,
             false,
+            ReadMode::Full,
+            None,
             |_, _, _| true,
             |data, deleted, addr, _, _| visit(data, deleted, addr),
         )
     }
 
-    /// All lanes walk the same immutable index in the same order. Select
-    /// leaves before reading their payload, even when time ranges overlap.
+    /// All lanes visit the same upper index. Assign complete leaf pages and
+    /// any loose leaves to lanes in traversal order, even for overlapping times.
     pub(super) fn aggregate_blocks(
         &self,
         root: &Path,
@@ -502,7 +528,8 @@ impl Index {
         range: std::ops::Range<i64>,
         lanes: std::ops::Range<usize>,
         parts: usize,
-        mut visit: impl FnMut(&[u8], Deleted, i64, i64) -> Result<()>,
+        consume: Option<&mut dyn FnMut(&str) -> Result<bool>>,
+        mut visit: impl FnMut(project::Block<'_>, Deleted, i64, i64) -> Result<()>,
     ) -> Result<()> {
         let mut ordinal = 0;
         self.walk(
@@ -512,12 +539,14 @@ impl Index {
             range.end,
             None,
             false,
+            ReadMode::Striped,
+            consume,
             |_, _, _| {
                 let selected = lanes.contains(&(ordinal % parts));
                 ordinal += 1;
                 selected
             },
-            |data, deleted, _, node, _| visit(data, deleted, node.lo, node.hi),
+            |data, deleted, _, node, _| visit(node.projection(data), deleted, node.lo, node.hi),
         )
     }
 
@@ -529,7 +558,7 @@ impl Index {
         table: &str,
         range: std::ops::Range<i64>,
         spans: &[(i64, i64)],
-        mut visit: impl FnMut(&[u8], Deleted, i64, i64) -> Result<()>,
+        mut visit: impl FnMut(project::Block<'_>, Deleted, i64, i64) -> Result<()>,
     ) -> Result<()> {
         self.walk(
             root,
@@ -538,13 +567,15 @@ impl Index {
             range.end,
             None,
             false,
+            ReadMode::Grouped,
+            None,
             |_, lo, hi| {
                 let i = spans.partition_point(|&(_, end)| end <= lo.max(range.start));
                 spans
                     .get(i)
                     .is_some_and(|&(start, _)| start <= hi && start < range.end)
             },
-            |data, deleted, _, node, _| visit(data, deleted, node.lo, node.hi),
+            |data, deleted, _, node, _| visit(node.projection(data), deleted, node.lo, node.hi),
         )
     }
 
@@ -564,6 +595,8 @@ impl Index {
             end,
             None,
             false,
+            ReadMode::Full,
+            None,
             select,
             |data, deleted, addr, _, _| visit(data, deleted, addr),
         )
@@ -585,6 +618,8 @@ impl Index {
             end,
             Some(page),
             false,
+            ReadMode::Full,
+            None,
             |_, _, _| true,
             |data, deleted, _, _, _| visit(data, deleted),
         )
@@ -607,6 +642,8 @@ impl Index {
             end,
             None,
             endpoints,
+            ReadMode::Full,
+            None,
             |_, _, _| true,
             |data, deleted, _, _, extra| visit(data, deleted, extra),
         )
@@ -620,6 +657,8 @@ impl Index {
         end: i64,
         page: Option<&super::raw::TimePage>,
         endpoints: bool,
+        mode: ReadMode,
+        mut consume: Option<&mut dyn FnMut(&str) -> Result<bool>>,
         mut select: impl FnMut(Address, i64, i64) -> bool,
         mut visit: impl FnMut(&[u8], Deleted, Address, &Node, &[u8]) -> Result<()>,
     ) -> Result<()> {
@@ -650,7 +689,16 @@ impl Index {
                 if !reverse {
                     stack.reverse();
                 }
+                // Only striped scans assign whole pages. Grouped replay must
+                // still test individual leaves against disjoint time spans.
+                // A depth-one page contains exactly FANOUT contiguous leaves on
+                // the stack. Its owner decodes it once and owns every child,
+                // including pruned and deleted ones. Loose leaves stripe singly.
+                let mut buffer = Vec::new();
+                let mut owned = 0usize;
                 while let Some(node) = stack.pop() {
+                    let assigned = owned != 0;
+                    owned = owned.saturating_sub(1);
                     if !node.intersects(start, end)
                         || page.is_some_and(|p| !p.accepts(node.lo, node.hi))
                     {
@@ -662,26 +710,54 @@ impl Index {
                     {
                         return Err(storage("invalid container extent"));
                     }
+                    if node.depth == 0 && part.deleted.get(&node.at).is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    if !assigned
+                        && (node.depth == 0 || (mode == ReadMode::Striped && node.depth == 1))
+                        && !select((period, shard, node.at), node.lo, node.hi)
+                    {
+                        continue;
+                    }
+                    // The catalog or a verified parent page covers the leaf
+                    // totals. Partial ranges and deletion masks require rows.
                     if node.depth == 0
-                        && (part.deleted.get(&node.at).is_some_and(Vec::is_empty)
-                            || !select((period, shard, node.at), node.lo, node.hi))
+                        && start <= node.lo
+                        && node.hi < end
+                        && !part.deleted.contains_key(&node.at)
+                        && let Some(totals) = &node.totals
+                        && let Some(accept) = &mut consume
+                        && accept(totals)?
                     {
                         continue;
                     }
                     f.seek(SeekFrom::Start(node.at)).map_err(storage)?;
-                    let mut data = vec![0; node.len as usize];
-                    f.read_exact(&mut data).map_err(storage)?;
-                    if hex::encode(Sha256::digest(&data)) != node.digest {
-                        return Err(storage("container checksum mismatch"));
-                    }
+                    // Reuse ordinary leaf storage within this shard, without
+                    // retaining exceptional allocations for the rest of a scan.
+                    let len = node.len as usize;
+                    let mut large;
+                    let data = if len > 1024 * 1024 {
+                        large = vec![0; len];
+                        large.as_mut_slice()
+                    } else {
+                        if buffer.len() < len {
+                            buffer.resize(len, 0);
+                        }
+                        &mut buffer[..len]
+                    };
+                    f.read_exact(data).map_err(storage)?;
+                    node.verify(data, mode != ReadMode::Full)?;
                     if node.depth > 0 {
-                        let children: Vec<Node> = serde_json::from_slice(&data).map_err(storage)?;
+                        let children: Vec<Node> = serde_json::from_slice(data).map_err(storage)?;
                         if children.len() != FANOUT
                             || children
                                 .iter()
                                 .any(|n| n.depth != node.depth - 1 || n.at >= node.at)
                         {
                             return Err(storage("invalid container index page"));
+                        }
+                        if mode == ReadMode::Striped && node.depth == 1 {
+                            owned = children.len();
                         }
                         if reverse {
                             stack.extend(children);
@@ -702,7 +778,7 @@ impl Index {
                             }
                         }
                         visit(
-                            &data,
+                            data,
                             Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
                             (period, shard, node.at),
                             &node,
@@ -784,7 +860,26 @@ impl Index {
         self.tails.retain(|stream, _| !stream.starts_with(&prefix));
     }
 }
+fn header_digest(data: &[u8]) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    codec::adaptive::project::header_digest(data).map(|hash| STANDARD_NO_PAD.encode(hash))
+}
+
 impl Node {
+    fn verify(&self, data: &[u8], projection: bool) -> Result<()> {
+        if projection
+            && self.depth == 0
+            && let Some(expected) = &self.header
+        {
+            if header_digest(data).as_ref() != Some(expected) {
+                return Err(storage("container header checksum mismatch"));
+            }
+        } else if hex::encode(codec::frame_digest(data)) != self.digest {
+            return Err(storage("container checksum mismatch"));
+        }
+        Ok(())
+    }
+
     fn intersects(&self, start: i64, end: i64) -> bool {
         self.hi >= start && (self.lo < end || end == i64::MAX)
     }
@@ -806,7 +901,9 @@ impl Node {
             at,
             len: data.len() as u64,
             depth,
-            digest: hex::encode(Sha256::digest(data)),
+            digest: hex::encode(codec::frame_digest(data)),
+            header: None,
+            totals: None,
             endpoints: None,
         })
     }
@@ -889,6 +986,7 @@ impl Transaction<'_> {
         (min, max, data)
     }
 
+    #[cfg(test)]
     fn append_block(
         &mut self,
         period: u32,
@@ -908,6 +1006,19 @@ impl Transaction<'_> {
         max: i64,
         data: &[u8],
         edges: &[u8],
+    ) -> Result<()> {
+        self.append_indexed(period, key, min, max, data, edges, None)
+    }
+
+    fn append_indexed(
+        &mut self,
+        period: u32,
+        key: &str,
+        min: i64,
+        max: i64,
+        data: &[u8],
+        edges: &[u8],
+        totals: Option<String>,
     ) -> Result<()> {
         let parts = self.next.partitions.entry(period).or_default();
         if parts
@@ -973,6 +1084,13 @@ impl Transaction<'_> {
             part.trees.entry(key.to_owned()).or_default()
         };
         let mut node = Node::write(f, part.len, min, max, 0, data)?;
+        node.totals = totals;
+        static COLUMN_INTEGRITY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("BREAKTEST_DB_COLUMN_INTEGRITY").as_deref() == Some("1".as_ref())
+        });
+        if key.ends_with("/0") && *COLUMN_INTEGRITY {
+            node.header = header_digest(data);
+        }
         part.len = node.at + node.len;
         if !edges.is_empty() {
             f.write_all(edges).map_err(storage)?;
@@ -1004,17 +1122,23 @@ fn compression_workers() -> usize {
         .clamp(1, cpus.min(8))
 }
 
-fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
+fn compress(chunk: &Chunk, columns: &segments::Schema) -> (Vec<u8>, Option<String>) {
     let ticks: Vec<_> = chunk.times().iter().map(|t| t.to_be_bytes()).collect();
     let mut data = vec![];
     codec::adaptive::write_projected(&mut data, chunk.len(), columns, 3, true, |col, values| {
         if col == 0 {
             values.extend(ticks.iter().map(|t| Some(t.as_slice())));
         } else {
+            if columns[col].1 == "bigint"
+                && let Some(words) = chunk.bigint_words(col)
+            {
+                return Some(words);
+            }
             values.extend((0..chunk.len()).map(|i| chunk.cell(col, i)));
         }
+        None
     });
-    data
+    (data, totals::encode(chunk, columns))
 }
 
 mod consolidate;
@@ -1030,7 +1154,7 @@ fn compress_ordered(
     chunks: &[Arc<Chunk>],
     columns: &segments::Schema,
     workers: usize,
-    mut write: impl FnMut(&Chunk, &[u8]) -> Result<()>,
+    mut write: impl FnMut(&Chunk, &(Vec<u8>, Option<String>)) -> Result<()>,
 ) -> Result<()> {
     if chunks.iter().any(|chunk| chunk.encoded.get().is_some()) {
         for chunk in chunks {
@@ -1159,8 +1283,16 @@ fn write_commit(
                 } else {
                     1
                 };
-            compress_ordered(section, &plan.columns, workers, |chunk, data| {
-                tx.append_block(period, &key, chunk.min, chunk.max, data)
+            compress_ordered(section, &plan.columns, workers, |chunk, (data, totals)| {
+                tx.append_indexed(
+                    period,
+                    &key,
+                    chunk.min,
+                    chunk.max,
+                    data,
+                    &[],
+                    totals.clone(),
+                )
             })?;
             if let Some(levels) = &plan.summaries {
                 levels.write(
@@ -1263,7 +1395,7 @@ mod tests {
         let encode = |workers| {
             let mut blocks = vec![];
             compress_ordered(&chunks, &schema, workers, |chunk, data| {
-                blocks.push((chunk.min, chunk.max, data.to_vec()));
+                blocks.push((chunk.min, chunk.max, data.clone()));
                 Ok(())
             })
             .unwrap();
@@ -1394,6 +1526,8 @@ impl Dataset {
                         i64::MAX,
                         None,
                         true,
+                        ReadMode::Full,
+                        None,
                         |_, _, _| true,
                         |data, deleted, _, node, edges| {
                             let filtered;
@@ -1447,7 +1581,19 @@ impl Dataset {
                             } else {
                                 block
                             };
-                            tx.append_frame(period, key, lo, hi, block, edges)
+                            tx.append_indexed(
+                                period,
+                                key,
+                                lo,
+                                hi,
+                                block,
+                                edges,
+                                if deleted.is_empty() {
+                                    node.totals.clone()
+                                } else {
+                                    None
+                                },
+                            )
                         },
                     )?;
                 }
