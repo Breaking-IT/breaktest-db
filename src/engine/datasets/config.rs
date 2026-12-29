@@ -202,7 +202,12 @@ fn read_grants(readers: Vec<Reader>) -> Result<ReadGrants> {
     Ok(grants)
 }
 
+type Reload = fn(&std::sync::RwLock<Store>) -> Result<Value>;
+
 pub(super) struct Runtime {
+    // Set only with a configuration file. The shared dispatcher calls through
+    // this pointer, so embedded programs do not link the parser.
+    reload: Reload,
     pub(super) compaction_enabled: bool,
     readers: Option<ReadGrants>,
     pub(super) defaults: Policy,
@@ -273,6 +278,7 @@ impl Store {
         }
         let readers = file.readers.map(read_grants).transpose()?;
         let runtime = Runtime {
+            reload: reload_file,
             compaction_enabled: defaults.compact_after > 0
                 || policies.values().any(|policy| policy.compact_after > 0),
             readers,
@@ -377,6 +383,23 @@ impl Store {
     }
 }
 
+fn reload_file(store: &std::sync::RwLock<Store>) -> Result<Value> {
+    let path = store.read().unwrap().config_path()?;
+    let (_, candidate) = Store::configured(&path).map_err(|_| "400 invalid configuration")?;
+    // Never queue an exclusive waiter behind a backpressured append.
+    // Leave the read path open while looking for a quiet moment.
+    for _ in 0..100 {
+        if let Ok(mut active) = store.try_write() {
+            if !Arc::ptr_eq(&path, &active.config_path()?) {
+                return Err("409 configuration changed during reload".into());
+            }
+            return active.reload(candidate);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Err("409 server busy, retry reload".into())
+}
+
 // New schema-only requests may omit thresholds supplied by TOML. Use fixed
 // legacy fallback values in the on-disk profile so old readers can open it.
 // Never copy the operator's current policy into the catalog fingerprint.
@@ -401,10 +424,15 @@ pub(super) fn create_profile(bytes: &[u8], policy: Policy) -> Result<Profile> {
 }
 
 impl Store {
-    pub(crate) fn config_path(&self) -> Result<Arc<str>> {
+    fn config_path(&self) -> Result<Arc<str>> {
+        let runtime = self.runtime.as_ref().ok_or("409 no configuration")?;
+        Ok(runtime.path.clone())
+    }
+
+    pub(crate) fn reloader(&self) -> Result<Reload> {
         self.runtime
             .as_ref()
-            .map(|r| r.path.clone())
+            .map(|r| r.reload)
             .ok_or_else(|| "409 server started without --config".into())
     }
 
@@ -417,7 +445,7 @@ impl Store {
 
     // The database holds its exclusive request guard. Keep the existing worker,
     // locks and buffers. Flush only owners whose storage policy is changing.
-    pub(crate) fn reload(&mut self, mut candidate: Self) -> Result<Value> {
+    fn reload(&mut self, mut candidate: Self) -> Result<Value> {
         let current = self.runtime.as_ref().ok_or("409 no configuration")?;
         let incoming = candidate.runtime.as_ref().ok_or("409 no candidate")?;
         if current.server != incoming.server {

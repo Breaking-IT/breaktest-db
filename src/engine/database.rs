@@ -59,22 +59,8 @@ impl Database {
         if !body.is_empty() && serde_json::from_slice::<Value>(body).ok() != Some(json!({})) {
             return Err("400 reload expects an empty object".into());
         }
-        let path = self.store().config_path()?;
-        let (_, candidate) =
-            datasets::Store::configured(&path).map_err(|_| "400 invalid configuration")?;
-        // Never queue an exclusive waiter behind a backpressured append.
-        // Leave the read path open while looking for a quiet moment.
-        let store = self.datasets.get().unwrap();
-        for _ in 0..100 {
-            if let Ok(mut active) = store.try_write() {
-                if !std::sync::Arc::ptr_eq(&path, &active.config_path()?) {
-                    return Err("409 configuration changed during reload".into());
-                }
-                return active.reload(candidate);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        Err("409 server busy, retry reload".into())
+        let reload = self.store().reloader()?;
+        reload(self.datasets.get().unwrap())
     }
 
     /// Open a dataset directory. Writable handles create it on first use.
