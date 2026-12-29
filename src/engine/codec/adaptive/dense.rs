@@ -47,6 +47,9 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
         }
         "bigint" => bigint(rows.iter().map(|cell| i64v(cell.unwrap()))),
         "text" => {
+            if let Some(dict) = short_tags(rows) {
+                return Some(dict);
+            }
             let dict = encode_cells(rows.iter().copied(), kind);
             // Do not store a second stream of mostly unique dictionary IDs.
             if get(&mut &dict[1..]) as usize > rows.len() / 2 {
@@ -57,6 +60,40 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
         }
         _ => None,
     }
+}
+
+// A short dictionary uses one byte per reference. Probe a small table
+// with the tag suffix, checking the complete value before reusing an ID.
+// Fall back to the general dictionary on collisions or large cardinality.
+fn short_tags(rows: &[Option<&[u8]>]) -> Option<Vec<u8>> {
+    let mut slots = [0u8; 256];
+    let mut keys = [b"".as_slice(); 128];
+    let mut count = 0usize;
+    let mut ids = Vec::with_capacity(rows.len());
+    for cell in rows {
+        let value = (*cell)?;
+        let hash = match value.last_chunk::<4>() {
+            Some(bytes) => u32::from_be_bytes(*bytes),
+            None => value.iter().fold(0u32, |v, &x| (v << 8) | u32::from(x)),
+        };
+        let slot = &mut slots[(hash.wrapping_mul(0x9e3779b1) >> 24) as usize];
+        if *slot == 0 {
+            count += 1;
+            *keys.get_mut(count)? = value;
+            *slot = count as u8;
+        } else if keys[*slot as usize] != value {
+            return None;
+        }
+        ids.push(*slot);
+    }
+    let mut out = Vec::with_capacity(rows.len() + 2 + count * 8);
+    out.extend([0, count as u8]);
+    for value in &keys[1..=count] {
+        put(value.len() as u64, &mut out);
+        out.extend_from_slice(value);
+    }
+    out.extend_from_slice(&ids);
+    Some(out)
 }
 
 pub(super) fn bigint(rows: impl ExactSizeIterator<Item = i64> + Clone) -> Option<Vec<u8>> {
@@ -128,6 +165,29 @@ mod tests {
         assert!(encode(&cells, kind, false).is_none());
         cells[0] = None;
         assert!(encode(&cells, kind, true).is_none());
+    }
+
+    #[test]
+    fn short_tags_match_first_seen_ids_and_handle_collisions() {
+        for tags in [
+            vec!["api03", "", "api01", "api02", "api03"],
+            vec!["north-meter", "south-meter"],
+            vec!["aa", "bb", "cc"],
+        ] {
+            let rows = tags
+                .iter()
+                .cycle()
+                .take(1024)
+                .map(|s| Some(s.as_bytes()))
+                .collect::<Vec<_>>();
+            let general = encode_cells(rows.iter().copied(), "text");
+            if tags[0] == "north-meter" {
+                assert!(short_tags(&rows).is_none());
+            } else {
+                assert_eq!(short_tags(&rows).unwrap(), general);
+            }
+            assert_eq!(encode(&rows, "text", true).unwrap(), general);
+        }
     }
 
     #[test]
