@@ -860,6 +860,12 @@ impl Index {
         self.tails.retain(|stream, _| !stream.starts_with(&prefix));
     }
 }
+// Keep the previous behavior for explicit settings. Only an unset flag
+// changes from disabled to enabled. Values are cached on first use.
+fn metadata_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|value| value == "1")
+}
+
 fn header_digest(data: &[u8]) -> Option<String> {
     use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     codec::adaptive::project::header_digest(data).map(|hash| STANDARD_NO_PAD.encode(hash))
@@ -1086,7 +1092,7 @@ impl Transaction<'_> {
         let mut node = Node::write(f, part.len, min, max, 0, data)?;
         node.totals = totals;
         static COLUMN_INTEGRITY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("BREAKTEST_DB_COLUMN_INTEGRITY").as_deref() == Some("1".as_ref())
+            metadata_enabled("BREAKTEST_DB_COLUMN_INTEGRITY")
         });
         if key.ends_with("/0") && *COLUMN_INTEGRITY {
             node.header = header_digest(data);
