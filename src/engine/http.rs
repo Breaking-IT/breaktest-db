@@ -332,6 +332,29 @@ pub(super) fn connection<B: Backend>(
             && headers
                 .get("accept-encoding")
                 .is_some_and(|v| accepts_gzip(v));
+        let body = if path.starts_with("/datasets/")
+            && path.ends_with("/append")
+            && let Some(encoding) = headers.get("content-encoding")
+            && !encoding.eq_ignore_ascii_case("identity")
+        {
+            if !service.database().authorize(&headers)?.1 {
+                return Err("403 admin required".into());
+            }
+            if !encoding.eq_ignore_ascii_case("gzip") {
+                return Err("415 unsupported encoding".into());
+            }
+            let mut decoded = Vec::new();
+            flate2::read::MultiGzDecoder::new(body.as_slice())
+                .take(MAX_REQUEST_BYTES as u64 + 1)
+                .read_to_end(&mut decoded)
+                .map_err(|_| "400 invalid gzip")?;
+            if decoded.len() > MAX_REQUEST_BYTES {
+                return Err("413 expanded batch too large".into());
+            }
+            decoded
+        } else {
+            body
+        };
         service.response_body(&path, &headers, &body)
     })();
     let (code, mut bytes) = match result {

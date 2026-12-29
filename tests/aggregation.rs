@@ -408,6 +408,17 @@ fn projected_reads_check_the_selected_blocks_and_skip_unrelated_damage() {
         json!([[0, 30]])
     );
     q["end"] = json!(4);
+    // The last frame contains state. With projected verification the
+    // intact watts column is still readable. Legacy readers check the leaf.
+    if std::env::var_os("BREAKTEST_DB_COLUMN_INTEGRITY").is_none_or(|v| v == "1") {
+        assert_eq!(
+            call(&db, "aggregate", &q).unwrap()["rows"],
+            json!([[0, 30], [2, 70]])
+        );
+    } else {
+        assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("503"));
+    }
+    q["group_by"] = json!(["state"]);
     assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("503"));
 }
 

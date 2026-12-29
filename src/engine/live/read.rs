@@ -257,6 +257,11 @@ impl State {
         rows: &[(i64, u32, ChartStats)],
         wire: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
+        // A single chunk can write directly into the response. Escape only
+        // labels present in this window and avoid a second full output buffer.
+        if rows.len() < 4096 {
+            return Self::render_chart(labels, coverage, rows.iter().copied(), wire);
+        }
         let Some(out) = wire else {
             return Self::render_chart(labels, coverage, rows.iter().copied(), None);
         };
@@ -267,7 +272,7 @@ impl State {
         let mut overflow = HashMap::<u32, Vec<u8>, crate::engine::FxBuild>::default();
         for (&id, label) in labels {
             let text = |i: usize| label[i].as_deref().map(|b| std::str::from_utf8(b).unwrap());
-            let pair = (text(0).map(str::to_owned), text(1));
+            let pair = (text(0), text(1));
             let mut bytes = serde_json::to_vec(&pair).unwrap();
             bytes.pop();
             bytes.remove(0);
@@ -360,9 +365,9 @@ impl State {
                 let pair = match labels.get(&id) {
                     Some(label) => {
                         let text = |i: usize| label[i].as_deref().map(|b| std::str::from_utf8(b).unwrap());
-                        (text(0).map(str::to_owned), text(1))
+                        (text(0).map(std::borrow::Cow::Borrowed), text(1))
                     }
-                    None => (Some(id.to_string()), None),
+                    None => (Some(std::borrow::Cow::Owned(id.to_string())), None),
                 };
                 let mut bytes = serde_json::to_vec(&pair).unwrap();
                 bytes.pop();
@@ -408,18 +413,24 @@ impl State {
             return Ok(Value::Null);
         }
         let rows = rows.map(|(t, id, s)| {
-            use std::borrow::Cow;
+            // The embedded API already needs a Value. Build each fixed
+            // chart row directly, preserving the wire schema and nulls.
             let (name, parent) = match labels.get(&id) {
                 Some(label) => {
-                    let text = |i: usize| label[i].as_deref().map(|b| std::str::from_utf8(b).unwrap());
-                    (text(0).map(Cow::Borrowed), text(1))
+                    let text = |i: usize| Value::from(label[i].as_deref().map(|b| std::str::from_utf8(b).unwrap()));
+                    (text(0), text(1))
                 }
-                None => (Some(Cow::Owned(id.to_string())), None),
+                None => (Value::String(id.to_string()), Value::Null),
             };
-            (t, name, parent, s.count, s.errors, s.successful, s.sum, s.n, s.min, s.max, (), ())
+            Value::Array(vec![
+                t.into(), name, parent, s.count.into(), s.errors.into(), s.successful.into(),
+                Value::Array(s.sum.map(Value::from).into()),
+                Value::Array(s.n.map(Value::from).into()),
+                s.min.into(), s.max.into(), Value::Null, Value::Null,
+            ])
         });
         let mut result = json!({"columns": columns, "rows": null});
-        result["rows"] = Value::Array(rows.map(|r| serde_json::to_value(r).unwrap()).collect());
+        result["rows"] = Value::Array(rows.collect());
         result["coverage"] = coverage;
         Ok(result)
     }
@@ -1875,4 +1886,29 @@ fn bucketed_connect_correction_excludes_partial_first_second() {
     check(&s);
     drop(s);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scalar_chart_values_match_serial_and_chunked_json() {
+    let labels = BTreeMap::from([
+        (0, vec![Some("api\"\nµ".as_bytes().to_vec()), None]),
+        (6000, vec![None, Some(b"action".to_vec())]),
+    ]);
+    let coverage = json!({"sealed":true});
+    let stats = ChartStats {
+        count: 7, errors: 3, successful: 4, sum: [i64::MAX, -1, 2, 0, 5],
+        n: [1, 2, 3, 4, 5], min: None, max: Some(i32::MAX),
+    };
+    for n in [0, 3, 4095, 4096] {
+        let rows: Vec<_> = (0..n).map(|i| (i as i64, [0, 6000, 99][i % 3], stats)).collect();
+        let reply = State::render_chart_slice(&labels, coverage.clone(), &rows, None).unwrap();
+        let mut bytes = vec![];
+        State::render_chart_slice(&labels, coverage.clone(), &rows, Some(&mut bytes)).unwrap();
+        assert_eq!(reply, serde_json::from_slice::<Value>(&bytes).unwrap());
+        if n > 0 {
+            assert_eq!(reply["rows"][0], json!([0, "api\"\nµ", null, 7, 3, 4,
+                stats.sum, stats.n, null, i32::MAX, null, null]));
+            assert_eq!(reply["rows"][2][1], "99");
+        }
+    }
 }

@@ -119,6 +119,7 @@ impl Quantity {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overrides {
+    auto_compact_after: Option<u64>,
     durability: Option<Durability>,
     #[serde(alias = "flush_ms")]
     flush_interval: Option<Quantity>,
@@ -128,6 +129,9 @@ struct Overrides {
 
 impl Overrides {
     fn resolve(self, mut base: Policy) -> Result<Policy> {
+        if let Some(limit) = self.auto_compact_after {
+            base.compact_after = limit;
+        }
         if let Some(mode) = self.durability {
             base.durable = Some(matches!(mode, Durability::Sync));
         }
@@ -199,6 +203,7 @@ fn read_grants(readers: Vec<Reader>) -> Result<ReadGrants> {
 }
 
 pub(super) struct Runtime {
+    pub(super) compaction_enabled: bool,
     readers: Option<ReadGrants>,
     pub(super) defaults: Policy,
     pub(super) policies: BTreeMap<String, Policy>,
@@ -268,6 +273,8 @@ impl Store {
         }
         let readers = file.readers.map(read_grants).transpose()?;
         let runtime = Runtime {
+            compaction_enabled: defaults.compact_after > 0
+                || policies.values().any(|policy| policy.compact_after > 0),
             readers,
             defaults,
             policies,
@@ -314,8 +321,9 @@ impl Store {
                     continue;
                 };
                 let bytes = fs::read(entry.path().join("profile.json")).map_err(storage)?;
-                let profile: Profile = serde_json::from_slice(&bytes).map_err(storage)?;
+                let mut profile: Profile = serde_json::from_slice(&bytes).map_err(storage)?;
                 if let Some(route) = mapped.get(id) {
+                    Index::load_schema(&entry.path(), &mut profile)?;
                     route
                         .validate_schema(&profile)
                         .map_err(|e| format!("{id}: {e}"))?;

@@ -914,3 +914,6 @@ fn generic_server_skips_run_maintenance_and_exposes_only_datasets() {
     assert!(staging.is_dir());
     assert!(!server.root.join(".trim-maintenance.lock").exists());
 }
+
+#[path = "influx_wal/evolution.rs"]
+mod evolution;
