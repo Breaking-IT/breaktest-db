@@ -19,13 +19,13 @@ Choose one server for the tutorial. Each example uses port 8099. For the HTTP ex
 With stable Rust and a C compiler, install the release after publication.
 
 ```sh
-cargo install --locked breaktest-db --version 0.5.3
+cargo install --locked breaktest-db --version 0.6.0
 btdb --version
 ```
 
 ## Run btdb locally
 
-Version 0.5.3 installs both `btdb` and `breaktest-db`. On Linux and macOS, use `btdb` for foreground operation or start a daemon as follows.
+Version 0.6.0 installs both `btdb` and `breaktest-db`. On Linux and macOS, use `btdb` for foreground operation or start a daemon as follows.
 
 ```sh
 btdb start

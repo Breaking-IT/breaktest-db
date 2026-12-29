@@ -9,10 +9,10 @@ Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest
 | macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/breaktest-db` |
 | Linux or macOS | `.tar.gz` | `./btdb` and `./breaktest-db` |
 
-Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.5.3, run the following.
+Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.6.0, run the following.
 
 ```sh
-file=breaktest-db-0.5.3-linux-arm64.tar.gz
+file=breaktest-db-0.6.0-linux-arm64.tar.gz
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$file"
 ./btdb --version
@@ -32,12 +32,12 @@ The **Grafana datasource** workflow also builds a standalone artifact without pu
 
 ## Docker
 
-Use the [direct Docker Hub instructions](docker.md#run-directly-from-docker-hub) for Linux AMD64 or ARM64. For repeatable deployments, pin a published version. Both of these tags are intended for the 0.5.3 release.
+Use the [direct Docker Hub instructions](docker.md#run-directly-from-docker-hub) for Linux AMD64 or ARM64. For repeatable deployments, pin a published version. Both of these tags are intended for the 0.6.0 release.
 
 ```sh
-docker pull breakingit/breaktest-db-standalone:0.5.3
+docker pull breakingit/breaktest-db-standalone:0.6.0
 # Alternative registry
-docker pull ghcr.io/breaking-it/breaktest-db:0.5.3
+docker pull ghcr.io/breaking-it/breaktest-db:0.6.0
 ```
 
 ## Upgrade from 0.4
@@ -45,6 +45,10 @@ docker pull ghcr.io/breaking-it/breaktest-db:0.5.3
 Back up the store, stop the current writer and keep the existing credentials, data directory and configuration. Default builds still serve BreakTest runs. Use `--generic` only for a dataset-only service.
 
 Upgrade writers, readers and backup tools together before adopting tags. Before downgrading, flush and shut down cleanly. Version 0.4.0 cannot replay pending binary WAL records or open profiles with the new tag declarations. See [dataset recovery](dataset-wal.md#wal-mode) and [run tags](run-tags.md).
+
+## Changes in 0.6.0
+
+Calendar datasets support additive schema changes, bulk imports and automatic compaction of closed months. Administrators can reload dataset policies and inspect metrics. Before altering a schema, back up the dataset and upgrade all readers and writers. See the [release notes](release-notes/0.6.0.md) for rollback guidance and new storage defaults.
 
 ## Changes in 0.5.3
 
@@ -90,7 +94,7 @@ Read the [full release notes](release-notes/0.5.0.md) for measurements against 0
 1. Set the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock`, and commit both with the release changes. Confirm CI passes on the intended commit.
 2. Pushes to branches matching `codex/release-*` automatically rehearse the release. To rehearse manually after the workflow reaches the default branch, run **Actions → Release → Run workflow** on the branch. This tests the packages and both Docker architectures without publishing. Package artifacts remain available for seven days.
 3. Verify the [crate publishing prerequisites](#publishing-the-rust-crates), including availability of the matching `bt-ingest` on crates.io.
-4. From the reviewed commit, push a matching stable tag. For version 0.5.3, use `git tag -a v0.5.3 -m "BreakTest DB 0.5.3"` and `git push origin v0.5.3`. Keep historical tags unchanged.
+4. From the reviewed commit, push a matching stable tag. For version 0.6.0, use `git tag -a v0.6.0 -m "BreakTest DB 0.6.0"` and `git push origin v0.6.0`. Keep historical tags unchanged.
 5. Verify the [workflow](../.github/workflows/release.yml), release assets and image pulls. The workflow publishes both the version and `latest` to GHCR before creating the GitHub Release. Each successful image push moves `latest`, so publish versions in ascending order. If only release creation fails, rerun the failed job.
 
 Publishing uses the repository's built-in GitHub token. The organization must allow package creation and the workflow must have write access to the package. On the first release, check the GHCR package visibility and enable public access for anonymous pulls.
@@ -107,6 +111,6 @@ The [Compose quick start](docker.md) uses `docker.io/breakingit/breaktest-db-sta
 
 Rehearse both crates with `cargo publish --workspace --locked --dry-run --registry crates-io`. Cargo builds the packaged database against the packaged ingest crate. A successful rehearsal can precede the first upload of `bt-ingest`.
 
-For 0.5.3, use the existing `bt-ingest` 0.2.0 on crates.io. When releasing a new ingest version, inspect `cargo package -p bt-ingest --list` first. Use a verified crates.io account with permission to update the crate. After approval, use `cargo login` locally and run `cargo publish -p bt-ingest --locked --registry crates-io`. Keep published versions immutable.
+For 0.6.0, use the existing `bt-ingest` 0.2.0 on crates.io. When releasing a new ingest version, inspect `cargo package -p bt-ingest --list` first. Use a verified crates.io account with permission to update the crate. After approval, use `cargo login` locally and run `cargo publish -p bt-ingest --locked --registry crates-io`. Keep published versions immutable.
 
 Before tagging the database, run `cargo publish -p breaktest-db --locked --dry-run --registry crates-io`. This checks that the database builds with the dependency from crates.io. The tag workflow repeats this check before pushing images and publishes only `breaktest-db` after the GitHub Release. It uses [Trusted Publishing](https://crates.io/docs/trusted-publishing) for owner `Breaking-IT`, repository `breaktest-db`, workflow `release.yml` and no environment.
