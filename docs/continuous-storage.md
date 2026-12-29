@@ -76,6 +76,17 @@ Each table and resolution owns a small set of index roots per file. Every 16 equ
 
 The writer synchronizes changed files, synchronizes new directory entries and atomically replaces the checksummed catalog. Directory synchronization follows publication. Readers hold an immutable catalog snapshot. Unpublished tails are invisible and are trimmed on writable reopen or retry. A new uncommitted shard is invisible and can be reused. Missing bytes inside a committed prefix, damaged index pages and selected block checksum failures are errors. File headers and lengths are checked on open. Full payload verification is lazy.
 
+## Raw block metadata
+
+Continuous dataset writers enable both options by default for new raw blocks. Set either environment variable to `0` before starting the server or embedded application to disable it independently. Unset the variable or set it to `1` to enable it. The process caches each setting on first use.
+
+| Writer setting | What it adds |
+| --- | --- |
+| `BREAKTEST_DB_COLUMN_INTEGRITY` | A checksum of the block shape and column headers. Projected reads can verify the headers and selected columns. Damage confined to unselected columns may surface only when those columns or the full block are read. The full block checksum is retained. |
+| `BREAKTEST_DB_BLOCK_STATS` | Exact counts and integer sums for eligible columns in blocks with at least 512 rows. Eligible single-bucket totals can skip reading the payload. This does not verify the skipped payload. |
+
+Existing files need no conversion. Readers use available metadata even if the corresponding writer option is off. Blocks without usable statistics, including partially covered blocks and blocks with deletion masks, use the normal scan path. To compare against a raw scan, set both `"use_rollups":false` and `"use_block_stats":false` on the same [aggregate request](datasets.md).
+
 ## Compatibility and retention
 
 [Selective maintenance](selective-delete.md) supports calendar-only histories. The first confirmed delete upgrades the catalog to BTCONT03. It tracks dead leaves, partial block masks, retained summary coverage, retired filenames and audit receipts. Payloads retain the BTCONT01 header. A compatible reader is required even after compaction. When raw samples expire independently, only compatible summary queries can answer the full historical range. Use explicit raw reads to inspect the surviving samples.
