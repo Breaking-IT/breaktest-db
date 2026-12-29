@@ -183,6 +183,8 @@ fn buffered_offsets_match_legacy_frames_across_publications() {
                 len: bytes.len() as u64,
                 depth: 0,
                 digest: hex::encode(Sha256::digest(&bytes)),
+                header: None,
+                totals: None,
                 endpoints: None,
             };
             expected.extend(bytes);
@@ -197,6 +199,8 @@ fn buffered_offsets_match_legacy_frames_across_publications() {
                     len: page.len() as u64,
                     depth: children[0].depth + 1,
                     digest: hex::encode(Sha256::digest(&page)),
+                    header: None,
+                    totals: None,
                     endpoints: None,
                 };
                 expected.extend(page);
@@ -344,4 +348,80 @@ fn fail_shard_sync(early: bool) {
     assert_eq!(index.bytes(), 0);
     assert!(!root.join(PENDING).exists());
     assert!(!root.join(file_name(202501, 0)).exists());
+}
+
+#[test]
+fn projected_reads_verify_headers_and_selected_columns_after_reopen() {
+    let dir = Temp::new("column-integrity");
+    let root = &dir.0;
+    let profile = profile();
+    Index::init(root, &profile).unwrap();
+    let mut tx = Transaction {
+        root,
+        limit: 1 << 30,
+        next: Index::open(root, &profile, false).unwrap(),
+        active: None,
+        parked: None,
+        new_shard: false,
+    };
+    let schema = crate::engine::columns(&[("time", "timestamp with time zone"), ("v", "bigint")]);
+    let mut rows = vec![vec![
+        Some(1i64.to_be_bytes().to_vec()),
+        Some(2i64.to_be_bytes().to_vec()),
+    ]];
+    let (_, _, mut bytes) = Transaction::encode_block(&rows, &schema);
+    tx.append_block(202500, "check/0", 1, 1, &bytes).unwrap();
+    tx.close().unwrap();
+    // Exercise both reader modes without mutating process-wide settings.
+    let part = &mut tx.next.partitions.get_mut(&202500).unwrap()[0];
+    let node = &mut part.trees.get_mut("check/0").unwrap()[0];
+    node.header = None;
+    let legacy: Node = serde_json::from_slice(&serde_json::to_vec(node).unwrap()).unwrap();
+    node.header = Some(header_digest(&bytes).unwrap());
+    for i in [0, 7, 11, 12, 16, 20] {
+        bytes[i] ^= 1;
+        assert!(node.verify(&bytes, true).is_err());
+        bytes[i] ^= 1;
+    }
+    let at = node.at;
+    tx.next.publish(root).unwrap();
+    let index = Index::open(root, &profile, false).unwrap();
+    let scan = |mask| {
+        let mut decoder = project::Decoder::new().unwrap();
+        index.aggregate_blocks(root, "check", 0..2, 0..1, 1, None, |block, _, _, _| {
+            assert!(matches!(block, project::Block::VerifiedHeaders(_)));
+            decoder.scan(block, 2, mask, |_, _, _| Ok(()))
+        })
+    };
+    scan(3).unwrap();
+    // Substitute another valid compressed value, keeping all headers.
+    // The projected decoder must check its decoded bytes even though zstd
+    // succeeds. The first column is still independently usable.
+    let second = 12 + 40 + u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize + 40;
+    rows[0][1] = Some(3i64.to_be_bytes().to_vec());
+    let (_, _, changed) = Transaction::encode_block(&rows, &schema);
+    bytes[second..].copy_from_slice(&changed[second..]);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(file_name(202500, 0)))
+        .unwrap();
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&bytes).unwrap();
+    scan(1).unwrap();
+    assert!(scan(2).unwrap_err().contains("column checksum mismatch"));
+    let replay = |mask| {
+        let mut decoder = project::Decoder::new().unwrap();
+        index.replay_blocks(root, "check", 0..2, &[(0, 2)], |block, _, _, _| {
+            assert!(matches!(block, project::Block::VerifiedHeaders(_)));
+            decoder.scan(block, 2, mask, |_, _, _| Ok(()))
+        })
+    };
+    replay(1).unwrap();
+    assert!(replay(2).unwrap_err().contains("column checksum mismatch"));
+    assert!(legacy.verify(&bytes, true).is_err());
+    assert!(
+        index
+            .blocks(root, "check", 0, 0, 2, |_, _, _| Ok(()))
+            .is_err()
+    );
 }

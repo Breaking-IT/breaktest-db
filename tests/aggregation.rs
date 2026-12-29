@@ -1441,6 +1441,72 @@ fn raw_total_widens_before_merging_and_preserves_null_only_buckets() {
 }
 
 #[test]
+fn single_bucket_integer_groups_merge_overlapping_pages_and_pending_rows() {
+    let dir = Temp::new("one-bucket-groups");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &spec).unwrap();
+    let data = |start, stop| {
+        Value::Array(
+            (start..stop)
+                .map(|i: i64| {
+                    let key = [None, Some("north"), Some("west"), Some("empty")][(i % 4) as usize];
+                    let value = (i % 4 != 3 && i % 11 != 0).then_some((i - 1700) * 10000000000);
+                    json!([i % 300, value, key])
+                })
+                .collect(),
+        )
+    };
+    let query = || {
+        let q = json!({"table":"points","start":3,"end":296,"interval":300,
+            "group_by":["state"],"use_rollups":false,
+            "aggregates":[["count","*"],["count","watts"],["avg","watts"],
+                ["sum","watts"],["min","watts"],["max","watts"]]});
+        call(&db, "aggregate", &q).unwrap()
+    };
+    append(&db, data(0, 8192));
+    let before = query();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(query(), before);
+    append(&db, data(8192, 8235));
+    let mixed = query();
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(query(), mixed);
+}
+
+#[test]
+fn paired_keys_keep_query_order_nulls_and_plain_fallback() {
+    let dir = Temp::new("paired-keys");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(1024);
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false],
+        ["a", "text", true],
+        ["b", "text", true],
+        ["x", "int64", false]
+    ]);
+    call(&db, "create", &spec).unwrap();
+    let rows = (0..4096)
+        .map(|i| {
+            let a = (i % 5 != 0).then(|| format!("a{}", (i + i / 1024) % 4));
+            let b = (i % 7 != 0).then(|| format!("b{}", if i >= 3072 { i } else { i % 3 }));
+            json!([i % 1024, a, b, i - 11])
+        })
+        .collect();
+    append(&db, Value::Array(rows));
+    let query = |keys| {
+        let q = json!({"table":"points","start":0,"end":1024,"interval":1024,
+            "group_by":keys,"use_rollups":false,"aggregates":[["count","*"],["sum","x"]]});
+        call(&db, "aggregate", &q).unwrap()
+    };
+    let before = [query(["b", "a"]), query(["a", "b"])];
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(before, [query(["b", "a"]), query(["a", "b"])]);
+}
+
+#[test]
 fn dictionary_groups_and_histograms_match_row_scans_across_block_boundaries() {
     let dir = Temp::new("group-codes");
     let db = dir.db(false);
@@ -1483,6 +1549,15 @@ fn dictionary_groups_and_histograms_match_row_scans_across_block_boundaries() {
     clipped["end"] = json!(8171);
     clipped["origin"] = json!(13);
     let mut queries = vec![grouped, filtered, clipped];
+    for op in ["min", "max"] {
+        let q = json!({"table":"points","start":0,"end":8192,"interval":1024,
+            "group_by":["label"],"use_rollups":false,"aggregates":[[op,"w"]]});
+        queries.push(q.clone());
+        let mut fixed = q;
+        fixed["filters"] = json!([["label","eq","west"]]);
+        fixed["aggregates"] = json!([["min","w"],["max","w"],["count","*"]]);
+        queries.push(fixed);
+    }
     for key in ["x", "y", "w"] {
         for measure in ["*", key] {
             for (a, b) in [(0, 8192), (17, 8171)] {

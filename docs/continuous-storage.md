@@ -44,6 +44,8 @@ The example returns two samples averaging 500 W. Omit the query interval to read
 
 **Failure window.** The client receives an in-memory acknowledgement. Process termination can lose the current uncommitted interval. A slow or failed disk can extend the window. A graceful shutdown attempts to flush. Failed publication leaves the frozen rows available to the writer for retry. The service applies backpressure to subsequent appends on failed flush or excessive backlog. There is no per-sample journal.
 
+When the active buffer reaches twice the row or byte threshold, up to eight callers per dataset can wait for a buffer swap for up to 16 ms per admission check. Buffered requests may check before decoding and again before insertion. A recorded flush error bypasses the wait. On an explicit HTTP 429 backlog response, check the dataset status for an error and retry the rejected batch with backoff if the backlog is temporary. A lost connection can leave the outcome unknown.
+
 ## Time representation
 
 Tables declare `timestamp_s`, `timestamp_ms`, `timestamp_us` or `timestamp_ns` as the first required field, named `time`. Timestamps use nonnegative signed 64-bit Unix ticks and must fit the UTC calendar used by the partitioner. The generic API takes no implicit unit guesses. A timestamp ending in zeros does not change the declared unit. Requests with overflowing bounds or inexact microsecond conversions fail. For example, a 1 µs interval cannot be represented in a seconds table. Use `intervals` in table ticks or `intervals_us` in microseconds, never both. Bound and interval examples appear in [the API guide](datasets.md).
