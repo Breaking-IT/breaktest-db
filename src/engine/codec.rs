@@ -4,6 +4,28 @@ pub(super) mod cache;
 pub(super) mod jvm;
 pub(super) mod adaptive;
 mod requests;
+
+#[test]
+fn frame_digest_matches_existing_files() {
+    for size in [0, 1, 55, 56, 63, 64, 65, 8192, 65537] {
+        let data: Vec<_> = (0..size).map(|i| i as u8).collect();
+        assert_eq!(frame_digest(&data)[..], Sha256::digest(&data)[..]);
+    }
+}
+
+/// Virtual CPUs may expose AVX but lack SHA instructions. Use ring's
+/// runtime dispatch there, preserving the exact SHA-256 bytes on disk.
+pub(super) fn frame_digest(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(target_arch = "x86_64")]
+    if !std::is_x86_feature_detected!("sha") {
+        return ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .try_into()
+            .unwrap();
+    }
+    Sha256::digest(bytes).into()
+}
+
 // Same frame of reference as tag 4. Every integer is present so there
 // are no presence flags. Only native request payloads with compact columns emit it.
 const DENSE_I32: u8 = 0x84;
@@ -1524,23 +1546,29 @@ pub(super) fn parallel_chunks<R: Send>(
     if total < min_chunk * 2 {
         return vec![work(0, total)];
     }
-    let want = (total / min_chunk).saturating_sub(1);
-    let loaders = Loaders::acquire(want);
+    parallel_stripes(total / min_chunk, |lane, parts| {
+        let chunk = total.div_ceil(parts);
+        work((lane * chunk).min(total), ((lane + 1) * chunk).min(total))
+    })
+}
+
+/// Assign one stripe to each available worker, including the caller.
+pub(super) fn parallel_stripes<R: Send>(
+    requested: usize,
+    work: impl Fn(usize, usize) -> R + Sync,
+) -> Vec<R> {
+    let loaders = Loaders::acquire(requested - 1);
     if loaders.0 == 0 {
-        return vec![work(0, total)];
+        return vec![work(0, 1)];
     }
     let parts = loaders.0 + 1;
-    let chunk = total.div_ceil(parts);
     let slots: Vec<std::sync::Mutex<Option<R>>> = (0..loaders.0).map(|_| std::sync::Mutex::new(None)).collect();
     let mut first = None;
     let work = &work;
     run_scoped(loaders.0, &|lane| {
-        let p = lane + 1;
-        let a = (p * chunk).min(total);
-        let b = ((p + 1) * chunk).min(total);
-        *slots[lane].lock().unwrap() = Some(work(a, b));
+        *slots[lane].lock().unwrap() = Some(work(lane + 1, parts));
     }, || {
-        first = Some(work(0, chunk.min(total)));
+        first = Some(work(0, parts));
     });
     let mut out = Vec::with_capacity(parts);
     out.push(first.unwrap());
@@ -1778,7 +1806,7 @@ fn projected_file_blocks(file:&File,size:u64,offset:u64,end:u64,selected:&[usize
             let b=decompress_exact(&z,raw,decoder);
             assert_eq!(Sha256::digest(&b).as_slice(),hash);
             let data=std::sync::Arc::new(b);
-            if let Some(admit)=admission {admit.save_live(data.clone());}
+            if let Some(admit)=admission {admit.save_verified(data.clone());}
             columns.push(ColumnCursor::new(data,n));
         }
         consume(Projected::Columns(columns,n));

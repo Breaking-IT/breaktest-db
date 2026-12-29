@@ -6,6 +6,9 @@ const NULL: u32 = 1 << 31;
 
 #[derive(Clone, Default)]
 struct Column {
+    // Nonzero only for complete fixed-width payloads. Keep charging the
+    // original logical bytes so block boundaries and flow control agree.
+    stride: usize,
     data: Vec<u8>,
     ends: Vec<u32>,
 }
@@ -43,6 +46,31 @@ impl Column {
     }
 
     fn extend(&mut self, source: &Column, start: usize, end: usize) {
+        if source.stride != 0 && self.ends.is_empty() {
+            debug_assert!(self.stride == 0 || self.stride == source.stride);
+            self.stride = source.stride;
+            self.data
+                .extend_from_slice(&source.data[start * self.stride..end * self.stride]);
+            return;
+        }
+        // JSON rows and deferred blocks can share a chunk with columnar
+        // batches. Expand offsets only when the representations actually mix.
+        if self.stride != 0 {
+            self.ends.extend(
+                (self.stride..=self.data.len())
+                    .step_by(self.stride)
+                    .map(|i| i as u32),
+            );
+            self.stride = 0;
+        }
+        if source.stride != 0 {
+            let base = self.data.len();
+            self.data
+                .extend_from_slice(&source.data[start * source.stride..end * source.stride]);
+            self.ends
+                .extend((1..=end - start).map(|i| (base + i * source.stride) as u32));
+            return;
+        }
         let lo = if start == 0 {
             0
         } else {
@@ -57,6 +85,9 @@ impl Column {
             .extend(source.ends[start..end].iter().map(|&v| (v - lo) + base));
     }
     fn get(&self, i: usize) -> Option<&[u8]> {
+        if self.stride != 0 {
+            return Some(&self.data[i * self.stride..(i + 1) * self.stride]);
+        }
         let end = self.ends[i];
         if end & NULL != 0 {
             return None;
@@ -70,7 +101,7 @@ impl Column {
 pub(super) struct Chunk {
     pub period: u32,
     // Direct writers can encode a sealed block before taking the sequence lock.
-    pub(super) encoded: OnceLock<Vec<u8>>,
+    pub(super) encoded: OnceLock<(Vec<u8>, Option<String>)>,
     times: Vec<i64>,
     columns: Vec<Column>,
     bytes: usize,
@@ -99,7 +130,7 @@ impl Chunk {
             bytes: 8 * times.len()
                 + columns
                     .iter()
-                    .map(|c| c.data.len() + 4 * c.ends.len())
+                    .map(|c| c.data.len() + 4 * (hi - lo))
                     .sum::<usize>(),
             times,
             columns,
@@ -111,6 +142,16 @@ impl Chunk {
     }
     pub(super) fn times(&self) -> &[i64] {
         &self.times
+    }
+    /// Fixed-width scalar values are packed consecutively, omitting nulls.
+    pub(super) fn packed_column(&self, column: usize) -> &[u8] {
+        &self.columns[column - 1].data
+    }
+    // Validated bigint cells contribute exactly eight bytes or zero for
+    // null. A full payload therefore proves every row is present.
+    pub(super) fn bigint_words(&self, column: usize) -> Option<&[[u8; 8]]> {
+        let data = self.packed_column(column);
+        (data.len() == self.len() * 8).then(|| data.as_chunks::<8>().0)
     }
     pub(super) fn cell(&self, column: usize, row: usize) -> Option<&[u8]> {
         self.columns[column - 1].get(row)
@@ -187,7 +228,12 @@ impl Prepared {
 
     pub(super) fn lengths(&self, index: usize) -> impl Iterator<Item = Option<u32>> + '_ {
         let mut start = 0;
-        self.columns[index - 1].ends.iter().map(move |end| {
+        let column = &self.columns[index - 1];
+        (0..self.rows.len()).map(move |i| {
+            if column.stride != 0 {
+                return Some(column.stride as u32);
+            }
+            let end = column.ends[i];
             let size = (end & !NULL) - start;
             start += size;
             (end & NULL == 0).then_some(size)
@@ -201,6 +247,7 @@ pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prep
         columns: plan.columns[1..]
             .iter()
             .map(|_| Column {
+                stride: 0,
                 data: Vec::new(),
                 ends: Vec::with_capacity(rows.len()),
             })
@@ -242,6 +289,7 @@ pub(super) fn prepare_f64<const N: usize>(
     let mut batch = Prepared {
         columns: (0..N)
             .map(|_| Column {
+                stride: 0,
                 data: Vec::with_capacity(rows.len() * 8),
                 ends: Vec::with_capacity(rows.len()),
             })
@@ -447,6 +495,7 @@ impl Chunk {
                     return Ok(());
                 }
                 let mut column = Column {
+                    stride: 0,
                     data: vec![],
                     ends: Vec::with_capacity(n),
                 };

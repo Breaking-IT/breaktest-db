@@ -145,11 +145,12 @@ impl Grouped<'_> {
                 a..b,
                 begin..end,
                 parts,
+                None,
                 |bytes, deleted, lo, hi| {
                     scanned += 1;
                     local.block(
                         &mut decoder,
-                        project::Block::VerifiedContainer(bytes),
+                        bytes,
                         deleted,
                         columns.len(),
                         dim,
