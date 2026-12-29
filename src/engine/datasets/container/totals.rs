@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 pub(super) fn encode<T: Cells + ?Sized>(chunk: &T, columns: &segments::Schema) -> Option<String> {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("BREAKTEST_DB_BLOCK_STATS").as_deref() == Ok("1"));
+        LazyLock::new(|| super::metadata_enabled("BREAKTEST_DB_BLOCK_STATS"));
     if !*ENABLED || chunk.len() < 512 {
         return None;
     }

@@ -1934,21 +1934,32 @@ fn filtered_endpoints_preserve_fixed_dimensions_and_hidden_predicates() {
 
 #[test]
 fn integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows() {
-    // The writer switch is process-wide. Isolate it from concurrent tests.
-    if std::env::var("BREAKTEST_DB_BLOCK_STATS").as_deref() != Ok("1") {
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .env("BREAKTEST_DB_BLOCK_STATS", "1")
-                .args([
-                    "--exact",
-                    "integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows"
-                ])
-                .status()
-                .unwrap()
-                .success()
-        );
+    // Each process caches both writer flags on first use.
+    const CASE: &str = "BT_TEST_METADATA_CASE";
+    let Ok(case) = std::env::var(CASE) else {
+        for flags in ["default", "01", "10", "00", "11"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for (i, name) in ["BREAKTEST_DB_COLUMN_INTEGRITY", "BREAKTEST_DB_BLOCK_STATS"]
+                .iter()
+                .enumerate()
+            {
+                if flags == "default" {
+                    child.env_remove(name);
+                } else {
+                    child.env(name, &flags[i..i + 1]);
+                }
+            }
+            assert!(
+                child.env(CASE, flags)
+                    .args(["--exact", "integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows"])
+                    .status().unwrap().success(),
+                "metadata settings {flags}"
+            );
+        }
         return;
-    }
+    };
+    let headers = !case.starts_with('0');
+    let stats = !case.ends_with('0');
     let dir = Temp::new("integer-stats");
     let db = dir.db(false);
     let mut spec = profile("int64");
@@ -1963,10 +1974,17 @@ fn integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows() {
     append(&db, Value::Array(rows));
     flush(&db);
     drop(db);
+    let bytes = fs::read(dir.0.join(".datasets/dataset-test/catalog.bt")).unwrap();
+    let index: Value = serde_json::from_slice(&bytes[40..]).unwrap();
+    let parts = index["partitions"].as_object().unwrap().values().next().unwrap();
+    let leaf = &parts[0]["trees"]["points/0"][0];
+    assert!(leaf["digest"].is_string());
+    assert_eq!(leaf["h"].is_string(), headers);
+    assert_eq!(leaf["s"].is_string(), stats);
     let db = dir.db(false);
     let compare = |mut q: Value, hits: u64| {
         let fast = call(&db, "aggregate", &q).unwrap();
-        assert_eq!(fast["plan"]["stats_blocks"], hits, "{fast}");
+        assert_eq!(fast["plan"]["stats_blocks"], if stats { hits } else { 0 }, "{fast}");
         q["use_block_stats"] = json!(false);
         let full = call(&db, "aggregate", &q).unwrap();
         assert_eq!(full["plan"]["stats_blocks"], 0);
