@@ -295,7 +295,11 @@ pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut 
                 .iter()
                 .map(|&v| base + u16::from_le_bytes(v) as i32),
         ),
-        _ => out.extend(packed.values()),
+        _ => {
+            out.reserve(n);
+            let start = packed.unpack(|group| out.extend_from_slice(&group));
+            out.extend((start..n).map(|i| packed.at(i)));
+        }
     }
     true
 }
@@ -309,9 +313,25 @@ struct Packed<'a> {
 }
 
 impl Packed<'_> {
-    fn values(&self) -> impl Iterator<Item = i32> + '_ {
-        // A 32-bit delta and a bit offset of at most seven fit one word.
-        (0..self.n).map(|i| self.at(i))
+    // Groups of four start on a byte or half-byte boundary. Through
+    // width 16 the last bit fits in one word (15 * 4 + 4 or 16 * 4).
+    fn unpack(&self, mut emit: impl FnMut([i32; 4])) -> usize {
+        if self.width > 16 {
+            return 0;
+        }
+        let mut i = 0;
+        while i + 4 <= self.n {
+            let bit = i * self.width;
+            let Some(bytes) = self.src[bit / 8..].first_chunk::<8>() else {
+                break;
+            };
+            let word = u64::from_le_bytes(*bytes) >> (bit % 8);
+            emit(std::array::from_fn(|lane| {
+                self.base + ((word >> (lane * self.width)) & self.mask) as i32
+            }));
+            i += 4;
+        }
+        i
     }
 
     fn at(&self, i: usize) -> i32 {
@@ -410,8 +430,13 @@ pub(in crate::engine) fn packed_histogram(
     if packed.width == 0 {
         counts[packed.base as usize] += n as u64;
     } else {
-        for x in packed.values() {
-            counts[x as usize] += 1;
+        let start = packed.unpack(|group| {
+            for x in group {
+                counts[x as usize] += 1;
+            }
+        });
+        for i in start..n {
+            counts[packed.at(i) as usize] += 1;
         }
     }
     true
@@ -676,6 +701,35 @@ mod tests {
                         assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
                     }
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn packed_histogram_matches_scalar_for_partial_groups() {
+        for width in 0..=16 {
+            let max = (1u32 << width) - 1;
+            for n in 64..72 {
+                let mut values: Vec<_> = (0..n).map(|i| (i * 3719) & max).collect();
+                values[1] = max;
+                let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+                let cells: Vec<_> = bytes.iter().map(|x| Some(&x[..])).collect();
+                let mut checked = false;
+                numbers::candidates(&cells, "integer", |data| {
+                    if data[0] != numbers::PACKED {
+                        return;
+                    }
+                    let mut counts = vec![1];
+                    assert!(packed_histogram(&data, cells.len(), "integer", &mut counts));
+                    let mut expected = vec![0; counts.len()];
+                    expected[0] = 1;
+                    for &x in &values {
+                        expected[x as usize] += 1;
+                    }
+                    assert_eq!(counts, expected);
+                    checked = true;
+                });
+                assert!(checked);
             }
         }
     }
