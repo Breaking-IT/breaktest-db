@@ -52,9 +52,11 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn extend_block(&self, key: &str, data: &mut Vec<u8>) -> Result<()> {
+    // The caller verified the stored bytes first. Only blocks written before
+    // an added column need a wider copy.
+    pub(super) fn extend_block(&self, key: &str, data: &[u8]) -> Result<Option<Vec<u8>>> {
         let Some(widths) = self.widths.get(key) else {
-            return Ok(());
+            return Ok(None);
         };
         let width = u32::from_be_bytes(
             data.get(8..12)
@@ -63,13 +65,15 @@ impl Index {
                 .unwrap(),
         );
         let target = *widths.last().unwrap();
-        if width != target {
-            if !widths.contains(&width) {
-                return Err(storage("invalid historical block width"));
-            }
-            codec::adaptive::pad_nulls(data, width, target)?;
+        if width == target {
+            return Ok(None);
         }
-        Ok(())
+        if !widths.contains(&width) {
+            return Err(storage("invalid historical block width"));
+        }
+        let mut data = data.to_vec();
+        codec::adaptive::pad_nulls(&mut data, width, target)?;
+        Ok(Some(data))
     }
 }
 

@@ -85,6 +85,8 @@ impl Dataset {
                 i64::MAX,
                 None,
                 true,
+                ReadMode::Full,
+                None,
                 |_, _, _| true,
                 |data, _, _, node, edges| {
                     let Some(plan) = raw else {

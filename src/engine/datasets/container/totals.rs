@@ -1,0 +1,106 @@
+//! Optional, exact totals in the existing checksummed leaf descriptors.
+//! Version 1 stores row count, mask and zigzag sums as unsigned varints.
+//! A mask bit guarantees every row has a value. Nulls, unsupported types
+//! and sums outside i64 leave that column on the ordinary scan path.
+use super::{Chunk, segments};
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use std::sync::LazyLock;
+
+pub(super) fn encode(chunk: &Chunk, columns: &segments::Schema) -> Option<String> {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("BREAKTEST_DB_BLOCK_STATS").as_deref() == Ok("1"));
+    if !*ENABLED || chunk.len() < 512 {
+        return None;
+    }
+    build(chunk, columns)
+}
+
+fn build(chunk: &Chunk, columns: &segments::Schema) -> Option<String> {
+    let mut mask = 0u64;
+    let mut sums = Vec::new();
+    for (col, (_, kind)) in columns.iter().enumerate().skip(1).take(63) {
+        let data = chunk.packed_column(col);
+        macro_rules! total {
+            ($t:ty) => {{
+                let (cells, tail) = data.as_chunks::<{ size_of::<$t>() }>();
+                if !tail.is_empty() || cells.len() != chunk.len() {
+                    continue;
+                }
+                cells
+                    .iter()
+                    .map(|&v| <$t>::from_be_bytes(v) as i128)
+                    .sum::<i128>()
+            }};
+        }
+        let wide = match kind.as_str() {
+            "bigint" => total!(i64),
+            "integer" => total!(i32),
+            "smallint" => total!(i16),
+            "uint32" => total!(u32),
+            "uint64" => total!(u64),
+            _ => continue,
+        };
+        if let Ok(sum) = i64::try_from(wide) {
+            mask |= 1 << col;
+            put(&mut sums, ((sum << 1) ^ (sum >> 63)) as u64);
+        }
+    }
+    if mask == 0 {
+        return None;
+    }
+    let mut bytes = vec![1];
+    put(&mut bytes, chunk.len() as u64);
+    put(&mut bytes, mask);
+    bytes.extend(sums);
+    Some(STANDARD_NO_PAD.encode(bytes))
+}
+
+fn put(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn take(input: &mut &[u8]) -> Option<u64> {
+    let mut n = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        n |= ((byte & 127) as u64) << shift;
+        if byte < 128 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+pub(in crate::engine::datasets) struct Totals {
+    pub rows: u64,
+    pub sums: [i128; 64],
+}
+
+impl Totals {
+    pub fn read(encoded: &str, required: u64) -> Option<Self> {
+        // At most 63 ten-byte sums plus the version, count and mask.
+        let mut bytes = [0; 656];
+        let n = STANDARD_NO_PAD.decode_slice(encoded, &mut bytes).ok()?;
+        let mut input = bytes[..n].strip_prefix(&[1])?;
+        let rows = take(&mut input)?;
+        let mut mask = take(&mut input)?;
+        if rows == 0 || rows > u32::MAX as u64 || mask & 1 != 0 || required & !(mask | 1) != 0 {
+            return None;
+        }
+        let mut sums = [0; 64];
+        while mask != 0 {
+            let v = take(&mut input)?;
+            sums[mask.trailing_zeros() as usize] = ((v >> 1) as i64 ^ -((v & 1) as i64)) as i128;
+            mask &= mask - 1;
+        }
+        input.is_empty().then_some(Self { rows, sums })
+    }
+}

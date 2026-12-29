@@ -181,11 +181,26 @@ extern "C" const char *encode_batch(int fmt, int summary, int start, int stop,
     };
     each([&](int) { ++count; });
     out.le(count, 4);
+    // Materialize the same BTC columns, writing directly into their final
+    // positions. Keep generation and encoding at their original
+    // timing boundaries.
+    auto region = [&](size_t bytes) {
+      size_t first = b.size();
+      b.resize(first + bytes);
+      return b.data() + first;
+    };
+    auto write_be = [](char *p, uint64_t value) {
+      for (int j = 0; j < 8; ++j)
+        p[j] = static_cast<char>(value >> (56 - 8 * j));
+    };
     int64_t previous = 0;
+    char *times = region(size_t(count) * 8);
     each([&](int i) {
       int64_t tick = summary ? (epoch + i / 20) * 1000000
                              : epoch * 1000000 + int64_t(i) * 1000 + events[i].jitter;
-      out.le(tick - previous, 8);
+      uint64_t delta = tick - previous;
+      for (int j = 0; j < 8; ++j)
+        *times++ = static_cast<char>(delta >> (8 * j));
       previous = tick;
     });
     const string demo = "demo";
@@ -196,22 +211,35 @@ extern "C" const char *encode_batch(int fmt, int summary, int start, int stop,
         return col == 0 ? demo : col == 1 ? loc[r.location]
                          : col == 2 ? flow[r.api] : api[r.api];
       };
-      each([&](int i) { out.le(text(i).size(), 4); });
+      char *lengths = region(size_t(count) * 4);
+      each([&](int i) {
+        uint32_t len = text(i).size();
+        for (int j = 0; j < 4; ++j)
+          *lengths++ = static_cast<char>(len >> (8 * j));
+      });
       each([&](int i) { b += text(i); });
     }
-    for (int col = 0; col < (summary ? 4 : 7); ++col)
-      each([&](int i) {
-        if (summary) {
-          auto &s = stats[i];
-          int64_t v[] = {s.n, s.errors, s.total, s.bytes};
-          out.be(v[col], 8);
-        } else {
-          auto &r = events[i];
-          int64_t v[] = {r.failed, r.sent, r.received, r.failed ? 503 : 200,
-                         r.connect, r.ms / 2, r.ms};
-          out.be(v[col], 8);
-        }
-      });
+    const size_t stride = size_t(count) * 8;
+    char *values = region(stride * (summary ? 4 : 7));
+    each([&](int i) {
+      if (summary) {
+        const auto &s = stats[i];
+        write_be(values, s.n);
+        write_be(values + stride, s.errors);
+        write_be(values + 2 * stride, s.total);
+        write_be(values + 3 * stride, s.bytes);
+      } else {
+        const auto &r = events[i];
+        write_be(values, r.failed);
+        write_be(values + stride, r.sent);
+        write_be(values + 2 * stride, r.received);
+        write_be(values + 3 * stride, r.failed ? 503 : 200);
+        write_be(values + 4 * stride, r.connect);
+        write_be(values + 5 * stride, r.ms / 2);
+        write_be(values + 6 * stride, r.ms);
+      }
+      values += 8;
+    });
 #ifdef BT_COLUMNS_ZSTD
     if (fmt == 6) {
       thread_local string compressed;

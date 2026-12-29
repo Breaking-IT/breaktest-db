@@ -199,18 +199,19 @@ pub(in crate::engine) fn write_block(
 ) {
     write_projected(f, rows.len(), columns, level, container, |i, cells| {
         cells.extend(rows.iter().map(|row| row[i].as_deref()));
+        None
     });
 }
 
-/// Borrow just one column at a time. Every candidate sees the same contiguous
-/// slice of references, including nulls, in the original sample order.
+/// Borrow one column at a time. Projectors may return a contiguous
+/// non-null bigint column instead of filling the per-row references.
 pub(in crate::engine) fn write_projected<'a>(
     f: &mut impl Write,
     count: usize,
     columns: &[(String, String)],
     level: i32,
     container: bool,
-    project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>),
+    project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>) -> Option<&'a [[u8; 8]]>,
 ) {
     encode_projected_block(f, count, columns, level, container, false, project)
 }
@@ -222,6 +223,7 @@ pub(in crate::engine) fn write_accumulated(
 ) {
     encode_projected_block(f, rows.len(), columns, 3, true, true, |i, cells| {
         cells.extend(rows.iter().map(|row| row[i].as_deref()));
+        None
     });
 }
 
@@ -232,7 +234,7 @@ fn encode_projected_block<'a>(
     level: i32,
     container: bool,
     accumulated: bool,
-    mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>),
+    mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>) -> Option<&'a [[u8; 8]]>,
 ) {
     assert!((1..=8192).contains(&count));
     f.write_all(b"BTC4").unwrap();
@@ -243,15 +245,28 @@ fn encode_projected_block<'a>(
     let mut cells = Vec::with_capacity(count);
     for (i, (_, kind)) in columns.iter().enumerate() {
         cells.clear();
-        project(i, &mut cells);
-        assert_eq!(cells.len(), count);
-        // Accumulated binary states contain fixed-layout counts, sums and
-        // extrema. Compress their existing BTC4 plain representation once,
-        // avoiding multiple dictionary and run trials on the flush path.
-        let dense = if accumulated && kind == "binary" && count >= 512 {
-            Some(plain(&cells, false))
+        let dense = if let Some(words) = project(i, &mut cells) {
+            assert_eq!(words.len(), count);
+            assert_eq!(kind, "bigint");
+            let frame = if container && count >= 512 {
+                dense::bigint(words.iter().copied().map(i64::from_be_bytes))
+            } else {
+                None
+            };
+            // Only wide ranges and short blocks need general candidates.
+            if frame.is_none() {
+                cells.extend(words.iter().map(|word| Some(word.as_slice())));
+            }
+            frame
         } else {
-            dense::encode(&cells, kind, container)
+            assert_eq!(cells.len(), count);
+            // Compress accumulated binary states once, avoiding multiple
+            // dictionary and run trials on the flush path.
+            if accumulated && kind == "binary" && count >= 512 {
+                Some(plain(&cells, false))
+            } else {
+                dense::encode(&cells, kind, container)
+            }
         };
         let (b, z) = if let Some(b) = dense {
             let codec =
@@ -270,7 +285,7 @@ fn encode_projected_block<'a>(
         };
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
-        f.write_all(&Sha256::digest(&b)).unwrap();
+        f.write_all(&frame_digest(&b)).unwrap();
         f.write_all(&z).unwrap();
     }
 }

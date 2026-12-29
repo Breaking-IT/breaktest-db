@@ -129,12 +129,22 @@ impl Dataset {
                     i64::MAX,
                     None,
                     true,
+                    ReadMode::Full,
+                    None,
                     |_, _, _| true,
                     |data, _, _, node, edges| {
                         if key == &raw {
                             raw_rows += codec::adaptive::project::verified_rows(data)? as u64;
                         }
-                        tx.append_frame(period, key, node.lo, node.hi, data, edges)
+                        tx.append_indexed(
+                            period,
+                            key,
+                            node.lo,
+                            node.hi,
+                            data,
+                            edges,
+                            node.totals.clone(),
+                        )
                     },
                 )?;
             }
