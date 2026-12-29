@@ -101,7 +101,7 @@ impl Column {
 pub(super) struct Chunk {
     pub period: u32,
     // Direct writers can encode a sealed block before taking the sequence lock.
-    pub(super) encoded: OnceLock<Vec<u8>>,
+    pub(super) encoded: OnceLock<(Vec<u8>, Option<String>)>,
     times: Vec<i64>,
     columns: Vec<Column>,
     bytes: usize,
@@ -143,10 +143,14 @@ impl Chunk {
     pub(super) fn times(&self) -> &[i64] {
         &self.times
     }
+    /// Fixed-width scalar values are packed consecutively, omitting nulls.
+    pub(super) fn packed_column(&self, column: usize) -> &[u8] {
+        &self.columns[column - 1].data
+    }
     // Validated bigint cells contribute exactly eight bytes or zero for
     // null. A full payload therefore proves every row is present.
     pub(super) fn bigint_words(&self, column: usize) -> Option<&[[u8; 8]]> {
-        let data = &self.columns[column - 1].data;
+        let data = self.packed_column(column);
         (data.len() == self.len() * 8).then(|| data.as_chunks::<8>().0)
     }
     pub(super) fn cell(&self, column: usize, row: usize) -> Option<&[u8]> {

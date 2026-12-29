@@ -17,6 +17,7 @@ struct Frame {
     hi: i64,
     data: Vec<u8>,
     endpoints: Vec<u8>,
+    totals: Option<String>,
 }
 
 impl Transaction<'_> {
@@ -79,13 +80,14 @@ impl Transaction<'_> {
         }
         for frames in staged.into_iter().flatten() {
             for frame in frames {
-                self.append_frame(
+                self.append_indexed(
                     period,
                     &frame.key,
                     frame.lo,
                     frame.hi,
                     &frame.data,
                     &frame.endpoints,
+                    frame.totals,
                 )?;
             }
         }
@@ -140,11 +142,13 @@ fn encode(
     let mut frames = Vec::new();
     for task in range {
         if let Some(chunk) = chunks.get(task) {
+            let (data, totals) = compress(chunk, &plan.columns);
             frames.push(Frame {
                 key: key.to_owned(),
                 lo: chunk.min,
                 hi: chunk.max,
-                data: compress(chunk, &plan.columns),
+                data,
+                totals,
                 endpoints: vec![],
             });
             continue;
@@ -174,6 +178,7 @@ fn encode(
                 hi,
                 data,
                 endpoints,
+                totals: None,
             });
             Ok(())
         });
@@ -222,7 +227,7 @@ fn raw_blocks_and_grouped_levels_are_byte_identical_across_task_boundaries() {
                 "ports/0".to_owned(),
                 c.min,
                 c.max,
-                compress(c, &plan.columns),
+                compress(c, &plan.columns).0,
             ));
         }
         plan.grouped
