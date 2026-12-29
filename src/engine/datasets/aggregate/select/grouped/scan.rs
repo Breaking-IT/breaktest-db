@@ -113,6 +113,19 @@ impl Grouped<'_> {
                 (lo == self.query.start || self.query.lower(lo) == Ok(lo))
                     && (hi == self.query.end || self.query.lower(hi) == Ok(hi))
             });
+        if parallel
+            && !replay
+            && spans.len() == 1
+            && self.query.lower(a)? == self.query.lower(b - 1)?
+            && self
+                .query
+                .metrics
+                .iter()
+                .all(|m| m.op == Count || (!m.float && matches!(m.op, Sum | Avg | Min | Max)))
+            && self.reduce_groups(index, root, table, a, b, report)?
+        {
+            return Ok(());
+        }
         let mut stats = Report::default();
         if parallel
             && whole
@@ -132,7 +145,7 @@ impl Grouped<'_> {
                         ordered: vec![],
                         slots: BTreeMap::new(),
                     };
-                    part.partition(index, root, table, start, end, spans, stats)?;
+                    part.partition(index, root, table, start, end, spans, None, stats)?;
                     Ok(part)
                 },
                 &mut stats,
@@ -163,7 +176,81 @@ impl Grouped<'_> {
             }
             return Ok(());
         }
-        self.partition(index, root, table, a, b, spans, report)
+        self.partition(index, root, table, a, b, spans, None, report)
+    }
+
+    // One output bucket cannot be split by time. Integer states can be
+    // merged exactly by key after scanning disjoint pages of the same snapshot.
+    fn reduce_groups(
+        &mut self,
+        index: &container::Index,
+        root: &Path,
+        table: &str,
+        a: i64,
+        b: i64,
+        report: &mut Report,
+    ) -> Result<bool> {
+        let (_, _, blocks) = index.scan_size(table, a, b);
+        let parts = (blocks / 32).min(8);
+        if parts < 2 {
+            return Ok(false);
+        }
+        let budget = Arc::new(parallel::Budget::default());
+        let results = crate::engine::codec::parallel_stripes(parts, |lane, workers| {
+            let mut stats = Report::default();
+            let mut part = Grouped {
+                query: self.query.partial(a, b, budget.clone()),
+                dims: self.dims.clone(),
+                project: self.project.clone(),
+                filters: self.filters.clone(),
+                profile: None,
+                ordered: vec![],
+                slots: BTreeMap::new(),
+            };
+            part.partition(
+                index,
+                root,
+                table,
+                a,
+                b,
+                &[(a, b)],
+                Some((lane, workers)),
+                &mut stats,
+            )?;
+            Ok::<_, String>((part, stats))
+        });
+        // Duplicate keys across workers can exhaust the shared budget even
+        // when the final answer fits. Retry serially before publishing any state.
+        let mut retry = false;
+        for result in &results {
+            if let Err(error) = result {
+                if error != LIMIT {
+                    return Err(error.clone());
+                }
+                retry = true;
+            }
+        }
+        if retry {
+            return Ok(false);
+        }
+        report.scan_workers = report.scan_workers.max(results.len());
+        for result in results {
+            let (part, stats) = result?;
+            report.raw_blocks += stats.raw_blocks;
+            report.pruned_blocks += stats.pruned_blocks;
+            for ((_, key), src) in part.ordered.into_iter().chain(part.slots) {
+                let dst = self.slot(a, key)?.1;
+                for (metric, other) in self.query.metrics.iter_mut().zip(&part.query.metrics) {
+                    let state = &mut metric.states[dst];
+                    let partial = &other.states[src];
+                    if partial.count != 0 {
+                        State::number(metric.op, state.count, &mut state.integer, partial.integer);
+                        state.count += partial.count;
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn partition(
@@ -174,6 +261,7 @@ impl Grouped<'_> {
         a: i64,
         b: i64,
         spans: &[(i64, i64)],
+        stripe: Option<(usize, usize)>,
         report: &mut Report,
     ) -> Result<()> {
         let mut decoder = project::Decoder::new().map_err(storage)?;
@@ -195,13 +283,18 @@ impl Grouped<'_> {
             .filter_map(|(pos, &col)| template[pos].is_none().then_some((pos, col)))
             .collect();
         let mut tuples = Vec::new();
-        index.replay_blocks(root, table, a..b, spans, |bytes, deleted, lo, hi| {
+        let mut first_ids = Vec::new();
+        let mut first_keys = crate::Row::new();
+        let mut pair_slots = Vec::new();
+        let visit = |block: project::Block<'_>,
+                     deleted: container::Deleted<'_>,
+                     lo: i64,
+                     hi: i64| {
             self.query.admit()?;
             report.raw_blocks += 1;
-            let block = || project::Block::VerifiedContainer(bytes);
             keep.clear();
             if mask != 0 {
-                decoder.scan(block(), width, mask, |c, n, data| {
+                decoder.scan(block, width, mask, |c, n, data| {
                     keep.resize(n, true);
                     if !keep.contains(&true) {
                         return Ok(());
@@ -241,7 +334,8 @@ impl Grouped<'_> {
                 slots.extend(keep.iter().map(|&hit| if hit { slot } else { usize::MAX }));
             }
             tuples.clear();
-            decoder.scan(block(), width, keys, |c, n, data| {
+            first_ids.clear();
+            decoder.scan(block, width, keys, |c, n, data| {
                 if c == 0 {
                     times = project::times(data, n);
                     deleted.hide(&mut times);
@@ -295,6 +389,66 @@ impl Grouped<'_> {
                     keep.resize(n, true);
                 }
                 let pos = dynamic.iter().find(|&&(_, col)| col == c).unwrap().0;
+                // Two short dictionaries in one bucket need at most 128²
+                // slots. Copy keys only once per observed combination, in
+                // query order even when the file stores the columns reversed.
+                if covered && mask == 0 && self.dims.len() == 2 {
+                    if Some(c) != last {
+                        if let Some((dict, ids)) = project::byte_dictionary(data, n) {
+                            first_ids.extend_from_slice(ids);
+                            first_keys.clear();
+                            first_keys.extend(dict.into_iter().map(|k| k.map(<[u8]>::to_vec)));
+                            return Ok(());
+                        }
+                    } else if !first_ids.is_empty() {
+                        if let Some((dict, ids)) = project::byte_dictionary(data, n) {
+                            let width = dict.len();
+                            let pairs = first_keys.len() * width;
+                            let mut resolve = |key: usize| -> Result<usize> {
+                                let mut tuple = template.clone();
+                                tuple[1 - pos] = first_keys[key / width].clone();
+                                tuple[pos] = dict[key % width].map(<[u8]>::to_vec);
+                                Ok(self.slot(lo, tuple)?.1)
+                            };
+                            let keys = first_ids
+                                .iter()
+                                .zip(ids)
+                                .map(|(&a, &b)| a as usize * width + b as usize);
+                            if pairs <= 128 {
+                                // Reuse the local integer reducers for a composite
+                                // code. Unsupported measures expand it on demand.
+                                slots.clear();
+                                let mut counts = [0u64; 128];
+                                codes.ids.extend(keys.map(|key| {
+                                    counts[key] += 1;
+                                    key as u8
+                                }));
+                                for (key, &n) in counts[..pairs].iter().enumerate() {
+                                    if n != 0 {
+                                        codes.groups.push((key, resolve(key)?, n));
+                                    }
+                                }
+                            } else {
+                                pair_slots.clear();
+                                pair_slots.resize(pairs, usize::MAX);
+                                for (key, dst) in keys.zip(&mut slots) {
+                                    let slot = &mut pair_slots[key];
+                                    if *slot == usize::MAX {
+                                        *slot = resolve(key)?;
+                                    }
+                                    *dst = *slot;
+                                }
+                            }
+                            return Ok(());
+                        }
+                        // The second column used a different codec.
+                        tuples.extend(first_ids.iter().map(|&code| {
+                            let mut tuple = template.clone();
+                            tuple[1 - pos] = first_keys[code as usize].clone();
+                            tuple
+                        }));
+                    }
+                }
                 if dynamic.len() > 1 {
                     if tuples.is_empty() {
                         tuples.extend(keep.iter().filter(|&&hit| hit).map(|_| template.clone()));
@@ -365,7 +519,7 @@ impl Grouped<'_> {
                         .filter_map(|(i, &s)| (s != usize::MAX).then_some(i)),
                 );
             }
-            decoder.scan(block(), width, q.mask & !1, |c, n, data| {
+            decoder.scan(block, width, q.mask & !1, |c, n, data| {
                 if codes.accumulate(q, c, n, data) {
                     return Ok(());
                 }
@@ -431,6 +585,11 @@ impl Grouped<'_> {
                 }
                 Ok(())
             })
-        })
+        };
+        if let Some((lane, workers)) = stripe {
+            index.aggregate_blocks(root, table, a..b, lane..lane + 1, workers, None, visit)
+        } else {
+            index.replay_blocks(root, table, a..b, spans, visit)
+        }
     }
 }

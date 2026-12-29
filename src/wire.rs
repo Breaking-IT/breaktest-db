@@ -119,7 +119,7 @@ fn cell<'a>(input: &mut &'a [u8], run: &str, rule: WireRule) -> Option<&'a [u8]>
     let bytes = take(input, len as usize);
     if rule.run_id {
         assert_eq!(bytes, run.as_bytes());
-    } else if rule.text {
+    } else if rule.text && (bytes.len() > 32 || !bytes.is_ascii()) {
         std::str::from_utf8(bytes).unwrap();
     }
     if rule.boolean {
