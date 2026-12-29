@@ -2,6 +2,8 @@
 
 Start with [installation](install.md), [dataset queries](queries.md) or [reading a performance run](runs.md).
 
+See [calendar dataset maintenance](schema-bulk.md) for administrator schema additions, gzip appends, offline bulk import and monthly compaction.
+
 See [selective dataset deletion](selective-delete.md) for admin discovery, preview, confirmation, compaction and recovery.
 
 See [application schemas and storage settings](datasets.md) and [continuous storage](continuous-storage.md) for native run profiles, timestamp units, sealing, recovery and retention ownership. For multi-field charts, see [POST /datasets/{id}/aggregate](datasets.md#ad-hoc-server-side-aggregation).

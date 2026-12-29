@@ -5,6 +5,8 @@ mod buffer;
 #[cfg(feature = "server")]
 mod config;
 mod container;
+#[cfg(feature = "server")]
+pub(crate) use container::bulk_import;
 mod dense;
 #[cfg(feature = "server")]
 mod derived;
@@ -368,6 +370,8 @@ struct State {
     // Direct raw rows are already published. Bound how long their grouped
     // summaries can remain outstanding, even if the last producer goes idle.
     deferred_since: Option<Instant>,
+    #[cfg(feature = "server")]
+    compact_attempts: BTreeMap<u32, u64>,
     checkpoint_sync: bool,
     coalescer: group_commit::Coalescer,
     committing: bool,
@@ -420,6 +424,7 @@ fn raw_segment(path: &Path, table: &str) -> Result<Option<PathBuf>> {
 // stable even when the standalone writer uses different runtime settings.
 #[derive(Clone, Copy, Default)]
 struct Policy {
+    compact_after: u64,
     ms: Option<u64>,
     rows: Option<usize>,
     bytes: Option<usize>,
@@ -428,10 +433,16 @@ struct Policy {
 
 #[derive(Serialize)]
 struct Effective {
+    #[serde(skip_serializing_if = "is_disabled")]
+    auto_compact_after: u64,
     flush_ms: u64,
     flush_rows: usize,
     flush_bytes: usize,
     durable_writes: bool,
+}
+
+fn is_disabled(limit: &u64) -> bool {
+    *limit == 0
 }
 
 impl Policy {
@@ -443,6 +454,7 @@ impl Policy {
             );
         }
         Ok(Effective {
+            auto_compact_after: self.compact_after,
             flush_ms: self.ms.unwrap_or(s.flush_ms),
             flush_rows: self.rows.unwrap_or(s.flush_rows),
             flush_bytes: self.bytes.unwrap_or(s.flush_bytes),
@@ -546,7 +558,7 @@ impl Dataset {
         {
             return Err("409 unsupported dataset storage format version".into());
         }
-        let plans = profile.compile().map_err(storage)?;
+
         let effective = policy.apply(&profile.settings)?;
         let mut has_wal = false;
         let mut state = State::default();
@@ -574,6 +586,10 @@ impl Dataset {
         if profile.settings.partition.is_some() {
             state.index = Some(Arc::new(Index::open(&root, &profile, readonly)?));
         }
+        if let Some(index) = &state.index {
+            index.apply_schema(&mut profile)?;
+        }
+        let plans = profile.compile().map_err(storage)?;
         profile.legacy_stamp = None;
         let marker = root.join("sealed.json");
         if marker.try_exists().map_err(storage)? {
@@ -1214,6 +1230,7 @@ struct Catalog {
     // Maintenance snapshots own dataset references until the scan finishes.
     // Always acquire before datasets. Foreground reads and appends skip this lock.
     maintenance: Mutex<()>,
+    compaction: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -1227,6 +1244,7 @@ pub(crate) struct Store {
     influx_stats: influx::Stats,
     #[cfg(feature = "influx-query")]
     influx_proof: Mutex<Option<influx_read::Proof>>,
+    compactor: OnceLock<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
 }
 
@@ -1255,6 +1273,32 @@ impl Store {
         Policy::default()
     }
     fn wake(&self) {
+        #[cfg(feature = "server")]
+        if self.runtime.as_ref().is_some_and(|r| r.compaction_enabled) {
+            self.compactor.get_or_init(|| {
+                let (tx, rx) = mpsc::channel();
+                let catalog = self.catalog.clone();
+                let handle = std::thread::spawn(move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) =
+                        rx.recv_timeout(Duration::from_secs(1))
+                    {
+                        let _gate = catalog.compaction.lock().unwrap();
+                        let ids: Vec<_> =
+                            catalog.datasets.lock().unwrap().keys().cloned().collect();
+                        for id in ids {
+                            let Some(dataset) = catalog.datasets.lock().unwrap().get(&id).cloned()
+                            else {
+                                continue;
+                            };
+                            if let Err(e) = dataset.compact_closed() {
+                                eprintln!("dataset {id} background compaction: {e}");
+                            }
+                        }
+                    }
+                });
+                (tx, handle)
+            });
+        }
         let (tx, _) = self.worker.get_or_init(|| {
             let (tx, rx) = mpsc::sync_channel(1);
             let catalog = self.catalog.clone();
@@ -1285,7 +1329,7 @@ impl Store {
     /// Publish pending rows and release every writer lock. Requires that no
     /// request is active: another process may open the datasets on return.
     pub(crate) fn close(&self) -> Result<()> {
-        // The worker owns dataset references only while it holds maintenance.
+        let _compaction = self.catalog.compaction.lock().unwrap();
         let _scan = self.catalog.maintenance.lock().unwrap();
         let mut datasets = self.catalog.datasets.lock().unwrap();
         if self.worker.get().is_some() {
@@ -1321,7 +1365,8 @@ impl Store {
         let dir = parent.join(format!("dataset-{id}"));
         // An upgrade must release the old writer lock before reopening. Wait for
         // internal scans so that strong_count only detects real concurrent users.
-        let _upgrade = (op == "upgrade").then(|| self.catalog.maintenance.lock().unwrap());
+        let _upgrade =
+            matches!(op, "upgrade" | "alter").then(|| self.catalog.maintenance.lock().unwrap());
         let mut catalog = self.catalog.datasets.lock().unwrap();
         if op == "create" {
             if bytes.len() > 128 * 1024 {
@@ -1358,6 +1403,16 @@ impl Store {
             publish(stage, &dir).map_err(storage)?;
             sync_directory(&parent).map_err(storage)?;
             return Ok(json!({"created":id}));
+        }
+        if op == "alter" {
+            if !catalog.contains_key(id) {
+                catalog.insert(
+                    id.into(),
+                    Arc::new(Dataset::open(dir, false, self.policy(id))?),
+                );
+            }
+            let dataset = Arc::get_mut(catalog.get_mut(id).unwrap()).ok_or("409 dataset busy")?;
+            return dataset.alter(bytes);
         }
         if op == "upgrade" {
             if serde_json::from_slice::<Value>(bytes).ok() != Some(json!({})) {
@@ -1404,7 +1459,9 @@ impl Store {
         if dataset.windows.is_some() {
             self.wake();
         }
-        if !readonly && dataset.effective.durable_writes {
+        if !readonly
+            && (dataset.effective.durable_writes || dataset.effective.auto_compact_after > 0)
+        {
             self.wake();
         }
         if op == "append" {
@@ -1493,6 +1550,10 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        if let Some((tx, worker)) = self.compactor.take() {
+            drop(tx);
+            let _ = worker.join();
+        }
         if let Some((tx, worker)) = self.worker.take() {
             drop(tx);
             let _ = worker.join();

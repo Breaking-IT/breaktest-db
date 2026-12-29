@@ -37,6 +37,8 @@ post_dataset flush '{}'
 
 The first column must be non-null `time` in the declared integer ticks since the Unix epoch. The third tuple element allows nulls. A request can append up to 65,536 rows and 8 MiB. Retrying an accepted batch can duplicate data.
 
+For existing calendar datasets, see [additive schema changes, bulk import and monthly compaction](schema-bulk.md). The [synthetic benchmark](benchmarks/schema-bulk.md) compares publication counts, throughput and active bytes.
+
 ### Field types
 
 | Declaration | JSON value and behavior |

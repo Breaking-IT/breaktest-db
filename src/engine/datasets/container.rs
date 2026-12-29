@@ -18,9 +18,17 @@ use std::{
 };
 
 use codec::adaptive::project;
+#[cfg(feature = "server")]
+mod automatic;
+#[cfg(feature = "server")]
+mod bulk;
 mod delta;
+mod evolution;
 mod historical;
 pub(super) mod totals;
+#[cfg(feature = "server")]
+pub(crate) use bulk::bulk_import;
+const EVOLVED: &[u8; 8] = b"BTCONT06";
 const INCREMENTAL: &[u8; 8] = b"BTCONT04";
 const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
@@ -97,7 +105,13 @@ pub(super) struct Index {
     dirty: BTreeMap<String, (i64, i64)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retained: BTreeMap<String, Vec<(i64, i64)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<evolution::Alter>,
+    #[serde(skip)]
+    widths: BTreeMap<String, Vec<u32>>,
     schema: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    publications: BTreeMap<u32, u64>,
     pub commits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<super::wal::Checkpoint>,
@@ -174,6 +188,31 @@ impl Node {
 }
 
 impl Index {
+    // Pre-counter catalogs have no per-period commit history. Use the
+    // largest raw stream's leaf count as an initial fragmentation estimate.
+    fn publications(&self, period: u32) -> u64 {
+        self.publications.get(&period).copied().unwrap_or_else(|| {
+            let mut leaves = BTreeMap::new();
+            for part in self.partitions.get(&period).into_iter().flatten() {
+                for (key, nodes) in &part.trees {
+                    if key.ends_with("/0") {
+                        let count = leaves.entry(key).or_insert(0u64);
+                        for node in nodes {
+                            *count = count
+                                .saturating_add((FANOUT as u64).saturating_pow(node.depth as u32));
+                        }
+                    }
+                }
+            }
+            leaves.into_values().max().unwrap_or(0)
+        })
+    }
+
+    fn record_publication(&mut self, period: u32) {
+        self.publications
+            .insert(period, self.publications(period).saturating_add(1));
+    }
+
     pub fn needs_checkpoint(&self) -> bool {
         self.link.is_some() || self.deferred.is_some()
     }
@@ -212,7 +251,9 @@ impl Index {
             return Ok((INCREMENTAL, data));
         }
         let data = serde_json::to_vec(self).map_err(storage)?;
-        Ok(if self.deferred.is_some() {
+        Ok(if !self.changes.is_empty() {
+            (EVOLVED, zstd::bulk::compress(&data, 1).map_err(storage)?)
+        } else if self.deferred.is_some() {
             (DEFERRED, zstd::bulk::compress(&data, 1).map_err(storage)?)
         } else if self.audit.is_empty() {
             (MAGIC, data)
@@ -230,6 +271,7 @@ impl Index {
                 && &bytes[..8] != MAINTAINED
                 && &bytes[..8] != LEGACY_MASKS
                 && &bytes[..8] != INCREMENTAL
+                && &bytes[..8] != EVOLVED
                 && &bytes[..8] != DEFERRED)
             || Sha256::digest(&bytes[40..]).as_slice() != &bytes[8..40]
         {
@@ -243,7 +285,14 @@ impl Index {
         } else {
             serde_json::from_slice(&bytes[40..]).map_err(storage)?
         };
-        if index.deferred.is_some() && &bytes[..8] != INCREMENTAL && &bytes[..8] != DEFERRED {
+        if index.changes.is_empty() == (&bytes[..8] == EVOLVED) {
+            return Err(storage("unexpected schema metadata"));
+        }
+        if index.deferred.is_some()
+            && &bytes[..8] != EVOLVED
+            && &bytes[..8] != INCREMENTAL
+            && &bytes[..8] != DEFERRED
+        {
             return Err(storage("unexpected deferred rollup metadata"));
         }
         if index.schema != schema {
@@ -252,7 +301,21 @@ impl Index {
         Ok(index)
     }
     pub fn open(root: &Path, profile: &super::Profile, readonly: bool) -> Result<Self> {
-        let index = Self::read_catalog(root, &fingerprint(profile)?)?;
+        let mut index = Self::read_catalog(root, &fingerprint(profile)?)?;
+        if !index.changes.is_empty() {
+            let mut tables = profile.tables.clone();
+            for change in &index.changes {
+                for (name, fields) in &change.add_columns {
+                    let before = tables.get(name).ok_or("503 invalid schema")?.len();
+                    let widths = index
+                        .widths
+                        .entry(format!("{name}/0"))
+                        .or_insert_with(|| vec![before as u32]);
+                    widths.push((before + fields.len()) as u32);
+                }
+                change.apply(&mut tables)?;
+            }
+        }
         index.validate_deferred(profile)?;
         let mut tails = Vec::new();
         let valid_file = |name: &str| {
@@ -415,7 +478,7 @@ impl Index {
                 );
             }
         }
-        json!({"commits":self.commits,"partitions":self.partitions.len(),"retired_files":self.retired.len(),
+        json!({"period_publications":self.publications,"commits":self.commits,"partitions":self.partitions.len(),"retired_files":self.retired.len(),
             "deferred":self.deferred.as_ref().map(|d|json!({"table":d.table,"rows":d.rows,"blocks":d.blocks,"bytes":d.bytes})),
             "adaptive":{"eligible_partitions":eligible,"rewrite_input_bytes":rewrite,"retire_only_bytes":drop_bytes,
             "estimated_deleted_bytes":waste,"truncated":eligible>candidates.len(),"candidates":candidates}})
@@ -777,8 +840,9 @@ impl Index {
                                 return Err(storage("rollup endpoint checksum mismatch"));
                             }
                         }
+                        let extended = self.extend_block(key, data)?;
                         visit(
-                            data,
+                            extended.as_deref().unwrap_or(data),
                             Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
                             (period, shard, node.at),
                             &node,
@@ -1214,7 +1278,8 @@ pub(super) fn commit(
         // Directory sync can fail *after* replacement. A retry owns the
         // same frozen buffer under the flush lock. Never truncate the bytes
         // already reachable from the new catalog, even transiently.
-        let disk = Index::read_catalog(&dataset.root, &index.schema)?;
+        let mut disk = Index::read_catalog(&dataset.root, &index.schema)?;
+        disk.widths.clone_from(&index.widths);
         if disk.commits != index.commits {
             if Some(disk.commits) != index.commits.checked_add(1)
                 || disk.checkpoint.as_ref().map(|m| m.seq)
@@ -1243,37 +1308,14 @@ pub(super) fn commit_repaired(
     write_commit(dataset, index, buffer, repairs, None)
 }
 
-fn write_commit(
+fn write_batches(
     dataset: &Dataset,
-    mut index: Index,
+    tx: &mut Transaction<'_>,
     buffer: &Buffer,
-    repairs: &[super::repair::Frame],
-    previous: Option<&Index>,
-) -> Result<Index> {
-    // Every non-incremental transaction must start a fresh chain. In
-    // particular, maintenance can change masks and retire old shards.
-    index.link = None;
+    deferred: bool,
+    small: bool,
+) -> Result<()> {
     let s = &dataset.profile.settings;
-    let small = dataset.direct_commit && repairs.is_empty() && small::enabled(buffer);
-    let mut tx = Transaction {
-        root: &dataset.root,
-        limit: s.max_file_bytes,
-        next: index,
-        active: None,
-        parked: (dataset.direct_commit && pipeline::enabled()).then(Vec::new),
-        new_shard: false,
-    };
-    let deferred = tx.defer_grouped(dataset, buffer, previous.is_some())?;
-    for frame in repairs {
-        tx.append_frame(
-            frame.period,
-            &frame.key,
-            frame.lo,
-            frame.hi,
-            &frame.bytes,
-            &frame.endpoints,
-        )?;
-    }
     let mut tails = std::mem::take(&mut tx.next.tails);
     for (name, chunks) in &buffer.chunks {
         let plan = &dataset.plans[name];
@@ -1353,6 +1395,50 @@ fn write_commit(
         }
     }
     tx.next.tails = tails;
+    Ok(())
+}
+
+fn write_commit(
+    dataset: &Dataset,
+    mut index: Index,
+    buffer: &Buffer,
+    repairs: &[super::repair::Frame],
+    previous: Option<&Index>,
+) -> Result<Index> {
+    // Every non-incremental transaction must start a fresh chain. In
+    // particular, maintenance can change masks and retire old shards.
+    index.link = None;
+    let s = &dataset.profile.settings;
+    let small = dataset.direct_commit && repairs.is_empty() && small::enabled(buffer);
+    let mut tx = Transaction {
+        root: &dataset.root,
+        limit: s.max_file_bytes,
+        next: index,
+        active: None,
+        parked: (dataset.direct_commit && pipeline::enabled()).then(Vec::new),
+        new_shard: false,
+    };
+    let deferred = tx.defer_grouped(dataset, buffer, previous.is_some())?;
+    for frame in repairs {
+        tx.append_frame(
+            frame.period,
+            &frame.key,
+            frame.lo,
+            frame.hi,
+            &frame.bytes,
+            &frame.endpoints,
+        )?;
+    }
+    for period in buffer
+        .chunks
+        .values()
+        .flatten()
+        .map(|chunk| chunk.period)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        tx.next.record_publication(period);
+    }
+    write_batches(dataset, &mut tx, buffer, deferred, small)?;
     tx.next.commits = tx
         .next
         .commits
@@ -1364,6 +1450,7 @@ fn write_commit(
     if dataset.direct_commit
         && buffer.count <= 16_384
         && let Some(old) = previous
+        && tx.next.changes.is_empty()
         && dataset.direct_delta
     {
         delta::append(old, &mut tx)?;
@@ -1475,6 +1562,7 @@ impl Dataset {
                     retired += p.len;
                 }
                 next.partitions.remove(&period);
+                next.publications.remove(&period);
                 dropped.push(period);
                 continue;
             }
@@ -1492,6 +1580,7 @@ impl Dataset {
                 source.replacement = Some(name.clone());
                 let view = Index {
                     partitions: BTreeMap::from([(period, vec![source])]),
+                    widths: index.widths.clone(),
                     ..Default::default()
                 };
                 let replacement =
