@@ -2,13 +2,37 @@
 //! scratch space across blocks. Unrequested frames stay compressed.
 use super::*;
 
-/// Container traversal has already verified the full compressed frame,
-/// including column headers, against the immutable index. Generations have
-/// no outer digest and require the checksum of each projected column.
+/// The immutable index authenticates either the full compressed frame or
+/// its headers. In the latter case each projected column must also match
+/// the decoded checksum in its header, as for a legacy segment.
 #[derive(Clone, Copy)]
 pub(in crate::engine) enum Block<'a> {
     VerifiedContainer(&'a [u8]),
+    VerifiedHeaders(&'a [u8]),
     Segment(&'a [u8]),
+}
+
+/// Authenticate the block shape and the ordered list of column extents
+/// and decoded checksums. Treat lengths as untrusted until the hash matches.
+pub(in crate::engine) fn header_digest(data: &[u8]) -> Option<[u8; 32]> {
+    let (header, mut frames) = data.split_at_checked(12)?;
+    if !matches!(&header[..4], b"BTC3" | b"BTC4") {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[8..].try_into().ok()?) as usize;
+    if !(1..=64).contains(&width) {
+        return None;
+    }
+    let mut headers = [0; 12 + 40 * 64];
+    let used = &mut headers[..12 + width * 40];
+    used[..12].copy_from_slice(header);
+    for dest in used[12..].chunks_exact_mut(40) {
+        let (column, tail) = frames.split_at_checked(40)?;
+        let len = u32::from_be_bytes(column[4..8].try_into().ok()?) as usize;
+        frames = tail.get(len..)?;
+        dest.copy_from_slice(column);
+    }
+    frames.is_empty().then(|| frame_digest(used))
 }
 
 /// Read the row count before projection when the timestamp frame can be
@@ -56,7 +80,7 @@ impl Decoder {
             u32::from_be_bytes(take(data, 4).try_into().unwrap()) as usize
         }
         let (mut data, verify_columns) = match block {
-            Block::Segment(data) => (data, true),
+            Block::Segment(data) | Block::VerifiedHeaders(data) => (data, true),
             Block::VerifiedContainer(data) => (data, false),
         };
         // The existing adaptive codecs assert their input invariants.
@@ -74,25 +98,36 @@ impl Decoder {
                     continue;
                 }
                 assert!((1..=128 << 20).contains(&raw));
-                let admission = match crate::engine::codec::cache::probe(digest, raw, frame, false)
-                {
-                    Ok(bytes) => {
-                        visit(col, n, &bytes, digest, frame)?;
-                        continue;
-                    }
-                    Err(admission) => admission,
-                };
+                // The cache keeps both the frame and its decoded bytes. For
+                // lightly compressed columns in a verified container this
+                // costs almost two copies and a second hash on admission.
+                // Legacy segments still benefit from cached verification.
+                let admission =
+                    if !matches!(block, Block::Segment(_)) && frame.len() >= raw - raw / 4 {
+                        None
+                    } else {
+                        match crate::engine::codec::cache::probe(digest, raw, frame, false) {
+                            Ok(bytes) => {
+                                visit(col, n, &bytes, digest, frame)?;
+                                continue;
+                            }
+                            Err(admission) => admission,
+                        }
+                    };
                 self.scratch.resize(raw, 0);
                 let bytes = self
                     .zstd
                     .decompress_to_buffer(frame, &mut self.scratch[..])
                     .map_err(|_| "503 invalid compressed dataset column")?;
-                if bytes != raw || (verify_columns && &Sha256::digest(&self.scratch)[..] != digest)
-                {
+                if bytes != raw || (verify_columns && frame_digest(&self.scratch) != digest) {
                     return Err("503 dataset column checksum mismatch".into());
                 }
                 if let Some(admission) = admission {
-                    admission.save_dataset(&self.scratch);
+                    if verify_columns {
+                        admission.save_verified(std::sync::Arc::new(self.scratch.clone()));
+                    } else {
+                        admission.save_dataset(&self.scratch);
+                    }
                 }
                 visit(col, n, &self.scratch, digest, frame)?;
             }
@@ -302,6 +337,53 @@ pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut 
         }
     }
     true
+}
+
+/// Sum a whole, required integer column without expanding it to n i32s.
+/// The input is at most 8192 values and both endpoints fit in i32.
+pub(in crate::engine) fn packed_sum(data: &[u8], n: usize, kind: &str) -> Option<i64> {
+    let p = packed_i32(data, n, kind)?;
+    // Eight deltas occupy exactly W bytes. Specializing the widths keeps
+    // shifts constant and avoids a bounds check per individual value.
+    fn deltas<const W: usize>(p: &Packed<'_>) -> i64 {
+        let (groups, _) = p.src.as_chunks::<W>();
+        let mut sum = 0i64;
+        for group in groups {
+            let mut word = [0; 16];
+            word[..W].copy_from_slice(group);
+            let word = u128::from_le_bytes(word);
+            for j in 0..8 {
+                sum += ((word >> (W * j)) & ((1 << W) - 1)) as i64;
+            }
+        }
+        let tail = (groups.len() * 8..p.n).map(|i| i64::from(p.at(i)) - i64::from(p.base));
+        sum + tail.sum::<i64>()
+    }
+    let offsets = match p.width {
+        0 => 0,
+        1 => p.src.iter().map(|x| i64::from(x.count_ones())).sum(),
+        8 => p.src.iter().map(|&x| i64::from(x)).sum(),
+        9 => deltas::<9>(&p),
+        10 => deltas::<10>(&p),
+        11 => deltas::<11>(&p),
+        12 => deltas::<12>(&p),
+        13 => deltas::<13>(&p),
+        14 => deltas::<14>(&p),
+        15 => deltas::<15>(&p),
+        16 => p
+            .src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&x| i64::from(u16::from_le_bytes(x)))
+            .sum(),
+        _ => {
+            let mut sum = 0i64;
+            let start = p.unpack(|group| sum += group.into_iter().map(i64::from).sum::<i64>());
+            return Some(sum + (start..n).map(|i| i64::from(p.at(i))).sum::<i64>());
+        }
+    };
+    Some(i64::from(p.base) * n as i64 + offsets)
 }
 
 struct Packed<'a> {
@@ -697,10 +779,42 @@ mod tests {
                 let cells: Vec<_> = bytes.iter().map(|v| Some(&v[offset..])).collect();
                 numbers::candidates(&cells, kind, |frame| {
                     if frame[0] == numbers::PACKED {
+                        assert_eq!(
+                            packed_sum(&frame, values.len(), kind),
+                            Some(values.iter().sum())
+                        );
                         assert!(dense_i32(&frame, values.len(), kind, &mut out));
                         assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
                     }
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn packed_totals_match_scalar_for_every_tail_and_reject_nulls() {
+        for width in 0..=16 {
+            for n in 16..24 {
+                let max = (1i64 << width) - 1;
+                let values: Vec<_> = (0..n)
+                    .map(|i| (if i % 2 == 0 { max } else { 0 }) - 900)
+                    .collect();
+                let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+                let mut cells: Vec<_> = bytes.iter().map(|v| Some(&v[..])).collect();
+                for nullable in [false, true] {
+                    if nullable {
+                        cells[3] = None;
+                    }
+                    let mut checked = false;
+                    numbers::candidates(&cells, "bigint", |frame| {
+                        if frame[0] == numbers::PACKED {
+                            let expected = (!nullable).then(|| values.iter().sum());
+                            assert_eq!(packed_sum(&frame, n, "bigint"), expected);
+                            checked = true;
+                        }
+                    });
+                    assert!(checked);
+                }
             }
         }
     }

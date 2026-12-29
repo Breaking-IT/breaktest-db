@@ -3,7 +3,7 @@
 use super::{get, i64v, put, unzig, zig};
 
 pub(super) const REGULAR: u8 = 10;
-const SCALED: u8 = 11;
+pub(super) const SCALED: u8 = 11;
 pub(super) const SECOND: u8 = 12;
 pub(super) const EXCEPTIONS: u8 = 13;
 

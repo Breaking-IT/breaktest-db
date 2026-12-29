@@ -451,6 +451,38 @@ impl Policy {
     }
 }
 
+// Release the advisory lock explicitly at final Dataset destruction. On Unix
+// a concurrent fork can briefly inherit the open file description before exec;
+// closing our descriptor alone then leaves a transient writer lock behind.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn writer_lock_releases_even_with_inherited_descriptor() {
+    let path = std::env::temp_dir().join(format!("dataset-unlock-{}", std::process::id()));
+    let f = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    f.try_lock().unwrap();
+    let inherited = f.try_clone().unwrap();
+    let guard = WriterLock(f);
+    let successor = File::options().write(true).open(&path).unwrap();
+    assert!(successor.try_lock().is_err());
+    drop(guard);
+    successor.try_lock().unwrap();
+    drop(inherited);
+    drop(successor);
+    fs::remove_file(path).unwrap();
+}
+
 struct Dataset {
     wal_queue: wal::Queue,
     committed: std::sync::Condvar,
@@ -473,7 +505,7 @@ struct Dataset {
     flush: Mutex<()>,
     latest: Mutex<Option<raw::Tail>>,
     preview: Mutex<Option<maintenance::Preview>>,
-    _owner: Option<File>,
+    _owner: Option<WriterLock>,
 }
 
 impl Dataset {
@@ -501,7 +533,7 @@ impl Dataset {
                 .map_err(storage)?;
             f.try_lock()
                 .map_err(|_| "409 dataset already has a writer")?;
-            Some(f)
+            Some(WriterLock(f))
         };
         let mut profile: Profile =
             serde_json::from_slice(&fs::read(root.join("profile.json")).map_err(storage)?)
