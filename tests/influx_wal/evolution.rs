@@ -176,3 +176,83 @@ fn closed_month_repacked_and_reopened() {
     }
     panic!("compactor did not publish");
 }
+
+#[test]
+fn compaction_keeps_block_statistics_across_added_columns() {
+    let mut s = server();
+    let restart = |s: &mut Server| {
+        s.child.kill().unwrap();
+        s.child.wait().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_breaktest-db"));
+        command.env("BREAKTEST_DB_BLOCK_STATS", "1");
+        s.child = launch(&s.root, &s.addr, command);
+    };
+    let post = |s: &Server, op: &str, body: Value| {
+        let path = format!("/datasets/demo/{op}");
+        s.post(&path, "a", false, body.to_string().as_bytes(), 200)
+    };
+    restart(&mut s);
+    let spec = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"partition":"month","flush_ms":60000,"flush_rows":50000,"flush_bytes":8388608,
+            "durable_writes":true,"max_block_rows":1024},
+        "tables":{"states":[["time","timestamp_s",false],["watts","int64",false]]}});
+    post(&s, "create", spec);
+    // One full block is copied. The fragments are too small for statistics
+    // until compaction joins them, and span an added column.
+    let mut at = 0i64;
+    let mut write = |s: &Server, n: i64, wide: bool| {
+        let rows: Vec<_> = (at..at + n)
+            .map(|t| if wide { json!([t, t, 2]) } else { json!([t, t]) })
+            .collect();
+        at += n;
+        post(s, "append", json!({"table":"states","rows":rows}));
+        post(s, "flush", json!({}));
+    };
+    write(&s, 1024, false);
+    for _ in 0..8 {
+        write(&s, 128, false);
+    }
+    let added = json!({"add_columns":{"states":[["extra","int64",true]]}});
+    post(&s, "alter", added);
+    for _ in 0..8 {
+        write(&s, 128, true);
+    }
+    let query = |s: &Server, column: &str, stats: bool| {
+        post(
+            s,
+            "aggregate",
+            json!({"table":"states","start":0,"end":3072,"interval":3072,"explain":true,
+            "use_block_stats":stats,"aggregates":[["count","*"],["sum",column]]}),
+        )
+    };
+    let total = json!([[0, 3072, 3071 * 3072 / 2]]);
+    let before = query(&s, "watts", true);
+    assert_eq!(before["rows"], total);
+    assert_eq!(before["plan"]["stats_blocks"], 1);
+    let config = format!(
+        "[server]\ndata_dir = {:?}\nlisten = {:?}\n[databases.demo]\nauto_compact_after = 5\n",
+        s.root, s.addr
+    );
+    fs::write(s.root.join("server.toml"), config).unwrap();
+    restart(&mut s);
+    let compacted = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        let status = post(&s, "status", json!({"maintenance_plan":true}));
+        status["maintenance_plan"]["period_publications"]["197001"] == 1
+    });
+    assert!(compacted, "compactor did not publish");
+    for _ in 0..2 {
+        let fast = query(&s, "watts", true);
+        assert_eq!(fast["rows"], total);
+        assert_eq!(fast["plan"]["stats_blocks"], 3, "{fast}");
+        assert_eq!(fast["plan"]["raw_blocks"], 0, "{fast}");
+        assert_eq!(query(&s, "watts", false)["rows"], total);
+        // Rows that predate the column are null, so only the block written
+        // entirely after it can answer from statistics.
+        let extra = query(&s, "extra", true);
+        assert_eq!(extra["rows"], json!([[0, 3072, 2048]]));
+        assert_eq!(extra["plan"]["stats_blocks"], 1, "{extra}");
+        assert_eq!(query(&s, "extra", false)["rows"], extra["rows"]);
+        restart(&mut s);
+    }
+}

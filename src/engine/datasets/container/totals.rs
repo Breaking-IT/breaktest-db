@@ -6,7 +6,7 @@ use super::{Chunk, segments};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use std::sync::LazyLock;
 
-pub(super) fn encode(chunk: &Chunk, columns: &segments::Schema) -> Option<String> {
+pub(super) fn encode<T: Cells + ?Sized>(chunk: &T, columns: &segments::Schema) -> Option<String> {
     static ENABLED: LazyLock<bool> =
         LazyLock::new(|| std::env::var("BREAKTEST_DB_BLOCK_STATS").as_deref() == Ok("1"));
     if !*ENABLED || chunk.len() < 512 {
@@ -15,30 +15,73 @@ pub(super) fn encode(chunk: &Chunk, columns: &segments::Schema) -> Option<String
     build(chunk, columns)
 }
 
-fn build(chunk: &Chunk, columns: &segments::Schema) -> Option<String> {
-    let mut mask = 0u64;
-    let mut sums = Vec::new();
-    for (col, (_, kind)) in columns.iter().enumerate().skip(1).take(63) {
-        let data = chunk.packed_column(col);
+/// Sum of an integer column, or None unless every row has a value.
+pub(super) trait Cells {
+    fn len(&self) -> usize;
+    fn sum(&self, col: usize, kind: &str) -> Option<i128>;
+}
+
+impl Cells for Chunk {
+    fn len(&self) -> usize {
+        Chunk::len(self)
+    }
+    fn sum(&self, col: usize, kind: &str) -> Option<i128> {
+        let data = self.packed_column(col);
         macro_rules! total {
             ($t:ty) => {{
                 let (cells, tail) = data.as_chunks::<{ size_of::<$t>() }>();
-                if !tail.is_empty() || cells.len() != chunk.len() {
-                    continue;
-                }
-                cells
-                    .iter()
-                    .map(|&v| <$t>::from_be_bytes(v) as i128)
-                    .sum::<i128>()
+                (tail.is_empty() && cells.len() == Chunk::len(self)).then(|| {
+                    cells
+                        .iter()
+                        .map(|&v| <$t>::from_be_bytes(v) as i128)
+                        .sum::<i128>()
+                })
             }};
         }
-        let wide = match kind.as_str() {
+        match kind {
             "bigint" => total!(i64),
             "integer" => total!(i32),
             "smallint" => total!(i16),
             "uint32" => total!(u32),
             "uint64" => total!(u64),
-            _ => continue,
+            _ => None,
+        }
+    }
+}
+
+// Compaction decodes small blocks into rows before combining them.
+impl Cells for [crate::Row] {
+    fn len(&self) -> usize {
+        <[crate::Row]>::len(self)
+    }
+    fn sum(&self, col: usize, kind: &str) -> Option<i128> {
+        macro_rules! total {
+            ($t:ty) => {
+                self.iter()
+                    .map(|row| {
+                        let cell = row[col].as_deref()?.try_into().ok()?;
+                        Some(<$t>::from_be_bytes(cell) as i128)
+                    })
+                    .sum()
+            };
+        }
+        match kind {
+            "bigint" => total!(i64),
+            "integer" => total!(i32),
+            "smallint" => total!(i16),
+            "uint32" => total!(u32),
+            "uint64" => total!(u64),
+            _ => None,
+        }
+    }
+}
+
+fn build<T: Cells + ?Sized>(chunk: &T, columns: &segments::Schema) -> Option<String> {
+    let mut mask = 0u64;
+    let mut sums = Vec::new();
+    for (col, (_, kind)) in columns.iter().enumerate().skip(1).take(63) {
+        let Some(wide) = chunk.sum(col, kind) else {
+            continue;
         };
         if let Ok(sum) = i64::try_from(wide) {
             mask |= 1 << col;

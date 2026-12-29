@@ -77,6 +77,11 @@ impl Dataset {
             let raw = key.strip_suffix("/0").and_then(|name| self.plans.get(name));
             let mut rows = vec![];
             let mut bytes = 0;
+            // Appended columns never change the exact totals of older ones.
+            let copy = |tx: &mut Transaction, data: &[u8], node: &Node, edges: &[u8]| {
+                let totals = node.totals.clone();
+                tx.append_indexed(period, key, node.lo, node.hi, data, edges, totals)
+            };
             let limit = self.profile.settings.max_block_rows;
             view.walk(
                 &self.root,
@@ -90,10 +95,10 @@ impl Dataset {
                 |_, _, _| true,
                 |data, _, _, node, edges| {
                     let Some(plan) = raw else {
-                        return tx.append_frame(period, key, node.lo, node.hi, data, edges);
+                        return copy(&mut tx, data, node, edges);
                     };
                     if rows.is_empty() && codec::adaptive::project::verified_rows(data)? >= limit {
-                        return tx.append_frame(period, key, node.lo, node.hi, data, edges);
+                        return copy(&mut tx, data, node, edges);
                     }
                     let mut result = Ok(());
                     codec::read_stream(data, |row| {
@@ -106,7 +111,7 @@ impl Dataset {
                             .sum::<usize>();
                         rows.push(row);
                         if rows.len() >= limit || bytes >= 4 << 20 {
-                            result = tx.block(period, key, &rows, &plan.columns, &[]);
+                            result = tx.raw_block(period, key, &rows, &plan.columns);
                             rows.clear();
                             bytes = 0;
                         }
@@ -115,7 +120,7 @@ impl Dataset {
                 },
             )?;
             if !rows.is_empty() {
-                tx.block(period, key, &rows, &raw.unwrap().columns, &[])?;
+                tx.raw_block(period, key, &rows, &raw.unwrap().columns)?;
             }
         }
         tx.close()?;
@@ -157,5 +162,20 @@ impl Dataset {
         *preview = None;
         self.state.lock().unwrap().compact_attempts.remove(&period);
         self.publish_compaction(next)
+    }
+}
+
+impl Transaction<'_> {
+    // Rebuilt raw blocks carry the same optional totals as flushed ones.
+    fn raw_block(
+        &mut self,
+        period: u32,
+        key: &str,
+        rows: &[crate::Row],
+        columns: &segments::Schema,
+    ) -> Result<()> {
+        let (min, max, data) = Self::encode_block(rows, columns);
+        let totals = totals::encode(rows, columns);
+        self.append_indexed(period, key, min, max, &data, &[], totals)
     }
 }
