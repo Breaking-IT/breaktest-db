@@ -2600,3 +2600,45 @@ fn amsterdam_days_use_civil_midnight_and_exact_counter_endpoints() {
         assert!(call(&db, "aggregate", &q).is_err());
     }
 }
+
+#[test]
+fn parallel_calendar_totals_cover_the_whole_local_day() {
+    let dir = Temp::new("calendar-parallel");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    call(&db, "create", &spec).unwrap();
+    // Two rows per block, enough blocks to share the scan between workers.
+    // Each Amsterdam day includes the last one or two hours of a UTC day.
+    for (start, hours) in [(1737759600i64, 24), (1743289200, 23), (1761429600, 25)] {
+        let end = start + hours * 3600;
+        let rows = (start..end)
+            .step_by(60)
+            .map(|t| json!([t, 1, if t % 120 == 0 { "a" } else { "b" }]))
+            .collect::<Vec<_>>();
+        let n = rows.len();
+        append(&db, Value::Array(rows));
+        call(&db, "flush", &json!({})).unwrap();
+        for aggregates in [
+            json!([["sum", "watts"], ["count", "*"]]),
+            json!([["sum", "watts"], ["count", "*"], ["max", "watts"]]),
+        ] {
+            let mut q = json!({"table":"points","calendar":"day","timezone":"Europe/Amsterdam",
+                "start":start,"end":end,"aggregates":aggregates,"explain":true});
+            let total = call(&db, "aggregate", &q).unwrap();
+            assert_eq!(total["rows"].as_array().unwrap().len(), 1);
+            assert_eq!(total["rows"][0].as_array().unwrap()[..3], [json!(start), json!(n), json!(n)]);
+            if aggregates.as_array().unwrap().len() == 2 {
+                assert!(total["plan"]["scan_workers"].as_u64().unwrap() > 1);
+            }
+            q["group_by"] = json!(["state"]);
+            let groups = call(&db, "aggregate", &q).unwrap();
+            let groups = groups["rows"].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            for row in groups {
+                assert_eq!(row.as_array().unwrap()[0], json!(start));
+                assert_eq!(row.as_array().unwrap()[2..4], [json!(n / 2), json!(n / 2)]);
+            }
+        }
+    }
+}
