@@ -108,3 +108,23 @@ func TestAnalyticsAndRawColumns(t *testing.T) {
 		t.Fatal("unexpected projected table")
 	}
 }
+
+func TestCalendarCounterDelta(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/datasets/shop/status" {
+			fmt.Fprint(w, shopStatus)
+			return
+		}
+		var p map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p["calendar"] != "day" || p["timezone"] != "Europe/Amsterdam" || p["interval"] != nil || !reflect.DeepEqual(p["aggregates"], []any{[]any{"counter_delta", "duration_ms"}}) {
+			t.Errorf("unexpected calendar payload %v", p)
+		}
+		fmt.Fprint(w, `{"columns":["time","counter_delta_duration_ms"],"times":[1743289200000],"groups":[[]],"offsets":[0,1],"group_ids":[0],"values":[[-5]]}`)
+	}))
+	defer srv.Close()
+	d := source{cfg: config{Datasets: "shop"}, http: srv.Client(), base: srv.URL, token: "reader"}
+	f, err := d.execute(context.Background(), backend.DataQuery{TimeRange: backend.TimeRange{From: time.Unix(1743289200, 0), To: time.Unix(1743372000, 0)}, JSON: json.RawMessage(`{"table":"checkout","calendarZone":"Europe/Amsterdam","aggregates":[["counter_delta","duration_ms"]]}`)})
+	if err != nil || f == nil || *f.Fields[1].At(0).(*float64) != -5 {
+		t.Fatal(err)
+	}
+}

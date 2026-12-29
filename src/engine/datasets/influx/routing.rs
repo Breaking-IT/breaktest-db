@@ -7,7 +7,7 @@ pub(in crate::engine::datasets) struct Writer {
     pub(in crate::engine::datasets) dataset: String,
     pub(in crate::engine::datasets) token: String,
     pub(in crate::engine::datasets) route: Option<Route>,
-    pub(super) stats: Arc<Stats>,
+    pub(in crate::engine::datasets) stats: Arc<Stats>,
 }
 
 #[derive(Deserialize)]

@@ -2553,3 +2553,110 @@ fn weighted_options_edges_and_overflow() {
         assert!(call(&db, "aggregate", &q).is_err());
     }
 }
+
+#[test]
+fn amsterdam_days_use_civil_midnight_and_exact_counter_endpoints() {
+    let dir = Temp::new("calendar");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    spec["aggregate_rollups"] = json!({"points":{"fields":["watts"],"intervals":[3600]}});
+    call(&db, "create", &spec).unwrap();
+    for (start, end) in [(1743289200i64, 1743372000i64), (1761429600, 1761519600)] {
+        let duration = end - start;
+        let base = 9007199254740993i64;
+        append(
+            &db,
+            json!([
+                [end, 12, "a"],
+                [start, base, "a"],
+                [start + 1, base + duration, "a"],
+                [end - 1, base - 3, "a"],
+                [start - 1, 99, "a"]
+            ]),
+        );
+        let mut q = json!({"table":"points","calendar":"day","timezone":"Europe/Amsterdam","start":start-1,"end":end+1,"explain":true,
+            "aggregates":[["counter_delta","watts"],["delta","watts"],["rate","watts"],["count","*"]]});
+        for persisted in [false, true] {
+            if persisted {
+                call(&db, "flush", &json!({})).unwrap();
+            }
+            let result = call(&db, "aggregate", &q).unwrap();
+            assert_eq!(
+                result["rows"],
+                json!([
+                    [start - 86400, 0, 0, 0.0, 1],
+                    [
+                        start,
+                        -3,
+                        duration + 3,
+                        (duration + 3) as f64 / duration as f64,
+                        3
+                    ],
+                    [end, 0, 0, 0.0, 1]
+                ])
+            );
+            assert_eq!(result["plan"]["interval"], 3600);
+            let mut grouped = q.clone();
+            grouped["group_by"] = json!(["state"]);
+            grouped["format"] = json!("columnar");
+            let result = call(&db, "aggregate", &grouped).unwrap();
+            assert_eq!(result["times"], json!([start - 86400, start, end]));
+            assert_eq!(result["values"][0], json!([0, -3, 0]));
+        }
+        q["interval"] = json!(86400);
+        assert!(call(&db, "aggregate", &q).is_err());
+        q.as_object_mut().unwrap().remove("interval");
+        q["timezone"] = json!("bogus");
+        assert!(call(&db, "aggregate", &q).is_err());
+    }
+}
+
+#[test]
+fn parallel_calendar_totals_cover_the_whole_local_day() {
+    let dir = Temp::new("calendar-parallel");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    call(&db, "create", &spec).unwrap();
+    // Two rows per block, enough blocks to share the scan between workers.
+    // Each Amsterdam day includes the last one or two hours of a UTC day.
+    for (start, hours) in [(1737759600i64, 24), (1743289200, 23), (1761429600, 25)] {
+        let end = start + hours * 3600;
+        let rows = (start..end)
+            .step_by(60)
+            .map(|t| json!([t, 1, if t % 120 == 0 { "a" } else { "b" }]))
+            .collect::<Vec<_>>();
+        let n = rows.len();
+        append(&db, Value::Array(rows));
+        call(&db, "flush", &json!({})).unwrap();
+        for aggregates in [
+            json!([["sum", "watts"], ["count", "*"]]),
+            json!([["sum", "watts"], ["count", "*"], ["max", "watts"]]),
+        ] {
+            let mut q = json!({"table":"points","calendar":"day","timezone":"Europe/Amsterdam",
+                "start":start,"end":end,"aggregates":aggregates,"explain":true});
+            // Scan workers are shared with other tests and may all be busy.
+            // Retry for a parallel scan, but every plan must be correct.
+            for _ in 0..50 {
+                let total = call(&db, "aggregate", &q).unwrap();
+                assert_eq!(total["rows"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    total["rows"][0].as_array().unwrap()[..3],
+                    [json!(start), json!(n), json!(n)]
+                );
+                if total["plan"]["scan_workers"].as_u64().unwrap() > 1 {
+                    break;
+                }
+            }
+            q["group_by"] = json!(["state"]);
+            let groups = call(&db, "aggregate", &q).unwrap();
+            let groups = groups["rows"].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            for row in groups {
+                assert_eq!(row.as_array().unwrap()[0], json!(start));
+                assert_eq!(row.as_array().unwrap()[2..4], [json!(n / 2), json!(n / 2)]);
+            }
+        }
+    }
+}

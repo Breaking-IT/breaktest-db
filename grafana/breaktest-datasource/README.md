@@ -172,3 +172,7 @@ uses a local release binary and temporary dataset and run. It verifies
 scoped access, then reads 50,000 requests through the Grafana backend
 both live and after sealing. It requires the Go toolchain and Python on
 a Unix host.
+
+### Local energy days
+
+Select **Calendar days** in aggregate mode and enter an IANA zone (default `Europe/Amsterdam`). Saved queries use `calendarZone`. The server chooses UTC boundaries for each local midnight. This mode clears fixed interval, origin, calculations, comparison and fill. Select `counter_delta` for last minus first within each bucket. It preserves negative changes. Use `increase` when you need reset handling. Both features require the matching database server.

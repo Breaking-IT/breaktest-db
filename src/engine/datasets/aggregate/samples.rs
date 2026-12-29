@@ -339,7 +339,7 @@ impl Samples {
         owner: usize,
         slots: impl Iterator<Item = (&'a (i64, crate::Row), &'a usize)>,
         metrics: &mut [Metric],
-        seconds: f64,
+        seconds: impl Fn(i64) -> f64,
         ticks: f64,
     ) -> Result<()> {
         match self {
@@ -455,7 +455,7 @@ impl Samples {
                 float,
             } => {
                 let mut previous = std::collections::HashMap::new();
-                for ((_, key), &slot) in slots {
+                for ((time, key), &slot) in slots {
                     let Some(bucket) = values.get_mut(slot).filter(|v| !v.is_empty()) else {
                         continue;
                     };
@@ -480,7 +480,7 @@ impl Samples {
                             metrics,
                             id,
                             slot,
-                            json!(if rate { sum / seconds } else { sum }),
+                            json!(if rate { sum / seconds(*time) } else { sum }),
                         )?;
                     }
                 }

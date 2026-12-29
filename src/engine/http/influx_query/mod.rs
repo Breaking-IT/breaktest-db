@@ -118,7 +118,7 @@ pub(super) fn respond(
         })
         .map_err(|_| "429 Influx query busy")?;
     let _slot = Slot;
-    let store = db.datasets.get_or_init(Default::default);
+    let store = db.store();
     let mut layouts = BTreeMap::new();
     if let Some(id) = legacy.filter(|id| crate::engine::datasets::valid(id)) {
         layouts.insert(id.clone(), (id, QueryLayout::legacy()));
@@ -135,8 +135,9 @@ pub(super) fn respond(
         }
     }
     layouts.retain(|_, (id, _)| {
-        database::dataset_reader(store, &format!("/datasets/{id}/query"), &token)
+        database::dataset_reader(&store, &format!("/datasets/{id}/query"), &token)
     });
+    drop(store);
     if layouts.is_empty() {
         return Err("401 dataset reader required".into());
     }

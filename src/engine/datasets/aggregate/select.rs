@@ -63,10 +63,7 @@ impl Report {
         };
         add(q.start, lo);
         for &time in replay {
-            add(
-                time.max(q.start),
-                time.saturating_add(q.interval).min(q.end),
-            );
+            add(time.max(q.start), q.upper(time).min(q.end));
         }
         add(hi, q.end);
         if (!sparse_scan && ranges.len() > 64) || ranges.as_slice() == [(q.start, q.end)] {
@@ -246,6 +243,7 @@ impl Query<'_> {
         let mut result = json!({"executed":false,"bucket_interval":self.interval,"projected_columns":projected,
             "candidate_interval":candidate.map(|c|c.width),"raw_reason":reason,
             "retained_ranges":self.retained.len()});
+        self.describe(&mut result);
         if let Some(r) = resolution {
             result["resolution"] = r;
         }
@@ -272,7 +270,11 @@ impl Query<'_> {
                     break;
                 }
                 let phase = origin.rem_euclid(width);
-                if (exact && width != self.interval)
+                // Every local midnight must coincide with a stored boundary.
+                // Float continuations are only valid for a single fixed bucket.
+                if self.days.as_ref().is_some_and(|edges| {
+                    exact || edges.iter().any(|t| t.rem_euclid(width) != phase)
+                }) || (exact && width != self.interval)
                     || self.interval % width != 0
                     || self.origin.rem_euclid(width) != phase
                 {
@@ -365,6 +367,7 @@ impl Query<'_> {
         choice: &Choice,
         replay: &mut BTreeSet<i64>,
     ) -> Result<()> {
+        let upper = self.upper(time);
         for &idx in &self.fields[col] {
             let m = &mut self.metrics[idx];
             let state = &mut m.states[slot];
@@ -404,10 +407,7 @@ impl Query<'_> {
                     if matches!(m.op, Sum | Avg) {
                         // Each continuation covers a subset of earlier samples
                         // in this exact bucket. Equal counts prove full coverage.
-                        let retained = self
-                            .retained
-                            .iter()
-                            .any(|&(a, b)| time <= b && time.saturating_add(self.interval) > a);
+                        let retained = self.retained.iter().any(|&(a, b)| time <= b && upper > a);
                         if retained {
                             // A zero prior begins a new independent chain. A continuation
                             // replaces that chain's sum without losing earlier chains.
@@ -451,7 +451,7 @@ impl Query<'_> {
                             && (conflicting_zero
                                 || matches!(choice.source, Source::Dimension(_))
                                 || time < choice.lo
-                                || time.saturating_add(self.interval) > choice.hi)
+                                || upper > choice.hi)
                         {
                             replay.insert(time);
                         }

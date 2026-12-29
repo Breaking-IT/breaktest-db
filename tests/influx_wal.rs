@@ -13,6 +13,8 @@ mod modes;
 mod routes;
 #[path = "influx_wal/readers.rs"]
 mod readers;
+#[path = "influx_wal/operations.rs"]
+mod operations;
 
 use serde_json::{Value, json};
 use std::{
