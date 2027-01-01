@@ -1,0 +1,5 @@
+time,room,temperature,online
+2026-01-01T10:00:00Z,kitchen,20.0,true
+2026-01-01T10:00:00Z,office,19.5,true
+2026-01-01T10:00:30Z,kitchen,21.0,true
+2026-01-01T10:00:30Z,office,,false

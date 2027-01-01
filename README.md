@@ -2,6 +2,8 @@
 
 BreakTest DB is an embedded and standalone time-series database for application-defined data. The optional BreakTest workload adds performance tests and monitoring. The HTTP service and in-process Rust library share a storage engine. No external database is required.
 
+This worktree includes [SQL and the CLI](docs/sql.md), [CSV and Python](docs/csv-python.md), [driver integrations](docs/interop.md) and [DB Studio](docs/studio.md). Run `cargo run --locked --features studio -- studio --demo` for an isolated demo. The [v0.6.0 integration report](docs/release-060-integration.md) covers recovery checks and performance.
+
 **[Documentation](docs/README.md)** · [Install](docs/install.md) · [Server configuration](docs/configuration.md) · [Your first dataset](docs/first-dataset.md) · [Query methods](docs/queries.md) · [Grafana](grafana/breaktest-datasource/README.md) · [BreakTest runs](docs/runs.md) · [Embed in Rust](docs/embedded.md)
 
 ## Choose a workload

@@ -82,7 +82,7 @@ impl<'a> Query<'a> {
             && self
                 .metrics
                 .iter()
-                .all(|m| m.op == Count || (m.op == Sum && !m.float))
+                .all(|m| m.op == Count || (matches!(m.op, Sum | Avg) && !m.float))
             && self.fields[0]
                 .iter()
                 .all(|&id| self.metrics[id].op == Count)
@@ -121,7 +121,7 @@ impl<'a> Query<'a> {
                 for &id in ids {
                     let metric = &mut self.metrics[id];
                     metric.states[slot].count += rows;
-                    if metric.op == Sum {
+                    if matches!(metric.op, Sum | Avg) {
                         metric.states[slot].integer += sum;
                     }
                 }
@@ -142,7 +142,7 @@ impl<'a> Query<'a> {
         if self
             .metrics
             .iter()
-            .any(|m| !(m.op == Count || (m.op == Sum && !m.float)))
+            .any(|m| !(m.op == Count || (matches!(m.op, Sum | Avg) && !m.float)))
             || self.lower(self.start)? != self.lower(self.end - 1)?
         {
             return Ok(false);

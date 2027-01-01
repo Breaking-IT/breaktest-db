@@ -364,10 +364,77 @@ impl Service {
         self.dispatch_input(path,h,body,wire,None)
     }
 
+    #[cfg(feature = "run-sql")]
+    #[cold]
+    #[inline(never)]
+    fn active_runs(&self) -> Result<Value> {
+        // Release the registry lock before consulting any run state.
+        let runs: Vec<_> = self.runs.lock().unwrap().iter()
+            .map(|(id, run)| (id.clone(), run.clone())).collect();
+        let mut active = Vec::new();
+        for (id, run) in runs {
+            let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
+            if !state.sealed && !state.halted {
+                active.push(json!({"run_id":id,"sealed":false}));
+            }
+        }
+        Ok(json!({"runs":active}))
+    }
+
+    // Keep SQL parsing and planning out of the producer and native query dispatcher.
+    #[cfg(feature = "run-sql")]
+    #[inline(never)]
+    fn run_sql(&self, id: &str, body: &[u8]) -> Result<Value> {
+        // An SQL reader must never recover a writer or create gaps on disk.
+        let resident = self.resident(id);
+        if resident.is_none() && bundle::locate(&self.root.join(id)).is_none() {
+            return Err("404 no active or published run".into());
+        }
+        let request: Value = serde_json::from_slice(body).map_err(|_| "400 JSON")?;
+        let sql = request["sql"].as_str().ok_or("400 expected SQL")?;
+        crate::engine::memory::admit("/query")?;
+        // Catalog navigation and EXPLAIN need only the static schema.
+        // Restore a reader only when the plan actually scans this run.
+        crate::engine::datasets::run_sql(sql, |q, visit| {
+            let run = match resident { Some(r) => r, None => self.load(id)? };
+            let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
+            if state.halted { return Err("409 run unavailable".into()); }
+            let result = if q["response_only"] == true || (q["allow_partials"] == true && state.has_request_aggregates()) {
+                let snapshot = match state.response_snapshot(q) {
+                    // Sealed runs can stream descriptors without a snapshot.
+                    Err(e) if state.sealed && e.starts_with("413 ") => return state.scan_run_sql(q, visit),
+                    other => other?,
+                };
+                drop(state);
+                metric_charts::guarded(|| snapshot(visit))
+            } else {
+                if state.sealed { return state.scan_run_sql(q, visit); }
+                let snapshot = state.live_sql_snapshot(q)?;
+                drop(state);
+                metric_charts::guarded(|| snapshot(visit))
+            };
+            if directory_identity(&run.directory) != Some(run.directory_identity) {
+                return Err("409 run changed during read; retry".into());
+            }
+            result
+        })
+    }
     fn dispatch_input(&self, path: &str, h: &HashMap<String, String>, body: &[u8], mut wire: Option<&mut Vec<u8>>, typed: Option<&bt_ingest::Batch>) -> Result<Value> {
         let (token,admin)=self.authorize(h)?;
         #[cfg(feature = "server")]
         if matches!(path,"/metrics"|"/admin/reload") { return self.manage(path,admin,body); }
+        #[cfg(feature = "sql")]
+        if path == "/sql" || (path.starts_with("/datasets/") && path.ends_with("/sql")) {
+            let scope = path.strip_prefix("/datasets/").and_then(|p| p.strip_suffix("/sql"));
+            if !admin {
+                #[cfg(feature = "server")]
+                if scope.is_none() || !crate::engine::database::dataset_reader(&self.store(),path,token) { return Err("403 admin required".into()); }
+                #[cfg(not(feature = "server"))]
+                return Err("403 admin required".into());
+            }
+            return self.store()
+                .sql(&self.root, scope, body, self.readonly, admin, wire);
+        }
         if path.starts_with("/datasets/") {return self.dataset(path,body,wire,token,admin);}
         #[cfg(feature = "server")]
         if path.starts_with("/monitoring/") || path == "/ingest/batch" || path.starts_with("/upsert/") {
@@ -408,6 +475,11 @@ impl Service {
             return Ok(
                 json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v2","readable_bundle_versions":[1,2,3,4,5],"readable_live_versions":[1,2],"compact_request_columns":false,"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
             );
+        }
+        #[cfg(feature = "run-sql")]
+        if path == "/runs/active" {
+            if !admin { return Err("403 admin required".into()); }
+            return self.active_runs();
         }
         if path == "/runs/list" {
             if !admin {
@@ -527,6 +599,11 @@ impl Service {
         let id = parts[2];
         if !valid_id(id) {
             return Err("400 run id".into());
+        }
+        #[cfg(feature = "run-sql")]
+        if parts[3..] == ["sql"] {
+            if !admin { return Err("403 admin required".into()); }
+            return self.run_sql(id, body);
         }
         if parts[3..] == ["compare"] {
             if !admin {return Err("403 admin required".into());}

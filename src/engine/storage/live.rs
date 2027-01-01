@@ -2876,3 +2876,29 @@ fn filtered_request_blocks_preserve_scan_order_and_manifest_fallback() {
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(feature="run-sql")]
+impl LiveFiles {
+    pub(in crate::engine) fn snapshot_projected<const LIMITED: bool>(
+        &self, name: &str, start: i64, end: i64, selected: &[usize],
+        series: Option<&dyn Fn(usize) -> bool>, mut budget: usize,
+    ) -> Option<ScanPlan> {
+        let mut plan = self.plan_blocks(name,start,end,selected);
+        if LIMITED {
+            budget = budget.checked_sub(plan.disk.capacity()*size_of::<ReadBlock>())?;
+            budget = budget.checked_sub(plan.packed.capacity()*64)?;
+        }
+        if let Some(accept) = series && self.series.rows.len() <= 4096 {
+            let ids: Vec<_> = (0..self.series.rows.len()).filter(|&i|accept(i)).map(|i|i as u32).collect();
+            plan.disk.retain(|b| may_match_series(b.series.as_ref(), &ids));
+        }
+        self.scan_aux(name,start,end,Some(selected),|row|{
+            if LIMITED {
+                budget = budget.saturating_sub(64+row.capacity()*size_of::<Option<Vec<u8>>>()+row.iter().flatten().map(Vec::capacity).sum::<usize>());
+                if budget==0{return}
+            }
+            plan.memory.push(row);
+        });
+        (budget>0).then_some(plan)
+    }
+}

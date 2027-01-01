@@ -737,3 +737,26 @@ impl Embedded {
         self.0.db.storage_stats(id)
     }
 }
+
+#[cfg(feature = "csv")]
+impl Embedded {
+    /// Stream one generic table snapshot in storage order, with a CSV header.
+    pub fn export_csv(&self, database: &str, table: &str, out: &mut dyn std::io::Write) -> Result<()> {
+        self.0.store()
+            .export_csv(&self.0.root, database, table, self.0.readonly, out)
+    }
+}
+
+#[cfg(feature = "parquet-export")]
+impl Embedded {
+    /// Write one typed Parquet snapshot in storage order, including pending samples.
+    pub fn export_parquet(
+        &self,
+        database: &str,
+        table: &str,
+        out: &mut (dyn std::io::Write + Send),
+    ) -> Result<()> {
+        self.0.store()
+            .export_parquet(&self.0.root, database, table, self.0.readonly, out)
+    }
+}

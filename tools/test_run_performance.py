@@ -125,6 +125,17 @@ class RunPerformance(unittest.TestCase):
         self.assertIn(">5% | 16/16 | review", summary)
         self.assertEqual(failures, ["embedded.peak_mib"])
 
+    def test_optional_aggregate_latency(self):
+        for metric in ("aggregate_us", "grouped_us"):
+            samples = series()
+            for key, rows in samples.items():
+                for row in rows:
+                    row[metric] = 101 if key == "server_profile" else 100
+            self.assertEqual(report(samples)[1], [f"server.{metric}"])
+            del samples["embedded_base"][0][metric]
+            with self.assertRaises(ValueError):
+                report(samples)
+
     def test_bad_samples(self):
         for key, value in [
             ("cpu_ms", 0),

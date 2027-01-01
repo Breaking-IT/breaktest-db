@@ -646,6 +646,14 @@ fn selective_delete_snapshot_and_restart() {
     let execute = json!({"dry_run":false,"confirmation":preview["confirmation"]});
     call(&db, "delete", &execute).unwrap();
     let verify = |db: &Embedded| {
+        #[cfg(feature="sql")]
+        {
+            let sql = |sql:&str| call(db,"sql",&json!({"sql":sql})).unwrap()["rows"].clone();
+            assert_eq!(sql("SELECT count(*),sum(watts) FROM points"), json!([[4,85]]));
+            assert_eq!(sql("SELECT watts FROM points WHERE state = 'tmp-a' ORDER BY time DESC LIMIT 2"), json!([[77],[1]]));
+            assert_eq!(sql("SELECT watts FROM points WHERE state = 'tmp-b'"), json!([]));
+        }
+
         assert_eq!(
             call(db, "aggregate", &q).unwrap()["rows"],
             json!([[0, 4, 85]])
@@ -2659,4 +2667,555 @@ fn parallel_calendar_totals_cover_the_whole_local_day() {
             }
         }
     }
+}
+
+
+#[test]
+fn raw_selection_and_text_membership_across_flushes() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(&format!("raw-selection-{mode}"));
+        let db = dir.db(false);
+        call(&db, "create", &profile(mode)).unwrap();
+        append(&db, json!([[1,90,"a"],[3,100,"a"],[4,99,"b"],[5,98,"c"]]));
+        call(&db, "flush", &json!({})).unwrap();
+        append(&db, json!([[2,91,"a"],[3,null,"a"],[4,97,"b"],[6,100,"a"]]));
+        let mut q = json!({"table":"points","start":1,"end":6,"latest_by":["state"]});
+        let check_rows = || {
+            let v = call(&db, "query", &q).unwrap();
+            assert_eq!(v["rows"], json!([[3,null,"a"],[4,97,"b"],[5,98,"c"]]));
+        };
+        check_rows();
+        call(&db, "flush", &json!({})).unwrap();
+        check_rows();
+        q = json!({"table":"points","start":1,"end":6,
+                   "filters":[["state","eq","a"],["watts","gt",90]]});
+        let v = call(&db, "query", &q).unwrap();
+        assert_eq!(v["rows"], json!([[2,91,"a"],[3,100,"a"]]));
+        q["filters"] = json!([["watts","gt","90"]]);
+        assert!(call(&db, "query", &q).is_err());
+        q["interval"] = json!(10);
+        q["aggregates"] = json!([["count","*"],["max","watts"]]);
+        q["filters"] = json!([["state","in",["b","c","b"]]]);
+        let v = call(&db, "aggregate", &q).unwrap();
+        assert_eq!(v["rows"], json!([[0,3,99]]));
+        q["filters"] = json!([["state","in",[]]]);
+        assert!(call(&db, "aggregate", &q).is_err());
+    }
+}
+
+
+#[test]
+fn descending_limit_skips_empty_buckets() {
+    let dir = Temp::new("descending");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[33,5,"a"],[1,2,"b"],[19,7,"b"],[31,8,"a"]]));
+    let mut q = json!({"table":"points","start":0,"end":100,"interval":10,
+                       "aggregates":[["max","watts"]],"order":"desc","limit":2});
+    let v = call(&db, "aggregate", &q).unwrap();
+    assert_eq!(v["rows"], json!([[30,8],[10,7]]));
+    q["limit"] = json!(0);
+    assert!(call(&db, "aggregate", &q).is_err());
+}
+
+
+#[test]
+fn typed_group_slots_preserve_null_keys_order_and_endpoint_ties() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(&format!("typed-slots-{mode}"));
+        let db = dir.db(false);
+        let mut spec = profile(mode);
+        spec["settings"]["max_block_rows"] = json!(64);
+        spec["tables"]["points"] = json!([
+            ["time", "timestamp_s", false],
+            ["v", "float64", true],
+            ["n", "int16", true],
+            ["label", "text", true],
+            ["uid", "uint64", true],
+            ["ratio", "float32", true],
+            ["tag", "text", true],
+            ["ok", "boolean", true]
+        ]);
+        call(&db, "create", &spec).unwrap();
+        let data = (0..1024i64)
+            .map(|i| {
+                json!([
+                    (i * 37) % 120,
+                    (i % 7 != 0).then_some((i - 101) as f64 / 4.0),
+                    ([None, Some(-32768), Some(0), Some(19)][i as usize % 4]),
+                    ([None, Some(""), Some("rack")][i as usize % 3]),
+                    ([Some(u64::MAX), Some(0), None][(i / 4) as usize % 3]),
+                    (i % 9 != 0).then_some(i as f32 / 8.0),
+                    if i % 2 == 0 { "a" } else { "b" },
+                    (i % 3 != 0).then_some(i % 2 == 0)
+                ])
+            })
+            .collect();
+        append(&db, Value::Array(data));
+        let mut probes = vec![];
+        for dims in [
+            json!(["n"]),
+            json!(["label"]),
+            json!(["uid", "label", "n"]),
+            json!(["label", "tag"]),
+            json!(["ok", "label"]),
+        ] {
+            let base = json!({"table":"points","start":3,"end":118,"interval":17,"origin":23,
+                "group_by":dims,"use_rollups":false,
+                "aggregates":[["count","*"],["count","n"],["avg","v"],["sum","ratio"],["first","v"],
+                    ["last","v"],["last","uid"],["first","n"],["max","n"],["min","uid"]]});
+            probes.push(base.clone());
+            let mut filtered = base.clone();
+            filtered["filters"] = json!([
+                ["v", "is_not_null"],
+                ["tag", "eq", "b"],
+                ["n", "is_not_null"]
+            ]);
+            probes.push(filtered);
+            let mut columnar = base;
+            columnar["format"] = json!("columnar");
+            probes.push(columnar);
+        }
+        let read = || {
+            probes
+                .iter()
+                .map(|q| call(&db, "aggregate", q).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let pending = read();
+        call(&db, "flush", &json!({})).unwrap();
+        for (i, (a, b)) in pending.iter().zip(read()).enumerate() {
+            assert_eq!(a, &b, "{} {}", mode, probes[i]);
+        }
+    }
+}
+
+
+#[test]
+fn typed_endpoints_skip_nulls_and_choose_first_and_last_at_equal_times() {
+    let dir = Temp::new("endpoint-ties");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1] = json!(["watts", "float64", true]);
+    call(&db, "create", &spec).unwrap();
+    let q = json!({"table":"points","start":0,"end":10,"interval":10,
+        "group_by":["state"],"aggregates":[["first","watts"],["last","watts"],["count","watts"]]});
+    for rows in [
+        json!([[4, 1, "a"], [3, null, "a"], [4, 2, "a"], [3, null, "b"]]),
+        json!([[4, 3, "a"], [5, null, "a"]]),
+    ] {
+        append(&db, rows);
+        call(&db, "flush", &json!({})).unwrap();
+    }
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, "a", 1.0, 3.0, 3], [0, "b", null, null, 0]])
+    );
+    append(&db, json!([[4, 4, "a"]]));
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"][0],
+        json!([0, "a", 1.0, 4.0, 4])
+    );
+}
+
+
+#[test]
+fn grouped_block_bounds_respect_partial_ranges_buckets_and_nulls() {
+    let dir = Temp::new("grouped-bounds");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    // Blocks of two rows. Include a constant key, a crossing of the
+    // bucket boundary, two null keys and a partially selected block.
+    append(
+        &db,
+        json!([
+            [1, 100, "a"],
+            [2, 1, "a"],
+            [3, 2, "a"],
+            [4, 3, "a"],
+            [9, 4, "a"],
+            [10, 5, "a"],
+            [11, 6, null],
+            [12, 7, null],
+            [13, 8, "a"],
+            [14, 100, "a"]
+        ]),
+    );
+    call(&db, "flush", &json!({})).unwrap();
+    let mut q = json!({"table":"points","start":2,"end":14,"interval":10,"origin":0,
+        "group_by":["state"],"aggregates":[["count","*"],["sum","watts"]]});
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, "a", 4, 10], [10, null, 2, 13], [10, "a", 2, 13]])
+    );
+    q.as_object_mut().unwrap().remove("group_by");
+    q["filters"] = json!([["state", "eq", "a"]]);
+    assert_eq!(
+        call(&db, "aggregate", &q).unwrap()["rows"],
+        json!([[0, 4, 10], [10, 2, 13]])
+    );
+}
+
+
+#[test]
+fn cached_bucket_runs_preserve_origin_offsets_ranges_and_disorder() {
+    let dir = Temp::new("bucket-runs");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["max_block_rows"] = json!(64);
+    call(&db, "create", &spec).unwrap();
+    append(
+        &db,
+        json!([
+            [23, 9, "a"],
+            [3, 1, "a"],
+            [13, null, "a"],
+            [1, 2, "a"],
+            [10, 7, "a"],
+            [20, 5, "a"]
+        ]),
+    );
+    let mut checks = vec![];
+    for (start, end, interval, origin) in [
+        (0, 30, 10, 0),
+        (0, 30, 10, 3),
+        (0, 30, 10, -7),
+        (3, 23, 10, 3),
+        (0, 30, 5, 0),
+    ] {
+        for extra in [
+            json!({}),
+            json!({"group_by":["state"]}),
+            json!({"filters":[["state","not_in",["b","c"]]]}),
+        ] {
+            let mut query = json!({"table":"points","start":start,"end":end,"interval":interval,"origin":origin,
+                "aggregates":[["count","*"],["count","watts"],["avg","watts"],["sum","watts"]]});
+            query
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            checks.push((query.clone(), call(&db, "aggregate", &query).unwrap()));
+        }
+    }
+    for (start, end, interval) in [(0, 30, 30), (3, 23, 30), (0, 30, 10)] {
+        let q = json!({"table":"points","start":start,"end":end,"interval":interval,
+            "aggregates":[["count","*"],["first","time"],["last","time"]]});
+        checks.push((q.clone(), call(&db, "aggregate", &q).unwrap()));
+    }
+    call(&db, "flush", &json!({})).unwrap();
+    for _ in 0..2 {
+        for (q, expected) in &checks {
+            assert_eq!(call(&db, "aggregate", q).unwrap(), *expected, "{q}");
+        }
+    }
+}
+
+
+#[test]
+fn uniform_and_mixed_frames_match_pending_filters_and_group_slots() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(&format!("frame-spans-{mode}"));
+        let db = dir.db(false);
+        let mut spec = profile(mode);
+        spec["tables"]["points"] = json!([
+            ["time", "timestamp_s", false],
+            ["n", "int16", true],
+            ["name", "text", true],
+            ["v", "float64", true],
+            ["uid", "uint64", true]
+        ]);
+        call(&db, "create", &spec).unwrap();
+        // Two rows per block. Include an all-null block, a mixed block,
+        // disordered timestamps and a tie across two blocks.
+        append(
+            &db,
+            json!([
+                [1, null, null, null, null],
+                [2, null, null, null, null],
+                [9, -1, "a", 9, u64::MAX],
+                [4, -1, "a", 4, u64::MAX],
+                [9, -1, "a", 90, 0],
+                [8, 3, "b", null, 1],
+                [6, 2, null, 6, 2],
+                [7, 2, null, 7, 2]
+            ]),
+        );
+        let base = json!({"table":"points","start":0,"end":10,"interval":10,
+            "aggregates":[["count","*"],["count","v"],["avg","v"]]});
+        let mut checks = vec![];
+        for (filters, rows) in [
+            (json!([["v", "is_null"]]), json!([[0, 3, 0, null]])),
+            (json!([["v", "is_not_null"]]), json!([[0, 5, 5, 23.2]])),
+            (
+                json!([["n", "not_in", [2, 3, 65535]]]),
+                json!([[0, 3, 3, 103.0 / 3.0]]),
+            ),
+            (json!([["n", "in", [2, 2, 65535]]]), json!([[0, 2, 2, 6.5]])),
+            (json!([["uid", "in", [u64::MAX]]]), json!([[0, 2, 2, 6.5]])),
+            (
+                json!([["uid", "not_in", [-1, 0, 1, 2]]]),
+                json!([[0, 2, 2, 6.5]]),
+            ),
+            (
+                json!([["name", "eq", "a"], ["uid", "not_in", [u64::MAX]]]),
+                json!([[0, 1, 1, 90.0]]),
+            ),
+            (json!([["n", "in", [99]]]), json!([])),
+        ] {
+            let mut q = base.clone();
+            q["filters"] = filters;
+            assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], rows, "{q}");
+            checks.push(q);
+        }
+        let mut groups = base.clone();
+        groups["group_by"] = json!(["name", "n"]);
+        groups["aggregates"] = json!([["count", "*"], ["first", "v"], ["last", "v"], ["sum", "n"]]);
+        checks.push(groups.clone());
+        groups["filters"] = json!([["n", "not_in", [3]], ["uid", "is_not_null"]]);
+        assert_eq!(
+            call(&db, "aggregate", &groups).unwrap()["rows"],
+            json!([[0, null, 2, 2, 6.0, 7.0, 4], [0, "a", -1, 3, 4.0, 90.0, -3]])
+        );
+        checks.push(groups.clone());
+        groups["start"] = json!(5);
+        groups["interval"] = json!(3);
+        checks.push(groups);
+        for (op, start, end) in [("is_null", 6, 8), ("is_not_null", 0, 3)] {
+            let mut q = base.clone();
+            q["start"] = json!(start);
+            q["end"] = json!(end);
+            q["filters"] = json!([["v", op]]);
+            assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], json!([]));
+            checks.push(q);
+        }
+        let read = |q: &Value| call(&db, "aggregate", q).unwrap();
+        let pending: Vec<_> = checks.iter().map(read).collect();
+        call(&db, "flush", &json!({})).unwrap();
+        for (q, expected) in checks.iter().zip(pending) {
+            assert_eq!(read(q), expected, "{mode} {q}");
+        }
+        for filter in [
+            json!(["n", "in", []]),
+            json!(["n", "in", [null]]),
+            json!(["uid", "not_in", [1.5]]),
+            json!(["n", "in", ["1"]]),
+            json!(["v", "in", [1]]),
+            json!(["n", "in", vec![0; 1025]]),
+        ] {
+            let mut q = base.clone();
+            q["filters"] = json!([filter]);
+            assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+        }
+    }
+}
+
+
+#[test]
+fn numeric_ranges_cover_nulls_boundaries_and_disordered_runs() {
+    for mode in ["bounded", "continuous"] {
+        let dir = Temp::new(&format!("ranges-{mode}"));
+        let db = dir.db(false);
+        let mut spec = profile(mode);
+        spec["settings"]["max_block_rows"] = json!(64);
+        spec["tables"]["points"] = json!([
+            ["time", "timestamp_s", false],
+            ["n", "int16", true],
+            ["v", "float64", true],
+            ["uid", "uint64", true],
+            ["ratio", "float32", true]
+        ]);
+        call(&db, "create", &spec).unwrap();
+        append(
+            &db,
+            json!([
+                [1, -32768, 0.0, u64::MAX, 0.1],
+                [11, -1, 10.0, 0, 0.2],
+                [3, 0, 20.0, 1, 0.3],
+                [11, 1, 21.0, 9007199254740993u64, 0.4],
+                [19, 32767, -1.0, 9007199254740992u64, 0.5],
+                [21, null, null, null, null]
+            ]),
+        );
+        let query = |filters: Value| {
+            json!({"table":"points","start":0,"end":30,"interval":30,
+            "aggregates":[["count","*"],["count","v"],["sum","v"],["min","v"],["max","v"]],"filters":filters})
+        };
+        let mut checks = vec![];
+        for (f, expected) in [
+            (
+                json!([["v", "between", [10, 20]]]),
+                json!([[0, 2, 2, 30., 10., 20.]]),
+            ),
+            (
+                json!([["v", "ge", 10], ["v", "le", 20]]),
+                json!([[0, 2, 2, 30., 10., 20.]]),
+            ),
+            (
+                json!([["v", "not_between", [10, 20]]]),
+                json!([[0, 3, 3, 20., -1., 21.]]),
+            ),
+            (
+                json!([["v", "not_between", [20, 10]]]),
+                json!([[0, 5, 5, 50., -1., 21.]]),
+            ),
+            (json!([["v", "between", [20, 10]]]), json!([])),
+            (json!([["v", "gt", 21]]), json!([])),
+            (
+                json!([["uid", "gt", 9007199254740992u64]]),
+                json!([[0, 2, 2, 21., 0., 21.]]),
+            ),
+            (
+                json!([["uid", "gt", -1], ["n", "lt", 0]]),
+                json!([[0, 2, 2, 10., 0., 10.]]),
+            ),
+            (
+                json!([["ratio", "between", [0.1, 0.2]]]),
+                json!([[0, 2, 2, 10., 0., 10.]]),
+            ),
+        ] {
+            let q = query(f);
+            assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected, "{q}");
+            checks.push((q, expected));
+        }
+        let mut daily = query(json!([["v", "ge", 0]]));
+        daily["interval"] = json!(10);
+        checks.push((
+            daily.clone(),
+            json!([[0, 2, 2, 20., 0., 20.], [10, 2, 2, 31., 10., 21.]]),
+        ));
+        daily["start"] = json!(3);
+        checks.push((
+            daily,
+            json!([[0, 1, 1, 20., 20., 20.], [10, 2, 2, 31., 10., 21.]]),
+        ));
+        let mut signed = query(json!([["n", "lt", 0]]));
+        signed["aggregates"] = json!([["count", "*"], ["sum", "n"], ["max", "n"]]);
+        checks.push((signed, json!([[0, 2, -32769, -1]])));
+        for pass in 0..3 {
+            if pass == 1 {
+                call(&db, "flush", &json!({})).unwrap();
+            }
+            for (q, expected) in &checks {
+                assert_eq!(
+                    &call(&db, "aggregate", q).unwrap()["rows"],
+                    expected,
+                    "{mode} {pass} {q}"
+                );
+            }
+            let raw =
+                json!({"table":"points","start":0,"end":30,"filters":[["uid","ge",u64::MAX]]});
+            let rows = call(&db, "query", &raw).unwrap();
+            assert_eq!(rows["rows"].as_array().unwrap().len(), 1);
+            assert_eq!(rows["rows"][0][3], u64::MAX);
+        }
+        if mode == "continuous" {
+            let mut absent = query(json!([["v", "gt", 1000]]));
+            absent["explain"] = json!(true);
+            let plan = &call(&db, "aggregate", &absent).unwrap()["plan"];
+            assert_eq!(plan["raw_blocks"], 0);
+            assert!(plan["numeric_skipped_blocks"].as_u64().unwrap() > 0);
+            assert!(plan.get("text_skipped_blocks").is_none());
+        }
+        for f in [
+            json!(["v", "between", [1]]),
+            json!(["n", "le", 1.25]),
+            json!(["uid", "gt", null]),
+            json!(["ratio", "gt", 1e100]),
+            json!(["v", "not_between", [2, "3"]]),
+        ] {
+            let mut q = query(json!([f]));
+            assert!(call(&db, "aggregate", &q).unwrap_err().starts_with("400"));
+            q.as_object_mut().unwrap().remove("interval");
+            q.as_object_mut().unwrap().remove("aggregates");
+            assert!(call(&db, "query", &q).unwrap_err().starts_with("400"));
+        }
+    }
+}
+
+
+#[test]
+fn shared_reductions_keep_nulls_and_float_order_across_blocks() {
+    let dir = Temp::new("shared-numbers");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"] = json!([
+        ["time", "timestamp_s", false], ["v", "float64", true], ["i", "int32", false]
+    ]);
+    call(&db, "create", &spec).unwrap();
+    let query = json!({"table":"points","start":0,"end":20,"interval":10,
+        "aggregates":[["count","*"],["count","v"],["sum","v"],["min","v"],["max","v"],
+                      ["avg","v"],["sum","i"],["min","i"],["max","i"],["avg","i"]]});
+    let read = |db: &Embedded| call(db, "aggregate", &query).unwrap()["rows"].clone();
+    append(&db, json!([[0, 1e16, 2000000000], [1, null, 2000000000]]));
+    call(&db, "flush", &json!({})).unwrap();
+    // Summing the second block separately would lose the 1.0.
+    append(&db, json!([[2, -1e16, -1], [3, 1.0, 1], [10, null, 2], [11, null, 4]]));
+    let expected = json!([
+        [0,4,3,1.0,-1e16,1e16,1.0/3.,4000000000i64,-1,2000000000,1e9],
+        [10,2,0,null,null,null,null,6,2,4,3.0]
+    ]);
+    assert_eq!(read(&db), expected);
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(read(&db), expected);
+    drop(db);
+    assert_eq!(read(&dir.db(true)), expected);
+}
+
+
+#[test]
+fn grouped_float_collisions_and_cross_block_sums_preserve_row_order() {
+    let dir = Temp::new("grouped-float");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["tables"]["points"][1][1] = json!("float64");
+    spec["settings"]["max_block_rows"] = json!(210);
+    call(&db, "create", &spec).unwrap();
+    let mut rows = vec![];
+    for v in [Some(1e16), Some(-1e16), Some(1.0), None] {
+        for key in 0..140 {
+            rows.push(json!([rows.len(), v, format!("group-{key}")]));
+        }
+    }
+    append(&db, Value::Array(rows));
+    let q = json!({
+        "table":"points","start":0,"end":1000,"interval":1000,"group_by":["state"],
+        "aggregates":[["count","*"],["count","watts"],["sum","watts"],
+                      ["min","watts"],["max","watts"],["avg","watts"]]
+    });
+    let query = |db: &Embedded| call(db, "aggregate", &q).unwrap()["rows"].clone();
+    let expected = query(&db);
+    assert_eq!(expected.as_array().unwrap().len(), 140);
+    for row in expected.as_array().unwrap() {
+        assert_eq!(row[2], 4);
+        assert_eq!(row[3], 3);
+        assert_eq!(row[4], 1.0);
+        assert_eq!(row[7], 1.0 / 3.0);
+    }
+    call(&db, "flush", &json!({})).unwrap();
+    assert_eq!(query(&db), expected);
+    drop(db);
+    assert_eq!(query(&dir.db(true)), expected);
+}
+
+
+#[cfg(feature="sql")]
+#[test]
+fn sql_reads_historical_widths_after_alter_and_reopen() {
+    let dir = Temp::new("evolved-width");
+    let db = dir.db(false);
+    let mut spec = profile("continuous");
+    spec["settings"]["partition"] = json!("month");
+    call(&db, "create", &spec).unwrap();
+    append(&db, json!([[1, 7, "old"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    call(&db,"alter",&json!({"add_columns":{"points":[["label","text",true]]}})).unwrap();
+    append(&db,json!([[2,8,"new","live"]]));
+    call(&db, "flush", &json!({})).unwrap();
+    let check = |db:&Embedded| {
+        let q = json!({"sql":"SELECT time,label FROM points ORDER BY time"});
+        assert_eq!(call(db,"sql",&q).unwrap()["rows"],json!([[1,null],[2,"live"]]));
+    };
+    check(&db);
+    drop(db);
+    check(&dir.db(true));
 }

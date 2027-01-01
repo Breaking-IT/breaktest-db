@@ -293,3 +293,9 @@ mod tests {
         assert_eq!(a.len(), want.len());
     }
 }
+
+impl Hist {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.dense.capacity() * size_of::<u64>() + self.sparse.capacity() * size_of::<(i32,u64)>()
+    }
+}

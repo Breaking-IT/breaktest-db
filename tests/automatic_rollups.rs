@@ -2029,3 +2029,46 @@ fn integer_block_stats_mix_legacy_pending_clipped_and_deleted_rows() {
     let n = 512i64 * 81 - 2;
     assert_eq!(compare(span, 79), json!([[0, n, n*(n+1)/2]]));
 }
+
+
+#[test]
+fn aligned_flush_repeated_cuts_late_rows_and_timer() {
+    let dir = Temp::new("aligned-late-timer");
+    let db = dir.db(false);
+    let mut profile = grouped_profile("float64");
+    profile["settings"]["align_rollups"] = json!(true);
+    profile["settings"]["flush_rows"] = json!(4);
+    profile["settings"]["flush_ms"] = json!(700);
+    call(&db, "create", &profile).unwrap();
+    let wait = |n: usize| {
+        for _ in 0..300 {
+            if call(&db, "status", &json!({})).unwrap()["pending_rows"] == n {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("pending row count did not reach {n}")
+    };
+    let add = |times: &[i64]| {
+        let rows: Vec<_> = times
+            .iter()
+            .map(|t| json!([t, 0.1, null, "meter", null, true, 1]))
+            .collect();
+        append(&db, json!(rows));
+    };
+    add(&[3, 4, 5, 23]);
+    wait(1);
+    add(&[24, 43, 44]);
+    wait(2);
+    // The last bucket is interleaved with older data. Preserve append order.
+    add(&[7, 45]);
+    wait(0);
+    add(&[46]);
+    wait(0);
+    let q = json!({"table":"points","group_by":["meter"],"start":3,"end":63,
+        "origin":3,"interval":20,"aggregates":[["avg","watts"],["count","*"]]});
+    let rows = compare(&db, &q, Some(20));
+    assert_eq!(rows[0][3], 4);
+    assert_eq!(rows[1][3], 2);
+    assert_eq!(rows[2][3], 4);
+}

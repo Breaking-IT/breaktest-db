@@ -693,3 +693,521 @@ fn live_versions_guard_recovery_and_legacy_runs_can_still_seal() {
         disk
     );
 }
+
+
+#[cfg(feature = "sql")]
+#[test]
+fn limited_sql_merges_matching_rows_across_partitions_late_blocks_and_pending_data() {
+    let t = Temp::new("limited-sql");
+    let db = t.db(false);
+    let mut spec = continuous("timestamp_s");
+    spec["rollups"] = json!({});
+    call(&db, "create", spec).unwrap();
+    let year = 1735689600i64;
+    for rows in [
+        json!([[year - 1, "a", 1], [year - 2, "a", 2], [year - 3, "a", 3]]),
+        json!([[year + 1, "a", 4], [year + 9, "a", 5], [year + 10, "b", 6]]),
+        json!([[year + 4, "a", 7], [year + 5, "a", 8], [year + 8, "b", 9]]),
+    ] {
+        call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+        call(&db, "flush", json!({})).unwrap();
+    }
+    assert_eq!(containers(&t).len(), 2);
+    call(
+        &db,
+        "append",
+        json!({"table":"power","rows":[
+            [year+6,"a",10],[year+6,"a",11],[year+12,"b",12]
+        ]}),
+    )
+    .unwrap();
+    let query = |sql: &str| call(&db, "sql", json!({"sql":sql})).unwrap()["rows"].clone();
+    let descending = "SELECT time FROM power WHERE meter='a' ORDER BY time DESC";
+    let ascending = "SELECT time FROM power WHERE meter='a' ORDER BY time ASC";
+    let bounded = "SELECT time FROM power WHERE meter='a' AND time>=1735689598 AND time<1735689609 ORDER BY time DESC";
+    let excluded = "SELECT time FROM power WHERE meter != 'b' ORDER BY time DESC";
+    let compound = "SELECT time FROM power WHERE watts <= 5 OR meter != 'a' ORDER BY time ASC";
+    for statement in [descending, ascending, bounded, excluded, compound] {
+        let all = query(statement);
+        for n in [1, 2, 3, 5, 7, 100] {
+            let expected: Vec<_> = all.as_array().unwrap().iter().take(n).collect();
+            assert_eq!(query(&format!("{statement} LIMIT {n}")), json!(expected));
+        }
+    }
+    assert_eq!(
+        query("SELECT watts FROM power WHERE meter='a' AND watts > 6 ORDER BY time DESC LIMIT 3")
+            [2],
+        json!([8])
+    );
+}
+
+
+#[test]
+fn projected_reads_match_pending_rows_and_reopened_blocks() {
+    let dir = Temp::new("projected");
+    let db = dir.db(false);
+    let mut spec = continuous("timestamp_s");
+    spec["tables"]["power"] = json!([
+        ["time", "timestamp_s", false],
+        ["meter", "text", true],
+        ["watts", "int32", true],
+        ["value", "float64", true],
+        ["counter", "uint64", true]
+    ]);
+    spec["settings"]["max_block_rows"] = json!(2);
+    spec["rollups"] = json!({});
+    call(&db, "create", spec).unwrap();
+    let append = |rows| call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+    append(json!([
+        [1, "a", 1, 0.5, 0],
+        [2, null, 2, null, 1],
+        [3, "a", -2, 3.5, 2],
+        [4, "ab", null, 4.0, 3],
+        [5, null, 5, 5.25, u64::MAX],
+        [6, "a", 6, null, 4],
+        [6, "a", 7, -2.5, 5],
+        [7, "b", 8, 8.0, 6]
+    ]));
+    let latest = json!({"table":"power","start":2,"end":7,"latest_by":["meter"]});
+    let queries = |db: &Embedded| {
+        let mut results = Vec::new();
+        for filter in [
+            json!({"filters":[["meter","eq","a"],["watts","gt",-1]]}),
+            json!({"filters":[["meter","eq","missing"]]}),
+            json!({"latest_by":["meter"],"format":"columnar","filters":[["watts","gt",1]]}),
+            json!({"latest_by":["meter"]}),
+            json!({"filters":[["meter","not_in",["a","b"]]]}),
+            json!({"filters":[["meter","in",["ab","b","b"]]]}),
+            #[cfg(feature="patterns")]
+            json!({"filters":[["meter","regexp","^a(b|c)$"]]}),
+            json!({"filters":[["counter","gt",9223372036854775807u64]]}),
+            json!({"filters":[["value","between",[3.5,5.25]],["watts","le",0]]}),
+            json!({"latest_by":["meter"],"filters":[["value","not_between",[-1,4]]]}),
+        ] {
+            let mut query = filter;
+            query["table"] = json!("power");
+            query["start"] = json!(2);
+            query["end"] = json!(7);
+            results.push(call(db, "query", query).unwrap());
+        }
+        for options in [
+            json!({"group_by":["meter"]}),
+            json!({"filters":[["meter","ne","a"]]}),
+            json!({"filters":[["meter","not_in",["a","b"]]]}),
+            #[cfg(feature="patterns")]
+            json!({"filters":[["meter","not_ilike","A%"]]}),
+            json!({"group_by":["meter"],"filters":[["meter","is_null"]]}),
+            json!({"group_by":["counter"],"filters":[["counter","ge",9223372036854775808u64]]}),
+            json!({"group_by":["watts"],"filters":[["watts","lt",0]]}),
+            json!({"filters":[["value","gt",3],["meter","eq","a"],["watts","le",3]]}),
+        ] {
+            let mut q = json!({"table":"power","start":2,"end":7,"interval":3,
+                "aggregates":[["count","*"],["count","value"],["sum","watts"],
+                ["avg","value"],["min","value"],["max","value"],["sum","value"]]});
+            q.as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            results.push(call(db, "aggregate", q).unwrap());
+        }
+        #[cfg(feature = "sql")]
+        for sql in [
+            "SELECT * FROM power WHERE meter IS NULL OR (meter LIKE 'a%' AND value < 0)",
+            "SELECT * FROM power WHERE meter IN ('a','b') AND value IS NOT NULL ORDER BY time DESC LIMIT 2",
+            "SELECT * FROM power WHERE counter > 9223372036854775807",
+            "SELECT COUNT(*), AVG(value), SUM(watts) FROM power WHERE value >= 3",
+            "SELECT meter, COUNT(*), AVG(value) FROM power WHERE value >= 3 OR value IS NULL GROUP BY meter",
+            "SELECT P95(value), MAX(watts) FROM power WHERE watts > 1",
+        ] {
+            let r = call(db, "sql", json!({"sql":sql})).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            results.push(r["rows"].clone());
+        }
+        results
+    };
+    let expected = queries(&db);
+    assert_eq!(expected[4]["rows"],json!([[4,"ab",null,4.0,3]]));
+    assert_eq!(expected[4],expected[5]);
+    #[cfg(feature="patterns")]
+    assert_eq!(expected[4],expected[6]);
+    assert_eq!(
+        expected[3]["rows"],
+        json!([
+            [4, "ab", null, 4.0, 3],
+            [5, null, 5, 5.25, u64::MAX],
+            [6, "a", 7, -2.5, 5]
+        ])
+    );
+    call(&db, "flush", json!({})).unwrap();
+    assert_eq!(queries(&db), expected);
+    append(json!([
+        [3, "a", 1, 9.0, 3],
+        [6, "a", null, null, 7],
+        [40000000, "a", 9, 9.0, 9]
+    ]));
+    let merged = queries(&db);
+    assert_eq!(
+        call(&db, "query", latest).unwrap()["rows"][2],
+        json!([6, "a", null, null, 7])
+    );
+    call(&db, "flush", json!({})).unwrap();
+    drop(db);
+    let db = dir.db(true);
+    assert_eq!(queries(&db), merged);
+    let all = call(
+        &db,
+        "query",
+        json!({"table":"power","start":0,"end":40000001,"latest_by":["meter"]}),
+    )
+    .unwrap();
+    assert_eq!(all["rows"].as_array().unwrap().last().unwrap()[0], 40000000);
+}
+
+
+#[test]
+fn text_skipping_is_conservative_across_commits_and_predicate_shapes() {
+    let dir = Temp::new("text-skip");
+    let db = dir.db(false);
+    let mut spec = continuous("timestamp_s");
+    spec["tables"]["power"][1][2] = json!(true);
+    spec["settings"]["max_block_rows"] = json!(2);
+    spec["rollups"] = json!({});
+    call(&db, "create", spec).unwrap();
+    let append = |rows| call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+    let flush = || call(&db, "flush", json!({})).unwrap();
+    let count = |filters: Value| {
+        call(
+            &db,
+            "aggregate",
+            json!({
+                "table":"power","start":0,"end":100,"interval":100,
+                "aggregates":[["count","*"]],"filters":filters,"explain":true
+            }),
+        )
+        .unwrap()
+    };
+    append(json!([
+        [1, "a", 1],
+        [2, "a", 2],
+        [3, "b", 3],
+        [4, "blue", 4],
+        [5, null, 5],
+        [6, "", 6]
+    ]));
+    flush();
+    for _ in 0..2 {
+        let v = count(json!([["meter", "eq", "b"]]));
+        assert_eq!(v["rows"], json!([[0, 1]]));
+        assert_eq!(v["plan"]["raw_blocks"], 1);
+        assert_eq!(v["plan"]["text_skipped_blocks"], 2);
+    }
+    for (test, n) in [
+        (json!(["meter", "is_null"]), 1),
+        (json!(["meter", "is_not_null"]), 5),
+        (json!(["meter", "eq", ""]), 1),
+        (json!(["meter", "ne", "a"]), 3),
+        (json!(["meter", "in", ["blue", "a"]]), 3),
+        (json!(["meter", "starts_with", "b"]), 2),
+        (json!(["meter", "not_starts_with", "b"]), 3),
+    ] {
+        assert_eq!(count(json!([test]))["rows"], json!([[0, n]]), "{test}");
+    }
+    // A uniform text match never overrides partial time bounds, a
+    // bucket boundary, or an additional non-text condition.
+    for (start, interval, expected) in [
+        (2, 10, json!([[0, 1, 2]])),
+        (0, 2, json!([[0, 1, 1], [2, 1, 2]])),
+        (0, 10, json!([[0, 2, 3]])),
+    ] {
+        let q = json!({"table":"power","start":start,"end":10,"interval":interval,
+            "aggregates":[["count","*"],["sum","watts"]],"filters":[["meter","eq","a"]]});
+        assert_eq!(call(&db,"aggregate",q).unwrap()["rows"], expected);
+    }
+    assert_eq!(
+        count(json!([["meter","eq","a"],["watts","is_null"]]))["rows"],
+        json!([])
+    );
+    let missing = count(json!([["meter", "eq", "late"]]));
+    assert_eq!(missing["plan"]["raw_blocks"], 0);
+    #[cfg(feature = "sql")]
+    {
+        let query = |s: &str| call(&db, "sql", json!({"sql":s})).unwrap()["rows"].clone();
+        assert_eq!(
+            query("SELECT time FROM power WHERE meter='b' OR watts=1 ORDER BY time DESC LIMIT 2"),
+            json!([[3], [1]])
+        );
+        assert_eq!(
+            query("SELECT time FROM power WHERE (meter LIKE 'b%' OR meter IS NULL) AND watts>3"),
+            json!([[4], [5]])
+        );
+        assert_eq!(
+            query(
+                "SELECT COUNT(*) FROM power WHERE (meter='a' AND watts>1) OR (meter='blue' AND watts>3)"
+            ),
+            json!([[2]])
+        );
+        assert_eq!(
+            query("SELECT AVG(watts) FROM power WHERE meter NOT IN ('a','b')"),
+            json!([[5.0]])
+        );
+    }
+    append(json!([[2, "late", 9], [8, "late", 10]]));
+    let latest = json!({"table":"power","start":0,"end":100,"latest_by":["meter"],"filters":[["meter","eq","late"]]});
+    assert_eq!(
+        call(&db, "query", latest.clone()).unwrap()["rows"],
+        json!([[8, "late", 10]])
+    );
+    flush();
+    assert_eq!(
+        count(json!([["meter", "eq", "late"]]))["rows"],
+        json!([[0, 2]])
+    );
+    drop(db);
+    assert_eq!(
+        call(&dir.db(true), "query", latest).unwrap()["rows"],
+        json!([[8, "late", 10]])
+    );
+}
+
+
+#[test]
+#[cfg(feature = "sql")]
+fn distinct_text_pages_cover_all_blocks_and_pending_rows() {
+    for bounded in [false, true] {
+        let dir = Temp::new(if bounded { "values-old" } else { "values" });
+        let db = dir.db(false);
+        let mut spec = if bounded { profile() } else { continuous("timestamp_us") };
+        spec["tables"]["power"][1][2] = json!(true);
+        spec["settings"]["max_block_rows"] = json!(64);
+        spec["rollups"] = json!({});
+        call(&db, "create", spec).unwrap();
+        let append = |rows| call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+        append(json!([[0,"O'Brien",1],[1,null,2],[2,"",3],[3,"Été",4]]));
+        call(&db, "flush", json!({})).unwrap();
+        for batch in 0..4 {
+            let rows: Vec<_> = (0..300)
+                .rev()
+                .map(|i| json!([batch * 300 + 4 + i, format!("meter-{i:03}"), i]))
+                .collect();
+            append(json!(rows));
+            call(&db, "flush", json!({})).unwrap();
+        }
+        let query = |suffix: &str| {
+            let sql = format!("SHOW VALUES meter FROM power {suffix}");
+            call(&db, "sql", json!({"sql":sql})).unwrap()
+        };
+        let page = query("");
+        assert_eq!(page["rows"].as_array().unwrap().len(), 256);
+        assert_eq!(page["more"], true);
+        assert_eq!(page["rows"][0], json!([""]));
+        assert_eq!(page["rows"][1], json!(["O'Brien"]));
+        assert_eq!(page["rows"][255], json!(["meter-253"]));
+        assert_eq!(query("CONTAINING 'o''BR'")["rows"], json!([["O'Brien"]]));
+        assert_eq!(query("CONTAINING 'ÉT'")["rows"], json!([["Été"]]));
+        assert_eq!(query("CONTAINING 'METER-299'")["rows"], json!([["meter-299"]]));
+        append(json!([[1300,"pending",1],[1301,"meter-299",2]]));
+        let next = query("AFTER 'meter-253'");
+        assert_eq!(next["more"], false);
+        assert_eq!(next["rows"].as_array().unwrap().len(), 48);
+        assert_eq!(next["rows"][0], json!(["meter-254"]));
+        assert_eq!(next["rows"][46], json!(["pending"]));
+        assert_eq!(query(""), page);
+        for bad in ["watts FROM power", "missing FROM power", "meter FROM power AFTER 1",
+                    "meter FROM power; SHOW TABLES", "meter FROM power CONTAINING NULL"] {
+            assert!(call(&db, "sql", json!({"sql":format!("SHOW VALUES {bad}")})).is_err());
+        }
+    }
+}
+
+
+#[test]
+fn native_statistics_mix_with_existing_measures_and_late_data() {
+    let dir = Temp::new("native-statistics");
+    let db = dir.db(false);
+    call(&db, "create", profile()).unwrap();
+    call(&db, "append", json!({"table":"power","rows":[[5,"a",7],[8,"b",9],[2,"a",null]]})).unwrap();
+    call(&db, "flush", json!({})).unwrap();
+    call(&db, "append", json!({"table":"power","rows":[[1,"a",7],[3,"a",1],[4,"a",4]]})).unwrap();
+    let q = json!({"table":"power","start":0,"end":D,"interval":D,
+        "filters":[["meter","eq","a"]],"aggregates":[["count","*"],["count","watts"],
+        ["min_time","watts"],["max_time","watts"],["median","watts"],["avg","watts"],
+        ["var_pop","watts"],["first","meter"]]});
+    for _ in 0..2 {
+        let reply = call(&db, "aggregate", q.clone()).unwrap();
+        assert_eq!(reply["columns"], json!(["time","count_all","count_watts","min_time_watts",
+            "max_time_watts","median_watts","avg_watts","var_pop_watts","first_meter"]));
+        assert_eq!(reply["rows"], json!([[0,5,4,3,1,5.5,4.75,6.1875,"a"]]));
+        call(&db, "flush", json!({})).unwrap();
+    }
+}
+
+
+#[test]
+fn raw_transforms_handle_equal_timestamps_and_late_samples() {
+    let temp = Temp::new("ordered");
+    let db = temp.db(false);
+    call(&db, "create", profile()).unwrap();
+    call(
+        &db,
+        "append",
+        json!({"table":"power","rows":[[5,"a",11],[5,"a",2],[3005,"a",8]]}),
+    )
+    .unwrap();
+    call(&db, "flush", json!({})).unwrap();
+    call(&db, "append", json!({"table":"power","rows":[[1,"a",9]]})).unwrap();
+    let mut q = json!({"table":"power","start_us":0,"end_us":4000,"transforms":[{"op":"elapsed","field":"watts","as":"dt"},{"op":"derivative","field":"watts","unit":"1ms"},{"op":"increase","field":"watts"}]});
+    let r = call(&db, "query", q.clone()).unwrap();
+    assert_eq!(r["columns"][3], "dt");
+    assert_eq!(
+        r["rows"],
+        json!([
+            [1, "a", 9, null, null, null],
+            [5, "a", 11, 4000., 500., 2.],
+            [5, "a", 2, 0., null, 2.],
+            [3005, "a", 8, 3000000., 2., 6.]
+        ])
+    );
+    q["transforms"][0]["as"] = json!("watts");
+    assert!(call(&db, "query", q).is_err());
+}
+
+
+#[test]
+fn exact_block_totals_and_combined_filters_match_raw_rows() {
+    let dir = Temp::new("block-totals");
+    let db = dir.db(false);
+    let mut spec = continuous("timestamp_s");
+    spec["settings"]["max_block_rows"] = json!(512);
+    spec["rollups"] = json!({});
+    call(&db, "create", spec).unwrap();
+    let rows: Vec<_> = (0..8192)
+        .map(|i| json!([i, (["a", "b", "c"][i % 3]), (i as i32 - 4096)]))
+        .collect();
+    call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+    let grouped = || {
+        let mut results = Vec::new();
+        for interval in [300, 10000] {
+            let q = json!({"table":"power","start":0,"end":10000,"interval":interval,
+                "aggregates":[["count","*"],["count","watts"],["sum","watts"],["avg","watts"]],
+                "group_by":["meter"],"use_rollups":false});
+            results.push(call(&db, "aggregate", q).unwrap()["rows"].clone());
+        }
+        #[cfg(feature = "sql")]
+        for sql in [
+            "SELECT count(*), avg(watts), sum(watts) FROM power",
+            "SELECT count(*), sum(watts) FROM power WHERE meter IN ('a','c') AND watts > -50 AND watts < 50",
+            "SELECT meter, count(*), sum(watts) FROM power GROUP BY meter",
+        ] {
+            results.push(call(&db, "sql", json!({"sql":sql})).unwrap()["rows"].clone());
+        }
+        results
+    };
+    let expected = grouped();
+    call(&db, "flush", json!({})).unwrap();
+    assert_eq!(grouped(), expected);
+    let mut q = json!({"table":"power","start":0,"end":10000,"interval":10000,
+        "aggregates":[["count","*"],["count","watts"],["sum","watts"],["avg","watts"]],
+        "use_rollups":false,"explain":true});
+    let read = |q: &Value| call(&db, "aggregate", q.clone()).unwrap();
+    let fast = read(&q);
+    if std::env::var_os("BREAKTEST_DB_BLOCK_STATS").is_none_or(|v| v == "1") {
+        assert_eq!(fast["plan"]["raw_blocks"], 0, "{fast}");
+        assert!(fast["plan"]["stats_blocks"].as_u64().unwrap() >= 8);
+    } else {
+        assert!(fast["plan"]["stats_blocks"].is_null());
+        assert!(fast["plan"]["raw_blocks"].as_u64().unwrap() >= 8);
+    }
+    assert_eq!(fast["rows"], json!([[0,8192,8192,-4096,-0.5]]));
+    q["use_block_stats"] = json!(false);
+    assert_eq!(read(&q)["rows"], fast["rows"]);
+    q["use_block_stats"] = json!(true);
+    q["end"] = json!(8191);
+    let partial = read(&q);
+    assert_eq!(partial["rows"][0][3], -8191);
+    q["end"] = json!(10000);
+    q["filters"] = json!([["meter","in",["a","c"]],["watts","gt",-50],["watts","lt",50]]);
+    assert_eq!(read(&q)["rows"], json!([[0,66,66,0,0.0]]));
+    call(&db, "append", json!({"table":"power","rows":[[8192,"a",null],[8193,"a",10]]})).unwrap();
+    for flush in [false, true] {
+        if flush {
+            call(&db, "flush", json!({})).unwrap();
+        }
+        let filtered = read(&q);
+        assert_eq!(filtered["rows"][0][2], 67);
+        assert_eq!(filtered["rows"][0][3], 10);
+        let mut all = q.clone();
+        all.as_object_mut().unwrap().remove("filters");
+        let answer = read(&all);
+        assert_eq!(answer["rows"][0][1], 8194);
+        assert_eq!(answer["rows"][0][2], 8193);
+        assert_eq!(answer["rows"][0][3], -4086);
+    }
+}
+
+
+#[test]
+fn striped_trends_and_histograms_cover_pages_edges_and_late_roots_once() {
+    let dir = Temp::new("striped-trends");
+    let db = dir.db(false);
+    let mut spec = continuous("timestamp_s");
+    spec["settings"]["max_block_rows"] = json!(512);
+    spec["tables"]["power"][2][1] = json!("int64");
+    spec["rollups"] = json!({});
+    call(&db, "create", spec).unwrap();
+    // Complete pages, unpaged leaves and a short tail with no totals.
+    let rows: Vec<_> = (0..34321)
+        .map(|i| json!([i, "sensor", (i % 173 - 20)]))
+        .collect();
+    call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+    call(&db, "flush", json!({})).unwrap();
+    call(
+        &db,
+        "append",
+        json!({"table":"power","rows":[[777,"late",null],[33000,"late",70000]]}),
+    )
+    .unwrap();
+    let mut q = json!({"table":"power","start":77,"end":34317,"interval":1753,
+        "aggregates":[["count","*"],["count","watts"],["sum","watts"],["avg","watts"]],
+        "use_rollups":false,"explain":true});
+    let hist = json!({"table":"power","start":77,"end":34317,"interval":40000,
+        "aggregates":[["count","*"]],"group_by":["watts"],"use_rollups":false});
+    let run = |q: &Value| call(&db, "aggregate", q.clone()).unwrap();
+    #[cfg(feature = "sql")]
+    let sql_counts = || {
+        let sql = "SELECT time_bucket('1753s', time), COUNT(*), COUNT(watts), SUM(watts), AVG(watts) FROM power WHERE time >= 77 AND time < 34317 GROUP BY 1 ORDER BY time";
+        call(&db, "sql", json!({"sql":sql})).unwrap()["rows"].clone()
+    };
+    let expected_hist = run(&hist)["rows"].clone();
+    assert_eq!(
+        expected_hist
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[2].as_u64().unwrap())
+            .sum::<u64>(),
+        34242
+    );
+    for published in [false, true] {
+        if published {
+            call(&db, "flush", json!({})).unwrap();
+        }
+        let fast = run(&q);
+        #[cfg(feature = "sql")]
+        assert_eq!(fast["rows"], sql_counts());
+        assert!(fast["plan"]["raw_blocks"].as_u64().unwrap() > 0);
+        q["use_block_stats"] = json!(false);
+        assert_eq!(fast["rows"], run(&q)["rows"]);
+        q["use_block_stats"] = json!(true);
+        assert_eq!(run(&hist)["rows"], expected_hist);
+        for row in fast["rows"].as_array().unwrap() {
+            let start = row[0].as_i64().unwrap();
+            let range = start.max(77)..(start + 1753).min(34317);
+            let extra = i64::from(range.contains(&33000));
+            let count = range.end - range.start + extra;
+            assert_eq!(row[1], count + i64::from(range.contains(&777)));
+            assert_eq!(row[2], count);
+            assert_eq!(
+                row[3],
+                range.map(|t| t % 173 - 20).sum::<i64>() + 70000 * extra
+            );
+        }
+    }
+}

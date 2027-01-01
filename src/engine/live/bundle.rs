@@ -88,12 +88,13 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         }));
         let _ = tx.send(res);
     });
-    let summary_res = sealed_summary::publish(s);
+    // A panic must also wait for the checkpoint worker before a retry.
+    let summary_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sealed_summary::publish(s)));
     let inventory = match rx.recv().unwrap() {
         Ok(inv) => inv,
         Err(e) => std::panic::resume_unwind(e),
     };
-    summary_res?;
+    summary_res.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
     let mut files = BTreeMap::<String, Value>::new();
     for file in inventory.values() {
         let name = file["file"].as_str().ok_or("503 inventory file")?;

@@ -376,6 +376,15 @@ impl Cursor {
             }
         }
     }
+    fn skip(&mut self) {
+        match self {
+            Self::Original(c) => c.skip_cell(),
+            Self::Ticks(t) => { t.next().unwrap(); }
+            Self::Bytes { remaining, .. } if *remaining > 0 => *remaining -= 1,
+            // At a run boundary retain the decoded value for future hits.
+            _ => { self.next(); }
+        }
+    }
     fn finished(&self) {
         match self {
             Self::Numbers(nums) => assert_eq!(nums.len(), 0),
@@ -394,6 +403,9 @@ impl Cursor {
     }
 }
 pub(super) fn read(f: &mut impl Read, decoder: &mut FrameDecoder, consume: &mut impl FnMut(Row)) {
+    read_selected(f, decoder, &mut ||true, consume)
+}
+pub(super) fn read_selected(f:&mut impl Read, decoder:&mut FrameDecoder, keep:&mut impl FnMut()->bool, consume:&mut impl FnMut(Row)) {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
     let n = u32::from_be_bytes(h) as usize;
@@ -405,7 +417,11 @@ pub(super) fn read(f: &mut impl Read, decoder: &mut FrameDecoder, consume: &mut 
         .collect();
     for _ in 0..n {
         crate::engine::memory::row();
-        consume(columns.iter_mut().map(Cursor::next).collect());
+        if keep() {
+            consume(columns.iter_mut().map(Cursor::next).collect());
+        } else {
+            columns.iter_mut().for_each(Cursor::skip);
+        }
     }
     for c in columns {
         c.finished();

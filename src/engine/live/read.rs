@@ -543,6 +543,12 @@ impl State {
                 let ids = matches.as_ref().filter(|m| m.len() <= 4096).map(|mask| {
                     mask.iter().enumerate().filter_map(|(i, yes)| yes.then_some(i as u32)).collect::<Vec<_>>()
                 });
+                // Repeated sampler IDs usually share a time bucket. Keep
+                // only scalar partials here, never a histogram per lane.
+                let mut partials = crate::engine::aggregate::GroupBuffer::<_, ChartStats, 64>::new();
+                let mut flush = |key, partial: ChartStats| {
+                    groups.entry(key).or_default().merge_scalar(&partial.stats());
+                };
                 engine.scan_numeric_blocks("requests_raw",start,end,projected,ids.as_deref(),|values| {
                     let index = values[1].unwrap() as usize;
                     if matches.as_ref().is_some_and(|mask| !mask[index]) { return; }
@@ -553,13 +559,19 @@ impl State {
                     // Unavailable connect times in old immutable bundles remain
                     // unchanged on disk; exclude their sentinel from all reductions.
                     if r[4].is_some_and(|x|x<0) {r[4]=None;}
-                    let s=groups.entry(key(t,id)).or_default();
+                    let s = partials.get(id as usize, key(t, id), |old| {
+                        if let Some((key, part)) = old {
+                            flush(key, part);
+                        }
+                        ChartStats::default()
+                    });
                     let success=series[2].as_ref().map(|b|b[0]!=0);
                     s.count+=1;s.errors+=(success==Some(false)) as i64;s.successful+=(success==Some(true)) as i64;
                     for (i,j) in [6,5,4,3,2].iter().enumerate() {
                         if let Some(x)=&r[*j] {s.sum[i]+=*x;s.n[i]+=1;}
                     }
                 });
+                partials.finish(flush);
             } else {
             let cached = !hist
                 && (start >= self.frontier * 1_000_000
@@ -1912,3 +1924,5 @@ fn scalar_chart_values_match_serial_and_chunked_json() {
         }
     }
 }
+
+#[cfg(feature="run-sql")] mod sql;
