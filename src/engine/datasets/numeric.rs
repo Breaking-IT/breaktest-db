@@ -7,10 +7,20 @@ use crate::engine::selection::Range;
 impl<T: Copy + PartialOrd> Range<T> {
     fn parse(op: &str, rhs: &Value, parse: impl Fn(&Value) -> Result<T>) -> Result<Self> {
         Ok(match op {
+            // Degenerate ranges retain the same null/NaN rejection and
+            // block pruning as ordinary inclusive and exclusive bounds.
+            "eq" | "ne" => {
+                let value = parse(rhs)?;
+                if op == "eq" {
+                    Self::Between(value, value)
+                } else {
+                    Self::Outside(value, value)
+                }
+            }
             "lt" => Self::Lt(parse(rhs)?),
-            "le" => Self::Le(parse(rhs)?),
+            "le" | "lte" => Self::Le(parse(rhs)?),
             "gt" => Self::Gt(parse(rhs)?),
-            "ge" => Self::Ge(parse(rhs)?),
+            "ge" | "gte" => Self::Ge(parse(rhs)?),
             "between" | "not_between" => {
                 let Some([a, b]) = rhs.as_array().map(Vec::as_slice) else {
                     return Err("400 expected two numeric bounds".into());

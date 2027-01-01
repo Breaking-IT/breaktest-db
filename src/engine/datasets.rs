@@ -2001,10 +2001,15 @@ fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bo
     }
     if q["filters"].as_array().is_some_and(|filters| {
         filters.iter().any(|f| {
-            matches!(
-                f[1].as_str(),
-                Some("regex" | "gte" | "lte" | "ends_with" | "not_ends_with")
-            )
+            match f[1].as_str() {
+                // Fractional percentiles require the interpolating reader.
+                // Ordinary inclusive bounds still use the release planner.
+                Some("gte" | "lte") => raw || !q["aggregates"].as_array().is_some_and(|specs| {
+                    specs.iter().any(|s| s[0] == "percentile" && s[2].is_f64())
+                }),
+                Some("regex" | "ends_with" | "not_ends_with") => true,
+                _ => false,
+            }
         })
     }) {
         return false;

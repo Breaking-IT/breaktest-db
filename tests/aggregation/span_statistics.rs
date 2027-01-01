@@ -314,3 +314,26 @@ fn warmed_summaries_do_not_hide_modified_selected_columns() {
             .starts_with("503")
     );
 }
+
+#[test]
+fn numeric_equality_with_interpolated_percentiles_excludes_nulls() {
+    let dir = Temp::new("percentile-equality");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0, -1, "x"], [1, null, "y"], [2, 4, "a"], [3, 10, "b"]]));
+    for persisted in [false, true] {
+        if persisted {
+            call(&db, "flush", &json!({})).unwrap();
+        }
+        for (op, expected) in [
+            ("eq", json!([[0, 1, -1.0]])),
+            ("ne", json!([[0, 2, 7.0]])),
+            ("lte", json!([[0, 1, -1.0]])),
+            ("gte", json!([[0, 3, 4.0]])),
+        ] {
+            let q = json!({"table":"points","start":0,"end":10,"interval":10,
+                "filters":[["watts",op,-1]],"aggregates":[["count","*"],["percentile","watts",0.5]]});
+            assert_eq!(call(&db, "aggregate", &q).unwrap()["rows"], expected);
+        }
+    }
+}
