@@ -184,12 +184,16 @@ fn reads_and_ingestion_recover_after_a_large_read_at_the_memory_budget() {
     // decodes brings the process to its budget, instead of growing past it.
     let (status, refusal) = until_admitted_with_status("large query", || store.locations());
     assert_eq!(status, 503, "{refusal}");
+    // Keep a small concurrent allocation in the same cgroup. The rejected
+    // read must release its scratch space before the next request can fit.
+    let concurrent = vec![42u8; 12 * MIB as usize];
     // The same store answers again and accepts samples, without a restart.
     let runs = until_admitted("query", || store.count("sm_runs"));
     assert_eq!(runs["total"], 1);
     until_admitted("ingest", || store.ingest(&batch(rows, 10)));
     let after = until_admitted("query", || store.count("requests_raw_sm"));
     assert_eq!(after["total"], rows + 10);
+    std::hint::black_box(&concurrent);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

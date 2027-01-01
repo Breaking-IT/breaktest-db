@@ -163,6 +163,12 @@ pub fn dispatch(
     match outcome {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(fail)) => {
+            // The failed operation has dropped its decode buffers and tenant
+            // locks. Return unused heap pages now, or retained RSS can keep
+            // even tiny recovery queries above the admission threshold.
+            if fail.reason() == crate::engine::memory::PRESSURE {
+                crate::engine::memory::release_allocator_pages();
+            }
             eprintln!("monitoring operation failed: {action}: {}", fail.reason());
             Err(format!("{} monitoring {action} failed", fail.code()))
         }

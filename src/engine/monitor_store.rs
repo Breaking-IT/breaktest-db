@@ -58,7 +58,7 @@ pub(crate) fn bad<T>(reason: &str) -> Res<T> {
 /// Ends a request with a retryable failure once the process is at its memory
 /// budget. `path` is "/query" for reads or "/ingest/batch" for writes.
 pub(crate) fn headroom(path: &str) -> Res<()> {
-    if super::memory::sustain(path) { Ok(()) } else { Err(Fail::Storage("process memory pressure".into())) }
+    if super::memory::sustain(path) { Ok(()) } else { Err(Fail::Storage(super::memory::PRESSURE.into())) }
 }
 pub(crate) fn storage(reason: impl ToString) -> Fail {
     Fail::Storage(reason.to_string())

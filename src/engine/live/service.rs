@@ -1,6 +1,7 @@
 //! Multi-run BreakTest DB service. Each producer token is scoped to one
 //! immutable run/source binding; application operations require the admin token.
 use super::*;
+use crate::engine::memory::release_allocator_pages;
 mod dashboard;
 mod compare;
 #[cfg(feature = "server")]
@@ -1143,27 +1144,6 @@ impl Service {
                 s.halted = true;
                 Err("503 storage operation failed".into())
             }
-        }
-    }
-}
-
-fn release_allocator_pages() {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
-        }
-        unsafe {
-            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-        }
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
-        }
-        unsafe {
-            malloc_trim(0);
         }
     }
 }

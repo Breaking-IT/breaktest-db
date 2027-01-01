@@ -10,6 +10,30 @@ static REJECTED:AtomicU64=AtomicU64::new(0);
 #[cfg(feature="server")]
 pub(crate) static SERVER_BUDGET:OnceLock<u64>=OnceLock::new();
 
+pub(crate) const PRESSURE: &str = "process memory pressure";
+
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
+pub(crate) fn release_allocator_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 pub(crate) fn limit()->u64 {
     static LIMIT:OnceLock<u64>=OnceLock::new();
     *LIMIT.get_or_init(|| {
