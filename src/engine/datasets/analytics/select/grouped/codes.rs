@@ -65,14 +65,20 @@ impl Grouped<'_> {
             if runs.len() * dict.len() > 128 {
                 return Ok(());
             }
-            codes.reserve(n);
+            codes.resize(n, 0);
             let mut start = 0;
             for (r, &(_, end)) in runs.iter().enumerate() {
                 let offset = (r * dict.len()) as u8;
-                for &id in &ids[start..end] {
-                    let lane = offset + id;
-                    codes.push(lane);
-                    counts[lane as usize] += 1;
+                // The first (typically only) bucket uses the dictionary IDs directly.
+                let lanes = &mut codes[start..end];
+                lanes.copy_from_slice(&ids[start..end]);
+                if offset != 0 {
+                    for lane in lanes.iter_mut() {
+                        *lane += offset;
+                    }
+                }
+                for &lane in lanes.iter() {
+                    counts[usize::from(lane)] += 1;
                 }
                 start = end;
             }

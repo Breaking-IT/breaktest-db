@@ -154,8 +154,8 @@ impl Shard {
 }
 
 pub(super) enum Expr<'a> {
-    Range(usize, &'a str, Box<dyn Fn(&[Value]) -> bool + 'a>),
-    Test(usize, Box<dyn Fn(&Value) -> bool + 'a>),
+    Range(usize, &'a str, Box<dyn Fn(&[Value]) -> bool + Sync + 'a>),
+    Test(usize, Box<dyn Fn(&Value) -> bool + Sync + 'a>),
     All(Vec<Self>),
     Any(Vec<Self>),
 }
@@ -215,10 +215,55 @@ impl<'a> Pruner<'a> {
         digest: &str,
         mut load: impl FnMut() -> Result<&'b [u8]>,
     ) -> Result<Match> {
+        let (verdict, numeric) = self.expr.classify(digest, |col| {
+            if self.defer_text {
+                return Ok(None);
+            }
+            memory::admit("/query")?;
+            let mut values = Values::default();
+            self.decoder.scan(
+                project::Block::VerifiedContainer(load()?),
+                self.width,
+                1 << col,
+                |_, n, data| {
+                    values = summary(data, n);
+                    Ok(())
+                },
+            )?;
+            Ok(Some(values))
+        })?;
+        if verdict == Match::None {
+            if numeric {
+                self.numeric_skipped += 1;
+            } else {
+                self.skipped += 1;
+            }
+        }
+        Ok(verdict)
+    }
+
+    pub fn deferred(&self) -> Option<&Expr<'a>> {
+        self.defer_text.then_some(&self.expr)
+    }
+}
+
+impl Expr<'_> {
+    // Broad scans already decode the requested columns on their workers.
+    // Reuse known exclusions there without serializing file I/O or sharing
+    // mutable decoders across threads. Unknown values always need a read.
+    pub fn cached(&self, digest: &str) -> Result<(Match, bool)> {
+        self.classify(digest, |_| Ok(None))
+    }
+
+    fn classify(
+        &self,
+        digest: &str,
+        mut load: impl FnMut(usize) -> Result<Option<Values>>,
+    ) -> Result<(Match, bool)> {
         let mut hash = [0; 32];
         hex::decode_to_slice(digest, &mut hash).map_err(storage)?;
         let mut numeric = false;
-        let verdict = self.expr.evaluate(&mut |term| {
+        let verdict = self.evaluate(&mut |term| {
             let (col, test) = match term {
                 Expr::Test(col, test) => (*col, test.as_ref()),
                 Expr::Range(col, kind, possible) => {
@@ -239,31 +284,13 @@ impl<'a> Pruner<'a> {
             if let Some(values) = shard.lock().unwrap().entries.get(&key) {
                 return Ok(matches(values));
             }
-            if self.defer_text {
+            let Some(values) = load(col)? else {
                 return Ok(Match::Some);
-            }
-            memory::admit("/query")?;
-            let mut values = Values::default();
-            self.decoder.scan(
-                project::Block::VerifiedContainer(load()?),
-                self.width,
-                1 << col,
-                |_, n, data| {
-                    values = summary(data, n);
-                    Ok(())
-                },
-            )?;
+            };
             let result = matches(&values);
             shard.lock().unwrap().insert(key, values);
             Ok(result)
         })?;
-        if verdict == Match::None {
-            if numeric {
-                self.numeric_skipped += 1;
-            } else {
-                self.skipped += 1;
-            }
-        }
-        Ok(verdict)
+        Ok((verdict, numeric))
     }
 }

@@ -10,7 +10,7 @@ This guide covers ingestion, query, storage and recovery tuning in the metric-ta
 | --- | --- | --- |
 | Native BreakTest requests, errors and timings | Native binary ingestion, asynchronous checkpoints, canonical BTC3 request columns, raw timings retained | A crash can leave unknown coverage. Keep the producer data needed to reconcile it. |
 | Replayable generic performance samples | Buffered, four persistent senders, batches of 4,096 rows as a starting point | Acknowledgement precedes persistence. Give samples stable identities and retain originals. |
-| Generic data with no replay copy | Sync and ordinary WAL | More write traffic, especially on large batches. Single senders did well here. |
+| Generic data with no replay copy | Sync and default WAL | More write traffic, especially on large batches. Single senders did well here. |
 | Concurrent durable ingestion with a tight I/O budget | Compare direct serial commits with WAL at the intended batch size | Direct waits for final data and catalog sync. Small isolated writes can be slow. |
 | Frequent grouped queries on repeated tags with durable direct ingestion | Enable consolidation and accumulation together. Test delta catalogs independently. | Groups can exceed memory limits. Some queries still need raw replay. |
 | Many unique series or changing tags | Start with raw data, restrict summary dimensions to recurring tags | High-cardinality summaries can duplicate much of the raw work. |
@@ -99,11 +99,11 @@ The three flush thresholds are required at creation unless TOML supplies them. I
 
 ### Dataset writer environment
 
-Each name below begins with `BREAKTEST_DB_`. Set before starting the process. Leave all direct flags unset for buffered writes or ordinary WAL. The following switches are independent of native run tags.
+Each name below begins with `BREAKTEST_DB_`. Set before starting the process. Leave all direct flags unset for buffered writes or WAL. The following switches are independent of native run tags.
 
 | Suffix | Default | When to use or avoid |
 | --- | --- | --- |
-| `WAL_GROUP` | off | Set 1 to try sharing WAL sync across concurrent writers. Adds a bounded wait. Avoid for isolated latency-sensitive writes. |
+| `WAL_GROUP` | combine waiting writes | Unset shares a sync among already queued appends. Set 0 for individual files or 1 for an optional 250 µs gather window. See [rollback guidance](dataset-wal.md#concurrent-wal-publication). |
 | `DIRECT_COMMIT` | off | Set 1 for durable final-block publication without per-batch WAL. Takes precedence over grouped WAL. Try with multiple senders or a tight I/O budget. |
 | `DIRECT_SYNC` | serial | Try `parallel` for writes spanning several shards. Keep serial on a single busy disk unless measured faster. |
 | `DIRECT_SMALL` | on | Keep small-batch encoding optimizations. Set 0 for comparison or troubleshooting. |

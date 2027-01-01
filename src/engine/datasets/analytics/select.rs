@@ -2,6 +2,7 @@
 //! use summaries. Raw reads cover the edges and any order-sensitive retries.
 use super::super::rollup::{Levels, Partial, Stats};
 use super::*;
+mod boundaries;
 mod grouped;
 #[cfg(feature = "sql")]
 pub(super) use grouped::validate_groups;
@@ -526,7 +527,9 @@ impl Query<'_> {
                 }
                 index.frames(&dataset.root, table, 0, a, b, |frame| {
                     report.raw_blocks += 1;
-                    let block = project::Block::VerifiedContainer(frame.verified()?);
+                    // Same header and selected-column verification as the
+                    // parallel reader. Older leaves still check the full frame.
+                    let block = frame.projected()?;
                     // A leaf records the actual first and last timestamp
                     // extrema. This is safe only for time itself, never a
                     // nullable measurement or an incomplete bucket fragment.

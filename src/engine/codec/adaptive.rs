@@ -242,6 +242,7 @@ fn encode_projected_block<'a>(
     f.write_all(&u32b(columns.len())).unwrap();
     // Amortize the zstd context over all dense columns in this block.
     let mut compressor = None;
+    let mut tags = None;
     let mut cells = Vec::with_capacity(count);
     for (i, (_, kind)) in columns.iter().enumerate() {
         cells.clear();
@@ -269,8 +270,14 @@ fn encode_projected_block<'a>(
             }
         };
         let (b, z) = if let Some(b) = dense {
-            let codec =
-                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap());
+            // For short dictionaries the hot input is a byte per ID.
+            // Level 1 both packs these streams more tightly and avoids
+            // expensive match searches. Leave other column settings alone.
+            let codec = if level == 3 && kind == "text" && b[0] == 0 && b[1] < 128 {
+                tags.get_or_insert_with(|| zstd::bulk::Compressor::new(1).unwrap())
+            } else {
+                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap())
+            };
             let frame = codec.compress(&b).unwrap();
             (b, frame)
         } else if container && count < 512 {

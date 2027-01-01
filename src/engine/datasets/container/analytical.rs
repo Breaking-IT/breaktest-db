@@ -36,6 +36,10 @@ pub(super) struct Location {
 }
 
 impl Location {
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        self.period == other.period && self.shard == other.shard && self.replacement == other.replacement
+    }
+
     // Match storage traversal when two observations have the same timestamp.
     // Leaf offsets increase in append order within each shard.
     pub(super) fn storage_rank(&self) -> u128 {
@@ -54,9 +58,20 @@ impl Location {
         self.clone().read_from(&mut f)
     }
     pub(super) fn read_from(self, f: &mut File) -> Result<Frame> {
-        f.seek(SeekFrom::Start(self.at)).map_err(storage)?;
-        let mut data = vec![0; self.len];
-        f.read_exact(&mut data).map_err(storage)?;
+        self.read_into(f, Vec::new())
+    }
+
+    // A scan can recycle its last completed frame. All reads are absolute,
+    // including index pages, so cloned file handles need no shared cursor.
+    pub(super) fn read_into(self, f: &mut File, mut data: Vec<u8>) -> Result<Frame> {
+        data.resize(self.len, 0);
+        #[cfg(unix)]
+        std::os::unix::fs::FileExt::read_exact_at(f, &mut data, self.at).map_err(storage)?;
+        #[cfg(not(unix))]
+        {
+            f.seek(SeekFrom::Start(self.at)).map_err(storage)?;
+            f.read_exact(&mut data).map_err(storage)?;
+        }
         // Authenticate before padding or decoding. Never reuse statistics
         // or predicate cache entries from the unmasked physical block.
         if let Some(view) = &self.visibility {
@@ -93,7 +108,49 @@ impl Location {
     }
 }
 
+// Sharing decoded pages avoids parsing the same upper levels on every
+// worker. Charge owned strings to the same bounded budget as span sums.
+pub(super) struct IndexPage(Box<[Node]>);
+
+impl IndexPage {
+    pub(super) fn cost(&self) -> usize {
+        std::mem::size_of_val(&*self.0) + self.0.iter().map(|n| {
+            let cost = |text: &String| text.capacity() + 32;
+            cost(&n.digest)
+                + n.header.as_ref().map_or(0, cost)
+                + n.totals.as_ref().map_or(0, cost)
+                + n.endpoints.as_ref().map_or(0, |(_, text)| cost(text))
+        }).sum::<usize>()
+    }
+}
+
 impl Frame {
+    fn children(&self, parallel: bool) -> Result<Vec<Node>> {
+        use super::scan_stats::{self, Stats};
+        // Check the actual bytes on every visit, even after warming a page.
+        // We still validate each child's parent-relative bounds at the call site.
+        let data = self.verified()?;
+        if !parallel {
+            return serde_json::from_slice(data).map_err(storage);
+        }
+        let mut key = [0; 32];
+        hex::decode_to_slice(self.digest(), &mut key).map_err(storage)?;
+        if let Some(stats) = scan_stats::get(key)
+            && let Stats::Page(page) = stats.as_ref()
+        {
+            return Ok(page.0.to_vec());
+        }
+        let children: Vec<Node> = serde_json::from_slice(data).map_err(storage)?;
+        if children.len() == FANOUT {
+            scan_stats::insert(key, Stats::Page(IndexPage(children.clone().into_boxed_slice())));
+        }
+        Ok(children)
+    }
+
+    pub(super) fn into_buffer(self) -> Vec<u8> {
+        self.data
+    }
+
     pub(super) fn digest(&self) -> &str {
         &self.location.digest
     }
@@ -466,8 +523,7 @@ impl Index {
                         };
                         if node.depth > 0 {
                             let frame = location.read_from(&mut f)?;
-                            let mut children: Vec<Node> =
-                                serde_json::from_slice(frame.verified()?).map_err(storage)?;
+                            let mut children = frame.children(lanes > 1)?;
                             if children.len() != FANOUT
                                 || children
                                     .iter()

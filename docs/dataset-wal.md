@@ -82,17 +82,27 @@ The server synchronizes the file before publication and the directory before ack
 
 Run `cargo test --test influx_wal` for crash recovery, mixed replay, corruption and retry checks.
 
-### Optional grouped WAL
+### Concurrent WAL publication
 
-Set `BREAKTEST_DB_WAL_GROUP=1` before opening durable datasets to combine overlapping appends to each dataset. This setting applies to WAL writers only. Direct commits take precedence when enabled for that dataset. Buffered operation is unchanged. Disable the option and reopen with this version to resume ordinary WAL publication. Reading grouped WAL files is independent of the setting.
+By default, one producer publishes immediately. Writes that are already waiting for that publisher can share the next file and sync. A single entry always uses the ordinary record format. There is no gather timer by default. Reading either format is independent of the writer setting.
 
-One producer publishes at a time. Up to eight more prepared requests can wait. A full queue returns HTTP 429 before assigning a sequence or retry key. For an isolated producer the writer skips the gather timer and uses the ordinary file format. With another producer in flight it may wait up to 250 microseconds for companions. Each group admits up to eight entries, 64 MiB of normalized input and 18 MiB on disk, subject to the existing backlog checks for each entry. A single accepted entry keeps the original format. Timestamped duplicates inside a group share its durability result.
+Set `BREAKTEST_DB_WAL_GROUP` before opening the dataset. This setting applies only to WAL writers. Direct commits take precedence. Buffered datasets and native performance runs are unaffected.
 
-The publisher writes and syncs a private file, then rechecks admission and the preceding sequence. It renames the file, stages all admitted rows as one checkpoint prefix under the state lock and syncs the directory before responding. An I/O error can leave the outcome unknown. A panic with the state locked can require a restart. No caller receives a successful durable response on a failed barrier.
+| Setting | Publication | When eight prepared requests are queued |
+|---|---|---|
+| Unset | Combine requests already waiting | Wait for space |
+| `0` | Publish each request in its own file | Serialize at the writer |
+| `1` | With overlapping producers, allow up to 250 µs to gather a group | Return HTTP 429 before assigning a sequence or retry key |
+
+Each group admits up to eight entries, 64 MiB of normalized input and 18 MiB on disk. Existing backlog checks apply to every entry. Timestamped duplicates in a group share its durability result.
+
+The publisher writes and syncs a private file, then rechecks admission and the preceding sequence under the state lock. After the rename it releases that lock while syncing the directory. Readers and concurrent flushes can still see the previous prefix. A flush cannot retire the new file until all its rows are staged together under the lock. A durable success requires both syncs and staging.
+
+A directory sync error after rename leaves the outcome uncertain. The writer reserves the entire renamed prefix before returning the error so that a later append cannot reuse its sequence. A retry of a known key must complete the directory barrier before success. A panic with the state locked can require a restart.
 
 A group uses the filename of its **last** sequence. It contains a 32-byte manifest digest, the magic bytes `42 54 47 01`, the entry count as a byte, little-endian 32-bit entry lengths, then the ordinary checksummed records in sequence order. The digest covers the ordered inner checksums followed by the magic, count and lengths. Recovery checks the manifest, each record and the contiguous sequence ending at the filename. A flush checkpoints all members together before retiring the file.
 
-**Before rolling back to a build without grouped WAL support**, stop producers, recover and flush all affected datasets using a group-aware build, and confirm no pending writes remain before shutdown. Disabling the flag alone does not convert an uncheckpointed file. The stored blocks and catalog retain their existing formats.
+**Before rolling back to a build without grouped WAL support**, stop producers, recover and flush all affected datasets using a group-aware build, and confirm no pending writes remain before shutdown. v0.6.0 can replay both formats. Setting `BREAKTEST_DB_WAL_GROUP=0` only changes future publications. It does not convert an uncheckpointed file. The stored blocks and catalog retain their existing formats.
 
 ## Optional columnar HTTP append
 

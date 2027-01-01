@@ -181,8 +181,9 @@ impl Parser {
         } else {
             None
         };
-        // Use the range accumulator for one predicate column. Keep the
-        // projected SQL reader for mixed conditions and ordered measures.
+        // The native reducer can qualify a single signed measure with a
+        // dictionary mask. Keep joins, ordered measures and arbitrary
+        // boolean expressions on the projected SQL reader.
         let range_scan = aggregate
             && proj.dims.is_empty()
             && q["aggregates"].as_array().is_some_and(|metrics| {
@@ -194,6 +195,7 @@ impl Parser {
                 })
             })
             && (filters.len() == 1
+                || tagged_range(plan, &filters, &q["aggregates"])
                 || filters.first().is_some_and(|first| {
                     let Filter::Test(col, _, _) = first else {
                         return false;
@@ -550,6 +552,36 @@ impl Parser {
             limit,
         })
     }
+}
+
+fn tagged_range(plan: &Plan, filters: &[Filter], measures: &Value) -> bool {
+    let mut measure = None;
+    for filter in filters {
+        let Filter::Test(col, op, _) = filter else {
+            return false;
+        };
+        let Some((name, kind)) = plan.columns.get(*col) else {
+            return false;
+        };
+        if kind == "text" {
+            continue;
+        }
+        if !matches!(*op, "lt" | "le" | "gt" | "ge")
+            || !matches!(kind.as_str(), "integer" | "bigint")
+            || measure.is_some_and(|prev| prev != name)
+        {
+            return false;
+        }
+        measure = Some(name);
+    }
+    let Some(name) = measure else { return false };
+    measures.as_array().is_some_and(|metrics| {
+        metrics.iter().all(|m| {
+            (m[0] == "count" && m[1] == "*")
+                || (matches!(m[0].as_str(), Some("count" | "avg" | "sum" | "min" | "max" | "median" | "percentile"))
+                    && m[1].as_str() == Some(name.as_str()))
+        })
+    })
 }
 impl Parser {
     fn page_size(&mut self, zero: bool) -> Result<usize> {

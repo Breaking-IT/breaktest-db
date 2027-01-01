@@ -186,6 +186,31 @@ impl Dataset {
         self.commit_batch(prepared, count, logical, key, recovery, payload)
     }
 
+    // The fallback is only for decoding. A failed WAL write must never
+    // cause a second append, even if the directory barrier failed.
+    pub(super) fn append_dense_json(&self, bytes: &[u8]) -> Option<Result<Value>> {
+        if !self.effective.durable_writes || !(4096..=2 * BINARY_LIMIT).contains(&bytes.len()) {
+            return None;
+        }
+        let _producer = self.wal_queue.producer(!self.direct_commit);
+        let monthly = self.profile.settings.partition.as_deref() == Some("month");
+        let (table, data, logical) = buffer::dense_json(&self.plans, bytes, monthly)?;
+        if !(4096..=BINARY_LIMIT).contains(&logical) {
+            return None;
+        }
+        let count = data.ticks().len();
+        let prepared = vec![(table, data)];
+        let payload = if self.direct_commit {
+            None
+        } else {
+            match binary::encode(&self.plans, &prepared, logical) {
+                Ok(bytes) => Some(Payload::Compressed(binary::MAGIC, bytes)),
+                Err(error) => return Some(Err(error)),
+            }
+        };
+        Some(self.commit_batch(prepared, count, logical, None, None, payload))
+    }
+
     pub(super) fn parse_columns(
         &self,
         body: &[u8],
@@ -247,26 +272,25 @@ impl Dataset {
         recovery: Option<u64>,
         payload: Option<Payload>,
     ) -> Result<Value> {
-        if self.wal_queue.enabled
-            && let Some(payload) = payload
-        {
+        if recovery.is_none() && !self.direct_commit {
+            let payload = payload.ok_or_else(|| storage("missing WAL payload"))?;
             return self
                 .wal_queue
                 .submit(self, prepared, count, logical, key, payload);
         }
+        // Only direct publication and replay reach this point.
         let retry = key.is_some();
         let mut state = self.state.lock().unwrap();
         // Large direct appends build immutable blocks on the caller's thread.
         // No sequence or retry key is reserved until all encoding succeeds.
         // Admission must still recheck the watermark and backlog after relocking.
         let mut ready = Vec::new();
-        let admit_direct = self.direct_commit && recovery.is_none() && !retry;
+        let admit_direct = recovery.is_none() && !retry;
         if admit_direct {
             // Waiting can release the lock, so count preparers only afterwards.
             state = self.admit_append(state)?;
         }
-        if self.direct_commit
-            && recovery.is_none()
+        if recovery.is_none()
             && count >= 8192
             && self.profile.settings.max_block_rows >= 512
             && prepared.len() <= 8
@@ -301,14 +325,10 @@ impl Dataset {
                 if recovery.is_some() {
                     return Err(storage("duplicate WAL record"));
                 }
-                if self.direct_commit {
-                    // A concurrent retry can find the original key in a
-                    // frozen or active batch before publication.
-                    drop(state);
-                    self.group_commit(mark.seq)?;
-                } else {
-                    sync_directory(&self.root).map_err(storage)?;
-                }
+                // A concurrent retry can find the original key in a
+                // frozen or active batch before publication.
+                drop(state);
+                self.group_commit(mark.seq)?;
                 return Ok(json!({"accepted":count,"duplicate":true}));
             }
             if mark.recent.len() >= 128 {
@@ -321,28 +341,9 @@ impl Dataset {
             if seq != mark.seq {
                 return Err(storage("missing WAL record"));
             }
-        } else if !self.direct_commit || retry {
+        } else if retry {
             self.check_append(&state)?;
         }
-        if recovery.is_none() && !self.direct_commit {
-            let payload = payload
-                .as_ref()
-                .ok_or_else(|| storage("missing WAL payload"))?;
-            let tmp = self.root.join(".write.pending");
-            let mut f = crate::platform::private_options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(storage)?;
-            write_entry(&mut f, mark.seq, retry, payload)
-                .and_then(|_| f.sync_all())
-                .map_err(storage)?;
-            drop(f);
-            publish(tmp, path(&self.root, mark.seq)).map_err(storage)?;
-        }
-        // Advance in-memory sequence even if the directory barrier fails.
-        // Never overwrite a record that may have reached disk.
         let a = &mut state.active;
         a.since.get_or_insert_with(Instant::now);
         a.bytes += logical;
@@ -361,12 +362,10 @@ impl Dataset {
         }
         // Recovery stages the previous writer's WAL prefix before admitting
         // new appends. Its records already protect that prefix until flush.
-        if self.direct_commit && recovery.is_none() {
+        if recovery.is_none() {
             self.direct_arrival(&mut state, seq, count);
             drop(state);
             self.group_commit(seq)?;
-        } else if recovery.is_none() {
-            sync_directory(&self.root).map_err(storage)?;
         }
         Ok(json!({"accepted":count,"durable":true}))
     }

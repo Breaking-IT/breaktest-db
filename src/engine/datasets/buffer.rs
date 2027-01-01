@@ -1,6 +1,8 @@
 //! Dense timestamp and cell buffers. Snapshots share sealed chunks with the writer.
 use super::{Plan, Result, Row, segments};
 use std::sync::{Arc, OnceLock};
+mod json;
+pub(super) use json::dense_json;
 type Cells = crate::Row;
 const NULL: u32 = 1 << 31;
 

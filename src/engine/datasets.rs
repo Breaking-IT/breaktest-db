@@ -9,6 +9,7 @@ mod numeric;
 mod predicate;
 mod projected;
 mod raw_selection;
+pub(super) mod scan_stats;
 #[cfg(feature = "sql")]
 mod sql;
 pub(super) mod text_skip;
@@ -1696,6 +1697,11 @@ impl Store {
                 if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
                     return Err("400 expected object".into());
                 }
+                if let Some(result) = dataset.append_dense_json(bytes) {
+                    let answer = result?;
+                    self.wake();
+                    return Ok(answer);
+                }
                 let batch: Append =
                     serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
                 let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
@@ -1929,6 +1935,43 @@ impl Dataset {
     }
 }
 
+/// Both planners have the same integer output schema here. Use the same
+/// bounded, projected reduction as SQL for ordinary raw integer charts,
+/// including integer-key frequency tables and text-prefix filters.
+fn shared_integer_scan(plan: &Plan, q: &Value) -> bool {
+    if plan.rollup.is_some() || plan.summaries.is_some() || plan.grouped.is_some()
+        || q.get("explain").is_some() || q.get("profile").is_some()
+        || q.get("fill").is_some() || q["use_block_stats"] == false
+    {
+        return false;
+    }
+    let kind = |name: &Value| plan.columns.iter()
+        .find(|(column, _)| name == column).map(|(_, ty)| ty.as_str());
+    let integer = |name: &Value| matches!(kind(name), Some("integer" | "bigint" | "smallint"));
+    let Some(specs) = q["aggregates"].as_array() else { return false };
+    if specs.is_empty() || !specs.iter().all(|spec| {
+        spec.as_array().is_some_and(|pair| pair.len() == 2 && match pair[0].as_str() {
+            Some("count") => pair[1] == "*" || integer(&pair[1]),
+            Some("sum" | "avg") => integer(&pair[1]),
+            _ => false,
+        })
+    }) {
+        return false;
+    }
+    if let Some(keys) = q.get("group_by")
+        && !keys.as_array().is_some_and(|keys| keys.len() == 1
+            && (integer(&keys[0]) || kind(&keys[0]) == Some("text")))
+    {
+        return false;
+    }
+    q.get("filters").is_none_or(|filters| filters.as_array().is_some_and(|items| {
+        !items.is_empty() && items.iter().all(|f| f.as_array().is_some_and(|p| {
+            p.len() == 3 && kind(&p[0]) == Some("text") &&
+                matches!(p[1].as_str(), Some("starts_with" | "not_starts_with")) && p[2].is_string()
+        }))
+    }))
+}
+
 // Preserve the release planner for calendar, lifecycle and advanced aggregate
 // requests. Only use the optimized analytical reader for its own vocabulary.
 fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bool {
@@ -2007,6 +2050,9 @@ fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bo
         }
     }
     if extended || q.get("order").is_some() || q.get("limit").is_some() {
+        return true;
+    }
+    if shared_integer_scan(plan, q) {
         return true;
     }
 

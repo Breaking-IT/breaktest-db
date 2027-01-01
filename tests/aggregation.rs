@@ -3219,3 +3219,6 @@ fn sql_reads_historical_widths_after_alter_and_reopen() {
     drop(db);
     check(&dir.db(true));
 }
+
+#[path = "aggregation/span_statistics.rs"]
+mod span_statistics;

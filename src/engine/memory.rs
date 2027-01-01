@@ -67,6 +67,7 @@ pub(crate) fn admit(path:&str)->Result<(),String> {
     crate::engine::datasets::text_skip::clear();
     crate::engine::datasets::latest_skip::clear();
     crate::engine::datasets::bucket_runs::clear();
+    crate::engine::datasets::scan_stats::clear();
 
     REJECTED.fetch_add(1,Ordering::Relaxed);
     Err("429 process memory pressure; retry after pressure subsides".into())

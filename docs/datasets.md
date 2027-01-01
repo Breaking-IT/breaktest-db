@@ -131,6 +131,14 @@ post_dataset aggregate '{
 
 By default, aggregation combines all rows of the selected table into one series. Add [group_by](#multidimensional-rollups) for a separate result per dimension tuple. It reads a snapshot including pending rows, skips unrelated blocks by time, and only decompresses time and selected fields. Calendar containers validate the full compressed block against the index. Generation segments validate each selected column. Regular ascending timestamps allow direct calculation of row offsets. Neither operation creates a cache or writes additional data. For a recurring dimension breakdown at a configured resolution, use `query` with the rollup declared in the profile. It can read precomputed summaries and avoid scanning raw samples.
 
+### Integer scan statistics
+
+The SQL and native aggregate readers can reuse exact integer counts and sums from complete spans of immutable blocks. For example, a chart grouped by a text column can serve later equality, membership and prefix filters on that column. A frequency table can serve new numeric ranges. A combined filter can reuse counts for the same text conditions when the numeric threshold changes. A different bucket width can reuse subtotals only if it preserves each stored interval intact.
+
+Pending rows and clipped edge blocks are evaluated separately. A deletion mask, schema change or file modification changes the span identity. Index pages are read and checked against their digest on every traversal, including when a parsed page is available. The process shares a disposable cache for these pages and statistics. Its accounting limit is the smaller of 12 MiB and 1/256 of the process memory limit. It is populated by reads, cleared on memory pressure and never persisted. This budget excludes active reader scratch and results. The first request may need to read every relevant block.
+
+For a single bucket over one int32 or int64 measure, compatible plans can use exact bins for persisted values between 0 and 65,535 inclusive. The same bins serve count, sum, min, max, average and interpolated percentiles. Nulls only contribute to `COUNT(*)`. Pending outliers use the sample budget. Wider or negative persisted values, multiple measures and unsupported filter shapes can require the general reader. Use a floating-point fraction such as `["percentile","duration_ms",0.95]` for interpolation. The existing integer-percentage request `["percentile","duration_ms",95]` retains its [nearest-rank semantics](queries.md#percentiles-and-reset-aware-counters).
+
 ### Automatic rollup selection
 
 `aggregate` picks the largest compatible configured interval on each request. By default the response still contains only `columns` and `rows`. The selection uses the query interval, bucket origin, measures, field types and the range that can be covered exactly. One plan covers all requested measures. Pending data always comes from the same snapshot as the stored data.

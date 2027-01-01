@@ -508,6 +508,31 @@ impl<'a> Query<'a> {
         Ok(lower)
     }
 
+    // Both the ungrouped planner and the filtered reducer must accept the
+    // same aggregate shapes. In particular a percentile of time needs the
+    // ordinary timestamp reader, even if an integer field is also selected.
+    fn scalar_reduction(&self, distribution: bool) -> bool {
+        self.fields[0].iter().all(|&id| self.metrics[id].op == Count)
+            && self.metrics.iter().all(|m| {
+                m.scale.is_none()
+                    && m.spread.is_none()
+                    && (matches!(m.op, Count | Sum | Avg)
+                        || distribution && matches!(m.op, Min | Max | Median | Percentile { .. }))
+            })
+    }
+
+    fn single_integer_rank(&self) -> bool {
+        if !self.metrics.iter().any(|m| matches!(m.op, Median | Percentile { .. }))
+            || !self.scalar_reduction(true)
+        {
+            return false;
+        }
+        let mut measures = self.fields.iter().enumerate().skip(1).filter(|(_, f)| !f.is_empty());
+        measures.next().is_some_and(|(i, _)| {
+            matches!(self.plan.columns[i].1.as_str(), "integer" | "bigint")
+        }) && measures.next().is_none()
+    }
+
     fn lower(&self, t: i64) -> Result<i64> {
         // Compute a nonnegative remainder even for origins after the sample.
         let delta = (t as i128 - self.origin as i128).rem_euclid(self.interval as i128);
@@ -1121,7 +1146,14 @@ impl Dataset {
             && query.latest_window()
             && q.get("limit").is_none()
             && q.get("order").is_none();
-        if scalar_last || q.get("group_by").is_some() || q.get("filters").is_some() {
+        let scalar_rank = query.use_block_stats
+            && snapshot.index.is_some()
+            && snapshot.paths.is_empty()
+            && query.single_integer_rank()
+            && query.lower(query.start)? == query.lower(query.end - 1)?
+            && q.get("limit").is_none()
+            && q.get("order").is_none();
+        if scalar_last || scalar_rank || q.get("group_by").is_some() || q.get("filters").is_some() {
             let names: Vec<String> = match q.get("group_by") {
                 None => vec![],
                 Some(keys) => serde_json::from_value::<Vec<String>>(keys.clone())

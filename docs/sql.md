@@ -112,7 +112,9 @@ ORDER BY p95_pct DESC LIMIT 10;
 
 The sample returns `pi` first with two samples, a 95th percentile of 65.9 and a spread of 22. `BETWEEN` includes both endpoints. For adjacent queries prefer `time >= start AND time < end` to avoid counting the boundary twice.
 
-`P50(x)`, `P90(x)`, `P95(x)` and `P99(x)` are shortcuts for `PERCENTILE(x, fraction)`. You can also use `QUANTILE(x, fraction)` or `PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY x)`. The fraction ranges from 0 to 1. The engine skips nulls, finds the rank at `fraction * (count - 1)` and linearly interpolates the adjacent values as float64. It shares samples across percentiles of the same column. A query may retain up to one million non-null samples across all distinct percentile fields and groups. Reduce the time range to stay under this limit.
+`P50(x)`, `P90(x)`, `P95(x)` and `P99(x)` are shortcuts for `PERCENTILE(x, fraction)`. You can also use `QUANTILE(x, fraction)` or `PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY x)`. The fraction ranges from 0 to 1. The engine skips nulls, finds the rank at `fraction * (count - 1)` and linearly interpolates the adjacent values as float64. Percentiles of the same column share one distribution.
+
+For a single time bucket over one signed int32 or int64 measure, the engine can count exact occurrences in up to 65,536 integer bins. Eligible reads can process more than a million values without allocating a sample per row. See [integer scan statistics](datasets.md#integer-scan-statistics) for the conditions and fallback. The general percentile reader retains at most one million non-null samples across distinct percentile fields and groups. Reduce the time range if a query reaches this limit.
 
 ### Statistics and timestamps of extrema
 
@@ -132,8 +134,7 @@ timestamp regardless of value, use `MAX(time)`.
 `STDDEV_SAMP`. Use `VAR_POP` and `STDDEV_POP` for the population divisor n.
 One non-null sample yields null for sample statistics and zero for population
 statistics. `MEDIAN` computes the exact midpoint using the same interpolation
-as P50. Its [native sample budget](datasets.md#numeric-statistics) applies
-even when SQL can translate the whole query to a native aggregate. MEDIAN and percentiles of one field share a single sample buffer and sort it at most once per group.
+as P50. The general reader charges retained samples to the [aggregate memory budget](queries.md#percentiles-and-reset-aware-counters). MEDIAN and percentiles on the same field share their counts or samples.
 
 ### Text patterns
 

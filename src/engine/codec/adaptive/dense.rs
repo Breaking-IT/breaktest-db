@@ -9,18 +9,15 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
     match kind {
         "timestamp with time zone" => {
             let mut out = Vec::with_capacity(rows.len() * 2 + 10);
-            // For clustered events, second differences tend to encode the
-            // same gap twice (positive then negative). Unit-scale deltas
-            // preserve the zeros using the existing BTC4 representation.
-            let clustered = rows[..65].windows(2).filter(|w| w[0] == w[1]).count() >= 24;
-            out.push(if clustered {
+            let deltas = prefer_deltas(&rows[..65]);
+            out.push(if deltas {
                 timestamps::SCALED
             } else {
                 timestamps::SECOND
             });
             let mut last = i64v(rows[0].unwrap());
             put(last as u64, &mut out);
-            if clustered {
+            if deltas {
                 put(1, &mut out);
             }
             let first = last;
@@ -32,7 +29,7 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
                 let d = t - last;
                 put(zig(d.wrapping_sub(step)), &mut out);
                 regular &= d == stride;
-                if !clustered {
+                if !deltas {
                     step = d;
                 }
                 last = t;
@@ -60,6 +57,27 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
         }
         _ => None,
     }
+}
+
+// A short prefix is enough to recognize clustered events or an irregular
+// monotone stream. For clusters, first differences retain runs of zero.
+// For jitter larger than a one-byte residual, second differences tend to
+// encode both signs of the same jitter. Keep them for nearly regular data.
+fn prefer_deltas(sample: &[Option<&[u8]>]) -> bool {
+    let mut duplicates = 0;
+    let mut irregular = 0;
+    let mut previous = 0i64;
+    let mut last = i64v(sample[0].unwrap());
+    for cell in &sample[1..] {
+        let t = i64v(cell.unwrap());
+        let delta = t - last;
+        let change = delta.abs_diff(previous);
+        duplicates += usize::from(delta == 0);
+        irregular += usize::from(delta > 0 && change >= 64 && change > delta.unsigned_abs() / 4);
+        previous = delta;
+        last = t;
+    }
+    duplicates >= 24 || irregular >= 32
 }
 
 // A short dictionary uses one byte per reference. Probe a small table
@@ -241,6 +259,26 @@ mod tests {
             super::super::PLAIN
         );
         round_trip("bigint", data);
+    }
+
+    #[test]
+    fn jitter_and_smooth_ticks_choose_lossless_legacy_encodings() {
+        let kind = "timestamp with time zone";
+        for (amplitude, expected) in [(1, timestamps::SECOND), (475, timestamps::SCALED)] {
+            let ticks: Vec<_> = (0..4096i64)
+                .map(|i| {
+                    let t = if i == 3800 {
+                        i64::MAX
+                    } else {
+                        i * 1000 + (i % 2) * amplitude
+                    };
+                    t.to_be_bytes()
+                })
+                .collect();
+            let cells: Vec<_> = ticks.iter().map(|x| Some(x.as_slice())).collect();
+            assert_eq!(encode(&cells, kind, true).unwrap()[0], expected);
+            round_trip(kind, ticks);
+        }
     }
 
     #[test]

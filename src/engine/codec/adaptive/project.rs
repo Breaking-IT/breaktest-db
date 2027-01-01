@@ -518,16 +518,9 @@ pub(in crate::engine) fn packed_histogram(
     kind: &str,
     counts: &mut Vec<u64>,
 ) -> bool {
-    let Some(packed) = packed_i32(data, n, kind) else {
+    let Some(packed) = histogram_lanes(data, n, kind, counts) else {
         return false;
     };
-    if packed.base < 0 || packed.base as u64 + packed.mask >= 65536 {
-        return false;
-    }
-    let len = packed.base as usize + packed.mask as usize + 1;
-    if counts.len() < len {
-        counts.resize(len.next_power_of_two(), 0);
-    }
     if packed.width == 0 {
         counts[packed.base as usize] += n as u64;
     } else {
@@ -538,6 +531,51 @@ pub(in crate::engine) fn packed_histogram(
         });
         for i in start..n {
             counts[packed.at(i) as usize] += 1;
+        }
+    }
+    true
+}
+
+fn histogram_lanes<'a>(
+    data: &'a [u8],
+    n: usize,
+    kind: &str,
+    counts: &mut Vec<u64>,
+) -> Option<Packed<'a>> {
+    let packed = packed_i32(data, n, kind)?;
+    if packed.base < 0 || packed.base as u64 + packed.mask >= 65536 {
+        return None;
+    }
+    let len = packed.base as usize + packed.mask as usize + 1;
+    if counts.len() < len {
+        counts.resize(len.next_power_of_two(), 0);
+    }
+    Some(packed)
+}
+
+/// Read just the packed lanes selected by the dictionary predicates.
+/// Check the entire frame extent before indexing any selected lane.
+pub(in crate::engine) fn selected_histogram(
+    data: &[u8],
+    keep: &[bool],
+    kind: &str,
+    counts: &mut Vec<u64>,
+) -> bool {
+    let Some(packed) = histogram_lanes(data, keep.len(), kind, counts) else {
+        return false;
+    };
+    let (chunks, tail) = keep.as_chunks::<8>();
+    for (group, hits) in chunks.iter().enumerate() {
+        let mut word = u64::from_le_bytes(hits.map(u8::from));
+        while word != 0 {
+            let i = group * 8 + word.trailing_zeros() as usize / 8;
+            counts[packed.at(i) as usize] += 1;
+            word &= word - 1;
+        }
+    }
+    for (i, &hit) in tail.iter().enumerate() {
+        if hit {
+            counts[packed.at(chunks.len() * 8 + i) as usize] += 1;
         }
     }
     true
@@ -885,6 +923,14 @@ mod tests {
                     }
                     let mut counts = vec![1];
                     assert!(packed_histogram(&data, cells.len(), "integer", &mut counts));
+                    let mut selected = vec![];
+                    let keep: Vec<_> = (0..values.len()).map(|i| i % 5 == 2 || i > 65).collect();
+                    assert!(selected_histogram(&data, &keep, "integer", &mut selected));
+                    let mut filtered = vec![0; selected.len()];
+                    for (&x, hit) in values.iter().zip(keep) {
+                        filtered[x as usize] += u64::from(hit);
+                    }
+                    assert_eq!(selected, filtered);
                     let mut expected = vec![0; counts.len()];
                     expected[0] = 1;
                     for &x in &values {

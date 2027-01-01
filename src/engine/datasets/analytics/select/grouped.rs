@@ -2,6 +2,7 @@
 //! batches share the same slots. Keys preserve field boundaries and nulls.
 use super::*;
 mod codes;
+mod subtotals;
 mod histogram;
 mod filtered;
 mod typed;
@@ -500,33 +501,27 @@ impl Grouped<'_> {
                     )?;
                     continue;
                 }
-                if self.histogram(index, &dataset.root, table, a, b, report)? {
-                    continue;
-                }
                 if let Some(filter) = pruner.as_mut() {
                     filter.defer_text = typed && self.query.mergeable()
                         && self.total_columns().is_some()
                         && index.parallel_candidate(table, a, b)
                         && self.query.lower(a)? == self.query.lower(b - 1)?;
                 }
-                if self.query.mergeable()
-                    && (self.filters.is_empty() || typed)
-                    && let Some((count, parts)) = parallel::scan(
+                let deferred = pruner.as_ref().and_then(text_skip::Pruner::deferred);
+                if self.histogram(index, &dataset.root, table, a, b, report, deferred)? {
+                    continue;
+                }
+                let parts = if let Some(parts) = self.subtotals(index, &dataset.root, table, a, b, report, deferred)? {
+                    Some(parts)
+                } else if self.query.mergeable() && (self.filters.is_empty() || typed) {
+                    parallel::scan(
                         index,
                         &dataset.root,
                         table,
                         a,
                         b,
                         pruner.as_mut(),
-                        || Grouped {
-                            query: self.query.partial(a, b),
-                            dims: self.dims.clone(),
-                            project: self.project.clone(),
-                            filters: self.filters.clone(),
-                            profile: None,
-                            ordered: vec![],
-                            slots: BTreeMap::new(),
-                        },
+                        || self.partial(a,b),
                         |g, decoder, block, frame| {
                             if g.dictionary_groups(frame, block, decoder, a, b)?
                                 || g.filtered_total(frame, block, decoder, a, b)?
@@ -553,7 +548,10 @@ impl Grouped<'_> {
                             g.query.check_scratch()
                         },
                     )?
-                {
+                } else {
+                    None
+                };
+                if let Some((count,parts)) = parts {
                     report.raw_blocks += count;
                     // Worker slots bound the number of new groups. Reserve the
                     // merge once, before growing several large state vectors in
@@ -587,9 +585,8 @@ impl Grouped<'_> {
                     Some(b),
                     pruner.as_mut(),
                     |frame| {
-                        let block = frame.verified()?;
+                        let block = frame.projected()?;
                         report.raw_blocks += 1;
-                        let block = project::Block::VerifiedContainer(block);
                         if typed
                             && self.query.mergeable()
                             && (self.dictionary_groups(&frame, block, &mut decoder, a, b)?

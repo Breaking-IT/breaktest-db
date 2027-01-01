@@ -18,7 +18,7 @@ fn open(label: &str, flush_rows: usize) -> (PathBuf, Dataset) {
         .unwrap();
     let root = dir.join(".datasets/dataset-test");
     let mut dataset = Dataset::open_with_direct(root, false, false).unwrap();
-    dataset.wal_queue.enabled = true;
+    dataset.wal_queue.mode = Mode::Gather;
     (dir, dataset)
 }
 
@@ -104,7 +104,7 @@ fn mixed_group_reopens_without_option_and_preserves_retry_keys() {
     assert!(Dataset::open_with_direct(root.clone(), false, false).is_err());
     fs::rename(path(&root, 3), &file).unwrap();
     let mut d = Dataset::open_with_direct(root.clone(), false, false).unwrap();
-    d.wal_queue.enabled = false;
+    d.wal_queue.mode = Mode::Single;
     assert_eq!(d.recovered_seq, 5);
     assert_eq!(
         d.durable_batch(row(2), true, None).unwrap()["duplicate"],
@@ -270,5 +270,121 @@ fn panicking_leader_releases_group_and_fails_closed() {
     assert!(!d.wal_queue.pending.lock().unwrap().busy);
     assert!(!path(&d.root, 3).exists());
     drop(d);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn readers_and_flushes_see_the_old_prefix_until_the_directory_barrier() {
+    let (dir, d) = open("delayed-barrier", 500);
+    d.durable_batch(row(1), true, None).unwrap();
+    let mut jobs: Vec<_> = (2..=3)
+        .map(|i| {
+            let rows = row(i);
+            let bytes = serde_json::to_vec(&rows).unwrap();
+            Job {
+                prepared: vec![(
+                    "a".to_owned(),
+                    buffer::prepare(&d.plans["a"], rows["a"].clone(), false).unwrap(),
+                )],
+                count: 1,
+                logical: bytes.len(),
+                key: Some(hex::encode(Sha256::digest(&bytes))),
+                payload: Payload::Json(bytes),
+                decision: Ok(None),
+                reply: None,
+            }
+        })
+        .collect();
+    // Exercise the real rename, then force a checkpoint while the barrier
+    // is outstanding. No scheduling or timing assumptions are needed.
+    let mut flushed = false;
+    let barrier = d.publish_group(&mut jobs, |root| {
+        assert!(path(root, 3).exists());
+        assert_eq!(d.state.try_lock().unwrap().active.count, 1);
+        d.persist(false).unwrap();
+        let state = d.state.try_lock().unwrap();
+        assert_eq!(Dataset::watermark(&state).seq, 1);
+        assert_eq!(state.active.count, 0);
+        assert!(!path(root, 1).exists());
+        assert!(path(root, 3).exists());
+        flushed = true;
+        Err(std::io::Error::other("simulated directory sync failure"))
+    });
+    assert!(flushed);
+    for job in jobs {
+        assert!(
+            job.answer(barrier.clone())
+                .unwrap_err()
+                .contains("simulated")
+        );
+    }
+    // A rename can survive a failed sync. Preserve its sequence, including
+    // retries, without claiming that the failing operation succeeded.
+    assert_eq!(d.state.lock().unwrap().active.count, 2);
+    assert_eq!(
+        d.durable_batch(row(2), true, None).unwrap()["duplicate"],
+        true
+    );
+    d.durable_batch(row(4), true, None).unwrap();
+    let root = d.root.clone();
+    drop(d);
+    let restored = Dataset::open_with_direct(root, false, false).unwrap();
+    assert_eq!(restored.recovered_seq, 4);
+    assert_eq!(restored.state.lock().unwrap().active.count, 3);
+    for i in 1..=4 {
+        assert_eq!(
+            restored.durable_batch(row(i), true, None).unwrap()["duplicate"],
+            true
+        );
+    }
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opportunistic_publication_uses_ordinary_singletons_and_reopens_in_single_mode() {
+    let (dir, mut d) = open("opportunistic", 500);
+    d.wal_queue.mode = Mode::Opportunistic;
+    d.durable_batch(row(1), true, None).unwrap();
+    assert_eq!(
+        read_entry(&d.plans, &fs::read(path(&d.root, 1)).unwrap())
+            .unwrap()
+            .seq,
+        1
+    );
+    let answers = together(&d, 4, |i| d.durable_batch(row(i + 2), true, None));
+    for answer in answers {
+        assert_eq!(answer.unwrap()["durable"], true);
+    }
+    assert_eq!(
+        records(&fs::read(path(&d.root, 5)).unwrap()).unwrap().len(),
+        4
+    );
+    // More writers than queue slots must be able to wait without a new
+    // admission error. The dataset itself has plenty of flush headroom.
+    thread::scope(|s| {
+        let d = &d;
+        for i in 6..=30 {
+            s.spawn(move || {
+                assert_eq!(
+                    d.durable_batch(row(i), true, None).unwrap()["durable"],
+                    true
+                )
+            });
+        }
+    });
+    let root = d.root.clone();
+    drop(d);
+    let mut reopened = Dataset::open_with_direct(root, false, false).unwrap();
+    reopened.wal_queue.mode = Mode::Single;
+    assert_eq!(reopened.recovered_seq, 30);
+    assert_eq!(reopened.state.lock().unwrap().active.count, 30);
+    for i in 1..=30 {
+        assert_eq!(
+            reopened.durable_batch(row(i), true, None).unwrap()["duplicate"],
+            true
+        );
+    }
+    drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
