@@ -59,3 +59,23 @@ Divide the sum of HTTP times by the sum of sample times for the family share.
 The timer covers request construction through reading the complete body.
 Client JSON encoding, decoding and row assembly sit outside this timer.
 Bytes count the bodies returned by the Go HTTP client after transport decoding.
+
+## Matched peer runs on a private Linux host
+
+The optional peer adapters use the same TSBS CPU simulator and verifier. This is a custom runner, with different protocols and physical layouts. No server uses the optional BreakTest summaries in this comparison. Each timed request includes conversion back into the reference row format. The Go helper expects a fresh database. Use the wrapper below to isolate the test from existing services.
+
+On Linux x86-64, build the client with `(cd tools/tsbs && go build -o ../../target/tsbs .)` and the candidate server as above. Make the pinned ClickHouse, QuestDB and InfluxDB 3 images in `tools/compare060/images.json` available, plus `influxdb:1.8.10`, `timescale/timescaledb:2.32.1-pg18` and `breakingit/breaktest-db-standalone:0.6.0`. The latter supplies only the OS. Use a private Docker host, with no untrusted containers on its network. The wrapper binds ephemeral loopback ports and runs one disposable server per command. Some test images have authentication disabled.
+
+```sh
+set -eu
+umask 077
+work=$(mktemp -d "${SCRATCH_PARENT:?}/btdb-p0.XXXXXXXX")
+cp target/tsbs target/release/breaktest-db tools/tsbs/{isolated,summarize}.py tools/compare060/images.json "$work/"
+cd "$work"
+for db in native influxql influx1 influx3 clickhouse questdb timescale; do
+  python3 isolated.py "$db" 100 5 "$db" > "$db.jsonl"
+done
+python3 summarize.py *.jsonl
+```
+
+The runner removes its own container and anonymous volumes. Inspect the results and remove the private work directory after use. Some files belong to container users. The resource timer measures the server cgroup through client generation, ingestion, verification and reads. Peak memory includes file cache. Each engine has four CPUs, 2 GiB and no swap. InfluxDB 3 uses two timed requests for the latest row per host. The first finds each host's latest timestamp. The second fetches rows at those times, and the adapter retains only the matching pairs. This assumes an unchanged fixture. PostgreSQL COPY and ClickHouse JSONCompactEachRow encode simulator values during load. Line-protocol clients read a pre-generated file. Compare these as end-to-end adapters with differing durability policies.

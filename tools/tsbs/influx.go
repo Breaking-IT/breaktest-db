@@ -64,6 +64,10 @@ func rawSQL(sql string) []row {
 		indexes := make([]int, 0, len(s.Columns))
 		for _, c := range cpuColumns() {
 			idx := slices.Index(s.Columns, c)
+			if idx < 0 && c == "hostname" && s.Tags[c] != "" {
+				indexes = append(indexes, -1)
+				continue
+			}
 			if idx < 0 {
 				panic("missing InfluxQL column " + c)
 			}
@@ -72,7 +76,11 @@ func rawSQL(sql string) []row {
 		for _, v := range s.Values {
 			r := make(row, len(indexes))
 			for j, k := range indexes {
-				r[j] = v[k]
+				if k < 0 {
+					r[j] = s.Tags["hostname"]
+				} else {
+					r[j] = v[k]
+				}
 			}
 			out = append(out, r)
 		}

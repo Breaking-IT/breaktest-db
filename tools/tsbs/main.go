@@ -72,7 +72,9 @@ func post(path string, b []byte) []byte {
 	}
 	req, e := http.NewRequest("POST", *baseURL+path, bytes.NewReader(b))
 	check(e)
-	req.Header.Set("Authorization", "Bearer "+os.Getenv(token))
+	if *peer == "" {
+		req.Header.Set("Authorization", "Bearer "+os.Getenv(token))
+	}
 	req.Header.Set("Content-Type", kind)
 	resp, e := client.Do(req)
 	check(e)
@@ -228,7 +230,9 @@ func run(ref *reference) {
 			httpElapsed, responseBytes = 0, 0
 			t := time.Now()
 			var rows []row
-			if *mode == "influxql" {
+			if *peer != "" {
+				rows = peerRead(q.request)
+			} else if *mode == "influxql" {
 				rows = influxQuery(q.request)
 			} else {
 				rows = execute(q.request)
@@ -270,7 +274,7 @@ func main() {
 	if *mode == "influxql" && *scale > 1000 {
 		log.Fatal("InfluxQL supports up to 1000 hosts within the snapshot validation budget")
 	}
-	if *scale < 8 || *scale > 10000 || *repeats < 1 || os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" || os.Getenv("BREAKTEST_DB_DATASET_READ_TOKEN") == "" {
+	if *scale < 8 || *scale > 10000 || *repeats < 1 || *peer == "" && (os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" || os.Getenv("BREAKTEST_DB_DATASET_READ_TOKEN") == "") {
 		log.Fatal("require 8..10000 hosts, positive query count and admin, reader and influx tokens")
 	}
 	f, e := os.CreateTemp("", "tsbs-*.lp")
@@ -278,6 +282,10 @@ func main() {
 	defer os.Remove(f.Name())
 	defer f.Close()
 	ref := generate(f)
-	load(f, ref)
+	if *peer != "" {
+		peerLoad(f, ref)
+	} else {
+		load(f, ref)
+	}
 	run(ref)
 }
