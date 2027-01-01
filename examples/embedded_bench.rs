@@ -171,6 +171,9 @@ fn main() {
     drop(store);
     let seal = start.elapsed().as_secs_f64();
     let db = Embedded::open(&dir, admin, true).unwrap();
+    if std::env::var("BT_STORAGE_PROFILE").as_deref() == Ok("1") {
+        eprintln!("{}", db.admin("/profile", &json!({})).unwrap());
+    }
     let query = |q| db.admin("/runs/example/query", &q).unwrap();
     let totals = query(json!({"table":"summary_bounds"}));
     assert_eq!(totals["total_requests"], BATCHES * ROWS);

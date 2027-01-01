@@ -171,14 +171,19 @@ struct Summary<'a> {
     transactions_run_aggregated: Value,
 }
 pub(super) fn publish(s:&State)->Result<()> {
+    let _summary = crate::engine::profile::span("seal_summary");
     if s.root.join(NAME).exists() {load(s)?;return Ok(());}
     let engine=s.engine.as_ref().ok_or("503 shared engine")?;
     let mut queries=serde_json::Map::new();
-    let (peaks, req_bounds) = run_peaks::calculate_with_bounds(s)?;
+    let (peaks, req_bounds) = {
+        let _peaks = crate::engine::profile::span("seal_peaks");
+        run_peaks::calculate_with_bounds(s)?
+    };
     let (min,max)=req_bounds.unwrap_or((s.frontier*1_000_000,s.frontier*1_000_000));
     // Only final statistics are served from here; per-group histograms ("groups")
     // were never read by the application and are no longer saved.
     for (key,final_stats) in [("statistics",true)] {
+        let _stats = crate::engine::profile::span("seal_statistics");
         let response=s.read(&json!({"table":"requests_aggregated_1s","start_us":min,"end_us":max+1,"histograms":true,"collapse_time":true,"final_statistics":final_stats}))?;
         queries.insert(key.into(),json!({"min":min,"max":max,"empty":req_bounds.is_none(),"response":response}));
     }
@@ -219,6 +224,7 @@ pub(super) fn publish(s:&State)->Result<()> {
     let transactions = groups.finish(s);
     // Only 1-second states. Mergeable decimal states retain the exact legacy
     // mean-of-means weighting for any requested coarser view.
+    let metrics_span = crate::engine::profile::span("seal_metrics");
     let mut metrics=vec![];
     // Imported runs serve these charts from their authoritative retained snapshot.
     // Building a native cache would scan that whole snapshot for each time window.
@@ -229,6 +235,8 @@ pub(super) fn publish(s:&State)->Result<()> {
         metrics.append(response["rows"].as_array_mut().ok_or("503 metric rows")?);left=right;
     }
     }
+    drop(metrics_span);
+    let encode_span = crate::engine::profile::span("seal_summary_encode");
     let request_window_rows = window_statistics::rollup::snapshot(
         s, &queries["statistics"]["response"]["rows"],
     );
@@ -249,6 +257,7 @@ pub(super) fn publish(s:&State)->Result<()> {
     } else {
         crate::engine::codec::compress_metadata(&raw)
     }.map_err(|_| "503 summary compress")?;
+    drop(encode_span);
     let _sync = crate::engine::profile::span("seal_summary_sync");
     let tmp=s.root.join(format!("{NAME}.tmp"));
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_|"503 stale summary staging")?;}

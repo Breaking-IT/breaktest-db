@@ -61,6 +61,11 @@ impl State {
     /// Same as `read_deferred`, but lets the off-lock closure serialize straight
     /// into the HTTP response buffer when `wire` is provided.
     pub(super) fn read_deferred_wire(&self, v: &Value) -> Result<Option<DeferredWire>> {
+        // Scalar aggregate charts read their bounded cache under the lock.
+        // Neither table has a deferred plan that needs a request copy.
+        if matches!(v["table"].as_str(), Some("requests_aggregated_1s" | "requests_reduced")) {
+            return Ok(None);
+        }
         if matches!(v["table"].as_str(),Some("tags"|"transactions_by_tag"|"requests_by_tag"|"request_metadata")) {
             return tags::plan(self,v).map(Some);
         }
@@ -228,10 +233,41 @@ impl State {
         }
     }
     pub(super) fn stream_coverage(&self) -> Value {
-        json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown,"sources":self.sources.iter().map(|s|json!({"watermark_us":s.watermark,"finished":s.finished})).collect::<Vec<_>>()})
+        let mut coverage = json!({"frontier_us":self.frontier*1_000_000,
+            "sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown});
+        coverage["sources"] = Value::Array(self.sources.iter()
+            .map(|s| json!({"watermark_us":s.watermark,"finished":s.finished}))
+            .collect());
+        coverage
     }
     pub(super) fn read(&self, v: &Value) -> Result<Value> {
         self.read_into(v, None)
+    }
+
+    // Clearing requests_raw preserves the charts. Never resurrect cleared
+    // rows. Legacy runs without a request label dictionary can mix request
+    // and transaction groups in memory, so keep their original scanner.
+    pub(in crate::engine::live) fn has_request_aggregates(&self) -> bool {
+        self.engine.as_ref().is_some_and(|e| {
+            !e.labels.is_empty() && (e.raw_buffered() || e.raw_inventory().0.is_some())
+        })
+    }
+
+    // A reduced chart can use the same second-level scalar data as SQL
+    // when it sees whole seconds, unfiltered requests and no histograms.
+    // Older runs counted the negative connect-time sentinel differently.
+    fn aligned_reduction(&self, v: &Value, start: i64, end: i64) -> bool {
+        start % 1_000_000 == 0
+            && end % 1_000_000 == 0
+            && v["bucket_us"].as_i64().is_some_and(|w| w > 0 && w % 1_000_000 == 0)
+            && !v["sampler_bucket_us"].is_i64()
+            && !v["metrics_bucket_us"].is_i64()
+            && v["final_statistics"] != true
+            && v["histograms"] != true
+            && v["collapse_time"] != true
+            && v["filters"].as_object().is_none_or(|f| f.is_empty())
+            && self.config["connect_null_aggregates"] == true
+            && self.has_request_aggregates()
     }
 
     // The chart cache already orders closed seconds and labels. Both that
@@ -501,7 +537,8 @@ impl State {
             let mut groups = BTreeMap::<(i64, u32), Stats>::new();
             let hist = v["histograms"].as_bool() == Some(true);
             let collapse = v["collapse_time"].as_bool() == Some(true);
-            let agg_bucket_us = (table == "requests_aggregated_1s"
+            let reduced_chart = table == "requests_reduced" && self.aligned_reduction(v, start, end);
+            let agg_bucket_us = ((table == "requests_aggregated_1s" || reduced_chart)
                 && !collapse
                 && !v["metrics_bucket_us"].is_i64()
                 && !v["sampler_bucket_us"].is_i64())
@@ -517,7 +554,7 @@ impl State {
                     (t, id)
                 }
             };
-            if table == "requests_reduced" {
+            if table == "requests_reduced" && !reduced_chart {
                 let width=v["bucket_us"].as_i64().filter(|n| *n>=0).ok_or("400 bucket_us")?;
                 let labels:HashMap<_,_>=engine.labels.iter().map(|(&id,r)| ((r[0].clone(),r[1].clone()),id)).collect();
                 let series_labels:Vec<_>=engine.series.rows.iter().map(|series|labels.get(&(series[0].clone(),series[1].clone())).copied()).collect();
@@ -573,6 +610,15 @@ impl State {
                 });
                 partials.finish(flush);
             } else {
+            // The raw reduction exposes null extrema even when the stored
+            // chart carries min/max. Keep both wire and Value rows identical.
+            let chart = |mut s: ChartStats| {
+                if reduced_chart {
+                    s.min = None;
+                    s.max = None;
+                }
+                s
+            };
             let cached = !hist
                 && (start >= self.frontier * 1_000_000
                     || self
@@ -589,10 +635,10 @@ impl State {
             if cached && plain_scalar_chart {
                 let seconds = (start + 999_999).div_euclid(1_000_000)..(end + 999_999).div_euclid(1_000_000);
                 let closed_rows = self.chart_cache.range(seconds.clone()).flat_map(|(&second, states)| {
-                    states.iter().map(move |(&id, &s)| (second * 1_000_000, id, s))
+                    states.iter().map(move |(&id, &s)| (second * 1_000_000, id, chart(s)))
                 });
                 let open_rows = self.open_groups.range(seconds).flat_map(|(&second, states)| {
-                    states.iter().map(move |(&id, s)| (second * 1_000_000, id, ChartStats::from(s)))
+                    states.iter().map(move |(&id, s)| (second * 1_000_000, id, chart(ChartStats::from(s))))
                 });
                 if let Some(width) = agg_bucket_us {
                     let mut rolled = BTreeMap::<(i64, u32), ChartStats>::new();
@@ -642,7 +688,7 @@ impl State {
                             |acc, r| {
                                 let t = r[0].unwrap();
                                 let id = r[1].unwrap() as u32;
-                                let cs = ChartStats::from_numeric(r);
+                                let cs = chart(ChartStats::from_numeric(r));
                                 let b = t.div_euclid(step);
                                 if (agg_bucket_us.is_some() || t % 1_000_000 == 0)
                                     && (id as usize) < num_labels
@@ -684,7 +730,7 @@ impl State {
                             &COLUMNS,
                             Vec::<(i64, u32, ChartStats)>::new,
                             |acc, r| {
-                                acc.push((r[0].unwrap(), r[1].unwrap() as u32, ChartStats::from_numeric(r)));
+                                acc.push((r[0].unwrap(), r[1].unwrap() as u32, chart(ChartStats::from_numeric(r))));
                             },
                             |part| {
                                 for (t, id, cs) in part {
@@ -715,7 +761,7 @@ impl State {
                         if t >= start && t < end {
                             let b = t.div_euclid(step);
                             for (&id, s) in states {
-                                let cs = ChartStats::from(s);
+                                let cs = chart(ChartStats::from(s));
                                 if (id as usize) < num_labels && b >= base_bucket && b < end_bucket {
                                     let idx = (b - base_bucket) as usize * num_labels + id as usize;
                                     if present[idx] {
@@ -758,7 +804,7 @@ impl State {
                         let t = r[0].unwrap();
                         let bt = if let Some(w) = agg_bucket_us { t.div_euclid(w) * w } else { t };
                         let k = (bt, r[1].unwrap() as u32);
-                        acc.entry(k).or_default().merge(&ChartStats::from_numeric(r));
+                        acc.entry(k).or_default().merge(&chart(ChartStats::from_numeric(r)));
                     },
                     |part| {
                         for (k, s) in part {
@@ -774,7 +820,7 @@ impl State {
                     if t >= start && t < end {
                         let bt = if let Some(w) = agg_bucket_us { t.div_euclid(w) * w } else { t };
                         for (&id, s) in states {
-                            merged.entry((bt, id)).or_default().merge(&ChartStats::from(s));
+                            merged.entry((bt, id)).or_default().merge(&chart(ChartStats::from(s)));
                         }
                     }
                 }
@@ -1837,6 +1883,20 @@ fn requests_aggregated_1s_honors_bucket_us_live_and_sealed() {
         s.control("/watermark", json!({"incarnation": s.inc, "source": 0, "epoch": 1, "through": sec + 1, "before_us": (sec + 1) * 1_000_000})).unwrap();
     }
     let check = |s: &State, phase: &str| {
+        for (start, width) in [(0, 1_000_000), (0, 60_000_000), (116_000_000, 3_000_000)] {
+            let q = json!({"table":"requests_reduced","start_us":start,
+                "end_us":120_000_000,"bucket_us":width});
+            assert!(s.aligned_reduction(&q, start, 120_000_000));
+            let mut raw = q.clone();
+            raw["filters"] = json!({"location":"eu"});
+            assert!(!s.aligned_reduction(&raw, start, 120_000_000));
+            assert!(!s.aligned_reduction(&q, start + 1, 120_000_000));
+            let expected = s.read(&raw).unwrap();
+            assert_eq!(s.read(&q).unwrap(), expected, "{phase} width {width}");
+            let mut wire = Vec::new();
+            s.read_into(&q, Some(&mut wire)).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), expected, "{phase} wire");
+        }
         let q1s = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":120_000_000,"histograms":false});
         let q1s_explicit = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":120_000_000,"histograms":false,"bucket_us":1_000_000});
         let r1s = s.read(&q1s).unwrap();

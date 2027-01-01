@@ -260,7 +260,7 @@ impl Embedded {
         }
         let files = state.engine.as_ref().ok_or("missing sealed bundle")?;
         let mut labels = HashMap::with_capacity(files.labels.len());
-        for (&id, row) in &files.labels {
+        for (&id, row) in files.labels.iter() {
             let label = |i: usize| -> Result<Option<String>> {
                 row.get(i)
                     .ok_or("missing request chart label")?
@@ -507,11 +507,7 @@ impl Embedded {
         if !path.strip_prefix("/runs/").and_then(|s| s.strip_suffix("/ingest/batch")).is_some_and(valid_id) {
             return Err("400 invalid typed route".into());
         }
-        crate::engine::memory::admit(path)?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.0.dispatch_input(path, headers, &[], None, Some(batch))
-        }))
-        .unwrap_or_else(|_| Err("500 storage engine panicked".into()))
+        self.call(path, headers, ServiceInput::Batch(batch))
     }
 
     pub fn dispatch(
@@ -520,10 +516,19 @@ impl Embedded {
         headers: &HashMap<String, String>,
         body: &[u8],
     ) -> Result<Value> {
+        self.call(path, headers, ServiceInput::Bytes(body))
+    }
+
+    fn call(
+        &self,
+        path: &str,
+        headers: &HashMap<String, String>,
+        input: ServiceInput<'_>,
+    ) -> Result<Value> {
         crate::engine::memory::admit(path)?;
         // Enterprise catches panics per HTTP connection. In process, this call is that boundary.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.0.dispatch(path, headers, body)
+            self.0.dispatch_input(path, headers, input, None)
         }))
         .unwrap_or_else(|_| Err("500 storage engine panicked".into()))
     }
@@ -567,17 +572,44 @@ impl Embedded {
     }
 
     pub fn admin(&self, path: &str, body: &Value) -> Result<Value> {
-        self.dispatch(
-            path,
-            &HashMap::from([("authorization".into(), format!("Bearer {}", self.0.admin))]),
-            &serde_json::to_vec(body).map_err(|e| e.to_string())?,
-        )
+        let headers = HashMap::from([("authorization".into(), format!("Bearer {}", self.0.admin))]);
+        if path.strip_prefix("/runs/").and_then(|s| s.strip_suffix("/query")).is_some_and(valid_id) {
+            // The caller already supplied parsed JSON. Keep the same admission,
+            // authorization and run identity checks as an HTTP query.
+            return self.call(path, &headers, ServiceInput::Query(body));
+        }
+        self.dispatch(path, &headers, &serde_json::to_vec(body).map_err(|e| e.to_string())?)
     }
 }
 
 #[cfg(test)]
 mod compatibility {
     use super::*;
+
+    #[test]
+    fn borrowed_run_queries_match_serialized_requests() {
+        let root = std::env::temp_dir().join(format!("bt-query-input-{}", now_inc()));
+        let token = "admin".repeat(8);
+        let db = Embedded::open(&root, token.clone(), false).unwrap();
+        let headers = HashMap::from([("authorization".into(), format!("Bearer {token}"))]);
+        db.admin("/runs/create", &json!({
+            "run_id":"chart","source_tokens":["producer".repeat(8)],"origin_us":0
+        })).unwrap();
+        let path = "/runs/chart/query";
+        for q in [
+            json!({"table":"requests_aggregated_1s","start_us":0,"end_us":1_000_000}),
+            json!({"table":"requests_raw","start_us":0,"end_us":1_000_000,"limit":100}),
+            json!({"table":"requests_reduced","start_us":0,"end_us":1_000_000,"bucket_us":0}),
+            json!({"table":"requests_raw","start_us":-1,"end_us":1}),
+            json!(null),
+        ] {
+            let bytes = serde_json::to_vec(&q).unwrap();
+            assert_eq!(db.admin(path, &q), db.dispatch(path, &headers, &bytes));
+            assert!(db.dispatch(path, &HashMap::new(), &bytes).is_err());
+        }
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn sealed_request_seconds_merge_late_fragments_and_missing_timings() {
@@ -593,8 +625,7 @@ mod compatibility {
         {
             let mut state = run.state.write().unwrap();
             let files = state.engine.as_mut().unwrap();
-            files
-                .labels
+            Arc::make_mut(&mut files.labels)
                 .insert(7, vec![Some(b"GET".to_vec()), Some(b"Browse".to_vec())]);
             let timed = Stats {
                 count: 2,
@@ -662,8 +693,7 @@ mod compatibility {
             {
                 let mut state = run.state.write().unwrap();
                 let files = state.engine.as_mut().unwrap();
-                files
-                    .labels
+                Arc::make_mut(&mut files.labels)
                     .insert(7, vec![Some(b"GET".to_vec()), Some(b"Browse".to_vec())]);
                 let stats = Stats {
                     count: 3,

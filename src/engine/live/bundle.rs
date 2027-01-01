@@ -70,6 +70,7 @@ pub(super) fn inspect(root: &Path, id: &str) -> Result<Value> {
     Ok(marker)
 }
 pub(super) fn publish(s: &State) -> Result<Value> {
+    let _seal = crate::engine::profile::span("seal_bundle");
     if !s.sealed || !s.pending.is_empty() {
         return Err("409 seal before publication".into());
     }
@@ -84,6 +85,7 @@ pub(super) fn publish(s: &State) -> Result<Value> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     storage::live::publish_later(move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pack = crate::engine::profile::span("seal_pack");
             storage::checkpoints::publish(&root, generation)
         }));
         let _ = tx.send(res);
@@ -95,6 +97,7 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         Err(e) => std::panic::resume_unwind(e),
     };
     summary_res.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    let _marker = crate::engine::profile::span("seal_marker");
     let mut files = BTreeMap::<String, Value>::new();
     for file in inventory.values() {
         let name = file["file"].as_str().ok_or("503 inventory file")?;

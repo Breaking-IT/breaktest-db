@@ -228,17 +228,26 @@ impl State {
                 },
             );
         }
-        for sec in s
-            .closed
-            .keys()
-            .rev()
-            .take(64)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            s.cache_chart(sec);
+        // A single aggregate block can cover the entire recovery window.
+        // Keep empty seconds and evict complete oldest seconds just as a
+        // live writer would, even when corrections arrive out of order.
+        for &sec in s.closed.keys().rev().take(64) {
+            s.chart_cache.insert(sec, BTreeMap::new());
+        }
+        if let Some((&first, _)) = s.chart_cache.first_key_value() {
+            let mut size = 0;
+            s.engine.as_ref().unwrap().visit_groups(first..s.frontier, |sec, id, delta| {
+                let Some(groups) = s.chart_cache.get_mut(&sec) else { return };
+                if s.closed[&sec].file.is_none() { return; }
+                let before = groups.len();
+                groups.entry(id).or_default().merge(&ChartStats::from(delta));
+                size += groups.len() - before;
+                while size > MAX_CHART_GROUPS {
+                    let (oldest, removed) = s.chart_cache.pop_first().unwrap();
+                    s.chart_cache_floor = oldest + 1;
+                    size -= removed.len();
+                }
+            });
         }
         s.recovered = true;
         s.record_restart_gaps()?;

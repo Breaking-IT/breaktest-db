@@ -175,10 +175,12 @@ impl Service {
         if !valid_id(id) {
             return Err("400 run id".into());
         }
-        if !self.root.join(id).is_dir() { return Err("404 run".into()); }
+        // A resident hit already checked the identity of the data directory.
+        // A second stat of its parent on every live read adds no protection.
         if let Some(run) = self.resident(id) {
             return Ok(run);
         }
+        if !self.root.join(id).is_dir() { return Err("404 run".into()); }
         let gate = self.open_gate(id);
         let _opening = gate.lock().unwrap();
         if let Some(run) = self.resident(id) {
@@ -353,6 +355,13 @@ impl Backend for Service {
     }
 
 }
+
+enum ServiceInput<'a> {
+    Bytes(&'a [u8]),
+    Batch(&'a bt_ingest::Batch),
+    Query(&'a Value),
+}
+
 impl Service {
     fn dispatch(&self, path: &str, h: &HashMap<String, String>, body: &[u8]) -> Result<Value> {
         self.dispatch_into(path, h, body, None)
@@ -361,7 +370,7 @@ impl Service {
     // Embedded callers consume Values. HTTP queries can emit their response
     // directly into the private buffer after the same authorization checks.
     fn dispatch_into(&self, path: &str, h: &HashMap<String, String>, body: &[u8], wire: Option<&mut Vec<u8>>) -> Result<Value> {
-        self.dispatch_input(path,h,body,wire,None)
+        self.dispatch_input(path, h, ServiceInput::Bytes(body), wire)
     }
 
     #[cfg(feature = "run-sql")]
@@ -419,8 +428,18 @@ impl Service {
             result
         })
     }
-    fn dispatch_input(&self, path: &str, h: &HashMap<String, String>, body: &[u8], mut wire: Option<&mut Vec<u8>>, typed: Option<&bt_ingest::Batch>) -> Result<Value> {
+    fn dispatch_input(
+        &self,
+        path: &str,
+        h: &HashMap<String, String>,
+        input: ServiceInput<'_>,
+        mut wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
         let (token,admin)=self.authorize(h)?;
+        let body = match input {
+            ServiceInput::Bytes(bytes) => bytes,
+            _ => &[],
+        };
         #[cfg(feature = "server")]
         if matches!(path,"/metrics"|"/admin/reload") { return self.manage(path,admin,body); }
         #[cfg(feature = "sql")]
@@ -445,7 +464,8 @@ impl Service {
             if !admin {return Err("403 admin required".into());}
             return crate::engine::host_metrics::dispatch(&self.root, path, body, self.readonly);
         }
-        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        // Only producer requests need the per-run source lookup.
+        let token_hash = if admin { String::new() } else { hex::encode(Sha256::digest(token.as_bytes())) };
         let json = || serde_json::from_slice::<Value>(body).map_err(|_| "400 JSON".to_string());
         if path == "/profile" && std::env::var("BT_STORAGE_PROFILE").as_deref()==Ok("1") {
             if !admin {return Err("403 admin required".into());}
@@ -636,8 +656,17 @@ impl Service {
             if !authorized { return Err("403 token outside run scope".into()); }
         }
 
-        let query = ((admin || tag_reader) && parts[3..] == ["query"]).then(json).transpose()?;
-        let sealed_key = query.as_ref().filter(|v| immutable_reduction(v))
+        let parsed;
+        let query = if (admin || tag_reader) && parts[3..] == ["query"] {
+            match input {
+                ServiceInput::Query(v) => Some(v),
+                _ => {
+                    parsed = json()?;
+                    Some(&parsed)
+                }
+            }
+        } else { None };
+        let sealed_key = query.filter(|v| immutable_reduction(v))
             .map(Value::to_string).filter(|k| k.len() <= 4096);
         if let Some(key) = &sealed_key {
             let identity = bundle::locate(&self.root.join(id)).and_then(|d| directory_identity(&d));
@@ -646,7 +675,7 @@ impl Service {
             }
         }
         let run = self.load(id)?;
-        if let Some(q) = query.as_ref() {
+        if let Some(q) = query {
             if metric_charts::spec(q["table"].as_str().unwrap_or("")).is_some() {
                 // Do not queue behind a seal: also check the view while waiting,
                 // covering the race where finalization acquired state first.
@@ -678,7 +707,7 @@ impl Service {
         // Independent application reads share the state; mutations still require
         // exclusive access. The existing 32-connection admission bound still applies.
         if (admin || tag_reader) && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
-            if let Some(view) = query.as_ref().and_then(|q| run.dashboard.read(q,wire.as_deref_mut())) {
+            if let Some(view) = query.and_then(|q| run.dashboard.read(q,wire.as_deref_mut())) {
                 return Ok(view);
             }
             let verify=parts[3..] == ["verify"];
@@ -690,9 +719,10 @@ impl Service {
             drop(wait);
             let _read=crate::engine::profile::span("query_read");
             if s.halted { return Err("503 run halted; restart required".into()); }
-            let v = match query { Some(q) => q, None => json()? };
+            let verify_request;
+            let v = match query { Some(q) => q, None => { verify_request = json()?; &verify_request } };
             if !verify && !s.sealed {
-                run.dashboard.observe(&v, s.frontier);
+                run.dashboard.observe(v, s.frontier);
             }
             let _table=crate::engine::profile::span(match v["table"].as_str().unwrap_or("") {
                 "requests_aggregated_1s"=>"q_requests_aggregated_1s","requests_reduced"=>"q_requests_reduced",
@@ -714,7 +744,7 @@ impl Service {
             }
             if !verify {
                 // Hot live dashboard reads: plan under the lock, compute without it.
-                let planned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.read_deferred_wire(&v)))
+                let planned=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.read_deferred_wire(v)))
                     .unwrap_or_else(|_| Err("503 storage read failed".into()));
                 match planned {
                     Ok(Some(deferred)) => {
@@ -737,7 +767,7 @@ impl Service {
                     }
                 }
             }
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read_into(&v, if cacheable {None} else {wire})}))
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read_into(v, if cacheable {None} else {wire})}))
                 .unwrap_or_else(|_| Err("503 storage read failed".into()));
             if cacheable {
                 if let Ok(value)=&result {
@@ -837,6 +867,10 @@ impl Service {
         }
         // Decode producer batches before the exclusive lock: queries and other
         // sources proceed meanwhile. The token was checked against this run above.
+        let typed = match input {
+            ServiceInput::Batch(batch) => Some(batch),
+            _ => None,
+        };
         let native = typed.is_some() || h.get("content-type").is_some_and(|t|
             [bt_ingest::CONTENT_TYPE,bt_ingest::CONTENT_TYPE_V2].iter().any(|kind|t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(kind)));
         let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];

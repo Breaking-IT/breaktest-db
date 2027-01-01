@@ -653,7 +653,9 @@ pub(crate) struct LiveFiles {
     pub(crate) tag_values: BTreeMap<String,std::collections::HashSet<String>>,
     tag_projection: crate::engine::live::tags::Projection,
     pub(crate) tag_bytes: usize,
-    pub labels: BTreeMap<u32, Row>,
+    // Chart readers can pin the immutable label dictionary while a producer
+    // appends. Only a genuinely new label needs a private copy.
+    pub labels: std::sync::Arc<BTreeMap<u32, Row>>,
     label_ids: HashMap<Row, u32, FxBuild>,
     published_labels: std::collections::BTreeSet<u32>,
     aux_schemas: BTreeMap<String, Vec<(String, String)>>,
@@ -870,7 +872,7 @@ impl LiveFiles {
             series: SeriesDict::default(),
             tag_projection: Default::default(),
             tag_sets: Default::default(),tag_values: Default::default(),tag_bytes:0,
-            labels: BTreeMap::new(),
+            labels: Default::default(),
             label_ids: HashMap::default(),
             published_labels: Default::default(),
             aux_schemas: BTreeMap::new(),
@@ -1370,7 +1372,7 @@ impl LiveFiles {
             }
             if let Some(labels) = d["labels"].as_array() {
                 for entry in labels {
-                    self.labels.insert(
+                    std::sync::Arc::make_mut(&mut self.labels).insert(
                         entry[0].as_u64().unwrap() as u32,
                         decoded_row(&entry[1], &d["dictionary_encoding"]),
                     );
@@ -1416,22 +1418,38 @@ impl LiveFiles {
     }
     pub fn groups(&self, second: i64) -> BTreeMap<u32, Stats> {
         let mut out = BTreeMap::<u32, Stats>::new();
+        self.visit_groups(second..second + 1, |_, id, delta| {
+            out.entry(id).or_default().merge(delta);
+        });
+        out
+    }
+
+    /// Visit each overlapping block once, including additive corrections and
+    /// unpublished rows. A block histogram cannot reconstruct individual seconds.
+    pub(in crate::engine) fn visit_groups(
+        &self,
+        seconds: std::ops::Range<i64>,
+        mut visit: impl FnMut(i64, u32, &Stats),
+    ) {
         // Scalar reads and recovery use the bounded block index. Late ingestion
         // writes additive deltas without reconstructing this historical state.
         // Pending extents and aggregate buffers still participate in reads.
-        let time = second * 1_000_000;
+        let window = seconds.start * 1_000_000..seconds.end * 1_000_000;
         let mut read = |name: &str, file: &str, offset: u64, length: u64| {
             let mut f = File::open(self.files.out.join(file)).unwrap();
             f.seek(SeekFrom::Start(offset)).unwrap();
             codec::read_stream(f.take(length), |r| {
-                if int64(&r[0]) != time { return; }
-                let s = out.entry(i32v(r[1].as_ref().unwrap()) as u32).or_default();
-                if name.ends_with("aggregate_state") {
-                    s.merge(&Stats::from_row(&r, false));
+                let time = int64(&r[0]);
+                if !window.contains(&time) || time % 1_000_000 != 0 { return; }
+                let delta = if name.ends_with("aggregate_state") {
+                    Stats::from_row(&r, false)
                 } else {
+                    let mut s = Stats::default();
                     stats::visit_hist(r[2].as_ref().unwrap(), |k, v| s.all.add(k, v));
                     stats::visit_hist(r[3].as_ref().unwrap(), |k, v| s.success.add(k, v));
-                }
+                    s
+                };
+                visit(time / 1_000_000, i32v(r[1].as_ref().unwrap()) as u32, &delta);
             });
         };
         // Block histograms are not per second; corrections never need histograms.
@@ -1439,14 +1457,14 @@ impl LiveFiles {
         let mut scan = |blocks: &[Value]| {
             for b in blocks {
                 let name = b["stream"].as_str().unwrap();
-                if relevant(name) && b["min_time"].as_i64().unwrap() <= time && b["max_time"].as_i64().unwrap() >= time {
+                if relevant(name) && b["min_time"].as_i64().unwrap() < window.end && b["max_time"].as_i64().unwrap() >= window.start {
                     read(name, b["file"].as_str().unwrap(), b["offset"].as_u64().unwrap(), b["length"].as_u64().unwrap());
                 }
             }
         };
         let fallback = self.read_index.overflow || self.read_index.omitted.iter().any(|s| relevant(s));
         if fallback {
-            for n in self.read_index.candidates(time,time+1) {
+            for n in self.read_index.candidates(window.start, window.end) {
                 scan(read_inventory(&self.files.out, n)["blocks"].as_array().unwrap());
             }
         }
@@ -1454,23 +1472,26 @@ impl LiveFiles {
         if !fallback {
             for (name, blocks) in &self.read_index.streams {
                 if relevant(name) {
-                    for b in blocks.blocks.iter().filter(|b| b.min <= time && b.max >= time) {
+                    for b in blocks.blocks.iter().filter(|b| b.min < window.end && b.max >= window.start) {
                         read(name, &b.file, b.offset, b.length);
                     }
                 }
             }
         }
         for job in &self.inflight {
-            if job.stream.ends_with("aggregate_state") {for r in job.aux.iter() {
-                if int64(&r[0])==time {out.entry(i32v(r[1].as_ref().unwrap()) as u32).or_default().merge(&Stats::from_row(r,false));}
-            }}
-        }
-        for (&(sec, id), s) in &self.aggregates {
-            if sec == second {
-                out.entry(id).or_default().merge(s);
+            if job.stream.ends_with("aggregate_state") {
+                for r in job.aux.iter() {
+                    let time = int64(&r[0]);
+                    if window.contains(&time) && time % 1_000_000 == 0 {
+                        visit(time / 1_000_000, i32v(r[1].as_ref().unwrap()) as u32,
+                              &Stats::from_row(r, false));
+                    }
+                }
             }
         }
-        out
+        for (&(sec, id), s) in self.aggregates.range((seconds.start, 0)..(seconds.end, 0)) {
+            visit(sec, id, s);
+        }
     }
 }
 /// The existing indexed reader consumes the same canonical aggregate blocks,
@@ -1623,7 +1644,7 @@ impl LiveFiles {
         let id = self.labels.len() as u32;
 
         self.label_ids.insert(key.clone(), id);
-        self.labels.insert(id, key);
+        std::sync::Arc::make_mut(&mut self.labels).insert(id, key);
         Ok(id)
     }
     /// Prepared outside the run lock. Dictionary remapping is per distinct series,

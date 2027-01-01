@@ -64,15 +64,6 @@ impl State {
 type Visitor<'a> = dyn FnMut(RunInput<'_>) -> Result<bool> + 'a;
 
 impl State {
-    // Clearing requests_raw preserves the charts. Never resurrect cleared
-    // rows. Legacy runs without a request label dictionary can mix request
-    // and transaction groups in memory, so keep their original scanner.
-    pub(in crate::engine::live) fn has_request_aggregates(&self) -> bool {
-        self.engine.as_ref().is_some_and(|e| {
-            !e.labels.is_empty() && (e.raw_buffered() || e.raw_inventory().0.is_some())
-        })
-    }
-
     pub(in crate::engine::live) fn response_snapshot(
         &self,
         q: &Value,
@@ -93,7 +84,7 @@ impl State {
                     .checked_sub(engine.labels.len() * size_of::<Option<Value>>())
                     .ok_or(narrow)?;
                 labels.reserve_exact(engine.labels.len());
-                for (&id, pair) in &engine.labels {
+                for (&id, pair) in engine.labels.iter() {
                     if id as usize != labels.len() || pair.len() != 2 {
                         return Err("409 invalid request labels".into());
                     }

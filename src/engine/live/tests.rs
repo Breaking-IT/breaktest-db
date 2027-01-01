@@ -540,6 +540,53 @@ fn unified_multi_hour_metadata_stays_bounded() {
 }
 
 #[test]
+fn recent_snapshots_merge_corrections_and_evict_whole_seconds_across_recovery() {
+    let root = std::env::temp_dir().join(format!("bt-recent-{}", now_inc()));
+    fs::create_dir(&root).unwrap();
+    let config = json!({"epochs":[1,1],"block_seconds":300,"grace_ms":0});
+    let mut s = State::empty(&root, config.clone()).unwrap();
+    // Both limits fall inside a block. Empty seconds still belong to the
+    // window. The final bucket initially has a resident copy as well.
+    let rows = (0..60).filter(|&sec| sec != 57).flat_map(|sec| {
+        (0..160).map(move |id| (0, sec * 1_000_000, id, Some(id as i32), Some(true)))
+    }).collect::<Vec<_>>();
+    for (i, batch) in rows.chunks(1600).enumerate() {
+        s.accept(0, 1, i as u64 + 1, &wire(batch)).unwrap();
+    }
+    mark(&mut s, 0, 60_000_000).unwrap();
+    s.checkpoint().unwrap();
+    let resident = s.snapshot();
+    assert_eq!(resident["rows"].as_array().unwrap().last().unwrap()["count"], 1);
+    s.accept(1, 1, 1, &wire(&[(0, 58_000_001, 8, Some(99), Some(false))])).unwrap();
+    mark(&mut s, 1, 60_000_000).unwrap();
+    s.evict();
+    let live = s.snapshot();
+    let corrected = |q: &Value| q["rows"].as_array().unwrap().iter()
+        .find(|r| r["second"] == 58 && r["sampler"] == 8).unwrap().clone();
+    assert_eq!(corrected(&live)["count"], 2);
+    assert_eq!(corrected(&live)["sum"], 107);
+    assert_eq!(corrected(&live)["errors"], 1);
+    s.checkpoint().unwrap();
+    let snapshot = s.snapshot();
+    // 25 nonempty seconds fit into 4096 slots, plus the empty second.
+    assert_eq!(snapshot["window_start"], 34);
+    assert_eq!(snapshot["rows"].as_array().unwrap().len(), 4000);
+    assert_eq!(snapshot["buckets"].as_array().unwrap().len(), 26);
+    assert_eq!(corrected(&snapshot)["count"], 2);
+    let chart = json!({"table":"requests_aggregated_1s","start_us":9_000_000,"end_us":60_000_000});
+    let expected = s.read(&chart).unwrap();
+    drop(s);
+    let restored = State::restore(&root, config).unwrap();
+    assert_eq!(restored.chart_cache.values().map(BTreeMap::len).sum::<usize>(), 8160);
+    assert!(restored.chart_cache[&57].is_empty());
+    assert_eq!(restored.chart_cache[&58][&8].count, 2);
+    assert_eq!(restored.read(&chart).unwrap()["rows"], expected["rows"]);
+    assert_eq!(restored.snapshot()["rows"], snapshot["rows"]);
+    drop(restored);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn unified_late_correction_is_additive_and_copied_reader_matches() {
     let p = std::env::temp_dir().join(format!("bt-correction-{}", now_inc()));
     fs::create_dir(&p).unwrap();
