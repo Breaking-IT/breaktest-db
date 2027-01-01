@@ -225,7 +225,7 @@ pub(crate) fn projected_rows(
             continue;
         }
         if !super::memory::sustain("/query") {
-            return Err("process memory pressure".into());
+            return Err(super::memory::PRESSURE.into());
         }
         let offset = block["offset"].as_u64().unwrap();
         let limit = offset.checked_add(block["length"].as_u64().unwrap()).ok_or("invalid block extent")?;
