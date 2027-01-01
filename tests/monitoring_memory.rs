@@ -1,3 +1,4 @@
+#![cfg(any(feature = "breaktest", not(feature = "generic")))]
 //! The store can refuse a high-cardinality native read and resume ingestion within its memory budget.
 #![cfg(target_os = "linux")]
 

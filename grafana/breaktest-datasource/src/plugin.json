@@ -9,11 +9,11 @@
   "alerting":true,
   "info":{
     "author":{"name":"Breaking IT"},
-    "description":"Read BreakTest DB time series and grouped rollups.",
+    "description":"Explore BreakTest DB tables, chart percentiles and counters, and compare time windows.",
     "keywords":["breaktest","metrics"],
     "logos":{"small":"logo.svg","large":"logo.svg"},
-    "version":"0.1.0",
-    "updated":"2026-12-17",
+    "version":"%VERSION%",
+    "updated":"%TODAY%",
     "links":[],"screenshots":[]
   },
   "dependencies":{"grafanaDependency":">=13.0.0","plugins":[]}

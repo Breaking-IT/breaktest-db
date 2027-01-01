@@ -7,9 +7,15 @@ server = here.parents[1] / "target/release/breaktest-db"
 env = dict(os.environ, BREAKTEST_DB_ADMIN_TOKEN=secrets.token_hex(32),
            BREAKTEST_DB_INFLUX_TOKEN=secrets.token_hex(32), BREAKTEST_DB_INFLUX_BUCKET="tsbs")
 env.pop("BREAKTEST_DB_ROLE", None)
+env.pop("BREAKTEST_DB_INFLUX_QUERY_DATASET", None)
+env.update(BREAKTEST_DB_DATASET_READ_TOKEN=secrets.token_hex(32),
+           BREAKTEST_DB_INFLUX_QUERY_BUCKETS="tsbs")
 with tempfile.TemporaryDirectory(prefix="bt-tsbs-") as tmp:
     binary = Path(tmp) / "adapter"
     subprocess.run(["go", "build", "-o", binary, "."], cwd=here, check=True)
+    routes = Path(tmp) / "routes.json"
+    routes.write_bytes(subprocess.check_output([binary, "-routes"]))
+    env["BREAKTEST_DB_INFLUX_ROUTES"] = str(routes)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         addr = sock.getsockname()

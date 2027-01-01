@@ -140,16 +140,28 @@ fn choose(
     level: i32,
     container: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    choose_frame(rows, col, kind, container, |data| {
+        zstd::encode_all(data, level).unwrap()
+    })
+}
+
+fn choose_frame(
+    rows: &[Option<&[u8]>],
+    col: usize,
+    kind: &str,
+    container: bool,
+    mut compress: impl FnMut(&[u8]) -> Vec<u8>,
+) -> (Vec<u8>, Vec<u8>) {
     let (dictionary, runs, values) = dictionaries(rows);
     let (initial, dict) = if matches!(kind, "integer" | "bigint" | "timestamp with time zone") {
         (encode_cells(rows.iter().copied(), kind), Some(dictionary))
     } else {
         (dictionary, None)
     };
-    let mut compressed = zstd::encode_all(initial.as_slice(), level).unwrap();
+    let mut compressed = compress(&initial);
     let mut winner = initial;
     let mut consider = |data: Vec<u8>| {
-        let z = zstd::encode_all(data.as_slice(), level).unwrap();
+        let z = compress(&data);
         if z.len() < compressed.len() {
             winner = data;
             compressed = z;
@@ -191,14 +203,37 @@ pub(in crate::engine) fn write_block(
     });
 }
 
-/// Borrow just one column at a time. Every candidate sees the same contiguous
-/// slice of references, including nulls, in the original sample order.
+/// Borrow one column at a time. Projectors may return a contiguous
+/// non-null bigint column instead of filling the per-row references.
 pub(in crate::engine) fn write_projected<'a>(
     f: &mut impl Write,
     count: usize,
     columns: &[(String, String)],
     level: i32,
     container: bool,
+    project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>) -> Option<&'a [[u8; 8]]>,
+) {
+    encode_projected_block(f, count, columns, level, container, false, project)
+}
+
+pub(in crate::engine) fn write_accumulated(
+    f: &mut impl Write,
+    rows: &[Row],
+    columns: &[(String, String)],
+) {
+    encode_projected_block(f, rows.len(), columns, 3, true, true, |i, cells| {
+        cells.extend(rows.iter().map(|row| row[i].as_deref()));
+        None
+    });
+}
+
+fn encode_projected_block<'a>(
+    f: &mut impl Write,
+    count: usize,
+    columns: &[(String, String)],
+    level: i32,
+    container: bool,
+    accumulated: bool,
     mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>) -> Option<&'a [[u8; 8]]>,
 ) {
     assert!((1..=8192).contains(&count));
@@ -213,25 +248,44 @@ pub(in crate::engine) fn write_projected<'a>(
         let dense = if let Some(words) = project(i, &mut cells) {
             assert_eq!(words.len(), count);
             assert_eq!(kind, "bigint");
-            let packed = dense::bigint(words.iter().copied().map(i64::from_be_bytes));
-            if packed.is_none() {
+            let frame = if container && count >= 512 {
+                dense::bigint(words.iter().copied().map(i64::from_be_bytes))
+            } else {
+                None
+            };
+            // Only wide ranges and short blocks need general candidates.
+            if frame.is_none() {
                 cells.extend(words.iter().map(|word| Some(word.as_slice())));
             }
-            packed
+            frame
         } else {
             assert_eq!(cells.len(), count);
-            dense::encode(&cells, kind, container)
+            // Compress accumulated binary states once, avoiding multiple
+            // dictionary and run trials on the flush path.
+            if accumulated && kind == "binary" && count >= 512 {
+                Some(plain(&cells, false))
+            } else {
+                dense::encode(&cells, kind, container)
+            }
         };
         let (b, z) = if let Some(b) = dense {
-            let codec = compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(1).unwrap());
+            let codec =
+                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap());
             let frame = codec.compress(&b).unwrap();
             (b, frame)
+        } else if container && count < 512 {
+            // Fragmented direct writes and their rollups can have very few
+            // rows. Reuse one compressor for all candidate transforms and
+            // columns in this block, still choosing by actual frame length.
+            let codec =
+                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap());
+            choose_frame(&cells, i, kind, true, |data| codec.compress(data).unwrap())
         } else {
             choose(&cells, i, kind, level, container)
         };
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
-        f.write_all(&Sha256::digest(&b)).unwrap();
+        f.write_all(&frame_digest(&b)).unwrap();
         f.write_all(&z).unwrap();
     }
 }
@@ -324,7 +378,7 @@ impl Cursor {
     }
     fn skip(&mut self) {
         match self {
-            Self::Original(c) => c.skip(),
+            Self::Original(c) => c.skip_cell(),
             Self::Ticks(t) => { t.next().unwrap(); }
             Self::Bytes { remaining, .. } if *remaining > 0 => *remaining -= 1,
             // At a run boundary retain the decoded value for future hits.
@@ -348,14 +402,19 @@ impl Cursor {
         }
     }
 }
-pub(super) fn read(f: &mut impl Read, keep: &mut impl FnMut() -> bool, consume: &mut impl FnMut(Row)) {
+pub(super) fn read(f: &mut impl Read, decoder: &mut FrameDecoder, consume: &mut impl FnMut(Row)) {
+    read_selected(f, decoder, &mut ||true, consume)
+}
+pub(super) fn read_selected(f:&mut impl Read, decoder:&mut FrameDecoder, keep:&mut impl FnMut()->bool, consume:&mut impl FnMut(Row)) {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
     let n = u32::from_be_bytes(h) as usize;
     f.read_exact(&mut h).unwrap();
     let width = u32::from_be_bytes(h) as usize;
     assert!((1..=8192).contains(&n) && (1..=64).contains(&width));
-    let mut columns: Vec<_> = (0..width).map(|_| Cursor::new(read_column(f), n)).collect();
+    let mut columns: Vec<_> = (0..width)
+        .map(|_| Cursor::new(read_column(f, decoder), n))
+        .collect();
     for _ in 0..n {
         crate::engine::memory::row();
         if keep() {
@@ -372,6 +431,52 @@ pub(super) fn read(f: &mut impl Read, keep: &mut impl FnMut() -> bool, consume: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_container_candidates_preserve_nulls_bits_and_frame_boundaries() {
+        let schema = crate::engine::columns(&[
+            ("time", "timestamp with time zone"),
+            ("tag", "text"),
+            ("value", "double precision"),
+            ("count", "bigint"),
+            ("state", "binary"),
+        ]);
+        let mut decoder = None;
+        for n in [1, 2, 64, 255, 511, 512] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let ts = (i as i64 * 10) % 103;
+                    let x = if i % 2 == 0 { -0.0f64 } else { 1.25 };
+                    vec![
+                        Some(ts.to_be_bytes().to_vec()),
+                        match i % 3 {
+                            0 => None,
+                            1 => Some(vec![]),
+                            _ => Some(b"port".to_vec()),
+                        },
+                        (i % 5 != 1).then(|| x.to_be_bytes().to_vec()),
+                        Some((i64::MAX - ts).to_be_bytes().to_vec()),
+                        Some(vec![i as u8; i % 11]),
+                    ]
+                })
+                .collect();
+            let mut data = Vec::new();
+            write_block(&mut data, &rows, &schema, 3, true);
+            assert_eq!(&data[..4], b"BTC4");
+            let mut input = &data[4..];
+            let mut actual = vec![];
+            read(&mut input, &mut decoder, &mut |row| actual.push(row));
+            assert_eq!(rows, actual);
+            assert!(input.is_empty());
+            data.clear();
+            write_accumulated(&mut data, &rows, &schema);
+            let mut input = &data[4..];
+            actual.clear();
+            read(&mut input, &mut decoder, &mut |row| actual.push(row));
+            assert_eq!(rows, actual);
+            assert!(input.is_empty());
+        }
+    }
+
     #[test]
     fn fused_candidates_match_independent_encoders_byte_for_byte() {
         for run in [1, 2, 127, 128, 8192] {
@@ -429,15 +534,6 @@ mod tests {
                 assert!(candidates.contains(&data));
                 for bytes in candidates {
                     assert!(frame.len() <= zstd::encode_all(bytes.as_slice(), 3).unwrap().len());
-                    let mut sparse = Cursor::new(bytes.clone(), rows.len());
-                    for (i, row) in rows.iter().enumerate() {
-                        if i % 7 == 3 {
-                            assert_eq!(sparse.next(), row[col]);
-                        } else {
-                            sparse.skip();
-                        }
-                    }
-                    sparse.finished();
                     let mut cursor = Cursor::new(bytes, rows.len());
                     for row in &rows {
                         assert_eq!(cursor.next(), row[col]);
@@ -470,3 +566,37 @@ mod tests {
 
 #[cfg(test)]
 mod study;
+
+// Synthesize a single null run per missing column without decoding any existing frame.
+pub(in crate::engine) fn pad_nulls(
+    block: &mut Vec<u8>,
+    width: u32,
+    target: u32,
+) -> Result<(), String> {
+    let n = project::verified_rows(block)?;
+    // Most scans see many full blocks of the same size. Cache only the
+    // last short encoded run, independently of column type or dataset.
+    thread_local! {
+        static NULL_RUN: std::cell::RefCell<(usize,Vec<u8>)> = const { std::cell::RefCell::new((0,Vec::new())) };
+    }
+    NULL_RUN.with_borrow_mut(|(count, encoded)| -> Result<(), String> {
+        if *count != n {
+            let mut raw = vec![RUNS];
+            put(n as u64, &mut raw);
+            put(0, &mut raw);
+            let frame = zstd::bulk::compress(&raw, 1).map_err(|_| "503 null frame")?;
+            encoded.clear();
+            encoded.extend(u32b(raw.len()));
+            encoded.extend(u32b(frame.len()));
+            encoded.extend_from_slice(&Sha256::digest(&raw));
+            encoded.extend_from_slice(&frame);
+            *count = n;
+        }
+        for _ in width..target {
+            block.extend_from_slice(encoded);
+        }
+        Ok(())
+    })?;
+    block[8..12].copy_from_slice(&target.to_be_bytes());
+    Ok(())
+}

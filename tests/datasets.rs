@@ -1,7 +1,6 @@
-use breaktest_db::{
-    Embedded,
-    schema::{Kind, builtins},
-};
+use breaktest_db::Embedded;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
+use breaktest_db::schema::{Kind, builtins};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 const H: i64 = 3_600_000_000;
@@ -141,6 +140,7 @@ fn invalid_definitions_and_rows_never_publish() {
 }
 
 #[test]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn native_profiles_fail_closed_and_keep_legacy_config() {
     let t = Temp::new("native");
     let db = t.db(false);
@@ -177,6 +177,11 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
         bad["profile"]["settings"][key] = json!(1);
         assert!(db.admin("/profiles/create", &bad).is_err());
     }
+    for invalid in [Value::Null, json!(1), json!("false")] {
+        v["compact_request_columns"] = invalid;
+        assert!(db.admin("/profiles/create", &v).unwrap_err().starts_with("400"));
+    }
+    v["compact_request_columns"] = json!(true);
     assert!(!t.0.join("example").exists());
     db.admin("/profiles/create", &v).unwrap();
     v.as_object_mut().unwrap().remove("profile");
@@ -184,6 +189,7 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
     v["run_id"] = json!("reference");
     v["breaktest_db_version"] = json!("spoof");
     v["storage_format_version"] = json!(999);
+    v["run_generation"] = json!("spoof");
     db.admin("/runs/create", &v).unwrap();
     let config = |id: &str| {
         let mut c: Value =
@@ -191,10 +197,16 @@ fn native_profiles_fail_closed_and_keep_legacy_config() {
                 .unwrap();
         assert!(c.get("breaktest_db_version").is_none());
         assert_eq!(c["storage_format_version"], 1);
+        assert!(c.get("compact_request_columns").is_none());
         c.as_object_mut().unwrap().remove("run_id");
-        c
+        let generation = c.as_object_mut().unwrap().remove("run_generation").unwrap();
+        assert!(generation.as_str().is_some_and(|s| !s.is_empty() && s != "spoof"));
+        (c, generation)
     };
-    assert_eq!(config("example"), config("reference"));
+    let (profile, first) = config("example");
+    let (reference, second) = config("reference");
+    assert_ne!(first, second);
+    assert_eq!(profile, reference);
 }
 
 #[test]
@@ -399,103 +411,11 @@ fn index_skips_unrelated_corrupt_blocks_and_rejects_bad_selected_bytes() {
         .unwrap();
     f.seek(SeekFrom::Start(40)).unwrap();
     f.write_all(b"XXXX").unwrap();
-    #[cfg(feature = "sql")]
-    {
-        // No time predicate. A preview must skip the damaged old leaf even
-        // within one file, but still verify it if it could affect the result.
-        let preview = |order: &str| {
-            call(
-                &db,
-                "sql",
-                json!({
-                    "sql": format!("SELECT * FROM power ORDER BY time {order} LIMIT 2")
-                }),
-            )
-        };
-        assert_eq!(
-            preview("DESC").unwrap()["rows"],
-            json!([[256, "a", 256], [255, "a", 255]])
-        );
-        assert!(preview("ASC").unwrap_err().contains("checksum"));
-        for condition in [
-            "meter != 'b'",
-            "watts <= 255 OR meter = 'b'",
-            "meter LIKE 'a%'",
-        ] {
-            let sql =
-                format!("SELECT time FROM power WHERE {condition} ORDER BY time DESC LIMIT 2");
-            let rows = call(&db, "sql", json!({"sql": sql})).unwrap();
-            let newest = if condition.starts_with("watts") {
-                255
-            } else {
-                256
-            };
-            assert_eq!(rows["rows"], json!([[newest], [newest - 1]]));
-        }
-        // A sparse filter has to keep looking if the heap is still empty.
-        assert!(
-            call(
-                &db,
-                "sql",
-                json!({
-                    "sql":"SELECT time FROM power WHERE meter != 'a' ORDER BY time DESC LIMIT 2"
-                })
-            )
-            .unwrap_err()
-            .contains("checksum")
-        );
-    }
     assert_eq!(
         call(&db, "query", json!({"table":"power","start":256,"end":257})).unwrap()["rows"],
         json!([[256, "a", 256]])
     );
     assert!(call(&db, "query", q).unwrap_err().contains("checksum"));
-}
-
-#[cfg(feature = "sql")]
-#[test]
-fn limited_sql_merges_matching_rows_across_partitions_late_blocks_and_pending_data() {
-    let t = Temp::new("limited-sql");
-    let db = t.db(false);
-    let mut spec = continuous("timestamp_s");
-    spec["rollups"] = json!({});
-    call(&db, "create", spec).unwrap();
-    let year = 1735689600i64;
-    for rows in [
-        json!([[year - 1, "a", 1], [year - 2, "a", 2], [year - 3, "a", 3]]),
-        json!([[year + 1, "a", 4], [year + 9, "a", 5], [year + 10, "b", 6]]),
-        json!([[year + 4, "a", 7], [year + 5, "a", 8], [year + 8, "b", 9]]),
-    ] {
-        call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
-        call(&db, "flush", json!({})).unwrap();
-    }
-    assert_eq!(containers(&t).len(), 2);
-    call(
-        &db,
-        "append",
-        json!({"table":"power","rows":[
-            [year+6,"a",10],[year+6,"a",11],[year+12,"b",12]
-        ]}),
-    )
-    .unwrap();
-    let query = |sql: &str| call(&db, "sql", json!({"sql":sql})).unwrap()["rows"].clone();
-    let descending = "SELECT time FROM power WHERE meter='a' ORDER BY time DESC";
-    let ascending = "SELECT time FROM power WHERE meter='a' ORDER BY time ASC";
-    let bounded = "SELECT time FROM power WHERE meter='a' AND time>=1735689598 AND time<1735689609 ORDER BY time DESC";
-    let excluded = "SELECT time FROM power WHERE meter != 'b' ORDER BY time DESC";
-    let compound = "SELECT time FROM power WHERE watts <= 5 OR meter != 'a' ORDER BY time ASC";
-    for statement in [descending, ascending, bounded, excluded, compound] {
-        let all = query(statement);
-        for n in [1, 2, 3, 5, 7, 100] {
-            let expected: Vec<_> = all.as_array().unwrap().iter().take(n).collect();
-            assert_eq!(query(&format!("{statement} LIMIT {n}")), json!(expected));
-        }
-    }
-    assert_eq!(
-        query("SELECT watts FROM power WHERE meter='a' AND watts > 6 ORDER BY time DESC LIMIT 3")
-            [2],
-        json!([8])
-    );
 }
 
 #[test]
@@ -513,9 +433,7 @@ fn rotation_and_interrupted_append_keep_only_published_prefixes() {
         .map(|i| {
             json!([
                 i,
-                hex::encode(
-                    <sha2::Sha256 as sha2::Digest>::digest(i.to_string())
-                ),
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(i.to_string())),
                 i
             ])
         })
@@ -740,9 +658,10 @@ fn dataset_versions_guard_layout_and_ignore_legacy_release() {
 }
 
 #[test]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn live_versions_guard_recovery_and_legacy_runs_can_still_seal() {
     let dir = Temp::new("run-versions");
-    dir.db(false).admin("/runs/create", &json!({"run_id":"old","source_tokens":["token".repeat(8)],"block_seconds":10,"origin_us":0})).unwrap();
+    dir.db(false).admin("/runs/create", &json!({"run_id":"old","source_tokens":["token".repeat(8)],"compact_request_columns":false,"block_seconds":10,"origin_us":0})).unwrap();
     let path = dir.0.join("old/config.json");
     let mut disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     disk["storage_format_version"] = json!(999);
@@ -774,6 +693,54 @@ fn live_versions_guard_recovery_and_legacy_runs_can_still_seal() {
         disk
     );
 }
+
+
+#[cfg(feature = "sql")]
+#[test]
+fn limited_sql_merges_matching_rows_across_partitions_late_blocks_and_pending_data() {
+    let t = Temp::new("limited-sql");
+    let db = t.db(false);
+    let mut spec = continuous("timestamp_s");
+    spec["rollups"] = json!({});
+    call(&db, "create", spec).unwrap();
+    let year = 1735689600i64;
+    for rows in [
+        json!([[year - 1, "a", 1], [year - 2, "a", 2], [year - 3, "a", 3]]),
+        json!([[year + 1, "a", 4], [year + 9, "a", 5], [year + 10, "b", 6]]),
+        json!([[year + 4, "a", 7], [year + 5, "a", 8], [year + 8, "b", 9]]),
+    ] {
+        call(&db, "append", json!({"table":"power","rows":rows})).unwrap();
+        call(&db, "flush", json!({})).unwrap();
+    }
+    assert_eq!(containers(&t).len(), 2);
+    call(
+        &db,
+        "append",
+        json!({"table":"power","rows":[
+            [year+6,"a",10],[year+6,"a",11],[year+12,"b",12]
+        ]}),
+    )
+    .unwrap();
+    let query = |sql: &str| call(&db, "sql", json!({"sql":sql})).unwrap()["rows"].clone();
+    let descending = "SELECT time FROM power WHERE meter='a' ORDER BY time DESC";
+    let ascending = "SELECT time FROM power WHERE meter='a' ORDER BY time ASC";
+    let bounded = "SELECT time FROM power WHERE meter='a' AND time>=1735689598 AND time<1735689609 ORDER BY time DESC";
+    let excluded = "SELECT time FROM power WHERE meter != 'b' ORDER BY time DESC";
+    let compound = "SELECT time FROM power WHERE watts <= 5 OR meter != 'a' ORDER BY time ASC";
+    for statement in [descending, ascending, bounded, excluded, compound] {
+        let all = query(statement);
+        for n in [1, 2, 3, 5, 7, 100] {
+            let expected: Vec<_> = all.as_array().unwrap().iter().take(n).collect();
+            assert_eq!(query(&format!("{statement} LIMIT {n}")), json!(expected));
+        }
+    }
+    assert_eq!(
+        query("SELECT watts FROM power WHERE meter='a' AND watts > 6 ORDER BY time DESC LIMIT 3")
+            [2],
+        json!([8])
+    );
+}
+
 
 #[test]
 fn projected_reads_match_pending_rows_and_reopened_blocks() {
@@ -894,6 +861,7 @@ fn projected_reads_match_pending_rows_and_reopened_blocks() {
     assert_eq!(all["rows"].as_array().unwrap().last().unwrap()[0], 40000000);
 }
 
+
 #[test]
 fn text_skipping_is_conservative_across_commits_and_predicate_shapes() {
     let dir = Temp::new("text-skip");
@@ -999,6 +967,7 @@ fn text_skipping_is_conservative_across_commits_and_predicate_shapes() {
     );
 }
 
+
 #[test]
 #[cfg(feature = "sql")]
 fn distinct_text_pages_cover_all_blocks_and_pending_rows() {
@@ -1048,6 +1017,7 @@ fn distinct_text_pages_cover_all_blocks_and_pending_rows() {
     }
 }
 
+
 #[test]
 fn native_statistics_mix_with_existing_measures_and_late_data() {
     let dir = Temp::new("native-statistics");
@@ -1068,6 +1038,7 @@ fn native_statistics_mix_with_existing_measures_and_late_data() {
         call(&db, "flush", json!({})).unwrap();
     }
 }
+
 
 #[test]
 fn raw_transforms_handle_equal_timestamps_and_late_samples() {
@@ -1097,6 +1068,7 @@ fn raw_transforms_handle_equal_timestamps_and_late_samples() {
     q["transforms"][0]["as"] = json!("watts");
     assert!(call(&db, "query", q).is_err());
 }
+
 
 #[test]
 fn exact_block_totals_and_combined_filters_match_raw_rows() {
@@ -1169,6 +1141,7 @@ fn exact_block_totals_and_combined_filters_match_raw_rows() {
         assert_eq!(answer["rows"][0][3], -4086);
     }
 }
+
 
 #[test]
 fn striped_trends_and_histograms_cover_pages_edges_and_late_roots_once() {

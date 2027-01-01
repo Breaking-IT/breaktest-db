@@ -1,0 +1,30 @@
+# Mount this file read-only and supply tokens through the environment.
+[server]
+listen = "0.0.0.0:8099"
+data_dir = "/data"
+max_connections = 256
+memory_limit = "4GiB"
+shutdown_timeout_seconds = 30
+
+# Defaults for generic datasets. Omit durability to keep existing choices.
+[storage]
+flush_interval = "5m"
+flush_rows = 100000
+flush_bytes = "32MiB"
+
+[ingestion.influxdb]
+enabled = true
+max_request_size = "8MiB"
+
+[databases.metrics]
+durability = "buffered"
+flush_interval = "10m"
+
+[databases.metrics.ingestion.influxdb]
+enabled = true
+bucket = "metrics"
+token_env = "METRICS_WRITER_TOKEN"
+
+[databases.events]
+durability = "sync"
+flush_interval = "30s"

@@ -10,9 +10,13 @@ import tarfile
 def verify_bundle(marker):
     bundle = json.loads(marker.read_bytes())
     if bundle.get("sealed") is not True or bundle.get("format") not in {
-        "breaktest-run-bundle-v1", "breaktest-run-bundle-v2", "breaktest-run-bundle-v3"
+        "breaktest-run-bundle-v1", "breaktest-run-bundle-v2", "breaktest-run-bundle-v3",
+        "breaktest-run-bundle-v4", "breaktest-run-bundle-v5"
     }:
         raise ValueError(f"Unknown or unsealed bundle: {marker}")
+    version = bundle.get("storage_format_version", 1)
+    if type(version) is not int or bundle["format"] != f"breaktest-run-bundle-v{version}":
+        raise ValueError(f"Bundle format mismatch: {marker}")
     names = set()
     for entry in bundle["files"]:
         name = entry["name"]

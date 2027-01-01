@@ -8,15 +8,10 @@ const BATCHES: usize = 50;
 const ROWS: usize = 1500;
 
 fn batch(second: usize) -> Vec<u8> {
-    synthetic_batch(second, false, 1000, None)
+    synthetic_batch(second, false, 1000)
 }
 
-fn synthetic_batch(
-    index: usize,
-    milliseconds: bool,
-    batch_ms: i64,
-    layout: Option<&str>,
-) -> Vec<u8> {
+fn synthetic_batch(index: usize, milliseconds: bool, batch_ms: i64) -> Vec<u8> {
     let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
     for i in 0..ROWS {
         let n = (index * ROWS + i) as i32;
@@ -27,21 +22,12 @@ fn synthetic_batch(
             time
         };
         let ok = n % 17 != 0;
-        // Long-run fixture: identical labels, clustered or spread across each
-        // ten-second block. The ordinary short benchmark remains unchanged.
-        let id = match layout {
-            Some("clustered") => (index / 10 % 16) * 32 + i % 32,
-            Some("mixed") => (index % 8) * 64 + i % 64,
-            None => n as usize % 32,
-            _ => panic!("unknown BT_FIXTURE_LAYOUT"),
-        };
-        let sampler = format!("request-{id}");
-        let transaction = layout.map(|_| format!("visit-{}", id / 4));
+        let sampler = format!("request-{}", n % 32);
         let cells: &[&[u8]] = &[
             &time.to_be_bytes(),
             b"example",
             b"here",
-            transaction.as_deref().unwrap_or("visit").as_bytes(),
+            b"visit",
             sampler.as_bytes(),
             &[ok as u8],
             &120_i32.to_be_bytes(),
@@ -64,14 +50,13 @@ fn synthetic_batch(
 fn main() {
     if let Some(dir) = std::env::var_os("BT_EXPORT_FIXTURE") {
         let count = std::env::var("BT_FIXTURE_SECONDS").map_or(BATCHES, |s| s.parse().unwrap());
-        let layout = std::env::var("BT_FIXTURE_LAYOUT").ok();
         let milliseconds = std::env::var_os("BT_FIXTURE_MS").is_some();
         let batch_ms = std::env::var("BT_FIXTURE_BATCH_MS").map_or(1000, |s| s.parse().unwrap());
         assert!(batch_ms > 0 && 1000 % batch_ms == 0);
         for i in 0..count * (1000 / batch_ms) as usize {
             fs::write(
                 std::path::Path::new(&dir).join(i.to_string()),
-                synthetic_batch(i, milliseconds, batch_ms, layout.as_deref()),
+                synthetic_batch(i, milliseconds, batch_ms),
             )
             .unwrap();
         }
@@ -82,10 +67,13 @@ fn main() {
     fs::create_dir(&dir).unwrap();
     let admin = "local-admin".repeat(4);
     let producer = "producer".repeat(6);
-    let store = std::sync::Arc::new(Embedded::open(&dir, admin.clone(), false).unwrap());
+    let store = Embedded::open(&dir, admin.clone(), false).unwrap();
     let block_seconds =
         std::env::var("BT_BENCH_BLOCK_SECONDS").map_or(300, |n| n.parse::<u32>().unwrap());
     let mut config = json!({"run_id":"example","source_tokens":[producer],"origin_us":0,"block_seconds":block_seconds});
+    if std::env::var("BT_BENCH_LEGACY_COLUMNS").as_deref() == Ok("1") {
+        config["compact_request_columns"] = json!(false);
+    }
     let path = if let Some(file) = std::env::var_os("BT_RUN_PROFILE") {
         config["profile"] = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         config["profile"]["settings"]["block_seconds"] = json!(block_seconds);
@@ -106,26 +94,7 @@ fn main() {
     let mut durations = vec![];
     let mut live = vec![];
     let mut live_hash = Sha256::new();
-    let concurrent = std::env::var("BT_BENCH_LIVE_SQL").is_ok();
-    let mut reads = Vec::new();
     for (i, body) in batches.iter().enumerate() {
-        if concurrent && i > 0 && i % 10 == 0 {
-            let client = store.clone();
-            reads.push(std::thread::spawn(move || {
-                let end = 946_684_800_000_000_i64 + i as i64 * 1_000_000;
-                let sql = format!("SELECT time_bucket('1s', time) AS bucket, count(*), avg(response_time), percentile(response_time,0.95) FROM requests_raw WHERE time < {end} GROUP BY bucket ORDER BY bucket");
-                let sql = if std::env::var("BT_BENCH_SCALAR").is_ok() {
-                    sql.replace("percentile(response_time,0.95)", "max(response_time)")
-                } else { sql };
-                let start = Instant::now();
-                let result = client.admin("/runs/example/sql", &json!({"sql":sql})).unwrap();
-                let us = start.elapsed().as_secs_f64()*1e6;
-                let rows = result["rows"].as_array().unwrap();
-                assert_eq!(rows.len(), i);
-                assert!(rows.iter().all(|r| r[1] == ROWS && r[3].is_number()));
-                us
-            }));
-        }
         headers.insert("x-sequence".into(), (i + 1).to_string());
         headers.insert("x-watermark-us".into(), ((i + 1) * 1_000_000).to_string());
         let start = Instant::now();
@@ -143,7 +112,6 @@ fn main() {
             live_hash.update(serde_json::to_vec(rows).unwrap());
         }
     }
-    let sql_us = reads.into_iter().map(|t| t.join().unwrap()).sum::<f64>() / 4.;
     let rss = store.admin("/status", &json!({})).unwrap()["memory"]["rss_bytes"]
         .as_u64()
         .unwrap();
@@ -186,34 +154,6 @@ fn main() {
         results.update(serde_json::to_vec(&reply).unwrap());
     }
     times.sort_unstable();
-    // Distinct partial windows avoid both the full-run summary and the
-    // immutable response cache. Keep this optional for historical comparisons.
-    let mut aggregate = Vec::new();
-    if std::env::var("BT_BENCH_AGGREGATES").as_deref() == Ok("1") {
-        for i in 1..=5 {
-            let q = json!({"table":"requests_aggregated_1s","start_us":i*1_000_000,
-                "end_us":(i+5)*1_000_000,"collapse_time":true,"histograms":true,"final_statistics":true});
-            let start = Instant::now();
-            let reply = query(q);
-            aggregate.push(start.elapsed().as_nanos());
-            assert!(!reply["rows"].as_array().unwrap().is_empty());
-            results.update(serde_json::to_vec(&reply["rows"]).unwrap());
-        }
-        aggregate.sort_unstable();
-    }
-    let mut grouped = Vec::new();
-    if std::env::var("BT_BENCH_GROUPED").as_deref() == Ok("1") {
-        for i in 0..5 {
-            let q = json!({"table":"requests_reduced","start_us":i*10_000_000,
-                "end_us":(i+1)*10_000_000,"bucket_us":1_000_000});
-            let start = Instant::now();
-            let reply = query(q);
-            grouped.push(start.elapsed().as_nanos());
-            assert_eq!(reply["rows"].as_array().unwrap().len(), 320);
-            results.update(serde_json::to_vec(&reply["rows"]).unwrap());
-        }
-        grouped.sort_unstable();
-    }
     drop(db);
     let root = dir.join("example/data");
     let marker = fs::read(root.join("bundle.json")).unwrap();
@@ -233,18 +173,11 @@ fn main() {
     for hash in payload {
         digest.update(hash);
     }
-    let mut report = json!({"live_rss_mib":rss as f64/1048576.0,"ingest_cpu_ms":ingest_cpu_ms,"peak_rows_s":peak,"live_p95_us":live[23]/1000,"live_sha256":hex::encode(live_hash.finalize()),"rows_per_s":(BATCHES*ROWS) as f64/ingest,"seal_ms":seal*1000.,
+    println!(
+        "{}",
+        json!({"live_rss_mib":rss as f64/1048576.0,"ingest_cpu_ms":ingest_cpu_ms,"peak_rows_s":peak,"live_p95_us":live[23]/1000,"live_sha256":hex::encode(live_hash.finalize()),"rows_per_s":(BATCHES*ROWS) as f64/ingest,"seal_ms":seal*1000.,
         "query_p50_us":times[19]/1000,"query_p95_us":times[37]/1000,"bundle_bytes":bytes,
-        "payload_sha256":hex::encode(digest.finalize()),"results_sha256":hex::encode(results.finalize())});
-    if !aggregate.is_empty() {
-        report["aggregate_us"] = json!(aggregate[2] as f64 / 1000.);
-    }
-    if !grouped.is_empty() {
-        report["grouped_us"] = json!(grouped[2] as f64 / 1000.);
-    }
-    if concurrent {
-        report["live_sql_us"] = json!(sql_us);
-    }
-    println!("{report}");
+        "payload_sha256":hex::encode(digest.finalize()),"results_sha256":hex::encode(results.finalize())})
+    );
     fs::remove_dir_all(dir).unwrap();
 }

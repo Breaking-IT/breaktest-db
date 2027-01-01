@@ -1,12 +1,146 @@
 //! Numeric projection for raw request timings and trends. Keep the fixed-width
 //! input slices in the scan loop and dispatch on encoding once per block.
-use super::{ColumnCursor, projection::number};
+use super::{ColumnCursor, DENSE_I32, get, skip_varint, take, unzig};
+
+#[inline]
+pub(super) fn number(input: &mut &[u8], tag: u8, base: i64, previous: &mut i64) -> Option<i64> {
+    assert!(matches!(tag, 4 | 8 | 9 | DENSE_I32));
+    let present = if tag == DENSE_I32 {
+        1
+    } else {
+        take(input, 1)[0]
+    };
+    assert!(present <= 1);
+    if present == 0 {
+        return None;
+    }
+    let v = get(input);
+    let x = if tag == 8 {
+        previous.wrapping_add(unzig(v))
+    } else if matches!(tag, 4 | DENSE_I32) {
+        let x = base.checked_add(i64::try_from(v).unwrap()).unwrap();
+        i32::try_from(x).unwrap();
+        x
+    } else {
+        i64::try_from(base as i128 + v as i128).unwrap()
+    };
+    *previous = x;
+    Some(x)
+}
+
+#[inline]
+fn skip_number(input: &mut &[u8]) {
+    let present = take(input, 1)[0];
+    assert!(present <= 1);
+    if present != 0 {
+        skip_varint(input);
+    }
+}
+
+/// Fast selective scan for 3-column `[time, series, value]` request blocks:
+/// skips decoding/validating `value` for rows outside `window` or rejected by `allowed`.
+pub(super) fn scan_filtered_3(
+    columns: &[ColumnCursor],
+    count: usize,
+    window: std::ops::Range<i64>,
+    allowed: &[bool],
+    out: &mut Vec<Option<i64>>,
+) -> bool {
+    if columns.len() != 3 || columns[0].tag != 8 || columns[1].tag != 4 || columns[2].tag != 4 {
+        return false;
+    }
+    let mut t_in = &columns[0].data[columns[0].pos..];
+    let mut s_in = &columns[1].data[columns[1].pos..];
+    let mut v_in = &columns[2].data[columns[2].pos..];
+    let s_base = columns[1].base;
+    let v_base = columns[2].base;
+    let mut previous = columns[0].previous;
+    let (start, end) = (window.start, window.end);
+    // Pre-compute raw offset range for `s_in` when `s_base >= 0`.
+    let allowed_len = allowed.len();
+    for _ in 0..count {
+        // Fast inline decode for `t` (tag 8, almost always present) and `s` (tag 4, almost always present).
+        let tp = take(&mut t_in, 1)[0];
+        let t = if tp == 1 {
+            let v = get(&mut t_in);
+            let x = previous.wrapping_add(unzig(v));
+            previous = x;
+            Some(x)
+        } else {
+            assert_eq!(tp, 0);
+            None
+        };
+        let sp = take(&mut s_in, 1)[0];
+        let (s, series_ok) = if sp == 1 {
+            let sv = get(&mut s_in);
+            let sx = s_base.checked_add(i64::try_from(sv).unwrap()).unwrap();
+            let ok = if sx >= 0 && (sx as usize) < allowed_len {
+                allowed[sx as usize]
+            } else {
+                true
+            };
+            (Some(sx), ok)
+        } else {
+            assert_eq!(sp, 0);
+            (None, true)
+        };
+        if series_ok && t.is_some_and(|x| x >= start && x < end) {
+            if let Some(sx) = s {
+                i32::try_from(sx).unwrap();
+            }
+            let v = number(&mut v_in, 4, v_base, &mut 0);
+            out.push(t);
+            out.push(s);
+            out.push(v);
+        } else {
+            skip_number(&mut v_in);
+        }
+    }
+    assert!(t_in.is_empty() && s_in.is_empty() && v_in.is_empty());
+    true
+}
+
+pub(super) fn scan(
+    columns: &[ColumnCursor],
+    count: usize,
+    consume: &mut impl FnMut(&[Option<i64>]),
+) -> bool {
+    // Scalar chart states contain a timestamp, label, 13 wide counters
+    // and two extrema. Leave other physical layouts on the general decoder.
+    if let Ok(cols) = <&[ColumnCursor; 17]>::try_from(columns)
+        && cols[0].tag == 8
+        && cols[1].tag == 4
+        && cols[2..15].iter().all(|c| c.tag == 9)
+        && cols[15..].iter().all(|c| c.tag == 4)
+    {
+        let mut inputs: [_; 17] = std::array::from_fn(|i| &cols[i].data[cols[i].pos..]);
+        let mut row = [None; 17];
+        let mut previous = cols[0].previous;
+        for _ in 0..count {
+            crate::engine::memory::row();
+            row[0] = number(&mut inputs[0], 8, 0, &mut previous);
+            for i in [1, 15, 16] {
+                row[i] = number(&mut inputs[i], 4, cols[i].base, &mut 0);
+            }
+            for i in 2..15 {
+                row[i] = number(&mut inputs[i], 9, cols[i].base, &mut 0);
+            }
+            consume(&row);
+        }
+        assert!(inputs.iter().all(|input| input.is_empty()));
+        return true;
+    }
+    scan_while(columns, count, &mut |row| {
+        consume(row);
+        true
+    })
+}
 
 fn short_column(column: &ColumnCursor, count: usize) -> bool {
     super::projection::short_i32(&column.data[column.pos..], column.base, count)
 }
 
-pub(super) fn scan(
+pub(super) fn scan_while(
     columns: &[ColumnCursor],
     count: usize,
     consume: &mut impl FnMut(&[Option<i64>]) -> bool,
@@ -101,10 +235,7 @@ mod tests {
             columns.extend((1..width).map(|_| ColumnCursor::new(ints.clone(), 521)));
             let mut rows = Vec::new();
             assert_eq!(
-                scan(&columns, 521, &mut |r| {
-                    rows.push(r.to_vec());
-                    true
-                }),
+                scan(&columns, 521, &mut |r| rows.push(r.to_vec())),
                 width != 2
             );
             assert_eq!(rows.len(), if width == 2 { 0 } else { 521 });
@@ -117,51 +248,45 @@ mod tests {
     }
 
     #[test]
-    fn short_columns_require_valid_markers_and_exact_deltas() {
-        let n = 257;
-        let mut times = vec![8];
-        let mut ints = vec![4];
-        ints.extend((-19i64).to_be_bytes());
-        for i in 0..n {
-            times.extend([1, 2]);
-            ints.extend([1, (i % 128) as u8]);
-        }
-        let column = ColumnCursor::new(ints.clone(), n);
-        assert!(short_column(&column, n));
-        // A null followed by a two-byte delta takes exactly as much
-        // space as two present values with one-byte deltas.
-        let mut nullable = ints.clone();
-        nullable[9..13].copy_from_slice(&[0, 1, 128, 1]);
-        assert!(!short_column(&ColumnCursor::new(nullable.clone(), n), n));
-        for width in [3, 4, 5, 7] {
-            for middle in [&ints, &nullable] {
-                let mut columns = vec![ColumnCursor::new(times.clone(), n)];
-                columns.extend((1..width - 1).map(|j| {
-                    let bytes = if j == 3 { &nullable } else { middle };
-                    ColumnCursor::new(bytes.clone(), n)
-                }));
-                columns.push(ColumnCursor::new(nullable.clone(), n));
-                let mut rows = vec![];
-                assert!(scan(&columns, n, &mut |r| {
-                    rows.push(r.to_vec());
-                    true
-                }));
-                assert_eq!(rows.len(), n);
-                let mut calls = 0;
-                assert!(scan(&columns, n, &mut |_| {
-                    calls += 1;
-                    calls < 5
-                }));
-                assert_eq!(calls, 5);
-                for row in rows {
-                    for (c, x) in columns.iter_mut().zip(row) {
-                        assert_eq!(x, c.next_number());
-                    }
+    fn chart_projection_matches_scalar_and_declines_other_layouts() {
+        let mut cols: Vec<_> = (0..17)
+            .map(|i| {
+                let tag = match i {
+                    0 => 8,
+                    1 | 15 | 16 => 4,
+                    _ => 9,
+                };
+                let mut data = vec![tag];
+                if tag != 8 {
+                    let base = if tag == 4 {
+                        i64::from(i32::MIN)
+                    } else {
+                        i64::MIN
+                    };
+                    data.extend(base.to_be_bytes());
                 }
+                data.extend([1, 0, 0, 1]);
+                put(
+                    if tag == 4 {
+                        u64::from(u32::MAX)
+                    } else {
+                        u64::MAX
+                    },
+                    &mut data,
+                );
+                ColumnCursor::new(data, 3)
+            })
+            .collect();
+        let mut actual = Vec::new();
+        assert!(scan(&cols, 3, &mut |row| actual.push(row.to_vec())));
+        assert_eq!(actual.len(), 3);
+        for row in actual {
+            for (value, cursor) in row.into_iter().zip(&mut cols) {
+                assert_eq!(value, cursor.next_number());
             }
         }
-        ints[1..9].copy_from_slice(&i64::MAX.to_be_bytes());
-        assert!(!short_column(&ColumnCursor::new(ints, n), n));
+        cols.swap(1, 2);
+        assert!(!scan(&cols, 3, &mut |_| panic!("unexpected chart")));
     }
 
     #[test]
@@ -172,6 +297,6 @@ mod tests {
             ColumnCursor::new(vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1),
             ColumnCursor::new(vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1),
         ];
-        scan(&cols, 1, &mut |_| true);
+        scan(&cols, 1, &mut |_| {});
     }
 }

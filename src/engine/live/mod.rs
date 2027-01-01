@@ -1,13 +1,20 @@
-//! Multi-source ingestion, watermark tracking and live queries.
+//! Optional BreakTest workload. Multi-source ingestion, watermark tracking and live queries.
+pub(super) mod catalog;
 mod chart_changes;
 mod pressure;
+mod replay;
+mod overview;
+mod missing;
+mod leases;
 use super::*;
-use std::io::{BufRead, BufReader};
-#[cfg(feature = "server")]
+#[cfg(feature="experiments")]
+use std::io::BufRead;
+use std::io::BufReader;
+#[cfg(any(feature="server",feature="experiments"))]
 use std::net::TcpListener;
+#[cfg(any(all(test,feature="server"),feature="experiments"))]
 use std::net::TcpStream;
-#[cfg(feature = "server")]
-use std::os::fd::AsRawFd;
+
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -18,8 +25,9 @@ type Result<T> = std::result::Result<T, String>;
 const WIRE: usize = 64 * 1024;
 #[cfg(any(test, feature = "experiments"))]
 const DECODED: usize = 256 * 1024;
-const LIVE_FORMAT: u32 = 1;
+const LIVE_FORMAT: u32 = 2;
 const RECORD_CHARGE: usize = 512;
+const EVENT_LIMIT: usize = 64;
 const MAX_GROUPS: usize = 4096;
 const MAX_RECEIPTS: usize = 8192;
 const MAX_SECONDS: i64 = i64::MAX / 1_000_000 - 1;
@@ -144,7 +152,12 @@ struct Source {
     watermark: i64,
     reconciled: bool,
     retired: bool,
+    expired: bool,
+    last_contact: Option<Instant>,
     finished: bool,
+    // A finish does not advance seq. Even an empty lane needs a checkpoint
+    // after its finish. Never persist this bit: restored finishes are durable.
+    finish_needs_sync: bool,
     last_time: i64,
 }
 #[derive(Clone)]
@@ -184,6 +197,32 @@ impl ChartStats {
             ..Default::default()
         }
     }
+    fn from_numeric(r: &[Option<i64>]) -> Self {
+        Self {
+            count: r[2].unwrap(),
+            errors: r[3].unwrap(),
+            successful: r[4].unwrap(),
+            sum: std::array::from_fn(|i| r[5 + 2 * i].unwrap()),
+            n: std::array::from_fn(|i| r[6 + 2 * i].unwrap()),
+            min: r[15].map(|x| i32::try_from(x).unwrap()),
+            max: r[16].map(|x| i32::try_from(x).unwrap()),
+        }
+    }
+    fn merge(&mut self, b: &Self) {
+        self.count += b.count;
+        self.errors += b.errors;
+        self.successful += b.successful;
+        for i in 0..5 {
+            self.sum[i] += b.sum[i];
+            self.n[i] += b.n[i];
+        }
+        if let Some(x) = b.min {
+            self.min = Some(self.min.map_or(x, |a| a.min(x)));
+        }
+        if let Some(x) = b.max {
+            self.max = Some(self.max.map_or(x, |a| a.max(x)));
+        }
+    }
 }
 
 struct State {
@@ -192,18 +231,24 @@ struct State {
     config: Value,
     inc: String,
     sources: Vec<Source>,
+    producer_timeout: Option<Duration>,
+    leases_started: bool,
     raw: Vec<Value>,
     receipts: BTreeMap<(usize, u64), Value>,
     open_groups: BTreeMap<i64, BTreeMap<u32, Stats>>,
     chart_cache: BTreeMap<i64, BTreeMap<u32, ChartStats>>,
     chart_cache_floor: i64,
-    transaction_index: Option<transaction_summary::LiveIndex>,
+    overview: overview::Overview,
+    transaction_minutes: Option<transaction_summary::Minutes>,
+    transaction_index: transaction_summary::LazyIndex,
+    saved_transactions: std::sync::OnceLock<Option<transaction_summary::SavedRange>>,
     retained_index: Mutex<Option<Arc<Vec<retained::Frame>>>>,
     windows: window_statistics::hierarchy::Cache,
     request_totals: Mutex<request_totals::Cache>,
     pending: BTreeMap<i64, usize>,
     opened: BTreeMap<i64, Instant>,
     closed: BTreeMap<i64, Bucket>,
+    missing: missing::History,
     frontier: i64,
     gaps: Vec<Value>,
     unknown: bool,
@@ -216,6 +261,8 @@ struct State {
     last_checkpoint: Instant,
     // A finish barrier asked for a checkpoint that was coalesced with others.
     checkpoint_due: bool,
+    // Changes since the last checkpoint cut, including writes that carry no sample bytes.
+    checkpoint_dirty: bool,
     checkpoint_frontier:i64,
     bound_exceeded: bool,
     event: u64,
@@ -275,12 +322,20 @@ impl State {
                 watermark: origin,
                 reconciled: true,
                 retired: false,
+                expired: false,
+                last_contact: None,
                 finished: false,
+                finish_needs_sync: false,
                 last_time: origin,
             })
             .collect::<Vec<_>>();
         let unified = config["recovery_contract"] != "receipt-ledger-v1"
             && config["storage_engine"] != "legacy";
+        let producer_timeout = match config.get("producer_timeout_ms").map(Value::as_u64) {
+            None | Some(Some(0)) => None,
+            Some(Some(ms @ 1000..=86_400_000)) if unified => Some(Duration::from_millis(ms)),
+            _ => return Err("400 invalid producer_timeout_ms for this storage engine".into()),
+        };
         let block = config["block_seconds"].as_i64().unwrap_or(10);
         if !storage::live::BLOCK_SECONDS.contains(&block) {
             return Err("400 block_seconds must be 1, 5, 10 or 300".into());
@@ -300,18 +355,24 @@ impl State {
             inc: now_inc(),
             checkpoint_seq: vec![0; sources.len()],
             sources,
+            producer_timeout,
+            leases_started: false,
             raw: vec![],
             receipts: BTreeMap::new(),
             open_groups: BTreeMap::new(),
             chart_cache: BTreeMap::new(),
             chart_cache_floor: 0,
-            transaction_index: Some(Default::default()),
+            overview: Default::default(),
+            transaction_index: transaction_summary::LazyIndex::ready(Some(Default::default())),
+            transaction_minutes: Some(Default::default()),
+            saved_transactions: Default::default(),
             retained_index: Mutex::new(None),
             windows: Default::default(),
             request_totals: Mutex::new(Default::default()),
             pending: BTreeMap::new(),
             opened: BTreeMap::new(),
             closed: BTreeMap::new(),
+            missing: Default::default(),
             frontier: origin / 1_000_000,
             gaps: vec![],
             unknown: false,
@@ -322,6 +383,7 @@ impl State {
             oldest: None,
             last_checkpoint: Instant::now(),
             checkpoint_due: false,
+            checkpoint_dirty: true,
             checkpoint_frontier:origin / 1_000_000,
             bound_exceeded: false,
             event: 0,
@@ -378,7 +440,7 @@ impl State {
         // from checkpoint_seq without a coverage gap.
         let clean = self.take_clean_shutdown()?;
         for (source, state) in self.sources.iter_mut().enumerate() {
-            if state.finished {
+            if state.terminal() {
                 continue;
             }
             state.reconciled = true;
@@ -427,10 +489,24 @@ impl State {
 "cursor":self.event,
 "second":second,
 "kind":kind}));
-        while self.events.len() > 64 {
+        while self.events.len() > EVENT_LIMIT {
             self.events.pop_front();
         }
     }
+    fn notify_completeness(&mut self, ranges: &[std::ops::Range<i64>]) {
+        // Preserve cursor gaps for expired subscribers without constructing
+        // an event per second of an outage that can span days.
+        let mut remaining: i64 = ranges.iter().map(|r| r.end - r.start).sum();
+        for r in ranges {
+            let skip = (remaining - EVENT_LIMIT as i64).clamp(0, r.end - r.start);
+            self.event += skip as u64;
+            remaining -= r.end - r.start;
+            for sec in r.start + skip..r.end {
+                self.notify(sec, "completeness");
+            }
+        }
+    }
+
     fn write(&mut self, prefix: &str, rows: &[Row], cols: &[(String, String)]) -> Result<String> {
         if self.fault.as_deref() == Some("io_error") {
             return Err("503 injected write failure".into());
@@ -539,6 +615,7 @@ impl State {
             file: None,
         };
         chart_aggregates::close(self,second);
+        if self.config["connect_null_aggregates"] == true { self.overview.close(second, &b); }
         if let Some(engine) = &mut self.engine {
             // One bulk copy per group instead of re-inserting every histogram
             // value into the (normally empty) per-second engine aggregate.
@@ -557,6 +634,7 @@ impl State {
         self.cache_chart(second);
         self.normal_closures += 1;
         self.frontier = second + 1;
+        self.checkpoint_dirty = true;
         if let Some(engine) = &mut self.engine {
             // Late corrections may target older physical blocks. Coalesce them
             // until the next block boundary instead of rewriting tiny deltas
@@ -566,8 +644,10 @@ impl State {
         }
         if self.engine.is_some() {
             let floor = (self.frontier - 64).max(0);
-            self.closed
-                .retain(|&sec, b| sec >= floor || !b.missing.is_empty());
+            while self.closed.first_key_value().is_some_and(|(&sec, _)| sec < floor) {
+                let (sec, bucket) = self.closed.pop_first().unwrap();
+                self.missing.evict(sec, bucket);
+            }
         }
         self.notify(second, "closed");
         Ok(())
@@ -588,8 +668,15 @@ impl State {
                     .last_key_value()
                     .map_or(self.frontier, |(&sec, _)| sec + 1),
             );
-        for second in self.frontier..ahead {
-            self.opened.entry(second).or_insert_with(Instant::now);
+        // Producers may be hundreds of seconds apart. A complete interval
+        // already has all its grace timers, including seconds with no rows.
+        if self.opened.len() as i64 != ahead - self.frontier
+            || self.opened.first_key_value().is_some_and(|(&t, _)| t < self.frontier)
+            || self.opened.last_key_value().is_some_and(|(&t, _)| t >= ahead)
+        {
+            for second in self.frontier..ahead {
+                self.opened.entry(second).or_insert_with(Instant::now);
+            }
         }
         loop {
             if self.frontier >= MAX_SECONDS || self.frontier >= ahead {
@@ -599,7 +686,7 @@ impl State {
                 .sources
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !s.finished && s.watermark < (self.frontier + 1) * 1_000_000)
+                .filter(|(_, s)| !s.terminal() && s.watermark < (self.frontier + 1) * 1_000_000)
                 .map(|(i, _)| i)
                 .collect();
             let proved = missing.is_empty();
@@ -613,12 +700,14 @@ impl State {
             }
             self.close(self.frontier, missing)?;
         }
+        let ranges = self.missing.advance(&self.sources);
+        self.notify_completeness(&ranges);
         // Backfill progress can prove an incomplete second complete, without reaggregating it.
         let mut changed = vec![];
         for (&second, b) in &mut self.closed {
             let old = b.missing.len();
             b.missing.retain(|&i| {
-                !self.sources[i].finished && self.sources[i].watermark < (second + 1) * 1_000_000
+                !self.sources[i].terminal() && self.sources[i].watermark < (second + 1) * 1_000_000
             });
             if old != b.missing.len() {
                 b.revision += 1;
@@ -644,11 +733,12 @@ impl State {
         body: &[u8],
         rows: Vec<Record>,
     ) -> Result<Value> {
-        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None)
+        self.accept_prepared_records(source,epoch,seq,hex::encode(Sha256::digest(body)),rows,None,None)
     }
     fn accept_prepared_records(
         &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
-        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
+        prepared:Option<(storage::live::PreparedRaw,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
+        replay: Option<replay::ReplayReceipt>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
             return Err("409 source epoch".into());
@@ -690,7 +780,8 @@ impl State {
         // legacy row adapter for scalar ingestion only. A packed row scan
         // under the lock is needed only to diagnose a rejected watermark.
         let watermark = self.sources[source].watermark;
-        let (n, seconds) = if let Some((_, _, packed, groups, first)) = &prepared {
+        let (n, seconds) = if let Some((raw, groups, first)) = &prepared {
+            let packed = &raw.rows;
             if first.is_some_and(|t| t < watermark) {
                 let (offset, row) = packed.iter().enumerate().find(|(_, r)| r.time < watermark).unwrap();
                 return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={offset} timestamp_us={} watermark_us={watermark}",row.time));
@@ -718,6 +809,7 @@ impl State {
         };
         if seconds.iter().any(|&(sec, _)| {
             sec < self.frontier
+                && !self.missing.accepts(sec, source)
                 && !self
                     .closed
                     .get(&sec)
@@ -740,10 +832,10 @@ impl State {
         if self.receipts.len()>=receipt_budget && !self.checkpoint_paused {self.request_checkpoint()?;}
         drop(admission_span);
         if prepared.is_none() {if let Some(t)=rows.iter().map(|r|r.time).max() {self.prepared_charts.reset_through(t);}}
-        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups,_))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
+        let (prepared_raw,prepared_groups)=match prepared {Some((raw,groups,_))=>(Some(raw),Some(groups)),None=>(None,None)};
         let raw_span=crate::engine::profile::span("apply_raw");
         let file = if let Some(engine) = &mut self.engine {
-            if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed);} else {for r in &rows {
+            if let Some(raw)=prepared_raw {engine.prepared_raw(raw,source,&self.config);} else {for r in &rows {
                 if let Some(full) = &r.full {
                     engine.raw_full(r.group(), r.source, full);
                 } else {
@@ -770,12 +862,15 @@ impl State {
                     &fallback
                 };
                 self.engine.as_mut().unwrap().aggregate(sec,delta);
-                let b=self.closed.get_mut(&sec).unwrap();
-                b.revision+=1;
-                if b.file.is_none() && !delta.is_empty() {
-                    b.file = Some(format!("@{sec}"));
+                if let Some(b) = self.closed.get_mut(&sec) {
+                    b.revision+=1;
+                    if b.file.is_none() && !delta.is_empty() {
+                        b.file = Some(format!("@{sec}"));
+                    }
+                    b.groups.clear(); // canonical histograms live in the additive engine
+                } else {
+                    self.missing.correct(sec);
                 }
-                b.groups.clear(); // canonical histograms live in the additive engine
                 if let Some(chart)=self.chart_cache.get_mut(&sec) {
                     for (&id, s) in delta {
                         let entry = chart.entry(id).or_default();
@@ -844,19 +939,23 @@ impl State {
             }
         }
         if let Some(groups) = prepared_groups {
-            use std::collections::btree_map::Entry;
-            // Keep the decoded histograms when opening a second or label.
-            // Only overlapping samples need a histogram merge.
             for (sec, groups) in groups {
-                if sec < self.frontier { continue; }
-                match self.open_groups.entry(sec) {
-                    Entry::Vacant(slot) => { slot.insert(groups); }
-                    Entry::Occupied(mut slot) => {
-                        let target = slot.get_mut();
-                        for (id, stats) in groups {
-                            match target.entry(id) {
-                                Entry::Vacant(label) => { label.insert(stats); }
-                                Entry::Occupied(mut label) => label.get_mut().merge(&stats),
+                if sec >= self.frontier {
+                    match self.open_groups.entry(sec) {
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(groups);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            let target = e.get_mut();
+                            for (id, stats) in groups {
+                                match target.entry(id) {
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        slot.insert(stats);
+                                    }
+                                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                        slot.get_mut().merge(&stats);
+                                    }
+                                }
                             }
                         }
                     }
@@ -872,17 +971,19 @@ impl State {
 "min_second":min,
 "max_second":max}));
         }
-        self.receipts.insert(
-            (source, seq),
-            json!({
-"source":source,
-"seq":seq,
-"hash":digest,
-"count":n,
-"min_second":min,
-"max_second":max}),
-        );
+        let mut receipt = json!({
+            "source":source, "seq":seq, "hash":digest, "count":n,
+            "min_second":min, "max_second":max
+        });
+        if let Some(r) = replay {
+            receipt["replay_request_rows"] = json!(r.request_rows);
+            receipt["replay_hash"] = json!(r.hash);
+            receipt["replay_wire"] = json!(r.wire);
+        }
+        self.receipts.insert((source, seq), receipt);
         self.sources[source].seq = seq;
+        self.touch(source);
+        self.checkpoint_dirty = true;
         if n>0 {self.chart_changes.note(min*1_000_000,(max+1)*1_000_000);}
         for sec in provisional_seconds {
             self.notify(sec, "provisional");
@@ -1020,6 +1121,7 @@ b)|json!({
         self.exposure = 0;
         self.oldest = None;
         self.checkpoint_due = false;
+        self.checkpoint_dirty = false;
         self.last_checkpoint = Instant::now();
         self.notify(-1, "checkpoint");
         Ok(())
@@ -1243,12 +1345,7 @@ b)|json!({
                 .map(|sec| {
                     (
                         sec,
-                        self.closed.get(&sec).cloned().unwrap_or(Bucket {
-                            groups: BTreeMap::new(),
-                            missing: vec![],
-                            revision: 0,
-                            file: Some(format!("@{sec}")),
-                        }),
+                        self.closed.get(&sec).cloned().unwrap_or_else(||self.missing.historical(sec)),
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -1329,7 +1426,7 @@ b)|json!({
                         .sources
                         .iter()
                         .enumerate()
-                        .filter(|(_, s)| s.watermark < (sec + 1) * 1000000)
+                        .filter(|(_, s)| !s.terminal() && s.watermark < (sec + 1) * 1000000)
                         .map(|(i, _)| i)
                         .collect();
                     json!({
@@ -1363,7 +1460,7 @@ a[3]])).collect::<Vec<_>>(),
 "frontier":self.frontier}))
     }
     fn run_complete(&self) -> bool {
-        self.sealed && !self.unknown && self.gaps.is_empty()
+        self.sealed && !self.unknown && self.gaps.is_empty() && self.missing.is_empty()
             && self.sources.iter().all(|s| s.finished || s.watermark >= self.frontier * 1_000_000)
             && self.closed.iter().all(|(&sec, b)| b.missing.is_empty() && !self.loss(sec))
     }
@@ -1398,7 +1495,7 @@ a[3]])).collect::<Vec<_>>(),
             .into_iter()
             .flat_map(|(sec, b, groups)| {
                 groups.into_iter().map(move |(g, s)| {
-                    let mut row = json!({
+                    json!({
 "second":sec,
 "kind":if self.engine.is_some(){0}else{g/4096},
 "sampler":if self.engine.is_some(){g}else{g%4096},
@@ -1408,18 +1505,15 @@ a[3]])).collect::<Vec<_>>(),
 "n":s.n[0],
 "min":s.min,
 "max":s.max,
+"all_histogram":s.all.to_json(),
+"success_histogram":s.success.to_json(),
+"percentiles":stats::percentiles(&s.success),
 "revision":b.revision,
-"complete":b.missing.is_empty()&&!self.loss(sec)});
-                    // Move the potentially large histograms into the response.
-                    // json! would serialize each tree again, then copy every row.
-                    row["all_histogram"] = s.all.to_json();
-                    row["success_histogram"] = s.success.to_json();
-                    row["percentiles"] = stats::percentiles(&s.success);
-                    row
+"complete":b.missing.is_empty()&&!self.loss(sec)})
                 })
             })
             .collect();
-        let mut snapshot = json!({
+        json!({
 "incarnation":self.inc,
 "cursor":self.event,
 "recovery_contract":if self.uses_receipt_ledger(){
@@ -1445,6 +1539,7 @@ a[3]])).collect::<Vec<_>>(),
 "seq":s.seq,
 "watermark":s.watermark,
 "reconciled":s.reconciled,
+"lifecycle":s.lifecycle(self.producer_timeout),
 "retired":s.retired,"finished":s.finished,"last_time":s.last_time})).collect::<Vec<_>>(),
 "frontier":self.frontier,
 "buckets":self.closed.range(window_start..).map(|(&sec,
@@ -1453,6 +1548,7 @@ b)|json!({
 "revision":b.revision,
 "missing":b.missing,
 "complete":b.missing.is_empty()&&!self.loss(sec)})).collect::<Vec<_>>(),
+"rows":rows,
 "pending_records":self.pending.values().sum::<usize>(),
 "exposure_bytes":self.exposure,
 "oldest_uncheckpointed_ms":self.oldest.map(|t|t.elapsed().as_millis()),
@@ -1465,15 +1561,21 @@ b)|json!({
 "sealed":self.sealed,
 "run_complete":self.run_complete(),
 "halted":self.halted,
-"recovered":self.recovered});
-        snapshot["rows"] = Value::Array(rows);
-        snapshot
+"recovered":self.recovered})
     }
+    fn periodic_checkpoint_due(&self) -> bool {
+        self.coalesced_checkpoint_due()
+            || ((self.checkpoint_dirty || self.checkpoint_due)
+                && (self.last_checkpoint.elapsed().as_millis() >= self.setting("checkpoint_ms", 10_000) as u128
+                    || self.exposure as u64 >= self.setting("checkpoint_exposure_bytes", u64::MAX)))
+    }
+
     fn tick(&mut self) -> Result<()> {
         self.poll_checkpoint();
         if self.sealed || self.halted {
             return Ok(());
         }
+        self.expire_producers(Instant::now())?;
         if self.recovered
             && self.sources.iter().any(|s| !s.reconciled)
             && self.recovery_started.elapsed().as_millis()
@@ -1505,10 +1607,7 @@ b)|json!({
             .is_some_and(|t| t.elapsed().as_millis() > self.setting("hard_age_ms", 60_000) as u128);
         if !self.checkpoint_paused
             && self.sources.iter().all(|s| s.reconciled)
-            && (self.last_checkpoint.elapsed().as_millis()
-                >= self.setting("checkpoint_ms", 10_000) as u128
-                || self.coalesced_checkpoint_due()
-                || self.exposure as u64 >= self.setting("checkpoint_exposure_bytes", u64::MAX))
+            && self.periodic_checkpoint_due()
         {
             self.request_checkpoint()?;
         }
@@ -1527,10 +1626,13 @@ b)|json!({
         {
             return Err("409 invalid or unaccepted barrier".into());
         }
+        self.checkpoint_dirty |= self.sources[i].watermark != t as i64;
         self.sources[i].watermark = t as i64;
+        self.touch(i);
         self.advance()?;
-        // A missed opportunistic cut waits for the next physical boundary.
-        // Exposure and age limits still trigger independent checkpoints.
+        // A busy publisher can miss a boundary. Retrying one second later
+        // would flush the start of the next block into a separate frame.
+        // Only this opportunistic cut waits for the next exact boundary.
         if self.config["aligned_checkpoints"] == true && !self.checkpoint_paused
             && self.pending.is_empty() && self.sources.iter().all(|s| s.reconciled)
         {
@@ -1586,6 +1688,7 @@ b)|json!({
                 let clock = num(&v, "source_clock_us")?;
                 if i >= self.sources.len()
                     || num(&v, "epoch")? != self.sources[i].epoch
+                    || self.sources[i].expired
                     || clock > MAX_SECONDS as u64 * 1_000_000
                     || clock < self.sources[i].watermark as u64
                     || v["clock_contract"] != "sample-end-monotonic-v1"
@@ -1617,6 +1720,7 @@ b)|json!({
             "/reconcile" => {
                 let i = num(&v, "source")? as usize;
                 if i >= self.sources.len()
+                    || self.sources[i].expired
                     || (self.sources[i].reconciled && !self.sources[i].retired)
                     || num(&v, "epoch")? != self.sources[i].epoch
                 {
@@ -1698,7 +1802,8 @@ b)|json!({
                         || self
                             .sources
                             .iter()
-                            .any(|s| !s.finished && s.watermark < end as i64)
+                            .any(|s| !s.terminal() && s.watermark < end as i64)
+                        || !self.missing.is_empty()
                         || self
                             .closed
                             .iter()
@@ -1737,7 +1842,7 @@ mod history_metrics;
 mod full;
 mod persistence;
 mod read;
-mod request_filter;
+pub(crate) mod tags;
 mod sealed_summary;
 mod retained;
 mod transaction_summary;
@@ -1748,6 +1853,8 @@ mod chart_aggregates;
 mod sampler_response;
 mod pooled;
 mod service;
+#[cfg(feature = "server")]
+pub(crate) use service::btdb;
 pub use service::{Embedded, RequestTiming};
 #[cfg(feature = "experiments")]
 #[path = "../../experiments/live_transport.rs"]
@@ -1781,8 +1888,6 @@ mod trim;
 pub(super) fn optimize(a:&[String]) {optimize::run(a);}
 
 mod operations;
-
-pub fn service_probe() {operations::probe();}
 
 mod request_analysis;
 

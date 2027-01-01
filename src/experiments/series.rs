@@ -5,7 +5,7 @@ pub fn main() {
     if a.get(2).is_some_and(|x| x == "live-inspect") {assert_eq!(a.len(),4);println!("{}",storage::live::inspect(Path::new(&a[3])));return;}
     if a.get(2).is_some_and(|x| x == "full-inspect") {assert_eq!(a.len(),4);println!("{}",live::inspect_full(Path::new(&a[3])));return;}
     if a.get(2).is_some_and(|x| x == "optimize-copy") {live::optimize(&a[2..]);return;}
-    if a.get(2).is_some_and(|x| x == "service-probe") {live::service_probe();return;}
+    if a.get(2).is_some_and(|x| x == "service-probe") {crate::engine::probe();return;}
     if a.get(2).is_some_and(|x| x == "service") {live::service(&a[2..]);return;}
     if a.get(2).is_some_and(|x| x == "live-serve") { live::main(&a[2..]); return; }
     if a.get(2).is_some_and(|x| x == "summary-serve") { summary::serve(&a[2..]); return; }

@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Only replace branch rehearsals. Never interrupt a publication or manual run.
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
 jobs:
   version:
     runs-on: ubuntu-latest
@@ -21,13 +26,28 @@ jobs:
       - id: check
         shell: bash
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "breaktest-db") | .version')
           if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
              [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
             echo "::error::Expected a stable tag matching Cargo.toml (v$version)"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  verify-crate:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - name: Rehearse both crates in dependency order
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        run: cargo +stable publish --workspace --locked --dry-run --registry crates-io
+      - name: Verify the database against the published ingest crate before releasing
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: cargo +stable publish -p breaktest-db --locked --dry-run --registry crates-io
 
   package:
     needs: version
@@ -63,6 +83,13 @@ jobs:
             binary=/usr/bin/breaktest-db
           fi
           test "$("$binary" --version)" = "BreakTest DB ${{ needs.version.outputs.version }}"
+          cli="$(dirname "$binary")/btdb"
+          export BTDB_DATA_DIR="$(mktemp -d)"
+          trap '"$cli" stop' EXIT
+          "$cli" start --port 0
+          "$cli" status | grep 'ready=true'
+          "$cli" restart
+          "$cli" stop
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.runner }}
@@ -70,8 +97,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  grafana:
+    needs: version
+    uses: ./.github/workflows/grafana.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
   image:
-    needs: [version, package]
+    needs: [version, package, verify-crate, grafana]
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -92,11 +127,21 @@ jobs:
             mkdir -p "image/$arch"
             tar -xzf "dist/breaktest-db-$VERSION-linux-$arch.tar.gz" -C "image/$arch"
           done
+          cp LICENSE image/
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+      - name: Test both packaged architectures before publishing
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            tag="breaktest-db:smoke-$arch"
+            docker buildx build --platform "linux/$arch" --load --target packaged \
+              --build-arg "VERSION=$VERSION" -f Dockerfile -t "$tag" image
+            bash tools/release/smoke-docker.sh "$tag" "$arch"
+          done
       - uses: docker/login-action@v3
         if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
@@ -104,6 +149,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/build-push-action@v6
+        id: manifest
         with:
           context: image
           file: Dockerfile
@@ -119,6 +165,57 @@ jobs:
             ${{ env.IMAGE }}:${{ env.VERSION }}
             ${{ env.IMAGE }}:latest
 
+  docker-hub:
+    name: Docker Hub
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    concurrency:
+      group: standalone-docker-hub
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+      HUB_IMAGE: docker.io/breakingit/breaktest-db-standalone
+    steps:
+      - name: Check standalone publishing credentials
+        id: credentials
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$HUB_USER" || -z "$HUB_TOKEN" ]]; then
+            echo "::warning::Docker Hub publishing skipped. Configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Copy and verify the tested multi-platform index
+        if: steps.credentials.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/registry-auth.json"
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          printf '%s' "$HUB_TOKEN" | skopeo login --username "$HUB_USER" --password-stdin docker.io
+          source_image="docker://ghcr.io/${GITHUB_REPOSITORY,,}@$DIGEST"
+          skopeo inspect --raw "$source_image" | jq -e '
+            [.manifests[].platform | select(.os=="linux") | .architecture] |
+            (index("amd64") != null and index("arm64") != null)'
+          for tag in "$VERSION" latest; do
+            destination="docker://$HUB_IMAGE:$tag"
+            skopeo copy --all --preserve-digests "$source_image" "$destination"
+            actual=$(skopeo inspect --raw "$destination" | sha256sum | cut -d' ' -f1)
+            test "sha256:$actual" = "$DIGEST"
+          done
+
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [version, image]
@@ -126,6 +223,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/release-notes
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -137,7 +238,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          sha256sum *.deb *.rpm *.pkg *.tar.gz > SHA256SUMS
+          sha256sum *.deb *.rpm *.pkg *.tar.gz *.zip > SHA256SUMS
+          notes="Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"
+          file="$GITHUB_WORKSPACE/docs/release-notes/$VERSION.md"
+          if [[ -s "$file" ]]; then
+            notes="$(cat "$file")"$'\n\n'"$notes"
+          fi
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "BreakTest DB $VERSION" --generate-notes \
-            --notes "Docker image: \`ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION\`"
+            --notes "$notes"
+
+  publish-crate:
+    needs: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - run: cargo +stable publish -p breaktest-db --locked --registry crates-io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

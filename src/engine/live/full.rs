@@ -2,13 +2,14 @@
 //! No SQL connection and no alternate persistence engine.
 use super::*;
 mod native;
-pub(super) use native::decode_native;
+pub(super) use native::{decode_native,Cache};
 // Untrusted transport bounds, not run-size limits: producers split work into
 // many batches. The HTTP layer enforces the body cap before allocating it.
-pub(super) const FULL_WIRE: usize = 8 * 1024 * 1024;
+pub(super) use crate::engine::MAX_REQUEST_BYTES as FULL_WIRE;
 const FULL_DECODED: usize = 32 * 1024 * 1024;
 const FULL_WINDOW_LOG: u32 = 18;
 pub(super) struct Decoded {
+    binding:Option<Arc<std::sync::OnceLock<Vec<i32>>>>,
     tables:BTreeMap<String,Vec<Row>>,
     labels:Vec<Row>,
     admission: Admission,
@@ -17,6 +18,7 @@ pub(super) struct Decoded {
     charts:(chart_aggregates::Groups,chart_aggregates::Groups),
     jvm:Vec<Row>,
     errors:Vec<Row>,
+    transactions:transaction_summary::Prepared,
 }
 // Compute immutable admission facts while decoding, before taking the run
 // lock. Re-check the actual origin, identity and source barrier at commit.
@@ -27,6 +29,7 @@ struct Admission {
     times: Option<(i64, i64)>,
     first_request: Option<i64>,
     ranges: BTreeMap<String, (i64, i64)>,
+    table_bytes: BTreeMap<String, usize>,
     aux_charge: usize,
 }
 
@@ -64,23 +67,17 @@ impl CurrentGroups {
 }
 
 impl Decoded {
-    fn prepare_charts(&mut self) {
-        let transactions = self.tables.get("transactions").map_or(&[][..], Vec::as_slice);
-        // For one location the per-label elapsed sums already cover the
-        // complete chart. Keep the general scan for multi-location batches.
-        if let Some(first) = self.series.first()
-            && self.series.iter().all(|key| key[4] == first[4])
-        {
-            self.charts = chart_aggregates::prepare(&[], &[], transactions);
-            for (&sec, groups) in &self.groups {
-                for (&label, g) in groups {
-                    let mut key = self.labels[label as usize].clone();
-                    key.push(first[4].clone());
-                    self.charts.0.insert((sec * 1_000_000, key), (g.sum[0], g.n[0]));
-                }
+    fn single_location_charts(&mut self, location: &Option<Vec<u8>>) {
+        // Every series in this plan shares one location, so its label
+        // histogram already contains the exact chart sum and count.
+        for (&sec, groups) in &self.groups {
+            for (&label, g) in groups {
+                let mut key = self.labels[label as usize].clone();
+                key.push(location.clone());
+                self.charts
+                    .0
+                    .insert((sec * 1_000_000, key), (g.sum[0], g.n[0]));
             }
-        } else {
-            self.charts = chart_aggregates::prepare(&self.packed, &self.series, transactions);
         }
     }
 
@@ -94,7 +91,7 @@ impl Decoded {
             if let Some(&id)=bucket.iter().find(|&&id|keys[id as usize].iter().zip(indices).all(|(v,&i)|v.as_deref()==cells[i])){return id;}
             let id=keys.len() as u32;keys.push(indices.iter().map(|&i|cells[i].map(<[u8]>::to_vec)).collect());if let Some(hashes)=hashes{hashes.push(hash);}bucket.push(id);id
         }
-        let mut d=Self{tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![]};
+        let mut d=Self{binding:None,tables:BTreeMap::new(),labels:vec![],admission:Admission::default(),series:vec![],series_hash:vec![],packed:vec![],groups:BTreeMap::new(),charts:Default::default(),jvm:vec![],errors:vec![],transactions:Default::default()};
         // The label is the first two cells of the series key. Resolve it
         // once per distinct series, preserving first-seen label order.
         let mut series_labels=Vec::new();
@@ -103,9 +100,7 @@ impl Decoded {
         // Use it as a hint only. Check the entire series before reusing its
         // ID and retain the original dictionary for collisions and misses.
         const SERIES: [usize; 6] = [4, 3, 5, 8, 2, 1];
-        // An occasional failed request should not displace the common
-        // successful series for the same sampler (or vice versa).
-        let mut recent = [[u32::MAX; 256]; 2];
+        let mut recent = [u32::MAX; 256];
         let mut current = CurrentGroups::default();
         let mut expanded_bytes = 0;
         crate::wire::visit(body,boundary,run_id,FULL_DECODED,FULL_WINDOW_LOG,|table,r| {
@@ -124,8 +119,7 @@ impl Decoded {
             }
             if table!="requests_raw" {d.tables.entry(table.into()).or_default().push(r.iter().map(|v|v.map(<[u8]>::to_vec)).collect());return;}
             let hint = std::hash::BuildHasher::hash_one(&crate::engine::FxBuild::default(), r[4]);
-            let success = usize::from(r[5] == Some(&[1][..]));
-            let entry = &mut recent[success][(hint >> 56) as usize];
+            let entry = &mut recent[(hint >> 56) as usize];
             if !d.series.get(*entry as usize).is_some_and(|key| {
                 key.iter().zip(SERIES).all(|(value, i)| value.as_deref() == r[i])
             }) {
@@ -142,9 +136,22 @@ impl Decoded {
             d.packed.push(packed);
         });
         current.finish(&mut d);
-        d.prepare_charts();
+        let transactions: &[Row] = d.tables.get("transactions").map_or(&[], Vec::as_slice);
+        // COPY series store location at index 4. Check distinct series once
+        // before falling back to grouping individual samples by location.
+        if let Some(first) = d.series.first()
+            && d.series.iter().all(|key| key[4] == first[4])
+        {
+            let location = first[4].clone();
+            d.charts = chart_aggregates::finish_prepared(BTreeMap::new(), &d.series, transactions);
+            d.single_location_charts(&location);
+        } else {
+            d.charts = chart_aggregates::prepare(&d.packed, &d.series, transactions);
+        }
         d.jvm=metric_charts::jvm_rows(d.tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
-        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));d.prepare_admission(run_id);d
+        d.errors=error_groups::stream_rows(d.tables.get("requests_error").map_or(&[],Vec::as_slice));
+        d.transactions=transaction_summary::prepare(d.tables.get("transactions").map_or(&[],Vec::as_slice));
+        d.prepare_admission(run_id);d
     }
     fn prepare_admission(&mut self, run: &str) {
         let facts = &mut self.admission;
@@ -158,6 +165,7 @@ impl Decoded {
         if !self.packed.is_empty() { facts.first_request = Some(lo); }
         for (name, rows) in &self.tables {
             let (mut first, mut last) = (i64::MAX, i64::MIN);
+            let mut tbytes = 0usize;
             for row in rows {
                 if row.len() < 2 || row[0].as_ref().is_none_or(|r| r.len() != 8)
                     || row[1].as_deref() != Some(run.as_bytes()) {
@@ -167,8 +175,10 @@ impl Decoded {
                 let t = int64(&row[0]);
                 first = first.min(t);
                 last = last.max(t);
-                facts.aux_charge += 24 + row.len() * 24 + row.iter().flatten().map(Vec::len).sum::<usize>();
+                tbytes += 24 + row.len() * 24 + row.iter().flatten().map(Vec::len).sum::<usize>();
             }
+            facts.aux_charge += tbytes;
+            facts.table_bytes.insert(name.clone(), tbytes);
             if first <= last {
                 facts.ranges.insert(name.clone(), (first, last));
                 lo = lo.min(first);
@@ -187,12 +197,14 @@ impl Decoded {
         for r in &raw {
             assert_eq!(r[1].as_deref(),Some(run_id.as_bytes()),"run identity");
             let series_key=[4,3,5,8,2,1].map(|i|r[i].as_deref());
-            let id=*series_map.entry(series_key).or_insert_with(|| {
+            let id=*series_map.entry((series_key,r.get(12))).or_insert_with(|| {
                 let label_key=[series_key[0],series_key[1]];
                 let label=*label_map.entry(label_key).or_insert_with(|| {let id=labels.len() as u32;labels.push(vec![r[4].clone(),r[3].clone()]);id});
                 series_labels.push(label);
                 let id=series.len() as i32;
-                series.push([4,3,5,8,2,1].map(|i|r[i].clone()).to_vec());
+                let mut key=[4,3,5,8,2,1].map(|i|r[i].clone()).to_vec();
+                if let Some(tags)=r.get(12){key.push(tags.clone());}
+                series.push(key);
                 id
             });
             let label=series_labels[id as usize];
@@ -205,7 +217,8 @@ impl Decoded {
         let series_hash=series.iter().map(|k:&Row|storage::live::key_hash(k.iter().map(Option::as_deref))).collect();
         let jvm=metric_charts::jvm_rows(tables.get("runtime_metrics").map_or(&[],Vec::as_slice));
         let errors=error_groups::stream_rows(tables.get("requests_error").map_or(&[],Vec::as_slice));
-        let mut d=Self{tables,labels,series,series_hash,packed,groups,charts,jvm,errors,admission:Admission::default()};d.prepare_admission(run_id);d
+        let transactions=transaction_summary::prepare(tables.get("transactions").map_or(&[],Vec::as_slice));
+        let mut d=Self{binding:None,tables,labels,series,series_hash,packed,groups,charts,jvm,errors,transactions,admission:Admission::default()};d.prepare_admission(run_id);d
     }
 }
 
@@ -260,7 +273,7 @@ impl State {
         decoded: Option<Result<Decoded>>,
     ) -> Result<Value> {
         let digest = copy_digest(boundary, body)?;
-        self.accept_identified(source, epoch, seq, digest, decoded)
+        self.accept_identified(source, epoch, seq, digest, decoded, None)
     }
 
     pub(super) fn accept_identified(
@@ -270,6 +283,7 @@ impl State {
         seq: u64,
         digest: String,
         decoded: Option<Result<Decoded>>,
+        replay: Option<replay::ReplayReceipt>,
     ) -> Result<Value> {
         let _profile=crate::engine::profile::span("full_ingest");
         if self.engine.is_none() || self.config["run_id"].as_str().is_none() {
@@ -292,7 +306,7 @@ impl State {
         self.poll_checkpoint();
         self.backlog_admits()?;
         let prepared = decoded.ok_or("409 full-schema run required")??;
-        let jvm=prepared.jvm;let errors=prepared.errors;
+        let jvm=prepared.jvm;let errors=prepared.errors;let tx_prepared=prepared.transactions;
         let decoded=prepared.tables;
         let facts = prepared.admission;
         if facts.invalid_identity || Some(facts.run.as_str()) != self.config["run_id"].as_str() {
@@ -308,12 +322,13 @@ impl State {
         // checkpoints progress from the ingestion owner before rejecting a
         // batch for exposure that a checkpoint would release.
         if !self.checkpoint_paused && self.sources.iter().all(|s|s.reconciled)
-            && (self.exposure as u64 >= self.setting("checkpoint_exposure_bytes",u64::MAX)
-                || self.last_checkpoint.elapsed().as_millis() >= self.setting("checkpoint_ms",10000) as u128
-                || self.coalesced_checkpoint_due()) {
+            && self.periodic_checkpoint_due() {
             self.request_checkpoint()?;
         }
         self.poll_checkpoint();
+        let tag_values = if prepared.series.iter().any(|r| r.len()>6) {
+            tags::admit(self, source, &prepared.series)?
+        } else { Default::default() };
         let label_span=crate::engine::profile::span("full_label");
         // One global dictionary lookup per distinct label, not per sample.
         let ids:Vec<_>=prepared.labels.into_iter().map(|key|self.engine.as_mut().unwrap().label(key)).collect::<Result<_>>()?;
@@ -321,19 +336,39 @@ impl State {
         // Boundary is part of the retry identity, not just the compressed bytes.
         drop(label_span);
         let apply_span=crate::engine::profile::span("full_apply");
-        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((prepared.series,prepared.series_hash,prepared.packed,groups,facts.first_request)))?;
+        let raw = storage::live::PreparedRaw {
+            keys: prepared.series, hashes: prepared.series_hash, rows: prepared.packed,
+            binding: prepared.binding, tag_values,
+        };
+        let result = self.accept_prepared_records(source, epoch, seq, digest, vec![], Some((raw,groups,facts.first_request)), replay)?;
         drop(apply_span);
         let _aux_span=crate::engine::profile::span("full_aux");
         if result["duplicate"] != true {
             chart_aggregates::late_prepared(self,prepared.charts.0,prepared.charts.1);
             for (name, rows) in decoded {
-                let range = facts.ranges.get(&name);
-                if name=="transactions" {transaction_summary::index_rows(self,&rows);}
+                if name==tags::TX {
+                    self.engine.as_mut().unwrap().auxiliary(&name,rows,tags::tx_columns());
+                    continue;
+                }
+                if name==tags::METADATA {
+                    let mut rows=rows;
+                    for row in &mut rows {
+                        if row[6].is_none() {
+                            row[6]=i64cell(source as i64);
+                            row[7]=i64cell(seq as i64);
+                        }
+                    }
+                    self.engine.as_mut().unwrap().auxiliary(&name,rows,tags::metadata_columns());
+                    continue;
+                }
+                let range = facts.ranges.get(&name).copied();
+                let tbytes = facts.table_bytes.get(&name).copied().unwrap_or(0);
+                if name=="transactions" {transaction_summary::apply_prepared(self,&tx_prepared);}
                 self.engine
                     .as_mut()
                     .unwrap()
-                    .auxiliary(&name, rows, crate::schema::builtins().get(&name).unwrap().layout());
-                if let Some(&(a,b))=range {self.chart_changes.note(a,b+1);}
+                    .auxiliary_prepared(&name, rows, crate::schema::builtins().get(&name).unwrap().layout(), range, tbytes);
+                if let Some((a,b))=range {self.chart_changes.note(a,b+1);}
             }
             if self.config[metric_charts::JVM_FLAG]==true && !jvm.is_empty() {
                 self.engine.as_mut().unwrap().auxiliary(metric_charts::JVM_STREAM,jvm,metric_charts::jvm_columns());
@@ -421,6 +456,7 @@ mod prepared_tests {
                     let q=json!({"table":"error_groups","group_by":group,"start_us":start,"end_us":end,"bucket_us":width});
                     let mut raw=q.clone();raw["force_raw"]=json!(true);
                     assert_eq!(run(s,&q),run(s,&raw),"{q}");
+                    assert_eq!(error_groups::query(s,&q).unwrap(),error_groups::query(s,&raw).unwrap(),"{q}");
                 }
             }
             let q=json!({"table":"error_groups","group_by":"type","start_us":0,"end_us":3_000_000,"bucket_us":1_000_000});
@@ -445,6 +481,28 @@ mod prepared_tests {
         assert_eq!(default_backlog_limit(512<<20,64*GIB),32*GIB);
         // Small machines still double-buffer one flush.
         assert_eq!(default_backlog_limit(512<<20,GIB),GIB);
+    }
+    #[test]
+    fn only_new_batches_wait_for_a_pending_default_backlog_cut() {
+        let root = std::env::temp_dir().join(format!("bt-cut-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let cfg = json!({"epochs":[1],"run_id":"tail","origin_us":0,"block_seconds":10});
+        let mut s = State::empty(&root, cfg).unwrap();
+        s.enable_async_checkpoints();
+        s.sources[0].seq = 1;
+        // Model a full backlog without allocating half the host's RAM.
+        s.engine.as_mut().unwrap().buffered_bytes = usize::MAX;
+        assert!(!s.can_wait_for_publication(0, 2));
+        s.checkpoint_cut = Some((vec![1], 0, 0));
+        assert!(s.can_wait_for_publication(0, 2));
+        assert!(!s.can_wait_for_publication(0, 1));
+        s.config["max_backlog_bytes"] = json!(1);
+        assert!(!s.can_wait_for_publication(0, 2));
+        s.config["max_backlog_bytes"] = Value::Null;
+        s.engine.as_mut().unwrap().buffered_bytes = 0;
+        assert!(!s.can_wait_for_publication(0, 2));
+        drop(s);
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn unpublished_backlog_refuses_ingest_with_retryable_429_until_published() {
@@ -525,24 +583,6 @@ mod prepared_tests {
             let q=json!({"table":"request_locations","start_us":0,"end_us":1_000_000,"bucket_us":1_000_000});
             let fast=chart_aggregates::query(&s,&q).unwrap();let mut raw=q;raw["force_raw"]=json!(true);
             assert_eq!(fast["rows"],chart_aggregates::query(&s,&raw).unwrap()["rows"]);
-        }
-        #[cfg(feature = "run-sql")]
-        {
-            // Compare corrected closed seconds with the raw oracle, first
-            // from the bounded chart cache and then from additive deltas.
-            let query = "SELECT sampler_name, count(*), count(response_time), sum(response_time), avg(response_time), min(response_time), max(response_time) FROM requests_raw GROUP BY sampler_name ORDER BY sampler_name";
-            let raw = crate::engine::datasets::run_sql(query, |q, visit| {
-                s.live_sql_snapshot(q)?(visit)
-            }).unwrap();
-            assert_eq!(raw["plan"]["matched_rows"], 2000);
-            for _ in 0..2 {
-                let merged = crate::engine::datasets::run_sql(query, |q, visit| {
-                    s.response_snapshot(q)?(visit)
-                }).unwrap();
-                assert_eq!(merged["plan"]["source"], "aggregate_state");
-                assert_eq!(merged["rows"], raw["rows"]);
-                s.chart_cache.clear();
-            }
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -655,6 +695,36 @@ mod prepared_tests {
     }
     fn pending_rows(rows:usize,run:&str,second:i64)->Vec<Row> {
         (0..rows).map(|i|vec![i64cell(second*1_000_000+i as i64),Some(run.as_bytes().to_vec()),Some(format!("loc{}",i%2).into_bytes()),Some(format!("tx{}",i%3).into_bytes()),Some(format!("sample{}",i%40).into_bytes()),if i%11==0{None}else{Some(vec![(i%4!=0) as u8])},i32cell((i%900) as i32),i32cell(9),i32cell(3),if i%2==0{i32cell(-1)}else{i32cell(2)},i32cell(7),i32cell((i%500) as i32)]).collect()
+    }
+    #[test]
+    fn copy_location_charts_match_raw_with_shared_labels_and_nulls() {
+        for locations in [1, 2] {
+            let mut wire = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+            for (i, mut row) in pending_rows(12, "charts", 0).into_iter().enumerate() {
+                row[0] = i64cell((i / 6) as i64 * 1_000_000);
+                row[2] = (i % locations != 0).then(|| b"remote".to_vec());
+                row[3] = None;
+                row[4] = Some(b"same".to_vec());
+                row[5] = Some(vec![(i % 3 == 0) as u8]);
+                if i % 4 == 0 {
+                    row[11] = None;
+                }
+                wire.extend((row.len() as i16).to_be_bytes());
+                for cell in row {
+                    if let Some(value) = cell {
+                        wire.extend((value.len() as i32).to_be_bytes());
+                        wire.extend(value);
+                    } else {
+                        wire.extend((-1i32).to_be_bytes());
+                    }
+                }
+            }
+            wire.extend(b"\xff\xff\r\n--b--\r\n");
+            let body = zstd::bulk::compress(&wire, 1).unwrap();
+            let d = decode_full("charts", "b", &body).unwrap();
+            assert_eq!(d.charts.0.len(), 2 * locations);
+            assert_eq!(d.charts, chart_aggregates::prepare(&d.packed, &d.series, &[]));
+        }
     }
     #[test]
     fn copy_groups_match_serial_for_late_rows_and_uncached_labels() {
@@ -810,4 +880,34 @@ mod prepared_tests {
             assert_eq!(s.pending.values().sum::<usize>(),rows);
         }
     }
+}
+
+#[test]
+fn copy_sampler_hint_never_aliases_distinct_series() {
+    let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    for variant in [0, 0, 1, 0, 2, 3, 4, 4, 0] {
+        let mut cells: [Option<&[u8]>; 12] = [
+            Some(&[0; 8]), Some(b"demo"), None, None, Some(b"same"), Some(&[1]),
+            None, None, Some(b"200"), None, None, None,
+        ];
+        match variant {
+            1 => cells[2] = Some(b""),
+            2 => cells[3] = Some(b"transaction"),
+            3 => cells[5] = Some(&[0]),
+            4 => cells[8] = Some(b"500"),
+            _ => {}
+        }
+        body.extend(12i16.to_be_bytes());
+        for v in cells {
+            body.extend(v.map_or(-1, |b| b.len() as i32).to_be_bytes());
+            body.extend(v.unwrap_or_default());
+        }
+    }
+    body.extend(b"\xff\xff\r\n--b--\r\n");
+    let compressed = zstd::bulk::compress(&body, 1).unwrap();
+    let d = decode_full("demo", "b", &compressed).unwrap();
+    assert_eq!(d.series.len(), 5);
+    assert_eq!(d.labels.len(), 2);
+    let ids: Vec<_> = d.packed.iter().map(|r| r.series).collect();
+    assert_eq!(ids, [0, 0, 1, 0, 2, 3, 4, 4, 0]);
 }

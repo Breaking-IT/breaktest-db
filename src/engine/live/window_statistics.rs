@@ -5,131 +5,254 @@ use super::*;
 pub(super) mod hierarchy;
 pub(super) mod rollup;
 
-type Groups = BTreeMap<(Option<String>, Option<String>), Group>;
-
+// Keep exact millisecond bins. Promote only busy series, and leave long
+// durations and negative sentinels in the ordered sparse tail.
 #[derive(Default)]
-struct Group {
-    count: i64,
-    failed: i64,
-    hist: BTreeMap<i32, u64>,
+pub(super) struct Group {
+    pub count: i64,
+    pub failed: i64,
+    dense: Vec<u64>,
+    sparse: BTreeMap<i64, u64>,
 }
 
 impl Group {
-    fn add(&mut self, success: Option<bool>, response_time: Option<i64>) {
+    fn add(&mut self, success: Option<bool>, time: Option<i64>, successful_only: bool) {
         self.count += 1;
         self.failed += i64::from(success == Some(false));
-        if let Some(x) = response_time {
-            let slot = self.hist.entry(x as i32).or_default();
-            *slot += 1;
+        if successful_only && success == Some(false) {
+            return;
+        }
+        if let Some(x) = time {
+            if self.count >= 64 && self.dense.is_empty() && (0..512).contains(&x) {
+                self.dense.resize(512, 0);
+            }
+            if let Some(n) = self
+                .dense
+                .get_mut(x as usize)
+                .filter(|_| (0..512).contains(&x))
+            {
+                *n += 1;
+            } else {
+                *self.sparse.entry(x).or_default() += 1;
+            }
         }
     }
+
+    pub(super) fn bins(mut self) -> BTreeMap<i64, u64> {
+        for (x, n) in self.dense.into_iter().enumerate() {
+            if n > 0 {
+                *self.sparse.entry(x as i64).or_default() += n;
+            }
+        }
+        self.sparse
+    }
+
     fn merge(&mut self, b: Group) {
         self.count += b.count;
         self.failed += b.failed;
-        for (x, n) in b.hist {
-            let slot = self.hist.entry(x).or_default();
-            *slot += n;
-        }
-    }
-}
-
-// Accumulate common integer latencies directly for busy series. Limit
-// dense scratch to 4 MiB across all tiles, keeping rare values sparse.
-const DENSE_BINS: usize = 1024;
-#[derive(Default)]
-struct SeriesHistogram {
-    group: Group,
-    dense: Vec<u64>,
-}
-
-impl SeriesHistogram {
-    fn record(&mut self, value: Option<i64>, remaining: &mut usize) {
-        self.group.count += 1;
-        let Some(ms) = value else { return };
-        if self.group.count >= 64
-            && self.dense.is_empty()
-            && *remaining > 0
-            && (ms as usize) < DENSE_BINS
-        {
-            self.dense.resize(DENSE_BINS, 0);
-            *remaining -= 1;
-        }
-        if let Some(bin) = self.dense.get_mut(ms as usize) {
-            *bin += 1;
+        // Merge partial workers without converting dense bins to trees.
+        if self.dense.is_empty() {
+            self.dense = b.dense;
         } else {
-            *self.group.hist.entry(ms as i32).or_default() += 1;
+            for (dst, n) in self.dense.iter_mut().zip(b.dense) {
+                *dst += n;
+            }
         }
-    }
-
-    fn merge_into(mut self, dst: &mut Group, failed: bool) {
-        if failed {
-            self.group.failed = self.group.count;
-        }
-        dst.merge(self.group);
-        for (ms, n) in self.dense.into_iter().enumerate() {
-            if n > 0 {
-                *dst.hist.entry(ms as i32).or_default() += n;
+        for (x, n) in b.sparse {
+            if let Some(bin) = self
+                .dense
+                .get_mut(x as usize)
+                .filter(|_| (0..512).contains(&x))
+            {
+                *bin += n;
+            } else {
+                *self.sparse.entry(x).or_default() += n;
             }
         }
     }
 }
 
-pub(super) fn query(s: &State, q: &Value) -> Result<Value> {
-    let engine = s.engine.as_ref().ok_or("409 shared engine required")?;
-    let start = q["start_us"].as_i64().ok_or("400 start_us")?;
-    let end = q["end_us"].as_i64().ok_or("400 end_us")?;
-    let mut groups = BTreeMap::<(Option<String>, Option<String>), Group>::new();
-    match q["source"].as_str() {
-        Some("requests") => {
-            groups = hierarchy::query(s, start, end, |start, end, width, count| {
-                let mut tiles: Vec<_> = (0..count)
-                    .map(|_| HashMap::<usize, SeriesHistogram>::new())
-                    .collect();
-                let mut remaining = (4 << 20) / (DENSE_BINS * std::mem::size_of::<u64>());
-                engine.scan_numeric("requests_raw", start, end, &[0, 1, 6], |r| {
-                    let series = r[1].unwrap() as usize;
-                    let tile = if count == 1 {
+type Groups = BTreeMap<(Option<String>, Option<String>), Group>;
+
+pub(super) fn requests(state: &State, start: i64, end: i64, successful_only: bool) -> Groups {
+    hierarchy::query(
+        state,
+        hierarchy::Source::Requests { successful_only },
+        start,
+        end,
+        |a, b, width, count| request_tiles(state, a, b, successful_only, width, count),
+    )
+}
+
+fn request_tiles(
+    state: &State,
+    start: i64,
+    end: i64,
+    successful_only: bool,
+    width: i64,
+    count: usize,
+) -> Vec<Groups> {
+    let tile = |r: &[Option<i64>]| {
+        if count == 1 {
+            0
+        } else {
+            ((r[0].unwrap() - start) / width) as usize
+        }
+    };
+    let _span = crate::engine::profile::span("window_requests");
+    let engine = state.engine.as_ref().unwrap();
+    let rows = &engine.series.rows;
+    let status: Vec<_> = rows
+        .iter()
+        .take(4096)
+        .map(|row| row[2].as_ref().map(|b| b[0] != 0))
+        .collect();
+    let init = || {
+        (0..status.len() * count)
+            .map(|_| Group::default())
+            .collect::<Vec<_>>()
+    };
+    let mut hot = init();
+    let mut cold: Vec<_> = (0..count).map(|_| HashMap::<usize, Group>::new()).collect();
+    let add = |hot: &mut Vec<Group>, r: &[Option<i64>]| {
+        let id = r[1].unwrap() as usize;
+        hot[tile(r) * status.len() + id].add(status[id], r[2], successful_only);
+    };
+    if !(state.sealed
+        && rows.len() <= 256
+        && engine.parallel_requests(start..end, &[0, 1, 6], None, 8, init, add, |part| {
+            for (total, partial) in hot.iter_mut().zip(part) {
+                if partial.count > 0 {
+                    total.merge(partial);
+                }
+            }
+        }))
+    {
+        engine.scan_numeric("requests_raw", start, end, &[0, 1, 6], |r| {
+            let id = r[1].unwrap() as usize;
+            if id < status.len() {
+                add(&mut hot, r);
+            } else {
+                let success = rows[id][2].as_ref().map(|b| b[0] != 0);
+                cold[tile(r)]
+                    .entry(id)
+                    .or_default()
+                    .add(success, r[2], successful_only);
+            }
+        });
+    }
+    let mut hot = hot.into_iter();
+    cold.into_iter()
+        .map(|extra| {
+            let mut groups = Groups::new();
+            for (id, g) in hot.by_ref().take(status.len()).enumerate().chain(extra) {
+                if g.count == 0 {
+                    continue;
+                }
+                let row = &rows[id];
+                groups
+                    .entry((text(&row[1]), text(&row[0])))
+                    .or_default()
+                    .merge(g);
+            }
+            groups
+        })
+        .collect()
+}
+
+// A transaction dictionary can change on each block. Borrow names for
+// lookup, owning just one copy per distinct label over the whole scan.
+#[derive(Default)]
+struct TransactionGroups {
+    named: BTreeMap<String, Group>,
+    unnamed: Group,
+}
+
+impl TransactionGroups {
+    fn add(
+        &mut self,
+        name: Option<&str>,
+        success: Option<bool>,
+        duration: Option<i64>,
+        successful_only: bool,
+    ) {
+        match name {
+            None => self.unnamed.add(success, duration, successful_only),
+            Some(name) => {
+                if let Some(group) = self.named.get_mut(name) {
+                    group.add(success, duration, successful_only);
+                } else {
+                    let mut group = Group::default();
+                    group.add(success, duration, successful_only);
+                    self.named.insert(name.to_owned(), group);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Groups {
+        let mut groups: Groups = self
+            .named
+            .into_iter()
+            .map(|(name, group)| ((Some(name), None), group))
+            .collect();
+        if self.unnamed.count != 0 {
+            groups.insert((None, None), self.unnamed);
+        }
+        groups
+    }
+}
+
+pub(super) fn transactions(state: &State, start: i64, end: i64, successful_only: bool) -> Groups {
+    let _span = crate::engine::profile::span("window_transactions");
+    let engine = state.engine.as_ref().unwrap();
+    let mut groups = Groups::new();
+    if state.sealed {
+        return hierarchy::query(
+            state,
+            hierarchy::Source::Transactions { successful_only },
+            start,
+            end,
+            |a, b, width, count| {
+                let mut tiles: Vec<_> = (0..count).map(|_| TransactionGroups::default()).collect();
+                engine.scan_transaction_timings(a, b, |time, name, success, duration| {
+                    let i = if count == 1 {
                         0
                     } else {
-                        ((r[0].unwrap() - start) / width) as usize
+                        ((time - a) / width) as usize
                     };
-                    tiles[tile]
-                        .entry(series)
-                        .or_default()
-                        .record(r[2], &mut remaining);
+                    tiles[i].add(name, success, duration.map(i64::from), successful_only);
                 });
-                tiles
-                    .into_iter()
-                    .map(|by_series| {
-                        let mut groups = Groups::new();
-                        for (series, hist) in by_series {
-                            let row = &engine.series.rows[series];
-                            let failed = row[2].as_ref().is_some_and(|b| b[0] == 0);
-                            hist.merge_into(
-                                groups.entry((text(&row[1]), text(&row[0]))).or_default(),
-                                failed,
-                            );
-                        }
-                        groups
-                    })
-                    .collect()
-            });
-        }
-        Some("transactions") => {
-            engine.scan_projected("transactions", start, end, &[0, 3, 4, 7], |r| {
-                groups.entry((text(&r[3]), None)).or_default().add(
-                    r[4].as_ref().map(|v| v[0] != 0),
-                    r[7].as_ref().map(|v| i32v(v) as i64),
-                );
-            });
-        }
-        _ => return Err("400 source".into()),
+                tiles.into_iter().map(TransactionGroups::finish).collect()
+            },
+        );
+    } else {
+        engine.scan_projected("transactions", start, end, &[0, 3, 4, 7], |r| {
+            groups.entry((text(&r[3]), None)).or_default().add(
+                r[4].as_ref().map(|v| v[0] != 0),
+                r[7].as_ref().map(|v| i32v(v) as i64),
+                successful_only,
+            );
+        });
     }
+    groups
+}
+
+pub(super) fn query(s: &State, q: &Value) -> Result<Value> {
+    s.engine.as_ref().ok_or("409 shared engine required")?;
+    let start = q["start_us"].as_i64().ok_or("400 start_us")?;
+    let end = q["end_us"].as_i64().ok_or("400 end_us")?;
+    let groups = match q["source"].as_str() {
+        Some("requests") => requests(s, start, end, false),
+        Some("transactions") => transactions(s, start, end, false),
+        _ => return Err("400 source".into()),
+    };
     let rows: Vec<Value> = groups
         .into_iter()
         .map(|((transaction, sampler), g)| {
-            let hist: Vec<Value> = g.hist.into_iter().map(|(x, n)| json!([x, n])).collect();
-            json!([transaction, sampler, g.count, g.failed, hist])
+            let (count, failed) = (g.count, g.failed);
+            let hist: Vec<Value> = g.bins().into_iter().map(|(x, n)| json!([x, n])).collect();
+            json!([transaction, sampler, count, failed, hist])
         })
         .collect();
     Ok(json!({
@@ -140,23 +263,66 @@ pub(super) fn query(s: &State, q: &Value) -> Result<Value> {
 }
 
 #[test]
-fn dense_and_sparse_series_merge_with_exact_failures_and_nulls() {
-    let mut remaining = 1;
-    let mut result = Group::default();
-    let mut expected = Group::default();
+fn exact_bins_preserve_sparse_tail_and_success_policy() {
+    for successful_only in [true, false] {
+        let mut group = Group::default();
+        for _ in 0..100 {
+            group.add(Some(true), Some(17), successful_only);
+        }
+        group.add(Some(false), Some(17), successful_only);
+        group.add(None, None, successful_only);
+        group.add(None, Some(-1), successful_only);
+        let mut late = Group::default();
+        late.add(Some(true), Some(512), successful_only);
+        late.add(Some(true), Some(17), successful_only);
+        group.merge(late);
+        assert_eq!((group.count, group.failed), (105, 1));
+        assert_eq!(
+            group.bins(),
+            BTreeMap::from([
+                (-1, 1),
+                (17, if successful_only { 101 } else { 102 }),
+                (512, 1)
+            ])
+        );
+    }
+}
+
+#[test]
+fn merging_worker_histograms_preserves_dense_and_sparse_overlap() {
+    let mut total = Group::default();
     for success in [true, false] {
-        let mut hist = SeriesHistogram::default();
-        for value in [Some(1), None, Some(1023), Some(1024), Some(-1)]
+        let mut partial = Group::default();
+        for x in [Some(-1), Some(3), Some(512), None]
             .into_iter()
             .cycle()
-            .take(500)
+            .take(400)
         {
-            hist.record(value, &mut remaining);
-            expected.add(Some(success), value);
+            partial.add(Some(success), x, false);
         }
-        assert_eq!(!hist.dense.is_empty(), success);
-        hist.merge_into(&mut result, !success);
+        total.merge(partial);
     }
-    assert_eq!(result.hist, expected.hist);
-    assert_eq!((result.count, result.failed), (1000, 500));
+    assert_eq!((total.count, total.failed), (800, 400));
+    assert_eq!(
+        total.bins(),
+        BTreeMap::from([(-1, 200), (3, 200), (512, 200)])
+    );
+}
+
+#[test]
+fn interleaved_transaction_labels_keep_null_and_empty_distinct() {
+    let mut groups = TransactionGroups::default();
+    for _ in 0..100 {
+        for label in [None, Some(""), Some("a"), Some("b")] {
+            groups.add(label, Some(false), Some(1), true);
+            groups.add(label, Some(true), Some(3), true);
+        }
+    }
+    let result = groups.finish();
+    assert_eq!(result.len(), 4);
+    for ((_, sampler), g) in result {
+        assert!(sampler.is_none());
+        assert_eq!((g.count, g.failed), (200, 100));
+        assert_eq!(g.bins(), BTreeMap::from([(3, 100)]));
+    }
 }

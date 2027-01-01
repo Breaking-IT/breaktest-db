@@ -13,6 +13,16 @@ struct Create {
     source_tokens: Vec<String>,
     origin_us: i64,
     profile: Profile,
+    #[serde(default)]
+    run_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    tag_rollups: bool,
+    // Accepted as a deprecated backwards-compatible no-op for existing clients.
+    #[serde(default)]
+    #[allow(dead_code)]
+    compact_request_columns: bool,
+    tag_rollup_by: Option<Vec<String>>,
+    tag_rollup_us: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +44,8 @@ pub(super) struct Settings {
     pub checkpoint_ms: u64,
     pub checkpoint_exposure_bytes: u64,
     pub grace_ms: u64,
+    #[serde(default)]
+    producer_timeout_ms: u64,
 }
 
 impl Default for Settings {
@@ -44,6 +56,7 @@ impl Default for Settings {
             checkpoint_ms: 10000,
             checkpoint_exposure_bytes: 512 << 20,
             grace_ms: 2000,
+            producer_timeout_ms: 0,
         }
     }
 }
@@ -90,7 +103,22 @@ pub(super) fn compile(bytes: &[u8]) -> Result<(Value, Settings), String> {
     let request: Create =
         serde_json::from_slice(bytes).map_err(|_| "400 invalid profile request")?;
     let settings = request.profile.resolve()?;
-    let config = json!({"run_id":request.run_id,"source_tokens":request.source_tokens,
+    let mut config = json!({"run_id":request.run_id,"source_tokens":request.source_tokens,
                       "origin_us":request.origin_us,"block_seconds":settings.block_seconds});
+    if !request.run_tags.is_empty() {
+        config["run_tags"] = json!(request.run_tags);
+    }
+    if request.tag_rollups {
+        config["tag_rollups"] = json!(true);
+    }
+    if let Some(keys) = request.tag_rollup_by {
+        config["tag_rollup_by"] = json!(keys);
+    }
+    if let Some(width) = request.tag_rollup_us {
+        config["tag_rollup_us"] = json!(width);
+    }
+    if settings.producer_timeout_ms != 0 {
+        config["producer_timeout_ms"] = json!(settings.producer_timeout_ms);
+    }
     Ok((config, settings))
 }

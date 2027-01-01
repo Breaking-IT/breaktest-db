@@ -6,10 +6,16 @@ use std::{fs, sync::{OnceLock,atomic::{AtomicU64,Ordering}}, time::Instant};
 const MIB:u64=1024*1024;
 static REJECTED:AtomicU64=AtomicU64::new(0);
 
+// Set only during standalone startup, before workers or admission checks.
+#[cfg(feature="server")]
+pub(crate) static SERVER_BUDGET:OnceLock<u64>=OnceLock::new();
+
 pub(crate) fn limit()->u64 {
     static LIMIT:OnceLock<u64>=OnceLock::new();
     *LIMIT.get_or_init(|| {
         let configured=std::env::var("BT_MEMORY_LIMIT_BYTES").ok().and_then(|v|v.parse().ok());
+        #[cfg(feature="server")]
+        let configured=configured.into_iter().chain(SERVER_BUDGET.get().copied()).min();
         let container=number("/sys/fs/cgroup/memory.max").filter(|n|*n<1u64<<60);
         if let Some(limit)=configured.into_iter().chain(container).min() {return limit/100*95;}
         // Use physical capacity rather than a fixed share reserved for this service.
@@ -36,8 +42,8 @@ fn admission_path(path: &str) -> &str {
         "/ingest/batch"
     } else if path.starts_with("/datasets/") {
         match path.rsplit('/').next() {
-            Some("aggregate" | "query" | "export") => "/query",
-            Some("append" | "import") => "/ingest/batch",
+            Some("aggregate" | "query" | "tags") => "/query",
+            Some("append") => "/ingest/batch",
             _ => path,
         }
     } else if path.starts_with("/monitoring/") {
@@ -61,6 +67,7 @@ pub(crate) fn admit(path:&str)->Result<(),String> {
     crate::engine::datasets::text_skip::clear();
     crate::engine::datasets::latest_skip::clear();
     crate::engine::datasets::bucket_runs::clear();
+
     REJECTED.fetch_add(1,Ordering::Relaxed);
     Err("429 process memory pressure; retry after pressure subsides".into())
 }
@@ -88,21 +95,49 @@ fn fresh_working()->u64 {
     WORKING.store(value,Ordering::Relaxed);
     value
 }
-fn host_memory()->Option<(u64,u64)> {
-    static START:OnceLock<Instant>=OnceLock::new();
-    static AT:AtomicU64=AtomicU64::new(u64::MAX);
-    static TOTAL:AtomicU64=AtomicU64::new(0);
-    static AVAILABLE:AtomicU64=AtomicU64::new(0);
-    let now=START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let at=AT.load(Ordering::Relaxed);
-    if at!=u64::MAX && now.saturating_sub(at)<50 {
-        let total=TOTAL.load(Ordering::Relaxed);
-        return (total>0).then(||(total,AVAILABLE.load(Ordering::Relaxed)));
+// Keep cache hits lock-free and let only one caller sample the OS when
+// simultaneous producer requests cross the 50 ms refresh boundary.
+struct Refresh {
+    at: AtomicU64,
+    writer: std::sync::Mutex<()>,
+}
+
+impl Refresh {
+    const fn new() -> Self {
+        Self { at: AtomicU64::new(u64::MAX), writer: std::sync::Mutex::new(()) }
     }
-    let value=read_host_memory();
-    let (total,available)=value.unwrap_or((0,0));
-    TOTAL.store(total,Ordering::Relaxed);AVAILABLE.store(available,Ordering::Relaxed);AT.store(now,Ordering::Relaxed);
-    value
+
+    fn update(&self, sample: impl FnOnce()) {
+        static START: OnceLock<Instant> = OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        self.update_at(now, sample);
+    }
+
+    fn update_at(&self, now: u64, sample: impl FnOnce()) {
+        let fresh = || {
+            let at = self.at.load(Ordering::Acquire);
+            at != u64::MAX && now.saturating_sub(at) < 50
+        };
+        if fresh() { return; }
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !fresh() {
+            sample();
+            self.at.store(now, Ordering::Release);
+        }
+    }
+}
+
+fn host_memory() -> Option<(u64, u64)> {
+    static REFRESH: Refresh = Refresh::new();
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static AVAILABLE: AtomicU64 = AtomicU64::new(0);
+    REFRESH.update(|| {
+        let (total, available) = read_host_memory().unwrap_or((0, 0));
+        TOTAL.store(total, Ordering::Relaxed);
+        AVAILABLE.store(available, Ordering::Relaxed);
+    });
+    let total = TOTAL.load(Ordering::Relaxed);
+    (total > 0).then(|| (total, AVAILABLE.load(Ordering::Relaxed)))
 }
 #[cfg(windows)]
 fn read_host_memory()->Option<(u64,u64)> {crate::host_memory_bytes().map(|(total,free)|(total/1024,free/1024))}
@@ -156,16 +191,10 @@ pub(crate) fn rss()->u64 {
     fs::read_to_string("/proc/self/status").ok().and_then(|s|s.lines().find(|l|l.starts_with("VmRSS:")).and_then(|l|l.split_whitespace().nth(1)).and_then(|n|n.parse::<u64>().ok())).unwrap_or(0)*1024
 }
 /// Cache telemetry briefly to avoid repeated procfs/cgroup reads during polling.
-pub(crate) fn working()->u64 {
-
-    static START:OnceLock<Instant>=OnceLock::new();
-    static AT:AtomicU64=AtomicU64::new(u64::MAX);
-    let now=START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let at=AT.load(Ordering::Relaxed);
-    if at!=u64::MAX && now.saturating_sub(at)<50 {return WORKING.load(Ordering::Relaxed);}
-    let value=read_working();
-    WORKING.store(value,Ordering::Relaxed);AT.store(now,Ordering::Relaxed);
-    value
+pub(crate) fn working() -> u64 {
+    static REFRESH: Refresh = Refresh::new();
+    REFRESH.update(|| { fresh_working(); });
+    WORKING.load(Ordering::Relaxed)
 }
 static WORKING:AtomicU64=AtomicU64::new(0);
 #[cfg(any(windows,target_os="macos"))]
@@ -248,6 +277,24 @@ pub(crate) fn status()->serde_json::Value {serde_json::json!({"working_bytes":wo
 pub(crate) fn encode(value:&serde_json::Value)->Result<Vec<u8>,String> {serde_json::to_vec(value).map_err(|_|"500 response encoding".into())}
 #[cfg(test)] mod tests {
  use super::*;
+ #[test]
+ fn synchronized_requests_share_one_sample_until_expiry() {
+     let refresh = Refresh::new();
+     let calls = AtomicU64::new(0);
+     std::thread::scope(|scope| {
+         for _ in 0..8 {
+             scope.spawn(|| refresh.update_at(100, || {
+                 calls.fetch_add(1, Ordering::Relaxed);
+             }));
+         }
+     });
+     assert_eq!(calls.load(Ordering::Relaxed), 1);
+     refresh.update_at(99, || panic!("older waiter triggered another read"));
+     refresh.update_at(149, || panic!("cache expired early"));
+     refresh.update_at(150, || { calls.fetch_add(1, Ordering::Relaxed); });
+     assert_eq!(calls.load(Ordering::Relaxed), 2);
+ }
+
  #[test]
  fn concurrent_restores_reserve_headroom_and_wake_after_release() {
     use std::sync::mpsc;

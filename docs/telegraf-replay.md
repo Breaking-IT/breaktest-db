@@ -44,50 +44,6 @@ Add `"profile": true` to a dataset aggregate request, optionally with `"explain"
 
 Summary counters apply to grouped rollups. They are nested in read_us and must not be added to it. Timings exclude authentication, network transfer and adding the profile itself. Use explain for raw and summary block counts and replay decisions.
 
-## Grafana snapshot
-
-The scripts under `tools/grafana` target the System Monitoring All raw dashboard
-(`tsdb-raw-2w`, version 14). They depend on its panel IDs, local VM labels and
-Amsterdam calendar days. Recheck SQL, labels and Frigate coverage before using
-another snapshot. The two Frigate overlays had no samples on 14 December 2026 UTC.
-
-Start with an empty isolated writable DB and the import credentials above.
-Use Python 3.11+ with timezone data. Pass the same PostgreSQL container and user
-options to both imports when running psql through Docker.
-
-```sh
-python3 tools/migrate_telegraf.py 2026-12-14 --dataset monitoring --dashboard --rollups
-PYTHONPATH=tools python3 tools/grafana/import_wan.py 2026-12-14
-```
-
-The first import selects dashboard fields from 13 measurements. The second
-adds only pfSense vtnet1 samples and five-minute history for WAN lookbacks.
-Stop the writable instance before serving the snapshot read-only. Make the
-server reachable as bt-monitor-day on port 8099 inside a private network.
-Run `python3 tools/grafana/replay.py` as bt-monitor-api with a DB_TOKEN
-for reading the snapshot and a separate random READ_TOKEN. Keep both services
-off published ports. Connect Grafana to the adapter network. Configure Infinity
-with UID bt-monitor-day, base URL and allowed host http://bt-monitor-api:8080
-and secure header X-Replay-Key set to READ_TOKEN. Only fixed panel routes are exposed.
-
-Set GRAFANA_URL and GRAFANA_TOKEN for the Grafana API if needed. The default
-URL is http://127.0.0.1:3000. For a different day set REPLAY_START_MS to UTC
-midnight in milliseconds for the adapter, generator and benchmark.
-
-```sh
-python3 tools/grafana/generate.py > replay-dashboard.json
-# Import the generated JSON as its own dashboard with UID bt-monitor-day.
-RUNS=7 python3 tools/grafana/compare.py
-```
-
-The generator checks both encodings and fixes the series list for this day.
-Regenerate when series change. Auto-refresh is disabled. The benchmark anchors
-SQL now() to the replay end in memory, caps live gauges, runs six concurrent
-panel requests and alternates source order after warm-up. It compares non-null
-points by panel, target, time and legend with relative tolerance 1e-9 and
-absolute tolerance 1e-8. Bytes cover uncompressed Grafana API responses.
-Timings include adapter and plugin work and exclude browser rendering.
-
 ## Columnar and ingestion benchmarks
 
 Use two isolated writable servers with independent disposable roots on a
@@ -103,7 +59,8 @@ PGOPTIONS='-c default_transaction_read_only=on' psql -XAtq -v ON_ERROR_STOP=1 -d
       FROM public.cpu WHERE time >= '2026-12-14 00:00+00'
       AND time < '2026-12-15 00:00+00' ORDER BY time" > cpu.jsonl
 python3 tools/ingest_rollup_bench.py cpu.jsonl --old localhost:8098 --new localhost:8099 --runs 6
-python3 tools/grafana/bench_columns.py localhost:8099
+python3 tools/migrate_telegraf.py 2026-12-14 --dataset monitoring --rollups
+python3 tools/bench_columns.py localhost:8099 2026-12-14
 ```
 
 Use `--old-cgroup` and `--new-cgroup` with cgroup v2 directory paths for CPU
@@ -117,9 +74,8 @@ doubles up to 16 ms. For the larger trial add `--batch 8192 --flush-rows 100000`
 The script rotates old, candidate default and candidate aligned order. It
 compares five-minute averages and counts to forced raw results and across trials.
 
-The columnar benchmark checks every expanded row across 20 aggregate targets.
+The columnar benchmark checks every expanded row across the five replay measurements.
 It alternates response formats and reports medians of nine sequential sweeps
 after warm-up. Each sample contains elapsed milliseconds through HTTP receipt,
 elapsed milliseconds through JSON decoding and response bytes. Validation
-runs outside timing. The Grafana adapter uses columnar results for these
-targets and keeps row responses for short gauge and WAN queries.
+runs outside timing.

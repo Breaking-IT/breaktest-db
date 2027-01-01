@@ -44,16 +44,22 @@ impl Drop for SocketDirectory {
     }
 }
 
-// macOS local sockets may default to 8 KiB. Allow a typical page to
-// cross the reader boundary in one write. Failure only affects throughput.
-#[cfg(target_os = "macos")]
-fn size_socket(socket: &UnixStream, option: libc::c_int) {
+const RELAY_CHUNK: usize = 1 << 20;
+
+/// Platform defaults for local stream sockets can be as small as 8 KiB
+/// (macOS), which turns a multi-megabyte answer into thousands of
+/// blocking handoffs between the reader and the supervisor.
+fn widen(socket: &UnixStream, option: libc::c_int) {
     use std::os::fd::AsRawFd;
-    let size: libc::c_int = 64 * 1024;
-    // SAFETY: socket remains open and size is a live integer of the supplied length.
+    let size: libc::c_int = RELAY_CHUNK as libc::c_int;
     unsafe {
-        libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, option,
-            std::ptr::from_ref(&size).cast(), std::mem::size_of_val(&size) as libc::socklen_t);
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            (&size as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 }
 
@@ -65,55 +71,7 @@ pub(super) struct Reader {
     io_timeout: Option<Duration>,
 }
 
-pub(super) enum Body {
-    Bytes(Vec<u8>),
-    Stream {
-        socket: UnixStream,
-        length: u64,
-        _reader: Arc<Reader>,
-    },
-}
-
-// A TCP_NODELAY socket otherwise sends even small acknowledgements in
-// separate header and body writes. Keep streamed results out of this path.
-pub(super) fn write_response(out: &mut impl Write, header: &[u8], body: &[u8]) -> io::Result<()> {
-    let mut parts = &mut [io::IoSlice::new(header), io::IoSlice::new(body)][..];
-    while !parts.is_empty() {
-        match out.write_vectored(parts) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => io::IoSlice::advance_slices(&mut parts, n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-impl Body {
-    pub(super) fn len(&self) -> u64 {
-        match self {
-            Self::Bytes(bytes) => bytes.len() as u64,
-            Self::Stream { length, .. } => *length,
-        }
-    }
-
-    pub(super) fn send(self, destination: &mut TcpStream) -> io::Result<()> {
-        match self {
-            Self::Bytes(bytes) => destination.write_all(&bytes),
-            Self::Stream {
-                socket,
-                length,
-                _reader,
-            } => {
-                let sent = io::copy(&mut socket.take(length), destination)?;
-                if sent != length {
-                    return Err(io::Error::other("incomplete reader response"));
-                }
-                Ok(())
-            }
-        }
-    }
-}
+pub(super) use crate::engine::http::Body;
 
 impl Reader {
     fn start(root: &Path, id: &str, identity: (u64, u64)) -> io::Result<Self> {
@@ -137,8 +95,10 @@ impl Reader {
             last_used: Mutex::new(Instant::now()),
             // Long analytical queries historically have no deadline. Operators
             // can choose an IPC inactivity bound below their HTTP client timeout.
-            io_timeout: std::env::var("BT_SEALED_READER_TIMEOUT_SECONDS").ok()
-                .and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0)
+            io_timeout: std::env::var("BT_SEALED_READER_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&n| n > 0)
                 .map(|n| Duration::from_secs(u64::from(n))),
         })
     }
@@ -149,8 +109,7 @@ impl Reader {
             socket.set_write_timeout(Some(timeout))?;
             socket.set_read_timeout(Some(timeout))?;
         }
-        #[cfg(target_os = "macos")]
-        size_socket(&socket, libc::SO_RCVBUF);
+        widen(&socket, libc::SO_RCVBUF);
         let opcode = OPS
             .iter()
             .position(|name| *name == op)
@@ -162,7 +121,7 @@ impl Reader {
         }
         let mut frame = [opcode; 5];
         frame[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
-        write_response(&mut socket, &frame, body)?;
+        crate::engine::http::write_response(&mut socket, &frame, body)?;
         let mut header = [0; 9];
         socket.read_exact(&mut header)?;
         let length = u64::from_be_bytes(header[1..].try_into().unwrap());
@@ -239,7 +198,12 @@ impl Pool {
         drop(retired);
         let result = reader.request(op, body);
         *reader.last_used.lock().unwrap() = Instant::now();
-        if result.as_ref().is_err_and(|e| matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) {
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        }) {
             // Unpublish only this reader. Other active queries retain their
             // Arc until they finish. Never reap a replacement or wait for
             // child exit while holding the pool lock.
@@ -312,22 +276,19 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
     });
     let listener = UnixListener::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let service = Arc::new(Service {
-        datasets: Default::default(),
+        db: Database::open(Path::new(root), "internal".into(), true).map_err(io::Error::other)?,
         readers: None,
-        readonly: true,
-        root: root.into(),
-        admin: "internal".into(),
         runs: Default::default(),
         open_gates: Default::default(),
         sealed_answers: Default::default(),
     });
-    // Reuse idle workers inside this run's reader. A busy worker cannot
-    // queue a second query behind a blocked response.
-    let mut workers = Workers::default();
+    // Each run already has an isolated reader process. Reuse its idle
+    // threads across chart windows. Zero-capacity handoff keeps a slow
+    // response from blocking a new request on a busy worker.
+    let mut workers = crate::engine::http::Workers::default();
     for socket in listener.incoming() {
         let socket = socket?;
-        #[cfg(target_os = "macos")]
-        size_socket(&socket, libc::SO_SNDBUF);
+        widen(&socket, libc::SO_SNDBUF);
         let service = service.clone();
         let id = id.clone();
         workers.dispatch(move || {
@@ -341,11 +302,15 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
 fn read_request(socket: &mut impl Read) -> io::Result<(&'static str, Vec<u8>)> {
     let mut frame = [0; 5];
     socket.read_exact(&mut frame)?;
-    let op = *OPS.get(frame[0] as usize)
+    let op = *OPS
+        .get(frame[0] as usize)
         .ok_or_else(|| io::Error::other("reader opcode"))?;
     let length = u32::from_be_bytes(frame[1..].try_into().unwrap()) as usize;
     if length > full::FULL_WIRE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "reader body budget"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reader body budget",
+        ));
     }
     let mut body = vec![0; length];
     socket.read_exact(&mut body)?;
@@ -355,9 +320,16 @@ fn read_request(socket: &mut impl Read) -> io::Result<(&'static str, Vec<u8>)> {
 fn respond(mut socket: UnixStream, service: &Service, id: &str) -> io::Result<()> {
     let (op, body) = read_request(&mut socket)?;
     let mut wire = Vec::new();
-    let result = {
+    let result = if body.len() > full::FULL_WIRE {
+        Err("413 body budget".into())
+    } else {
         let headers = HashMap::from([("authorization".into(), "Bearer internal".into())]);
-        service.dispatch_into(&format!("/runs/{id}/{op}"), &headers, &body, Some(&mut wire))
+        service.dispatch_into(
+            &format!("/runs/{id}/{op}"),
+            &headers,
+            &body,
+            Some(&mut wire),
+        )
     };
     let (flag, bytes) = match result {
         Ok(_) if !wire.is_empty() => (0, wire),
@@ -366,68 +338,27 @@ fn respond(mut socket: UnixStream, service: &Service, id: &str) -> io::Result<()
     };
     let mut header = [flag; 9];
     header[1..].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
-    write_response(&mut socket, &header, &bytes)
+    socket.write_all(&header)?;
+    socket.write_all(&bytes)
 }
 
 #[cfg(test)]
-mod response_tests {
-    use super::*;
-
-    #[test]
-    fn request_finishes_without_peer_shutdown() {
-        let (mut client, mut reader) = UnixStream::pair().unwrap();
-        reader.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        // Keep the write side open and leave the following frame untouched.
-        client.write_all(&[0, 0, 0, 0, 2, b'{', b'}', 1, 0, 0, 0, 0]).unwrap();
-        assert_eq!(read_request(&mut reader).unwrap(), ("query", b"{}".to_vec()));
-        assert_eq!(read_request(&mut reader).unwrap(), ("verify", vec![]));
-        for bad in [[255, 0, 0, 0, 0], [0, 255, 255, 255, 255], [0, 0, 0, 0, 1]] {
-            assert!(read_request(&mut bad.as_slice()).is_err());
-        }
-    }
-
-    #[derive(Default)]
-    struct ShortWriter {
-        bytes: Vec<u8>,
-        limit: usize,
-        calls: usize,
-    }
-
-    impl Write for ShortWriter {
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.write_vectored(&[io::IoSlice::new(buf)])
-        }
-
-        fn write_vectored(&mut self, parts: &[io::IoSlice<'_>]) -> io::Result<usize> {
-            self.calls += 1;
-            if self.calls == 1 {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let start = self.bytes.len();
-            self.bytes
-                .extend(parts.iter().flat_map(|p| p.iter()).take(self.limit));
-            Ok(self.bytes.len() - start)
-        }
-    }
-
-    #[test]
-    fn response_retries_short_writes_across_the_header_boundary() {
-        for limit in [1, 5, 6, 7, 64] {
-            for body in [b"body".as_slice(), b""] {
-                let mut out = ShortWriter {
-                    limit,
-                    ..Default::default()
-                };
-                write_response(&mut out, b"header", body).unwrap();
-                assert_eq!(out.bytes, [b"header".as_slice(), body].concat());
-                assert_eq!(out.calls, 1 + out.bytes.len().div_ceil(limit));
-            }
-        }
-        let err = write_response(&mut ShortWriter::default(), b"header", b"body").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+#[test]
+fn request_finishes_without_peer_shutdown() {
+    let (mut client, mut reader) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    // Keep the write side open and leave the following frame untouched.
+    client
+        .write_all(&[0, 0, 0, 0, 2, b'{', b'}', 1, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(
+        read_request(&mut reader).unwrap(),
+        ("query", b"{}".to_vec())
+    );
+    assert_eq!(read_request(&mut reader).unwrap(), ("verify", vec![]));
+    for bad in [[255, 0, 0, 0, 0], [0, 255, 255, 255, 255], [0, 0, 0, 0, 1]] {
+        assert!(read_request(&mut bad.as_slice()).is_err());
     }
 }

@@ -1,14 +1,21 @@
 # BreakTest DB documentation
 
-Try the [local SQL shell](sql.md), [explore queries in DB Studio](studio.md), [import a CSV and query it with Python](csv-python.md), [connect PostgreSQL drivers, export Parquet or use JavaScript](interop.md), or follow the [query and tooling roadmap](query-roadmap.md).
-
 BreakTest DB stores performance test results and time series on disk. Run it as an HTTP service for several clients or open a directory from Rust. Both use the same storage engine.
+
+[Group requests and transactions by tag](run-tags.md) or [use tags on continuous datasets](dataset-tags.md).
 
 ## Get started
 
-1. [Install BreakTest DB](install.md) with Cargo or Docker and check that it accepts requests.
+1. [Install BreakTest DB](install.md) from a [release package](releases.md), [Docker Hub](docker.md#run-directly-from-docker-hub) or Cargo and check that it accepts requests.
 2. [Create your first dataset](first-dataset.md) and read back four checkout timings.
 3. [Query the dataset](queries.md) to find which route slowed down, count failures and check whether a chart uses stored summaries.
+
+- [Find slow requests](queries.md#filter-and-page-raw-rows) with filters, sorting and pagination.
+- [Calculate percentiles and counter rates](queries.md#percentiles-and-reset-aware-counters) and [compare time windows](queries.md#calculate-fill-and-compare).
+- [Connect Grafana](../grafana/breaktest-datasource/README.md) to chart dataset metrics or explore individual samples.
+- [Review the 0.6.0 changes](releases.md#changes-in-060) before upgrading.
+
+For a standalone server, [configure global defaults and per-database overrides](configuration.md).
 
 For a Rust application, [embed the database](embedded.md) and run the same queries without a server.
 
@@ -17,6 +24,8 @@ For a Rust application, [embed the database](embedded.md) and run the same queri
 A **run** collects requests, errors, transactions and virtual users from one test. BreakTest supplies the schema. You can chart results while the test runs and calculate final percentiles once the controller seals it.
 
 - [Read a run](runs.md) to inspect slow requests, chart throughput and calculate P95 using a sample with 100 requests.
+- [Compare two runs](runs.md#compare-two-runs) after excluding warm-up and cooldown.
+- [Benchmark a 24-hour endurance run](endurance.md) and see how live checkpoints and chart summaries work.
 - [Connect a load generator](api.md#performance-runs) to a standalone service and finalize a run.
 
 ## Choose where to store data
@@ -33,5 +42,8 @@ A **run** collects requests, errors, transactions and virtual users from one tes
 ## Reference
 
 - [HTTP and embedded API](api.md) · [Field types](datasets.md#field-types) · [Rollup selection](datasets.md#automatic-rollup-selection)
+- [InfluxDB routing and credentials](influx-routes.md) · [Home Assistant writes](home-assistant.md) · [Query sensors and migration](ha-influx.md) · [UniFi Poller](unifi-influx.md)
+- [Export InfluxDB 1.x history](influx-export.md) · [Inspect and import line protocol](influx-import.md)
+- [Docker Compose and InfluxDB writes](docker.md#choose-an-image) · [Delete selected data and repair rollups](selective-delete.md)
 - [Operations, backups and compatibility](operations.md) · [Continuous storage](continuous-storage.md)
-- [Architecture and proposed changes](architecture.md) · [Schema benchmarks](schema-benchmark.md) · [Error storage study](error-storage-study.md)
+- [Architecture and proposed changes](architecture.md) · [Schema benchmarks](schema-benchmark.md) · [Optional BreakTest workload performance](optional-breaktest-performance.md) · [Error storage study](error-storage-study.md)

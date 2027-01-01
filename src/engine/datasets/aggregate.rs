@@ -1,11 +1,14 @@
 //! Ad hoc, fixed-width buckets over generic datasets. Query state is bounded
 //! by occupied buckets and the selected fields, independent of the time range.
-mod select;
-mod statistics;
-use super::projected::read_segment;
+mod calendar;
+mod distribution;
+mod panels;
+mod samples;
+pub(super) mod select;
+mod series;
 use super::*;
 use crate::engine::{codec::adaptive::project, memory};
-use statistics::Payload;
+use std::io::Read;
 
 #[derive(Default, Serialize)]
 struct Timings {
@@ -67,29 +70,16 @@ enum Op {
     Max,
     First,
     Last,
-    MinTime,
-    MaxTime,
-    Median,
-    Percentile { fraction: f64, sorted: bool },
-    Moments { sample: bool, root: bool },
+    Sample,
 }
 use Op::*;
 
-#[derive(Default)]
-struct Budget {
-    bytes: usize,
-    samples: usize,
-}
-
 struct Metric {
-    selector_time: bool,
+    samples: Option<Box<samples::Samples>>,
     op: Op,
     float: bool,
     states: Vec<State>,
-    // All dispersion outputs for a column use the same Welford accumulator.
-    shared: Option<usize>,
     spread: Option<bool>,
-    scale: Option<f64>,
 }
 
 #[derive(Default)]
@@ -97,18 +87,13 @@ struct State {
     count: u64,
     integer: i128,
     float: f64,
+    prefix: f64,
     time: i64,
-    payload: Payload,
+    selected: Value,
     bytes: usize,
 }
 
 impl State {
-    fn selects(&self, op: Op, time: i64) -> bool {
-        self.count == 0
-            || (op == First && time < self.time)
-            || (op == Last && time >= self.time)
-    }
-
     fn number<T: Copy + PartialOrd + std::ops::AddAssign>(op: Op, count: u64, acc: &mut T, x: T) {
         match op {
             Sum | Avg => *acc += x,
@@ -118,57 +103,40 @@ impl State {
         }
     }
 
-    fn add(
-        &mut self,
-        op: Op,
-        float: bool,
-        time: i64,
-        v: &Value,
-        budget: &mut Budget,
-    ) -> Result<()> {
+    fn add(&mut self, op: Op, float: bool, time: i64, v: &Value, bytes: &mut usize) -> Result<()> {
         if v.is_null() {
             return Ok(());
         }
         match op {
             Count => {}
             First | Last => {
-                if self.selects(op, time) {
+                if self.count == 0
+                    || (op == First && time < self.time)
+                    || (op == Last && time >= self.time)
+                {
                     let len = match v {
                         Value::String(_) | Value::Object(_) | Value::Array(_) => {
                             serde_json::to_vec(v).map_err(storage)?.len()
                         }
                         _ => 0,
                     };
-                    budget.bytes = budget.bytes - self.bytes + len;
-                    if budget.bytes > MAX_PAYLOAD {
+                    *bytes = *bytes - self.bytes + len;
+                    if *bytes > MAX_PAYLOAD {
                         return Err(LIMIT.into());
                     }
                     self.bytes = len;
                     self.time = time;
-                    self.payload = Payload::Selected(v.clone());
+                    self.selected = v.clone();
                 }
-            }
-            _ if op.raw() => {
-                if float {
-                    return self.observe_float(
-                        op,
-                        time,
-                        v.as_f64().ok_or("503 invalid float")?,
-                        budget,
-                    );
-                }
-                let x = v
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| v.as_u64().map(i128::from))
-                    .ok_or("503 invalid integer")?;
-                return self.observe_int(op, time, x, budget);
             }
             _ if float => Self::number(
                 op,
                 self.count,
                 &mut self.float,
-                v.as_f64().ok_or("503 invalid float")?,
+                v.as_f64()
+                    .or_else(|| v.as_str()?.parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .ok_or("503 invalid float")?,
             ),
             _ => {
                 let x = v
@@ -190,8 +158,8 @@ impl State {
         if self.count == 0 {
             return Ok(Value::Null);
         }
-        if op.raw() {
-            return self.raw_result(op);
+        if matches!(op, First | Last | Sample) {
+            return Ok(self.selected.take());
         }
         if float || op == Avg {
             let mut x = if float {
@@ -200,7 +168,7 @@ impl State {
                 self.integer as f64
             };
             if op == Avg {
-                x = crate::engine::aggregate::average(x, self.count).unwrap();
+                x /= self.count as f64;
             }
             if x.is_finite() {
                 return Ok(json!(x));
@@ -236,40 +204,93 @@ fn widened_sum(values: &[i32]) -> i64 {
     lanes.into_iter().sum::<i64>() + tail.iter().map(|&x| i64::from(x)).sum::<i64>()
 }
 
+// Count occupied *potential* buckets, including both partial edges. A
+// range/limit quotient alone can overrun the budget for an offset origin.
+fn chart_interval(start: i64, end: i64, origin: i64, limit: i64, ticks: i64) -> Result<i64> {
+    let fits = |width: i64| {
+        let bucket = |t: i64| (i128::from(t) - i128::from(origin)).div_euclid(i128::from(width));
+        bucket(end - 1) - bucket(start) < i128::from(limit)
+    };
+    let mut unit = 1;
+    while unit < ticks {
+        for step in [1, 2, 5] {
+            if fits(step * unit) {
+                return Ok(step * unit);
+            }
+        }
+        unit *= 10;
+    }
+    for seconds in [
+        1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200,
+    ] {
+        if fits(seconds * ticks) {
+            return Ok(seconds * ticks);
+        }
+    }
+    let mut day = 86400 * ticks;
+    loop {
+        for step in [1, 2, 5] {
+            if let Some(w) = day.checked_mul(step)
+                && fits(w)
+            {
+                return Ok(w);
+            }
+        }
+        let Some(next) = day.checked_mul(10) else {
+            break;
+        };
+        day = next;
+    }
+    if fits(i64::MAX) {
+        Ok(i64::MAX)
+    } else {
+        Err("400 max_points incompatible with origin".into())
+    }
+}
+
 struct Query<'a> {
+    days: Option<Arc<Vec<i64>>>,
+    zone: Option<String>,
+    deadline: Option<Instant>,
+    budget: Option<Arc<select::parallel::Budget>>,
+    retained: Vec<(i64, i64)>,
     plan: &'a Plan,
     start: i64,
     end: i64,
     interval: i64,
     origin: i64,
-    projection: crate::engine::scan::Projection,
+    mask: u64,
     use_block_stats: bool,
     columns: Vec<String>,
     columnar: bool,
     fields: Vec<Vec<usize>>,
     metrics: Vec<Metric>,
+    conditions: Vec<(usize, filters::Test)>,
+    matched: u64,
     buckets: BTreeMap<i64, usize>,
     spans: Vec<Span>,
     floats: Vec<f64>,
     integers: Vec<i32>,
-    budget: Budget,
+    bytes: usize,
 }
 
-#[cfg(feature = "sql")]
-pub(super) fn validate_sql(plan: &Plan, q: &Value, names: &[String]) -> Result<()> {
-    let query = Query::compile(plan, q)?;
-    select::validate_groups(&query, names, q.get("filters"))
+fn admit_block(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|t| Instant::now() >= t) {
+        return Err("503 dashboard deadline exceeded".into());
+    }
+    memory::admit("/query")
 }
 
 impl<'a> Query<'a> {
+    fn admit(&self) -> Result<()> {
+        admit_block(self.deadline)
+    }
     fn compile(plan: &'a Plan, q: &Value) -> Result<Self> {
         for key in q.as_object().ok_or("400 aggregate request")?.keys() {
             if !matches!(
                 key.as_str(),
                 "table"
                     | "aggregates"
-                    | "order"
-                    | "limit"
                     | "group_by"
                     | "filters"
                     | "format"
@@ -279,6 +300,10 @@ impl<'a> Query<'a> {
                     | "profile"
                     | "start"
                     | "end"
+                    | "prefer_rollups"
+                    | "max_points"
+                    | "calendar"
+                    | "timezone"
                     | "interval"
                     | "origin"
                     | "start_us"
@@ -290,87 +315,146 @@ impl<'a> Query<'a> {
             }
         }
         let (start, end, interval) = plan.time.bounds(q)?;
-        let interval = interval
-            .filter(|&x| x > 0)
-            .ok_or("400 positive interval required")?;
         let origin = match (q.get("origin"), q.get("origin_us")) {
             (None, None) => 0,
             (Some(x), None) => x.as_i64().ok_or("400 origin")?,
             (None, Some(x)) => plan.time.micros(x.as_i64().ok_or("400 origin_us")?)?,
             _ => return Err("400 ambiguous origin".into()),
         };
+        if let Some(prefer) = q.get("prefer_rollups")
+            && (q.get("max_points").is_none() || !prefer.is_boolean())
+        {
+            return Err("400 prefer_rollups requires boolean and max_points".into());
+        }
+        let zone = match (q.get("calendar"), q.get("timezone")) {
+            (None, None) => None,
+            (Some(unit), Some(Value::String(zone)))
+                if unit == "day"
+                    && interval.is_none()
+                    && ["origin", "origin_us", "max_points"]
+                        .iter()
+                        .all(|key| q.get(*key).is_none()) =>
+            {
+                Some(zone.clone())
+            }
+            _ => {
+                return Err(
+                    "400 calendar day requires timezone and conflicts with fixed buckets".into(),
+                );
+            }
+        };
+        let days = zone
+            .as_deref()
+            .map(|z| calendar::boundaries(z, start, end, plan.time.0))
+            .transpose()?;
+        let interval = if days.is_some() {
+            86400 * plan.time.0
+        } else if let Some(budget) = q.get("max_points") {
+            if interval.is_some() {
+                return Err("400 max_points conflicts with interval".into());
+            }
+            let limit = budget
+                .as_i64()
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or("400 max_points must be 1..100000")?;
+            chart_interval(start, end, origin, limit, plan.time.0)?
+        } else {
+            interval
+                .filter(|&x| x > 0)
+                .ok_or("400 positive interval required")?
+        };
         let specs = q["aggregates"]
             .as_array()
             .filter(|v| (1..=64).contains(&v.len()))
             .ok_or("400 expected 1 to 64 aggregates")?;
         let mut columns = vec!["time".to_string()];
-        let mut fields: Vec<Vec<usize>> = vec![vec![]; plan.columns.len()];
-        let mut metrics: Vec<Metric> = vec![];
+        let mut fields = vec![vec![]; plan.columns.len()];
+        let mut metrics = vec![];
+        let mut conditions = vec![];
+        let mut mask = 1;
         for spec in specs {
             let pair = spec
                 .as_array()
-                .filter(|v| {
-                    if v.first().is_some_and(|op| op == "percentile") {
-                        v.len() == 3
-                    } else {
-                        v.len() == 2
-                    }
-                })
-                .ok_or("400 expected [operation, field] or [percentile, field, fraction]")?;
+                .filter(|v| (2..=5).contains(&v.len()))
+                .ok_or("400 expected [operation, field]")?;
             let name = pair[0].as_str().ok_or("400 operation")?;
             let field = pair[1].as_str().ok_or("400 field")?;
+            let condition = name.strip_suffix("_if");
+            let operation = condition.unwrap_or(name);
+            let args = if matches!(operation, "percentile" | "integral" | "time_weighted_avg") {
+                3
+            } else {
+                2
+            };
+            let arity = args + usize::from(condition.is_some());
+            let alias = if condition.is_some() && pair.len() == arity + 1 {
+                Some(
+                    pair[arity]
+                        .as_str()
+                        .filter(|s| valid(s))
+                        .ok_or("400 invalid conditional label")?,
+                )
+            } else if pair.len() == arity {
+                None
+            } else {
+                return Err("400 invalid aggregate arguments".into());
+            };
+            let samples = if condition.is_some() {
+                Some(samples::Samples::conditional(
+                    plan,
+                    operation,
+                    &mut conditions,
+                    &pair[args],
+                    pair.get(2),
+                )?)
+            } else {
+                samples::Samples::parse(name, pair.get(2), metrics.len())?
+            };
             let op = match name {
+                _ if samples.is_some() => Sample,
                 "count" => Count,
                 "sum" => Sum,
                 "avg" => Avg,
                 "min" | "delta" | "rate" => Min,
                 "max" => Max,
-                "first" | "first_time" => First,
-                "last" | "last_time" => Last,
-                "min_time" => MinTime,
-                "max_time" => MaxTime,
-                "median" => Median,
-                "percentile" => Percentile {
-                    fraction: pair[2]
-                        .as_f64()
-                        .filter(|v| (0.0..=1.0).contains(v))
-                        .ok_or("400 percentile fraction must be 0..1")?,
-                    sorted: false,
-                },
-                "variance" | "var_samp" | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop" => {
-                    Moments {
-                        sample: !name.ends_with("_pop"),
-                        root: name.starts_with("stddev"),
-                    }
-                }
+                "first" | "counter_delta" => First,
+                "last" => Last,
                 _ => return Err("400 unsupported operation".into()),
             };
-            let (col, label) = if field == "*" && op == Count {
-                (0, "count_all".to_owned())
-            } else {
-                let col = plan
-                    .columns
-                    .iter()
-                    .position(|(key, _)| key == field)
-                    .ok_or("400 unknown field")?;
-                let label = if let Percentile { fraction, .. } = op {
-                    format!(
-                        "p{}_{}",
-                        (fraction * 100.).to_string().replace('.', "_"),
-                        field
-                    )
+            let (col, label) =
+                if field == "*" && matches!(name, "count" | "count_if" | "fraction_if") {
+                    (0, format!("{name}_all"))
                 } else {
-                    format!("{name}_{field}")
+                    let col = plan
+                        .columns
+                        .iter()
+                        .position(|(key, _)| key == field)
+                        .ok_or("400 unknown field")?;
+                    (
+                        col,
+                        if operation == "percentile" {
+                            let suffix = if condition.is_some() { "_if" } else { "" };
+                            format!("p{}{suffix}_{field}", pair[2])
+                        } else {
+                            format!("{name}_{field}")
+                        },
+                    )
                 };
-                (col, label)
-            };
+            let label = alias.map(str::to_owned).unwrap_or(label);
             if columns.contains(&label) {
                 return Err("400 duplicate aggregate label".into());
             }
             let kind = plan.columns[col].1.as_str();
-            let float = matches!(kind, "real" | "double precision");
-            if !matches!(op, Count | First | Last)
-                && !(col == 0 && matches!(op, Percentile { .. }))
+            if op == Sample && kind == "decimal" && !matches!(name, "count_if" | "fraction_if") {
+                return Err("400 decimal sample measures unsupported".into());
+            }
+            // Decimal-to-float conversion is lossy and only suitable for
+            // deployments that explicitly opt into chart approximations.
+            let float = matches!(kind, "real" | "double precision")
+                || (kind == "decimal"
+                    && std::env::var("BREAKTEST_DB_APPROXIMATE_DECIMAL").as_deref() == Ok("1"));
+            if !matches!(name, "count_if" | "fraction_if")
+                && (!matches!(op, Count | First | Last) || name == "counter_delta")
                 && !float
                 && !matches!(
                     kind,
@@ -380,92 +464,43 @@ impl<'a> Query<'a> {
                 return Err("400 expected numeric field".into());
             }
             columns.push(label);
-            // COUNT(required) is the row count. Project only time unless
-            // another measure or a grouping key needs the original column.
-            let col = if op == Count && plan.required[col] {
-                0
-            } else {
-                col
-            };
-            let mut op = op;
-            let shared = if matches!(op, Median | Percentile { .. }) {
-                let source = fields[col]
-                    .iter()
-                    .copied()
-                    .find(|&id| matches!(metrics[id].op, Median | Percentile { .. }));
-                if let Some(id) = source {
-                    // The owner sorts once at finalization. Other ranks read the same vector.
-                    let rank = |op| {
-                        if let Percentile { fraction, .. } = op {
-                            fraction
-                        } else {
-                            0.5
-                        }
-                    };
-                    metrics[id].op = Percentile {
-                        fraction: rank(metrics[id].op),
-                        sorted: true,
-                    };
-                    op = Percentile {
-                        fraction: rank(op),
-                        sorted: true,
-                    };
-                }
-                source
-            } else if matches!(op, First | Last) {
-                // Both selector outputs refer to the same winning observation.
-                fields[col].iter().copied().find(|&id| metrics[id].op == op)
-            } else if matches!(op, Moments { .. }) {
-                fields[col]
-                    .iter()
-                    .copied()
-                    .find(|&id| matches!(metrics[id].op, Moments { .. }))
-            } else {
-                None
-            };
-            if shared.is_none() {
+            mask |= 1 << col;
+            let samples = samples.and_then(|s| s.register(kind, &fields[col], &mut metrics));
+            if op != Sample || samples.is_some() {
                 fields[col].push(metrics.len());
             }
-            let spread = matches!(name, "delta" | "rate").then_some(name == "rate");
+            let spread =
+                matches!(name, "delta" | "rate" | "counter_delta").then_some(name == "rate");
             metrics.push(Metric {
-                selector_time: matches!(name, "first_time" | "last_time"),
+                samples,
                 op,
                 float,
                 states: vec![],
-                shared,
                 spread,
-                scale: None,
             });
             if spread.is_some() {
                 fields[col].push(metrics.len());
                 metrics.push(Metric {
-                    selector_time: false,
-                    op: Max,
+                    samples: None,
+                    op: if op == First { Last } else { Max },
                     float,
                     states: vec![],
-                    shared: None,
                     spread: None,
-                    scale: None,
                 });
             }
         }
-        use crate::engine::scan::{Input, Projection};
-        let physical = Projection::compile(fields.iter().enumerate().filter_map(|(col, ids)| {
-            if ids.is_empty() {
-                None
-            } else if ids.iter().any(|&id| metrics[id].op.raw()) {
-                Some(Input::Observation(col))
-            } else {
-                Some(Input::Output(col))
-            }
-        }));
         Ok(Self {
+            days,
+            zone,
+            retained: vec![],
+            deadline: None,
+            budget: None,
             plan,
             start,
             end,
             interval,
             origin,
-            projection: physical,
+            mask,
             use_block_stats: q.get("use_block_stats").map_or(Ok(true), |v| {
                 v.as_bool().ok_or("400 invalid use_block_stats")
             })?,
@@ -473,11 +508,13 @@ impl<'a> Query<'a> {
             columnar: columnar(q)?,
             fields,
             metrics,
+            conditions,
+            matched: 0,
             buckets: BTreeMap::new(),
             spans: vec![],
             floats: vec![],
             integers: vec![],
-            budget: Budget::default(),
+            bytes: 0,
         })
     }
 
@@ -497,7 +534,7 @@ impl<'a> Query<'a> {
                 continue;
             }
             lower = self.span(t, i, i + 1)?;
-            upper = lower.saturating_add(self.interval);
+            upper = self.upper(lower);
         }
         self.time_metrics(times)
     }
@@ -509,6 +546,12 @@ impl<'a> Query<'a> {
     }
 
     fn lower(&self, t: i64) -> Result<i64> {
+        if let Some(edges) = &self.days {
+            if !(self.start..self.end).contains(&t) {
+                return Err("400 outside calendar range".into());
+            }
+            return Ok(edges[edges.partition_point(|&edge| edge <= t) - 1]);
+        }
         // Compute a nonnegative remainder even for origins after the sample.
         let delta = (t as i128 - self.origin as i128).rem_euclid(self.interval as i128);
         Ok(t - delta as i64)
@@ -519,13 +562,14 @@ impl<'a> Query<'a> {
         let next = self.buckets.len();
         let slot = *self.buckets.entry(lower).or_insert(next);
         if slot == next {
+            if let Some(budget) = &self.budget {
+                budget.reserve(0, self.metrics.len())?;
+            }
             if next >= 100_000 || (next + 1) * self.metrics.len() > MAX_CELLS {
                 return Err(LIMIT.into());
             }
             for m in &mut self.metrics {
-                if m.shared.is_none() {
-                    m.states.push(State::default());
-                }
+                m.states.push(State::default());
             }
         }
         Ok((lower, slot))
@@ -545,7 +589,7 @@ impl<'a> Query<'a> {
         while lo < end {
             let time = first + lo as i64 * step;
             let lower = self.span(time, lo, end)?;
-            lo = index(lower.saturating_add(self.interval)).min(end);
+            lo = index(self.upper(lower)).min(end);
             self.spans.last_mut().unwrap().hi = lo;
         }
         self.time_metrics(&[])
@@ -560,7 +604,7 @@ impl<'a> Query<'a> {
                     state.count += (s.hi - s.lo) as u64;
                 } else {
                     for &t in &times[s.lo..s.hi] {
-                        state.add(m.op, false, t, &json!(t), &mut self.budget)?;
+                        state.add(m.op, false, t, &json!(t), &mut self.bytes)?;
                     }
                 }
             }
@@ -571,130 +615,42 @@ impl<'a> Query<'a> {
     fn value(&mut self, col: usize, slot: usize, t: i64, v: &Value) -> Result<()> {
         for &id in &self.fields[col] {
             let m = &mut self.metrics[id];
-            if let Some(scale) = m.scale {
-                if let Some(x) = v.as_f64() {
-                    m.states[slot].float += x * scale;
-                    m.states[slot].count += 1;
-                }
+            if let Some(samples) = &mut m.samples {
+                samples.push(
+                    slot,
+                    t,
+                    v,
+                    &mut self.bytes,
+                    &mut m.states[slot],
+                    m.float,
+                    self.matched,
+                )?;
             } else {
-                m.states[slot].add(m.op, m.float, t, v, &mut self.budget)?;
+                m.states[slot].add(m.op, m.float, t, v, &mut self.bytes)?;
             }
         }
         Ok(())
     }
 
-    // Only fuse mixed reductions. Keep the existing dense sum kernel and
-    // order-sensitive first/last and scaled projections on their own paths.
-    fn summary_fields(&self, col: usize) -> Option<usize> {
-        let ids = &self.fields[col];
-        if ids.len() < 3 {
-            return None;
-        }
-        let mut sum = None;
-        let mut extrema = false;
-        for &idx in ids {
-            let m = &self.metrics[idx];
-            if m.scale.is_some() {
-                return None;
-            }
-            match m.op {
-                Sum | Avg => sum = Some(idx),
-                Min | Max => extrema = true,
-                Count => {}
-                _ => return None,
-            }
-        }
-        sum.filter(|_| extrema)
-    }
-
-    fn merge_float(
-        metrics: &mut [Metric],
-        fields: &[usize],
-        slot: usize,
-        part: crate::engine::aggregate::Summary<f64>,
-    ) {
-        for &idx in fields {
-            let metric = &mut metrics[idx];
-            let state = &mut metric.states[slot];
-            match metric.op {
-                Sum | Avg => state.float = part.sum,
-                Min => State::number(Min, state.count, &mut state.float, part.min),
-                Max => State::number(Max, state.count, &mut state.float, part.max),
-                Count => {}
-                _ => unreachable!(),
-            }
-            state.count += part.count;
-        }
-    }
-
     fn numbers(&mut self, col: usize, times: &[i64]) -> Result<()> {
-        if let Some(sum) = self.summary_fields(col) {
-            for span in &self.spans {
-                // Continue the running sum, preserving the addition order
-                // across blocks. SUM and AVG consume the same non-null inputs.
-                let mut part = crate::engine::aggregate::Summary {
-                    sum: self.metrics[sum].states[span.slot].float,
-                    ..Default::default()
-                };
-                for &x in &self.floats[span.lo..span.hi] {
-                    if !x.is_nan() {
-                        part.push(x);
-                    }
-                }
-                if part.count == 0 {
-                    continue;
-                }
-                Self::merge_float(&mut self.metrics, &self.fields[col], span.slot, part);
-            }
-            return Ok(());
-        }
         for &idx in &self.fields[col] {
             let m = &mut self.metrics[idx];
             for s in &self.spans {
                 let state = &mut m.states[s.slot];
                 let data = &self.floats[s.lo..s.hi];
-                if matches!(m.op, First | Last) {
-                    // Only materialize the winner. Physical order still
-                    // breaks equal-time ties, even for unordered frames.
-                    let mut winner = None;
-                    for (&t, &x) in times[s.lo..s.hi].iter().zip(data) {
-                        if x.is_nan() {
-                            continue;
-                        }
-                        if state.count == 0
-                            || (m.op == First && t < state.time)
-                            || (m.op == Last && t >= state.time)
-                        {
-                            winner = Some(x);
-                            state.time = t;
-                        }
-                        state.count += 1;
-                    }
-                    if let Some(x) = winner {
-                        state.payload = Payload::Selected(Value::from(x));
-                    }
-                } else if matches!(m.op, Moments { .. }) {
-                    state.moments(data);
-                } else if matches!(m.op, Median | Percentile { .. }) {
-                    for &x in data {
-                        if !x.is_nan() {
-                            state.observe_float(m.op, 0, x, &mut self.budget)?;
-                        }
-                    }
-                } else if m.op.raw() {
-                    for (&t, &x) in times[s.lo..s.hi].iter().zip(data) {
-                        if !x.is_nan() {
-                            state.observe_float(m.op, t, x, &mut self.budget)?;
-                        }
-                    }
-                } else if matches!(m.op, Sum | Avg) && self.plan.required[col] {
+                if matches!(m.op, Sum | Avg) && self.plan.required[col] {
                     for &x in data {
                         state.float += x;
                     }
                     state.count += data.len() as u64;
                 } else {
-                    for &x in data {
-                        if !x.is_nan() {
+                    for (i, &x) in data.iter().enumerate() {
+                        if x.is_nan() {
+                            continue;
+                        }
+                        if matches!(m.op, First | Last) {
+                            state.add(m.op, true, times[s.lo + i], &json!(x), &mut self.bytes)?;
+                        } else {
                             State::number(m.op, state.count, &mut state.float, x);
                             state.count += 1;
                         }
@@ -709,44 +665,54 @@ impl<'a> Query<'a> {
     // an i64 partial sum. Widen it before merging across blocks.
     fn batch_sum(&mut self, col: usize, n: usize, data: &[u8], slots: Option<&[usize]>) -> bool {
         if !self.plan.required[col]
-            || !self.fields[col].iter().all(|&id| {
-                self.metrics[id].scale.is_none() && matches!(self.metrics[id].op, Sum | Avg | Count)
-            })
+            || !self.fields[col]
+                .iter()
+                .all(|&id| matches!(self.metrics[id].op, Count | Sum | Avg))
         {
             return false;
         }
+        let kind = &self.plan.columns[col].1;
         if slots.is_none()
             && let [span] = self.spans.as_slice()
             && span.lo == 0
             && span.hi == n
-            && let Some(sum) = project::packed_sum(data, n, &self.plan.columns[col].1)
+            && let Some(sum) = project::packed_sum(data, n, kind)
         {
             for &idx in &self.fields[col] {
-                let state = &mut self.metrics[idx].states[span.slot];
+                let m = &mut self.metrics[idx];
+                let state = &mut m.states[span.slot];
+                if m.op != Count {
+                    state.integer += i128::from(sum);
+                }
                 state.count += n as u64;
-                state.integer += i128::from(sum);
             }
             return true;
         }
-        if !project::dense_i32(data, n, &self.plan.columns[col].1, &mut self.integers) {
+        if !project::dense_i32(data, n, kind, &mut self.integers) {
             return false;
         }
         for &idx in &self.fields[col] {
+            // Dense decoding verified every row is present. Count uses
+            // exactly the same selection as sum, including clipped spans.
+            let count_only = self.metrics[idx].op == Count;
             let states = &mut self.metrics[idx].states;
             if let Some(slots) = slots {
                 for (&slot, &x) in slots.iter().zip(&self.integers) {
                     if slot != usize::MAX {
                         let state = &mut states[slot];
-                        state.integer += i128::from(x);
+                        if !count_only {
+                            state.integer += i128::from(x);
+                        }
                         state.count += 1;
                     }
                 }
             } else {
                 for span in &self.spans {
                     let xs = &self.integers[span.lo..span.hi];
-                    let partial = widened_sum(xs);
                     let state = &mut states[span.slot];
-                    state.integer += i128::from(partial);
+                    if !count_only {
+                        state.integer += i128::from(widened_sum(xs));
+                    }
                     state.count += xs.len() as u64;
                 }
             }
@@ -760,7 +726,7 @@ impl<'a> Query<'a> {
             "bigint" | "integer" | "smallint" | "uint32" | "uint64"
         ) && self.fields[col]
             .iter()
-            .all(|&id| !self.metrics[id].op.raw())
+            .all(|&id| !matches!(self.metrics[id].op, First | Last | Sample))
     }
 
     fn integer(&mut self, col: usize, slot: usize, value: i128) {
@@ -772,43 +738,47 @@ impl<'a> Query<'a> {
         }
     }
 
-    fn block(&mut self, decoder: &mut project::Decoder, block: project::Block<'_>) -> Result<()> {
-        memory::admit("/query")?;
-        self.scan_block(decoder, block, self.projection.all().mask())
-    }
-
-    fn scan_block(
+    fn block(
         &mut self,
         decoder: &mut project::Decoder,
         block: project::Block<'_>,
-        mask: u64,
+        deleted: container::Deleted,
+        bounds: Option<(i64, i64)>,
     ) -> Result<()> {
-        self.scan_columns(decoder, block, mask, true)
-    }
-
-    // With precomputed spans, FIRST/LAST still need the exact timestamps,
-    // but must not replace the dimension slots with ungrouped buckets.
-    fn scan_columns(
-        &mut self,
-        decoder: &mut project::Decoder,
-        block: project::Block<'_>,
-        mask: u64,
-        group_by_time: bool,
-    ) -> Result<()> {
+        self.admit()?;
+        let mut mask = self.mask;
+        // Only a verified leaf can prove that every row belongs to one
+        // bucket. Its high timestamp is inclusive, the query end exclusive.
+        if let Some((lo, hi)) = bounds
+            && lo >= self.start
+            && hi < self.end
+            && deleted.is_empty()
+            && self.fields[0]
+                .iter()
+                .all(|&id| self.metrics[id].op == Count)
+            && !self.metrics.iter().any(|m| matches!(m.op, First | Last))
+            && self.lower(lo)? == self.lower(hi)?
+            && let project::Block::VerifiedContainer(data) | project::Block::VerifiedHeaders(data) =
+                &block
+        {
+            let n = project::verified_rows(data)?;
+            self.spans.clear();
+            self.span(lo, 0, n)?;
+            self.time_metrics(&[])?;
+            mask &= !1;
+        }
         let mut times = Vec::new();
         decoder.scan(block, self.fields.len(), mask, |col, n, data| {
             if col == 0 {
-                if !group_by_time {
-                    times = project::times(data, n);
-                    return Ok(());
-                }
                 // Only first/last use individual timestamps after grouping.
-                if !self.projection.raw
+                if deleted.is_empty()
+                    && !self.metrics.iter().any(|m| matches!(m.op, First | Last))
                     && let Some((first, step)) = project::regular(data, n)
                 {
                     return self.regular(first, step, n);
                 }
                 times = project::times(data, n);
+                deleted.hide(&mut times);
                 return self.group(&times);
             }
             let kind = &self.plan.columns[col].1;
@@ -821,34 +791,43 @@ impl<'a> Query<'a> {
                 if self.batch_sum(col, n, data, None) {
                     return Ok(());
                 }
-                if self.summary_fields(col).is_some()
-                    && project::dense_i32(data, n, kind, &mut self.integers)
+                // A single fully selected span needs no per-row bucket lookup.
+                // Count non-null integers once and widen before adding, even
+                // for adjacent uint64 values at the top of the range.
+                if let [span] = self.spans.as_slice()
+                    && span.lo == 0
+                    && span.hi == n
+                    && self.fields[col]
+                        .iter()
+                        .all(|&id| matches!(self.metrics[id].op, Count | Sum | Avg))
                 {
-                    for span in &self.spans {
-                        let part = crate::engine::aggregate::Summary::dense_i32(
-                            &self.integers[span.lo..span.hi],
-                        );
-                        if part.count == 0 {
-                            continue;
+                    let mut sum = 0i128;
+                    let mut count = 0u64;
+                    project::visit_integers(data, n, kind, |_, x| {
+                        if let Some(x) = x {
+                            sum += x;
+                            count += 1;
                         }
-                        for &idx in &self.fields[col] {
-                            let metric = &mut self.metrics[idx];
-                            let state = &mut metric.states[span.slot];
-                            select::merge(metric.op, &mut state.count, &mut state.integer, &part);
+                    })?;
+                    for &id in &self.fields[col] {
+                        let m = &mut self.metrics[id];
+                        let state = &mut m.states[span.slot];
+                        if m.op != Count {
+                            state.integer += sum;
                         }
+                        state.count += count;
                     }
                     return Ok(());
                 }
                 return project::visit_integers(data, n, kind, |i, x| {
-                    if let Some(s) = self.spans.get(run)
-                        && i >= s.lo
-                    {
-                        if i + 1 == s.hi {
-                            run += 1;
-                        }
-                        if let Some(x) = x {
-                            self.integer(col, s.slot, x);
-                        }
+                    let Some(s) = self.spans.get(run).filter(|s| i >= s.lo) else {
+                        return;
+                    };
+                    if i + 1 == s.hi {
+                        run += 1;
+                    }
+                    if let Some(x) = x {
+                        self.integer(col, s.slot, x);
                     }
                 });
             }
@@ -879,7 +858,7 @@ impl<'a> Query<'a> {
         times: &[i64],
         mut read: impl FnMut(usize, usize) -> Value,
     ) -> Result<()> {
-        memory::admit("/query")?;
+        self.admit()?;
         self.group(times)?;
         for col in 1..self.fields.len() {
             if self.fields[col].is_empty() {
@@ -898,27 +877,46 @@ impl<'a> Query<'a> {
 
     // A counter range is two ordinary extrema, so the raw and summary
     // planners share exactly the same null handling and selection rules.
-    fn results(&mut self, slot: usize, row: &mut Row) -> Result<()> {
-        let mut index = 0;
-        while index < self.metrics.len() {
-            let m = &self.metrics[index];
-            let source = m.shared.unwrap_or(index);
-            index += 1;
-            if m.selector_time {
-                let state = &self.metrics[source].states[slot];
-                row.push(json!((state.count != 0).then_some(state.time)));
-                continue;
-            }
+    fn results(&mut self, time: i64, slot: usize, row: &mut Row) -> Result<()> {
+        let width = if self.days.is_some() {
+            self.upper(time).abs_diff(time)
+        } else {
+            self.interval as u64
+        };
+        let seconds = width as f64 / self.plan.time.0 as f64;
+        let mut metrics = self.metrics.iter_mut();
+        while let Some(m) = metrics.next() {
+            let low = &mut m.states[slot];
             let Some(rate) = m.spread else {
-                let (op, float) = (m.op, m.float);
-                row.push(self.metrics[source].states[slot].result(op, float)?);
+                row.push(low.result(m.op, m.float)?);
                 continue;
             };
-            let low = &m.states[slot];
-            let high = &self.metrics[index].states[slot];
-            index += 1;
+            let high = &metrics.next().unwrap().states[slot];
             if low.count == 0 {
                 row.push(Value::Null);
+                continue;
+            }
+            if m.op == First {
+                let delta = if m.float {
+                    let x = high
+                        .selected
+                        .as_f64()
+                        .ok_or("400 numeric endpoint required")?
+                        - low
+                            .selected
+                            .as_f64()
+                            .ok_or("400 numeric endpoint required")?;
+                    if !x.is_finite() {
+                        return Err("400 counter delta overflow".into());
+                    }
+                    json!(x)
+                } else {
+                    let x = samples::integer(&high.selected)
+                        .ok_or("400 integer endpoint required")?
+                        - samples::integer(&low.selected).ok_or("400 integer endpoint required")?;
+                    serde_json::to_value(x).map_err(|_| "400 counter delta overflow")?
+                };
+                row.push(delta);
                 continue;
             }
             // Subtract before float conversion to preserve small changes in
@@ -935,7 +933,7 @@ impl<'a> Query<'a> {
                 delta as f64
             };
             if rate {
-                value /= self.interval as f64 / self.plan.time.0 as f64;
+                value /= seconds;
             }
             if !value.is_finite() {
                 return Err("400 aggregate result overflow".into());
@@ -995,7 +993,7 @@ impl<'a> Query<'a> {
             };
             predicted = id + 1;
             group_ids.push(Value::from(id));
-            self.results(slot, &mut row)?;
+            self.results(time, slot, &mut row)?;
             for (column, v) in values.iter_mut().zip(row.drain(..)) {
                 column.push(v);
             }
@@ -1011,27 +1009,22 @@ impl<'a> Query<'a> {
         Ok(())
     }
 
-    fn finish(mut self, descending: bool, limit: usize) -> Result<Value> {
-        let capacity = limit.min(self.buckets.len());
-        let mut buckets = std::mem::take(&mut self.buckets).into_iter();
-        let selected = std::iter::from_fn(|| {
-            if descending {
-                buckets.next_back()
-            } else {
-                buckets.next()
-            }
-        })
-        .take(limit);
+    fn finish(mut self) -> Result<Value> {
         if self.columnar {
             let mut result = json!({"columns":self.columns});
-            self.columnar_result(&mut result, &[], selected.map(|(t, s)| (t, &[][..], s)))?;
+            let buckets = std::mem::take(&mut self.buckets);
+            self.columnar_result(
+                &mut result,
+                &[],
+                buckets.into_iter().map(|(t, s)| (t, &[][..], s)),
+            )?;
             return Ok(result);
         }
-        let mut rows = Vec::with_capacity(capacity);
-        for (time, slot) in selected {
+        let mut rows = Vec::with_capacity(self.buckets.len());
+        for (time, slot) in std::mem::take(&mut self.buckets) {
             let mut row = Vec::with_capacity(self.columns.len());
             row.push(json!(time));
-            self.results(slot, &mut row)?;
+            self.results(time, slot, &mut row)?;
             rows.push(Value::Array(row));
         }
         let mut result = json!({"columns":self.columns});
@@ -1042,38 +1035,46 @@ impl<'a> Query<'a> {
 
 impl Dataset {
     pub(super) fn aggregate(&self, q: &Value, wire: Option<&mut Vec<u8>>) -> Result<Value> {
-        if let Some(fill) = q.get("fill") {
-            if q.get("order").is_some() || q.get("limit").is_some() || columnar(q)? {
-                return Err("400 fill requires row output without order or limit".into());
-            }
-            let mode = match fill {
-                Value::String(s) if s == "previous" => gaps::Fill::Previous,
-                Value::String(s) if s == "linear" => gaps::Fill::Linear,
-                Value::Number(_) | Value::Null => gaps::Fill::Constant(fill.clone()),
-                _ => return Err("400 invalid fill".into()),
-            };
-            let mut request = q.clone();
-            request.as_object_mut().unwrap().remove("fill");
-            let plan = self
-                .plans
-                .get(q["table"].as_str().ok_or("400 table")?)
-                .ok_or("400 unknown table")?;
-            let query = Query::compile(plan, &request)?;
-            let dims = q["group_by"].as_array().map_or(0, Vec::len);
-            let mut bounds = request.clone();
-            bounds["start"] = json!(query.start);
-            bounds["end"] = json!(query.end);
-            bounds["interval"] = json!(query.interval);
-            bounds["origin"] = json!(query.origin);
-            let gaps = gaps::Gaps::new(&bounds, dims, Some(mode))?;
-            let mut result = self.aggregate(&request, None)?;
-            gaps.apply(
-                result["rows"]
-                    .as_array_mut()
-                    .ok_or("503 missing aggregate rows")?,
-            )?;
-            return finish_response(result, None, None, wire);
+        if (q.get("calendar").is_some() || q.get("timezone").is_some())
+            && ["fill", "compare", "calculate", "distribution"]
+                .iter()
+                .any(|k| q.get(*k).is_some())
+        {
+            return Err("400 calendar day requires base aggregates".into());
         }
+        if q.get("panels").is_some() {
+            return self.panels(q, wire);
+        }
+        if q.get("distribution").is_some() {
+            return self.distribution(q, wire);
+        }
+        if ["fill", "calculate", "compare"]
+            .iter()
+            .any(|k| q.get(*k).is_some())
+        {
+            if q["explain"] == "plan" {
+                return Err("400 plan only supports base aggregates".into());
+            }
+            return self.series(q, wire);
+        }
+        self.aggregate_core(q, wire, None)
+    }
+
+    pub(super) fn aggregate_core(
+        &self,
+        q: &Value,
+        wire: Option<&mut Vec<u8>>,
+        shared: Option<&Snapshot>,
+    ) -> Result<Value> {
+        self.execute(q, wire, shared, None)
+    }
+    fn execute(
+        &self,
+        q: &Value,
+        wire: Option<&mut Vec<u8>>,
+        shared: Option<&Snapshot>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         let started = match q.get("profile") {
             Some(Value::Bool(true)) => Some(Instant::now()),
             None | Some(Value::Bool(false)) => None,
@@ -1082,44 +1083,56 @@ impl Dataset {
         let table = q["table"].as_str().ok_or("400 table")?;
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let mut query = Query::compile(plan, q)?;
-        if (q.get("order").is_some() || q.get("limit").is_some())
-            && (q.get("filters").is_some() || q.get("group_by").is_some())
-        {
-            return Err("400 order and limit require unfiltered time buckets".into());
-        }
-        let descending = match q.get("order") {
-            None => false,
-            Some(v) if v == "desc" => true,
-            Some(v) if v == "asc" => false,
-            _ => return Err("400 invalid aggregate order".into()),
-        };
-        let limit = match q.get("limit") {
-            None => usize::MAX,
-            Some(v) => v
-                .as_u64()
-                .filter(|n| (1..=100_000).contains(n))
-                .ok_or("400 invalid aggregate limit")? as usize,
-        };
+        query.deadline = deadline;
         let flag = |name: &str, default| {
             q.get(name).map_or(Ok(default), |v| {
                 v.as_bool().ok_or_else(|| format!("400 invalid {name}"))
             })
         };
         let use_rollups = flag("use_rollups", true)?;
-        let explain = flag("explain", false)?;
-        let snapshot = self.snapshot(table);
+        let plan_only = q["explain"] == "plan";
+        let explain = plan_only || flag("explain", false)? || q.get("max_points").is_some();
+        if plan_only && started.is_some() {
+            return Err("400 plan cannot be profiled".into());
+        }
+        let owned;
+        let snapshot = if let Some(s) = shared {
+            s
+        } else {
+            owned = if plan_only {
+                Snapshot {
+                    index: self.state.lock().unwrap().index.clone(),
+                    paths: vec![],
+                    frozen: None,
+                    active: vec![],
+                    chunks: vec![],
+                }
+            } else {
+                self.snapshot(table)
+            };
+            &owned
+        };
+        if use_rollups && let Some(index) = &snapshot.index {
+            query.retained = index
+                .retained_ranges(table)
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < query.end && b >= query.start)
+                .collect();
+        }
+        let use_rollups = use_rollups
+            && snapshot
+                .index
+                .as_ref()
+                .is_none_or(|i| i.clean(table, query.start, query.end));
+        let resolution = query.resolve(q, table, snapshot)?;
         let mut profile = started.map(|s| Timings {
             prepare_us: s.elapsed().as_micros(),
             ..Default::default()
         });
         let reading = started.map(|_| Instant::now());
-        // Single-window LAST without dimensions can use the same descending
-        // cursor as grouped LAST, with an exact cutoff for the sole group.
-        let scalar_last = snapshot.index.is_some()
-            && query.latest_window()
-            && q.get("limit").is_none()
-            && q.get("order").is_none();
-        if scalar_last || q.get("group_by").is_some() || q.get("filters").is_some() {
+        let sampled = query.metrics.iter().any(|m| m.op == Sample);
+        if sampled || q.get("group_by").is_some() || q.get("filters").is_some() {
             let names: Vec<String> = match q.get("group_by") {
                 None => vec![],
                 Some(keys) => serde_json::from_value::<Vec<String>>(keys.clone())
@@ -1130,16 +1143,26 @@ impl Dataset {
             return query.grouped(
                 self,
                 table,
-                &snapshot,
+                snapshot,
                 names,
                 q.get("filters"),
-                use_rollups,
+                use_rollups && !sampled,
+                plan_only,
+                resolution,
                 explain,
                 profile,
                 wire,
             );
         }
-        let report = query.persisted(self, table, &snapshot, use_rollups)?;
+        if plan_only {
+            return finish_response(
+                json!({"columns":query.columns,"plan":query.preview(None, use_rollups,resolution)}),
+                None,
+                None,
+                wire,
+            );
+        }
+        let report = query.persisted(self, table, snapshot, use_rollups)?;
         let Snapshot {
             frozen,
             active,
@@ -1151,7 +1174,7 @@ impl Dataset {
             .iter()
             .filter_map(|b| b.chunks.get(table))
             .flatten()
-            .chain(&chunks)
+            .chain(chunks)
         {
             if chunk.min < end && chunk.max >= start {
                 query.pending(chunk.times(), |col, i| {
@@ -1162,7 +1185,7 @@ impl Dataset {
         for rows in frozen
             .iter()
             .filter_map(|b| b.rows.get(table))
-            .chain([&active])
+            .chain([active])
         {
             for part in rows.chunks(8192) {
                 let times: Vec<_> = part.iter().map(|r| r[0].as_i64().unwrap()).collect();
@@ -1173,10 +1196,18 @@ impl Dataset {
             profile.as_mut().unwrap().read_us = t.elapsed().as_micros();
             Instant::now()
         });
-        let mut result = query.finish(descending, limit)?;
+        let mut report = if explain { json!(report) } else { Value::Null };
+        if explain {
+            report["bucket_interval"] = json!(query.interval);
+            query.describe(&mut report);
+        }
+        let mut result = query.finish()?;
 
         if explain {
-            result["plan"] = json!(report);
+            result["plan"] = report;
+            if let Some(r) = resolution {
+                result["plan"]["resolution"] = r;
+            }
         }
         finish_response(result, profile, finishing, wire)
     }

@@ -1,34 +1,38 @@
 //! Optional scalar accelerator. Canonical aggregates remain recovery truth.
 use super::*;
-type Groups=BTreeMap<u32,Stats>;
+type Groups = BTreeMap<u32, ChartStats>;
 #[derive(Default)]
 pub(super) struct Cache { built:bool, index:Option<Index>, pub(super) rollup:window_statistics::rollup::Rollup }
 #[derive(Default)]
 struct Index { prefix:Groups, recent:BTreeMap<i64,Groups>, floor:i64 }
-fn scalar(s:&Stats)->Stats {Stats {count:s.count,errors:s.errors,successful:s.successful,sum:s.sum,n:s.n,min:s.min,max:s.max,..Default::default()}}
 impl Index {
-    fn add(&mut self,sec:i64,id:u32,s:&Stats) {
-        self.floor=self.floor.max(sec.saturating_sub(63));
-        while self.recent.first_key_value().is_some_and(|(&t,_)|t<self.floor) {
-            let (_,g)=self.recent.pop_first().unwrap();
-            for (id,s) in g {self.prefix.entry(id).or_default().merge(&s);}
+    fn add_scalar(&mut self, sec: i64, id: u32, s: &ChartStats) {
+        self.floor = self.floor.max(sec.saturating_sub(63));
+        while self.recent.first_key_value().is_some_and(|(&t, _)| t < self.floor) {
+            let (_, g) = self.recent.pop_first().unwrap();
+            for (id, s) in g {
+                self.prefix.entry(id).or_default().merge(&s);
+            }
         }
-        let g=if sec<self.floor {&mut self.prefix} else {self.recent.entry(sec).or_default()};
-        g.entry(id).or_default().merge(&scalar(s));
+        let g = if sec < self.floor { &mut self.prefix } else { self.recent.entry(sec).or_default() };
+        g.entry(id).or_default().merge(s);
     }
-    fn bounded(&self)->bool {
+    fn add(&mut self, sec: i64, id: u32, s: &Stats) {
+        self.add_scalar(sec, id, &ChartStats::from(s));
+    }
+    fn bounded(&self) -> bool {
         // Conservative 512-byte charge per scalar group; no histograms retained.
-        self.prefix.len()+self.recent.values().map(Groups::len).sum::<usize>()<=16_384
+        self.prefix.len() + self.recent.values().map(Groups::len).sum::<usize>() <= 16_384
     }
 }
-pub(super) fn update(s:&mut State,prepared:Option<&BTreeMap<i64,Groups>>,rows:&[Record]) {
+pub(super) fn update(s:&mut State,prepared:Option<&BTreeMap<i64,BTreeMap<u32,Stats>>>,rows:&[Record]) {
     let cache=s.request_totals.get_mut().unwrap_or_else(|p|p.into_inner());
     cache.rollup.update(prepared);
     let Some(index)=&mut cache.index else {return;};
     if let Some(groups)=prepared {
         for (&sec,g) in groups {for (&id,stats) in g {index.add(sec,id,stats);if !index.bounded(){cache.index=None;return;}}}
     } else {
-        for r in rows {let mut g=Groups::new();State::add(&mut g,r);for (id,stats) in g {index.add(r.second(),id,&stats);if !index.bounded(){cache.index=None;return;}}}
+        for r in rows {let mut g=BTreeMap::new();State::add(&mut g,r);for (id,stats) in g {index.add(r.second(),id,&stats);if !index.bounded(){cache.index=None;return;}}}
     }
     if !index.bounded() {cache.index=None;}
 }
@@ -41,13 +45,57 @@ pub(super) fn query(s:&State,q:&Value)->Result<Option<Value>> {
     let engine=s.engine.as_ref().unwrap();
     let mut cache=s.request_totals.lock().unwrap_or_else(|p|p.into_inner());
     if !cache.built {
-        let mut index=Some(Index::default());
-        let mut add=|sec,id,stats:&Stats| {
-            if let Some(i)=&mut index {i.add(sec,id,stats);if !i.bounded(){index=None;}}
-        };
-        engine.scan_range("aggregate_state",0,i64::MAX,|r|add(int64(&r[0]).div_euclid(1_000_000),i32v(r[1].as_ref().unwrap()) as u32,&Stats::from_row(&r,false)));
-        for (&sec,g) in &s.open_groups {for (&id,stats) in g {add(sec,id,stats);}}
-        cache.index=index;cache.built=true;
+        const COLUMNS:[usize;17]=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+        // Each worker reduces its contiguous block slice directly into its own
+        // scalar Index (no Stats/Hist construction, no hashing), then merge!
+        let mut combined = Some(Index::default());
+        engine.reduce_numeric(
+            "aggregate_state",
+            0,
+            i64::MAX,
+            &COLUMNS,
+            || Some(Index::default()),
+            |acc, r| {
+                if let Some(i) = acc {
+                    i.add_scalar(r[0].unwrap().div_euclid(1_000_000), r[1].unwrap() as u32, &ChartStats::from_numeric(r));
+                    if !i.bounded() { *acc = None; }
+                }
+            },
+            |part| {
+                let (Some(dst), Some(src)) = (&mut combined, part) else {
+                    combined = None;
+                    return;
+                };
+                for (id, cs) in src.prefix {
+                    dst.prefix.entry(id).or_default().merge(&cs);
+                }
+                for (sec, g) in src.recent {
+                    for (id, cs) in g {
+                        dst.add_scalar(sec, id, &cs);
+                        if !dst.bounded() {
+                            combined = None;
+                            return;
+                        }
+                    }
+                }
+                if !dst.bounded() {
+                    combined = None;
+                }
+            },
+        );
+        if let Some(i) = &mut combined {
+            'open: for (&sec, g) in &s.open_groups {
+                for (&id, stats) in g {
+                    i.add(sec, id, stats);
+                    if !i.bounded() {
+                        combined = None;
+                        break 'open;
+                    }
+                }
+            }
+        }
+        cache.index = combined;
+        cache.built = true;
     }
     let Some(index)=&cache.index else {return Ok(None);};
     // Keep boundary seconds separate: accepted future-dated rows must not leak
@@ -69,7 +117,6 @@ mod tests {
         for sec in 0..200 {i.add(sec,0,&s);}
         assert!(i.recent.len()<=64 && i.bounded());assert_eq!(i.prefix[&0].count,136);
         i.add(0,0,&s);assert_eq!(i.prefix[&0].count,137);
-        assert!(i.prefix[&0].all.is_empty());assert!(i.prefix[&0].success.is_empty());
         assert_eq!(i.prefix[&0].n[2],0);
         assert_eq!(i.prefix[&0].count+i.recent.values().map(|g|g[&0].count).sum::<i64>(),201);
     }

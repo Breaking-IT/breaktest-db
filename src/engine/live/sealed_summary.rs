@@ -161,7 +161,8 @@ pub(super) fn run_peaks(s:&State)->Result<Value> {
 struct Summary<'a> {
     format: &'static str,
     generation: u64,
-    metrics_1s: Vec<Value>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    metrics_1s: Option<Vec<Value>>,
     queries: serde_json::Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request_window_rows: Option<Vec<window_statistics::rollup::SummaryRow>>,
@@ -169,14 +170,10 @@ struct Summary<'a> {
     run_peaks: Value,
     transactions_run_aggregated: Value,
 }
-
-/// The bundle publisher syncs the directory after both metadata renames.
 pub(super) fn publish(s:&State)->Result<()> {
-    let _summary = crate::engine::profile::span("seal_summary");
     if s.root.join(NAME).exists() {load(s)?;return Ok(());}
     let engine=s.engine.as_ref().ok_or("503 shared engine")?;
     let mut queries=serde_json::Map::new();
-    // Peak calculation already visits every aggregate timestamp.
     let (peaks, req_bounds) = run_peaks::calculate_with_bounds(s)?;
     let (min,max)=req_bounds.unwrap_or((s.frontier*1_000_000,s.frontier*1_000_000));
     // Only final statistics are served from here; per-group histograms ("groups")
@@ -187,15 +184,15 @@ pub(super) fn publish(s:&State)->Result<()> {
     }
     let mut groups = transaction_summary::Groups::default();
     for table in ["requests_raw","transactions"] {
-        let mut bounds:Option<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
+        let mut bounds: Option<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
         if table=="requests_raw" {
             // The immutable block index has exact timestamp bounds and only the
             // series actually in each block, but only once every buffer is flushed.
             if engine.raw_buffered() {return Err("409 raw rows not flushed before summary".into());}
-            let (published, ids)=engine.raw_inventory();
-            bounds=published;
+            let (published, ids) = engine.raw_inventory();
+            bounds = published;
             for id in ids {
-                let row=engine.series.rows.get(id as usize).ok_or("503 raw series")?;
+                let row = engine.series.rows.get(id as usize).ok_or("503 raw series")?;
                 locations.insert(text(&row[4]));
             }
             for block in &engine.files.blocks {
@@ -210,7 +207,7 @@ pub(super) fn publish(s:&State)->Result<()> {
             }
         } else {
             let plan = engine.plan_projected(table, 0, i64::MAX, &[0, 2, 3, 4, 7]);
-            let tx = transaction_summary::sealed(&plan,s.transaction_index.as_ref());
+            let tx = transaction_summary::sealed(&plan,s.transaction_index.get());
             bounds = tx.bounds;
             locations.extend(tx.locations());
             groups = tx.groups;
@@ -222,25 +219,23 @@ pub(super) fn publish(s:&State)->Result<()> {
     let transactions = groups.finish(s);
     // Only 1-second states. Mergeable decimal states retain the exact legacy
     // mean-of-means weighting for any requested coarser view.
-    let metrics_span = crate::engine::profile::span("seal_metrics");
     let mut metrics=vec![];
     // Imported runs serve these charts from their authoritative retained snapshot.
     // Building a native cache would scan that whole snapshot for each time window.
-    if let Some((mut left,max))=req_bounds.filter(|_| !s.root.join(retained::NAME).exists()) {
+    if let Some((mut left,max))=req_bounds.filter(|_| s.config["connect_null_aggregates"] != true && !s.root.join(retained::NAME).exists()) {
     while left<=max {
         let right=(left+40_000_000).min(max+1_000_000);
         let mut response=s.read(&json!({"table":"requests_aggregated_1s","start_us":left,"end_us":right,"metrics_bucket_us":1_000_000,"metric_states":true,"correct_connect":true}))?;
         metrics.append(response["rows"].as_array_mut().ok_or("503 metric rows")?);left=right;
     }
     }
-    drop(metrics_span);
     let request_window_rows = window_statistics::rollup::snapshot(
         s, &queries["statistics"]["response"]["rows"],
     );
     let raw = serde_json::to_vec(&Summary {
         format: "breaktest-sealed-summary-v1",
         generation: s.generation,
-        metrics_1s: metrics,
+        metrics_1s: (s.config["connect_null_aggregates"] != true).then_some(metrics),
         queries,
         request_window_rows,
         run_id: &s.config["run_id"],
@@ -260,6 +255,7 @@ pub(super) fn publish(s:&State)->Result<()> {
     let mut file=File::options().create_new(true).write(true).open(&tmp).map_err(|_|"503 summary staging")?;
     file.write_all(&compressed).and_then(|_|file.sync_all()).map_err(|_|"503 summary sync")?;
     crate::platform::publish(tmp,s.root.join(NAME)).map_err(|_|"503 summary publication")?;
+    crate::platform::sync_directory(&s.root).map_err(|_|"503 summary directory sync")?;
     Ok(())
 }
 

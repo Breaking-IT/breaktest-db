@@ -1,40 +1,29 @@
-# BreakTest DB on TSBS CPU-only
+# TSBS CPU-only compatibility on PR #36
 
-The largest median improvement came from `cpu-max-all-8`, which fell from 79.86 ms to 13.44 ms with grouped rollups. Full-row reads remained the slowest operations. The current raw reader decodes rows before applying the threshold or retaining the latest observation per hostname.
+All 15 families passed on each path. The default release build at `03a75fc` ran on an Apple M4 Pro with 48 GiB RAM. Each fresh store received the same 864,000 rows from 100 hosts over 24 hours at 10-second intervals. Both the input file and all logical query sequence hashes matched. The test used seed 123, a serial client and durable writes.
 
-## Setup
+[Reproduction and protocol details](../../tools/tsbs/README.md) · [Native](tsbs-native.jsonl) · [Native with rollups](tsbs-rollup.jsonl) · [InfluxQL](tsbs-influxql.jsonl)
 
-This local run used a 48 GiB Apple M4 Pro on macOS 27.3, the working tree's release server built with Rust 1.98.1, Go 1.27.1 and [TSBS e0bac4d8fe42](https://github.com/timescale/tsbs/tree/e0bac4d8fe42). Each configuration used a fresh database. The raw run preceded the rollup run. Both used the same 100 hosts over 24 hours at 10-second intervals, seed 123, 864,000 rows and 8,640,000 CPU values. The fixture and all 15 request sequence hashes matched.
+## One timed observation per family after one warm-up
 
-[Run instructions and methodology](../../tools/tsbs/README.md) · [Raw JSONL](tsbs-raw.jsonl) · [Rollup JSONL](tsbs-rollup.jsonl)
+Times in milliseconds include all HTTP requests and client assembly. Each result was checked against the simulator outside the timer. These observations show the work required for compatibility. Use repeated runs before making throughput or tail-latency claims.
 
-## Durable ingestion
-
-One local writer sent up to 5,000 points per request. Throughput uses the last successful WAL acknowledgement. Store size sums logical file lengths after shutdown.
-
-| Configuration | Rows/s | Values/s | Ack (s) | Including flush (s) | Store (MiB) |
+| Family | Native ms | Rollups ms | InfluxQL ms | Native calls | InfluxQL calls |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Raw | 219,086 | 2,190,859 | 3.944 | 3.960 | 7.53 |
-| Per-host 1 min + 1 h | 215,291 | 2,152,914 | 4.013 | 4.041 | 13.45 |
+| `single-groupby-1-1-1` | 0.80 | 0.93 | 3.82 | 1 | 1 |
+| `single-groupby-1-1-12` | 5.92 | 6.61 | 34.21 | 1 | 1 |
+| `single-groupby-1-8-1` | 0.75 | 0.89 | 29.40 | 1 | 8 |
+| `single-groupby-5-1-1` | 1.13 | 2.14 | 16.05 | 1 | 5 |
+| `single-groupby-5-1-12` | 10.99 | 18.69 | 168.65 | 1 | 5 |
+| `single-groupby-5-8-1` | 1.24 | 1.38 | 147.69 | 1 | 40 |
+| `cpu-max-all-1` | 11.64 | 2.92 | 233.22 | 1 | 10 |
+| `cpu-max-all-8` | 10.16 | 2.63 | 1811.23 | 1 | 80 |
+| `double-groupby-1` | 5.31 | 2.23 | 682.65 | 1 | 13 |
+| `double-groupby-5` | 9.27 | 4.72 | 3443.51 | 1 | 65 |
+| `double-groupby-all` | 14.89 | 6.97 | 6933.85 | 1 | 130 |
+| `high-cpu-1` | 49.40 | 51.08 | 56.48 | 1 | 1 |
+| `high-cpu-all` | 328.26 | 325.12 | 1064.89 | 5 | 22 |
+| `lastpoint` | 985.67 | 910.89 | 11617.99 | 1 | 100 |
+| `groupby-orderby-limit` | 3.14 | 3.01 | 8.48 | 1 | 1 |
 
-## End-to-end query latency in milliseconds
-
-One warm-up and 20 timed requests per family per configuration passed the independent reference checks. Timings include client decoding and all pages of a logical query. The 12-hour all-host threshold query used five HTTP requests. Validation runs outside the timer. P95 is the second slowest observation. Treat small differences as inconclusive given the single run per configuration.
-
-| Query | Raw P50 | Rollup P50 | Raw P95 | Rollup P95 |
-| --- | ---: | ---: | ---: | ---: |
-| `single-groupby-1-1-1` | 2.75 | 2.43 | 3.08 | 3.09 |
-| `single-groupby-1-1-12` | 27.88 | 12.10 | 29.30 | 13.74 |
-| `single-groupby-1-8-1` | 3.34 | 2.47 | 3.75 | 2.97 |
-| `single-groupby-5-1-1` | 6.25 | 4.81 | 7.45 | 7.78 |
-| `single-groupby-5-1-12` | 62.21 | 15.74 | 64.72 | 22.14 |
-| `single-groupby-5-8-1` | 6.86 | 4.07 | 7.96 | 5.00 |
-| `cpu-max-all-1` | 72.40 | 13.70 | 76.67 | 15.13 |
-| `cpu-max-all-8` | 79.86 | 13.44 | 82.11 | 15.38 |
-| `double-groupby-1` | 3.63 | 2.73 | 4.19 | 3.36 |
-| `double-groupby-5` | 5.67 | 4.97 | 6.07 | 5.66 |
-| `double-groupby-all` | 8.35 | 7.12 | 8.49 | 7.72 |
-| `high-cpu-1` | 303.12 | 308.02 | 312.26 | 318.03 |
-| `high-cpu-all` | 448.15 | 454.59 | 476.27 | 489.12 |
-| `lastpoint` | 828.63 | 846.20 | 843.93 | 852.08 |
-| `groupby-orderby-limit` | 2.09 | 2.42 | 3.16 | 3.20 |
+The largest request counts come from separate single-field reducers, one query per host for the latest complete row, and time windows sized to the compatibility reader’s input budgets. InfluxQL uses raw points to merge duplicate timestamps. The native aggregate path can combine multiple fields and use stored summaries. The two paths return equivalent results on this complete, append-only fixture.

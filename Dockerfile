@@ -26,7 +26,8 @@ RUN --mount=type=tmpfs,target=/var/lib/apt/lists \
         echo "export CC_$underscored=$gnu-gcc AR_$underscored=$gnu-ar"; } > /cross.env; \
     fi
 COPY Cargo.toml Cargo.lock ./
-COPY ingest ./ingest
+COPY ingest/Cargo.toml ./ingest/
+COPY ingest/src ./ingest/src
 COPY src ./src
 COPY tests ./tests
 ARG CARGO_BUILD_JOBS=2
@@ -34,7 +35,7 @@ ARG CARGO_BUILD_JOBS=2
 # development image (BREAKTEST_ENVIRONMENT=development, as ./build.sh passes it)
 # only compiles; ./run_all_tests.sh runs the same tests there.
 ARG BREAKTEST_ENVIRONMENT=production
-RUN --mount=type=cache,id=breaktest-db-target-${TARGETARCH},target=/src/target,sharing=locked --mount=type=cache,target=/usr/local/cargo/registry find src tests -type f -exec touch {} + && . /cross.env && \
+RUN --mount=type=cache,id=breaktest-db-target-${TARGETARCH},target=/src/target,sharing=locked --mount=type=cache,target=/usr/local/cargo/registry find src ingest/src tests -type f -exec touch {} + && . /cross.env && \
     if [ "$BREAKTEST_ENVIRONMENT" != development ]; then cargo test --release --locked -- --test-threads=1; fi && \
     cargo build --release --locked && cp "target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/breaktest-db" /tmp/breaktest-db
 # Installations that still run TimescaleDB copy its results with the self-host
@@ -46,18 +47,21 @@ COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db
 ENTRYPOINT ["python3", "-u", "/migration/auto.py"]
 
 FROM debian:trixie-slim AS runtime
+COPY LICENSE /usr/share/doc/breaktest-db/LICENSE
 # Bound glibc arena retention under concurrent ingestion and live queries.
-ENV MALLOC_ARENA_MAX=2
+ENV MALLOC_ARENA_MAX=8
 # New named volumes inherit ownership for the unprivileged storage services.
 RUN mkdir /data && chown 1000:1000 /data
-ENTRYPOINT ["breaktest-db"]
+RUN ln -s breaktest-db /usr/local/bin/btdb
+ENTRYPOINT ["btdb"]
+CMD ["--data-dir", "/data", "--listen", "0.0.0.0:8099"]
 
 # Release jobs supply the tested archive contents as the build context.
 FROM runtime AS packaged
 ARG TARGETARCH
 ARG VERSION
 COPY ${TARGETARCH}/breaktest-db /usr/local/bin/breaktest-db
-RUN test "$(breaktest-db --version)" = "BreakTest DB $VERSION"
+RUN test "$(breaktest-db --version)" = "BreakTest DB $VERSION" && btdb --help | grep -q 'Usage: btdb'
 
 FROM runtime AS server
 COPY --from=build /tmp/breaktest-db /usr/local/bin/breaktest-db

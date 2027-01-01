@@ -42,9 +42,9 @@ The example returns two samples averaging 500 W. Omit the query interval to read
 | `max_file_bytes` | Rotation target, 64 KiB to 1 TiB, default 1 GiB. One indivisible block, its header or an index page can cross the target. |
 | `max_block_rows` | 1 through 8,192, default 8,192. Also start a new chunk after roughly 4 MiB. A full chunk can remain buffered until a flush trigger. |
 
-**Adaptive buffering.** The configured byte trigger is the upper bound on the automatic flush target. A pending batch growing at less than 16 MiB/s uses a target of at most 16 MiB. Faster producers may use the full configured target. In both cases the target also tracks one eighth of the process memory budget still available, with a 1 MiB floor unless the configured trigger is smaller. A backlog of twice the current target can cause a retryable 429. This is a scheduling estimate. In-flight appends can cross the target. Row and timer triggers, explicit flushes and WAL acknowledgement rules remain in effect.
-
 **Failure window.** The client receives an in-memory acknowledgement. Process termination can lose the current uncommitted interval. A slow or failed disk can extend the window. A graceful shutdown attempts to flush. Failed publication leaves the frozen rows available to the writer for retry. The service applies backpressure to subsequent appends on failed flush or excessive backlog. There is no per-sample journal.
+
+When the active buffer reaches twice the row or byte threshold, up to eight callers per dataset can wait for a buffer swap for up to 16 ms per admission check. Buffered requests may check before decoding and again before insertion. A recorded flush error bypasses the wait. On an explicit HTTP 429 backlog response, check the dataset status for an error and retry the rejected batch with backoff if the backlog is temporary. A lost connection can leave the outcome unknown.
 
 ## Time representation
 
@@ -70,13 +70,26 @@ A five-year history with one small dataset and no size rollover has this layout.
 
 The writer holds one ownership lock. It buffers timestamps as integer arrays and other cells as contiguous typed bytes with nullable offsets. Queries share existing chunks. A flush freezes the buffer under a short lock, then releases the lock while encoding. Late arrivals append new immutable blocks to their original calendar partition. No lateness cutoff or deduplication discards data. Equal timestamps preserve their append order. The clock interval is a persistence policy, independent of the measurement resolution.
 
-Every file starts with `BTCONT01` and a profile fingerprint. Per-column BTC4 compression includes plain, dictionary, run-length and dictionary/run-length options. Timestamp candidates include a fixed interval, sparse exceptions, scaled differences and second differences. Integer candidates include packed offsets and deltas. Floating-point columns also try XOR differences on the original bits. For continuous blocks of at least 512 rows, columns without nulls can use a single transform to reduce compression work. Timestamps use fixed intervals or second differences, text uses a dictionary and int64 values spanning at most 32 bits use packed offsets. The writer compares actual compressed sizes for the remaining columns. Each encoding is reversible in the declared precision.
+Every file starts with `BTCONT01` and a profile fingerprint. Per-column BTC4 compression includes plain, dictionary, run-length and dictionary/run-length options. Timestamp candidates include a fixed interval, sparse exceptions, scaled differences and second differences. Integer candidates include packed offsets and deltas. Floating-point columns also try XOR differences on the original bits. The writer compares actual compressed sizes. Each encoding is reversible in the declared precision.
 
-Each table and resolution owns a small set of index roots per file. Every 16 equally tall subtrees merge into one immutable page in the same file. Each reference has a time range, offset, length and SHA-256 digest. The catalog retains only the current roots and lengths, so a recent read skips unrelated pages and blocks. Raw data and hourly/daily partial states are independently addressable. Aligned rollup buckets read summaries. Unaligned queries use raw samples for incomplete edges. Queries still return at most 100,000 rows or groups.
+Each table and resolution owns a small set of index roots per file. Every 16 equally tall subtrees merge into one immutable page in the same file. Each reference has a time range, offset, length and SHA-256 digest. The catalog retains the current roots and committed lengths, so a recent read skips unrelated pages and blocks. Raw data and hourly/daily partial states are independently addressable. Aligned rollup buckets read summaries. Unaligned queries use raw samples for incomplete edges. Queries still return at most 100,000 rows or groups.
 
 The writer synchronizes changed files, synchronizes new directory entries and atomically replaces the checksummed catalog. Directory synchronization follows publication. Readers hold an immutable catalog snapshot. Unpublished tails are invisible and are trimmed on writable reopen or retry. A new uncommitted shard is invisible and can be reused. Missing bytes inside a committed prefix, damaged index pages and selected block checksum failures are errors. File headers and lengths are checked on open. Full payload verification is lazy.
 
+## Raw block metadata
+
+Continuous dataset writers enable both options by default for new raw blocks. Set either environment variable to `0` before starting the server or embedded application to disable it independently. Unset the variable or set it to `1` to enable it. The process caches each setting on first use.
+
+| Writer setting | What it adds |
+| --- | --- |
+| `BREAKTEST_DB_COLUMN_INTEGRITY` | A checksum of the block shape and column headers. Projected reads can verify the headers and selected columns. Damage confined to unselected columns may surface only when those columns or the full block are read. The full block checksum is retained. |
+| `BREAKTEST_DB_BLOCK_STATS` | Exact counts and integer sums for eligible columns in blocks with at least 512 rows. Eligible single-bucket totals can skip reading the payload. This does not verify the skipped payload. |
+
+Existing files need no conversion. Readers use available metadata even if the corresponding writer option is off. Blocks without usable statistics, including partially covered blocks and blocks with deletion masks, use the normal scan path. To compare against a raw scan, set both `"use_rollups":false` and `"use_block_stats":false` on the same [aggregate request](datasets.md).
+
 ## Compatibility and retention
+
+[Selective maintenance](selective-delete.md) supports calendar-only histories. The first confirmed delete upgrades the catalog to BTCONT03. It tracks dead leaves, partial block masks, retained summary coverage, retired filenames and audit receipts. Payloads retain the BTCONT01 header. A compatible reader is required even after compaction. When raw samples expire independently, only compatible summary queries can answer the full historical range. Use explicit raw reads to inspect the surviving samples.
 
 Upgrade all readers and back up the offline storage root first, including generic datasets with `--offline-include-host-metrics`. Older version 1 profiles without a partition continue to use generations. An explicit admin `POST /datasets/{id}/upgrade` with `{}` switches subsequent continuous writes to yearly containers. Run the operation on the writable owner with no concurrent requests for that dataset. The operation is repeatable. Old readers reject the upgraded profile. The operation leaves all prior generations intact and readable. Existing generation files still have the original scan cost. There is no automatic historical rewrite or deletion.
 
@@ -195,3 +208,26 @@ The normal 10-second configuration was repeated across 24 alternating pairs with
 In 12 further pairs with four parallel millisecond producers, throughput moved from 5.94 to 5.86 million rows/s, decode and ingest CPU from 623.67 to 624.05 ms, live dashboard p95 from 0.920 to 0.910 ms and live RSS from 45.23 to 42.87 MiB. The sealed query took 0.828 → 0.796 ms. An earlier concurrent replay under background load saw throughput change from 5.39 to 5.24 million rows/s. The benchmark replays simulated time in short bursts. Sustained wall-clock runs remain unmeasured. The HTTP client and other processes affect timings.
 
 **Release decision.** Keep application pins unchanged. The native write and query paths do not invoke the new container writer. The measurements still show small adverse changes in some cases, especially embedded peak RSS and parallel throughput. Confirm the performance budget on dedicated release hardware with real workloads before migrating applications. This build does not move existing Enterprise synthetic tenants into generic storage.
+
+## Preview adaptive compaction
+
+Send `{"maintenance_plan":true}` to `POST /datasets/{id}/status` or the
+same operation via `Database::admin`. The opt-in report is null without a
+calendar index. It uses a pinned published catalog after releasing the
+writer state lock. It does not flush, open data blocks, rewrite files or
+change a deletion preview. The catalog scan scales with partitions,
+shards and deletion metadata. The first 128 eligible periods appear in
+`maintenance_plan.adaptive.candidates`. Totals include all periods even
+when `truncated` is true.
+
+The report shares the adaptive compactor's rules. Entire expired periods
+can be retired. Other shards need deletion masks and either complete
+expiration or at least 10% estimated waste. `rewrite_input_bytes` sums
+selected shard lengths. `retire_only_bytes` needs no rewrite.
+`estimated_deleted_bytes` weights compressed block bytes by the deleted
+row fraction. Savings and temporary space depend on recompression.
+Check the catalog commit count, deferred backlog and retired file count
+again after writes. Retired files can still be in use by another process
+or a backup. Existing readers have no cross-process leases. Keep the
+offline purge procedure, even for files that have been retired for days.
+There are no new on-disk records, lifecycle defaults or migration steps.

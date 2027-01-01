@@ -2,9 +2,11 @@
 use super::*;
 
 fn summary(hist: &Hist) -> Value {
-    let stats = crate::engine::aggregate::Summary::histogram(hist.iter());
-    json!({"avg": crate::engine::aggregate::average(stats.sum as f64, stats.count),
-           "percentiles": stats::percentiles_with_count(hist, stats.count)})
+    let (sum, count) = hist.iter().fold((0i128, 0u64), |(sum, count), (ms, n)| {
+        (sum + i128::from(ms) * i128::from(n), count + n)
+    });
+    json!({"avg": (count > 0).then(|| sum as f64 / count as f64),
+                       "percentiles": stats::percentiles(hist)})
 }
 
 pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
@@ -17,16 +19,14 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
         // Read the same success histograms as the per-sampler final statistics.
         // They remain available when the raw requests are cleared.
         for stream in ["histograms_1s", storage::live::SUCCESS_HISTOGRAMS] {
-            if state.sealed {
-                requests.merge(&sealed_histogram(
-                    engine.plan_projected(stream, 0, i64::MAX, &[0, 3]), false,
-                ));
+            if state.sealed && let Some(hist) = sealed_histogram(
+                engine.plan_projected(stream, 0, i64::MAX, &[0, 3]), false,
+            ) {
+                requests.merge(&hist);
                 continue;
             }
             engine.scan_projected(stream, 0, i64::MAX, &[0, 3], |row| {
-                for (ms, count) in stats::hist_decode(row[3].as_ref().unwrap()) {
-                    requests.add(ms, count);
-                }
+                stats::visit_hist(row[3].as_ref().unwrap(), |ms, count| requests.add(ms, count));
             });
         }
         for groups in state.open_groups.values() {
@@ -34,10 +34,9 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
                 requests.merge(&group.success);
             }
         }
-        if state.sealed {
-            let transactions = sealed_histogram(
-                engine.plan_projected("transactions", 0, i64::MAX, &[0, 2, 3, 4, 7]), true,
-            );
+        if state.sealed && let Some(transactions) = sealed_histogram(
+            engine.plan_projected("transactions", 0, i64::MAX, &[0, 2, 3, 4, 7]), true,
+        ) {
             return (summary(&requests), summary(&transactions));
         }
         let mut transactions = Hist::default();
@@ -54,34 +53,34 @@ pub(super) fn timings(state: &State) -> Result<(Value, Value)> {
     .map_err(|_| "503 invalid latency distribution".into())
 }
 
-// Sealed plans have no mutable tail. Use the same timestamp and NULL
+// Return None for a buffered tail so callers use the serial path. Use the same timestamp and NULL
 // filters as the serial reader and merge counts before computing ranks.
-fn sealed_histogram(plan: storage::live::ScanPlan, transactions: bool) -> Hist {
-    let ranges: Vec<_> = plan.sealed_ranges().collect();
-    if ranges.is_empty() {
-        return Hist::default();
+fn sealed_histogram(plan: storage::live::ScanPlan, transactions: bool) -> Option<Hist> {
+    let paths: Vec<_> = plan.sealed_ranges()?.collect();
+    if paths.is_empty() {
+        return Some(Hist::default());
     }
-    let grant = crate::engine::memory::query::workers(ranges.len() / 8, 64);
-    reduce(&ranges, grant.width, |h, (path, start, end)| {
-        if transactions {
-            codec::read_transaction_summary(path, *start, *end, |_, _, name, success, ms| {
-                if name.is_some()
-                    && success == Some(true)
-                    && let Some(ms) = ms
-                {
-                    h.add(ms, 1)
-                }
-            });
-        } else {
-            codec::read_projected_range(path, *start, *end, &[0, 3], |r| {
-                if (0..i64::MAX).contains(&int64(&r[0])) {
-                    stats::visit_hist(r[1].as_deref().unwrap(), |ms, count| h.add(ms, count));
-                }
-            });
-        }
-    })
+    let ranges: Vec<_> = paths.iter().map(|(p, a, b)| (p.as_path(), *a, *b)).collect();
+    if transactions {
+        return Some(codec::reduce_pooled_transactions(&ranges));
+    }
+    let mut total = Hist::default();
+    codec::reduce_histograms_ranges(
+        &ranges,
+        &[0, 3],
+        0..i64::MAX,
+        Hist::default,
+        |h, _, _, _, success| {
+            if let Some(bytes) = success {
+                stats::visit_hist(bytes, |ms, count| h.add(ms, count));
+            }
+        },
+        |part| total.merge(&part),
+    );
+    Some(total)
 }
 
+#[cfg(test)]
 fn reduce<T: Sync>(ranges: &[T], width: usize, consume: impl Fn(&mut Hist, &T) + Sync) -> Hist {
     let scan = |part: &[T]| {
         let mut h = Hist::default();

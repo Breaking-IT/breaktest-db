@@ -92,3 +92,7 @@ fn keep_alive_preserves_more_than_256_independent_clients() {
     BufReader::new(queued).read_line(&mut line).unwrap();
     assert!(line.starts_with("HTTP/1.1 200"),"queued request was discarded: {line}");
 }
+
+#[cfg(unix)]
+#[path = "cli/daemon.rs"]
+mod daemon;

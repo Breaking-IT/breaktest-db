@@ -1,30 +1,47 @@
 //! Application-defined datasets. Independent of native run locks, timers and retention.
 //! Publication is atomic across all tables and levels of a flush.
 mod aggregate;
-mod buffer;
+mod analytics;
 pub(super) mod bucket_runs;
-mod container;
-mod dense;
-mod group_commit;
+mod gaps;
 pub(super) mod latest_skip;
-#[cfg(feature = "server")]
-mod influx;
 mod numeric;
 mod predicate;
 mod projected;
 mod raw_selection;
-mod transform;
-mod gaps;
-pub(super) mod text_skip;
 #[cfg(feature = "sql")]
 mod sql;
-#[cfg(feature = "run-sql")]
-pub(crate) use sql::{run_sql, RunInput};
+pub(super) mod text_skip;
+mod transform;
 #[cfg(feature = "pgwire")]
 pub(crate) use sql::postgres;
 #[cfg(feature = "studio")]
 pub(crate) use sql::studio_projection;
+#[cfg(feature = "run-sql")]
+pub(crate) use sql::{RunInput, run_sql};
+
+mod buffer;
+#[cfg(feature = "server")]
+mod config;
+mod container;
+#[cfg(feature = "server")]
+pub(crate) use container::bulk_import;
+mod dense;
+#[cfg(feature = "server")]
+mod derived;
+mod filters;
+mod group_commit;
+#[cfg(feature = "server")]
+pub(super) mod influx;
+#[cfg(feature = "influx-query")]
+pub(super) mod influx_read;
+mod maintenance;
+#[cfg(feature = "server")]
+mod metrics;
+mod raw;
+mod repair;
 mod rollup;
+mod tags;
 mod time;
 mod wal;
 use container::Index;
@@ -52,6 +69,8 @@ struct Profile {
     version: u32,
     lifecycle: String,
     tables: Tables,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tags: BTreeMap<String, Vec<String>>,
     settings: Settings,
     #[serde(default)]
     rollups: BTreeMap<String, Rollup>,
@@ -153,7 +172,7 @@ fn query_result(columns: Value, rows: Vec<Row>, transpose: bool) -> Value {
     result
 }
 
-fn valid(name: &str) -> bool {
+pub(super) fn valid(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -197,6 +216,7 @@ impl Profile {
                 .aggregate_rollups
                 .keys()
                 .chain(self.grouped_rollups.keys())
+                .chain(self.tags.keys())
                 .any(|k| !self.tables.contains_key(k))
             || self.rollups.keys().any(|k| !self.tables.contains_key(k))
         {
@@ -232,6 +252,9 @@ impl Profile {
                 };
                 columns.push((field.clone(), kind.into()));
                 required.push(!nullable);
+            }
+            if let Some(tags) = self.tags.get(name) {
+                rollup::dimensions(tags, &columns)?;
             }
             let rollup = if let Some(spec) = self.rollups.get(name) {
                 let dim = fields
@@ -365,10 +388,22 @@ impl Buffer {
 
 #[derive(Default)]
 struct State {
+    rejected: u64,
+    // Direct raw rows are already published. Bound how long their grouped
+    // summaries can remain outstanding, even if the last producer goes idle.
+    deferred_since: Option<Instant>,
+    #[cfg(feature = "server")]
+    compact_attempts: BTreeMap<u32, u64>,
+    checkpoint_sync: bool,
+    coalescer: group_commit::Coalescer,
     committing: bool,
     waiting_for_space: usize,
+    #[cfg(test)]
+    space_wait_for_test: Option<Duration>,
     preparing: usize,
     pipeline_remaining: usize,
+    #[cfg(feature = "server")]
+    influx_retries: std::collections::VecDeque<[u8; 32]>,
     active: Buffer,
     frozen: Option<Arc<Buffer>>,
     generations: Vec<PathBuf>,
@@ -376,6 +411,13 @@ struct State {
     sealed: bool,
     sealing: bool,
     error: Option<String>,
+}
+
+impl State {
+    fn deferred_due(&self, ms: u64) -> bool {
+        self.deferred_since
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
+    }
 }
 
 struct Snapshot {
@@ -400,26 +442,117 @@ fn raw_segment(path: &Path, table: &str) -> Result<Option<PathBuf>> {
     Ok(Some(raw))
 }
 
+// Keep the catalog fingerprint and the original embedded-client defaults
+// stable even when the standalone writer uses different runtime settings.
+#[derive(Clone, Copy, Default)]
+struct Policy {
+    compact_after: u64,
+    ms: Option<u64>,
+    rows: Option<usize>,
+    bytes: Option<usize>,
+    durable: Option<bool>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct Effective {
+    #[serde(skip_serializing_if = "is_disabled")]
+    auto_compact_after: u64,
+    flush_ms: u64,
+    flush_rows: usize,
+    flush_bytes: usize,
+    durable_writes: bool,
+}
+
+fn is_disabled(limit: &u64) -> bool {
+    *limit == 0
+}
+
+impl Policy {
+    fn apply(self, s: &Settings) -> Result<Effective> {
+        let durable_writes = self.durable.unwrap_or(s.durable_writes);
+        if durable_writes && (s.partition.is_none() || s.align_rollups) {
+            return Err(
+                "400 sync durability requires calendar storage without aligned rollups".into(),
+            );
+        }
+        Ok(Effective {
+            auto_compact_after: self.compact_after,
+            flush_ms: self.ms.unwrap_or(s.flush_ms),
+            flush_rows: self.rows.unwrap_or(s.flush_rows),
+            flush_bytes: self.bytes.unwrap_or(s.flush_bytes),
+            durable_writes,
+        })
+    }
+}
+
+// Release the advisory lock explicitly at final Dataset destruction. On Unix
+// a concurrent fork can briefly inherit the open file description before exec;
+// closing our descriptor alone then leaves a transient writer lock behind.
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn writer_lock_releases_even_with_inherited_descriptor() {
+    let path = std::env::temp_dir().join(format!("dataset-unlock-{}", std::process::id()));
+    let f = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    f.try_lock().unwrap();
+    let inherited = f.try_clone().unwrap();
+    let guard = WriterLock(f);
+    let successor = File::options().write(true).open(&path).unwrap();
+    assert!(successor.try_lock().is_err());
+    drop(guard);
+    successor.try_lock().unwrap();
+    drop(inherited);
+    drop(successor);
+    fs::remove_file(path).unwrap();
+}
+
 struct Dataset {
-    root: PathBuf,
-    profile: Profile,
-    plans: BTreeMap<String, Plan>,
-    state: Mutex<State>,
-    flush: Mutex<()>,
+    wal_queue: wal::Queue,
     committed: std::sync::Condvar,
     space: std::sync::Condvar,
     prepared: std::sync::Condvar,
     direct_commit: bool,
+    direct_delta: bool,
+    direct_rollups: bool,
+    direct_accumulate: bool,
     recovered_seq: u64,
-    _owner: Option<File>,
+    effective: Effective,
+    root: PathBuf,
+    profile: Profile,
+    plans: BTreeMap<String, Plan>,
+    state: Mutex<State>,
+    #[cfg(feature = "server")]
+    windows: Option<derived::Windows>,
+    #[cfg(feature = "server")]
+    points: Mutex<influx::Recent>,
+    flush: Mutex<()>,
+    latest: Mutex<Option<raw::Tail>>,
+    preview: Mutex<Option<maintenance::Preview>>,
+    _owner: Option<WriterLock>,
 }
 
 impl Dataset {
-    fn open(root: PathBuf, readonly: bool) -> Result<Self> {
-        Self::open_with_direct(root, readonly, wal::direct_enabled())
+    fn open(root: PathBuf, readonly: bool, policy: Policy) -> Result<Self> {
+        Self::open_policy(root, readonly, policy, wal::direct_enabled())
     }
 
+    #[cfg(test)]
     fn open_with_direct(root: PathBuf, readonly: bool, direct: bool) -> Result<Self> {
+        Self::open_policy(root, readonly, Policy::default(), direct)
+    }
+
+    fn open_policy(root: PathBuf, readonly: bool, policy: Policy, direct: bool) -> Result<Self> {
         if !root.is_dir() {
             return Err("404 dataset".into());
         }
@@ -434,7 +567,7 @@ impl Dataset {
                 .map_err(storage)?;
             f.try_lock()
                 .map_err(|_| "409 dataset already has a writer")?;
-            Some(f)
+            Some(WriterLock(f))
         };
         let mut profile: Profile =
             serde_json::from_slice(&fs::read(root.join("profile.json")).map_err(storage)?)
@@ -447,10 +580,16 @@ impl Dataset {
         {
             return Err("409 unsupported dataset storage format version".into());
         }
-        let plans = profile.compile().map_err(storage)?;
+
+        let effective = policy.apply(&profile.settings)?;
+        let mut has_wal = false;
         let mut state = State::default();
         for e in fs::read_dir(&root).map_err(storage)? {
             let path = e.map_err(storage)?.path();
+            has_wal |= path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("write-") && n.ends_with(".wal"));
             if path
                 .file_name()
                 .unwrap()
@@ -469,6 +608,13 @@ impl Dataset {
         if profile.settings.partition.is_some() {
             state.index = Some(Arc::new(Index::open(&root, &profile, readonly)?));
         }
+        if let Some(index) = &state.index {
+            index.apply_schema(&mut profile)?;
+        }
+        let plans = profile.compile().map_err(storage)?;
+        if let Some(index) = &mut state.index {
+            Arc::make_mut(index).bind_analytic_schemas(&plans);
+        }
         profile.legacy_stamp = None;
         let marker = root.join("sealed.json");
         if marker.try_exists().map_err(storage)? {
@@ -480,43 +626,76 @@ impl Dataset {
             state.sealed = true;
         }
         let mut dataset = Self {
-            direct_commit: profile.settings.durable_writes
-                && profile.lifecycle == "continuous"
-                && direct,
+            wal_queue: wal::Queue::default(),
+            direct_commit: effective.durable_writes && profile.lifecycle == "continuous" && direct,
+            direct_delta: std::env::var_os("BREAKTEST_DB_DIRECT_DELTA").as_deref()
+                == Some("1".as_ref()),
+            direct_rollups: std::env::var_os("BREAKTEST_DB_DIRECT_ROLLUPS").as_deref()
+                == Some("1".as_ref()),
+            direct_accumulate: std::env::var_os("BREAKTEST_DB_DIRECT_ACCUMULATE").as_deref()
+                == Some("1".as_ref()),
             recovered_seq: 0,
             committed: std::sync::Condvar::new(),
             space: std::sync::Condvar::new(),
             prepared: std::sync::Condvar::new(),
+            effective,
+            #[cfg(feature = "server")]
+            windows: if readonly {
+                None
+            } else {
+                derived::Windows::open(&root, &plans)?
+            },
+            #[cfg(feature = "server")]
+            points: Default::default(),
             root,
             profile,
             plans,
             state: Mutex::new(state),
             flush: Mutex::new(()),
+            latest: Default::default(),
+            preview: Default::default(),
             _owner: owner,
         };
-        if !readonly && dataset.profile.settings.durable_writes {
+        // Resolve a previous writer's direct catalog before switching modes
+        // or replaying WAL. Read-only opens never publish a checkpoint.
+        if !readonly {
+            dataset.finish_direct()?;
+        }
+        if !readonly && (dataset.effective.durable_writes || has_wal) {
+            if dataset.profile.settings.partition.is_none()
+                || dataset.profile.settings.align_rollups
+            {
+                return Err("503 WAL incompatible with dataset layout".into());
+            }
             dataset.recovered_seq = dataset.recover_wal()?;
-            // Direct readers only consult published data. Make any previously
-            // acknowledged WAL suffix visible before admitting fresh writes.
-            if dataset.direct_commit && dataset.state.get_mut().unwrap().active.count > 0 {
+            // Complete the previous sync writer's checkpoint before admitting
+            // any buffered requests, even when starting without a config.
+            if (!dataset.effective.durable_writes || dataset.direct_commit)
+                && dataset.state.get_mut().unwrap().active.count > 0
+            {
                 dataset.persist(false)?;
             }
         }
         Ok(dataset)
     }
 
+    fn record_rejection<T>(&self, result: &Result<T>) {
+        if result.as_ref().is_err_and(|e| e.starts_with("429 ")) {
+            self.state.lock().unwrap().rejected += 1;
+        }
+    }
+
     fn check_append(&self, state: &State) -> Result<()> {
+        self.check_append_after(state, 0, 0)
+    }
+
+    fn check_append_after(&self, state: &State, rows: usize, bytes: usize) -> Result<()> {
         if state.sealed || state.sealing {
             return Err("409 sealed or sealing".into());
         }
         if state.error.is_some()
-            || state.active.bytes
-                >= 2 * super::ingest_buffer::dataset(
-                    self.profile.settings.flush_bytes,
-                    state.active.since,
-                    state.active.bytes,
-                )
-            || state.active.count >= self.profile.settings.flush_rows * 2
+            || state.active.bytes + bytes >= 2 * self.effective.flush_bytes
+            || state.active.count + rows >= self.effective.flush_rows * 2
         {
             return Err("429 dataset flush backlog".into());
         }
@@ -545,10 +724,10 @@ impl Dataset {
 
     fn append(&self, table: &str, mut rows: Vec<Row>, bytes: usize) -> Result<Value> {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
-        if rows.is_empty() || rows.len() > 65536 || bytes > 8 << 20 {
+        if rows.is_empty() || rows.len() > 65536 || bytes > super::MAX_REQUEST_BYTES {
             return Err("400 invalid batch size".into());
         }
-        if self.profile.settings.durable_writes {
+        if self.effective.durable_writes {
             return self.durable_batch(BTreeMap::from([(table.to_owned(), rows)]), false, None);
         }
         self.validate(table, &mut rows)?;
@@ -574,8 +753,20 @@ impl Dataset {
         bytes: usize,
     ) -> Result<Value> {
         let mut state = self.state.lock().unwrap();
-        self.check_append(&state)?;
-        let a = &mut state.active;
+        state = self.admit_append(state)?;
+        self.push_table(&mut state.active, table, rows, prepared, count, bytes);
+        Ok(json!({"accepted":count}))
+    }
+
+    fn push_table(
+        &self,
+        a: &mut Buffer,
+        table: &str,
+        rows: Vec<Row>,
+        prepared: Option<buffer::Prepared>,
+        count: usize,
+        bytes: usize,
+    ) {
         a.since.get_or_insert_with(Instant::now);
         a.bytes += bytes;
         a.count += count;
@@ -594,19 +785,18 @@ impl Dataset {
         } else {
             a.rows.entry(table.to_owned()).or_default().extend(rows);
         }
-        Ok(json!({"accepted":count}))
     }
 
     fn due(&self) -> bool {
         let state = self.state.lock().unwrap();
-        // A direct publisher already owns this work. Queueing a background
-        // flush behind it can grab the next group ahead of waiting producers.
         if self.direct_commit && state.committing && state.error.is_none() {
             return false;
         }
         let a = &state.active;
-        let s = &self.profile.settings;
+        let s = &self.effective;
         state.frozen.is_some()
+            || state.checkpoint_sync
+            || state.deferred_due(s.flush_ms)
             || a.count >= s.flush_rows
             || a.bytes >= super::ingest_buffer::dataset(s.flush_bytes, a.since, a.bytes)
             || a.since
@@ -713,10 +903,9 @@ impl Dataset {
                 let active = &mut state.active;
                 let mut frozen = if background
                     && settings.align_rollups
-                    && active
-                        .since
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(settings.flush_ms))
-                {
+                    && active.since.is_some_and(|t| {
+                        t.elapsed() < Duration::from_millis(self.effective.flush_ms)
+                    }) {
                     active.freeze_aligned(&self.plans)
                 } else {
                     std::mem::take(active)
@@ -771,6 +960,11 @@ impl Dataset {
             }
             state.frozen = None;
             if let Some(index) = result.unwrap() {
+                if index.deferred.is_some() {
+                    state.deferred_since.get_or_insert_with(Instant::now);
+                } else {
+                    state.deferred_since = None;
+                }
                 state.index = Some(index)
             } else {
                 state.generations.push(target);
@@ -790,6 +984,40 @@ impl Dataset {
             publish(&stage, self.root.join("sealed.json")).map_err(storage)?;
             state.sealed = true;
             sync_directory(&self.root).map_err(storage)?;
+        }
+        if seq.is_none()
+            && (!background || state.deferred_due(self.effective.flush_ms) || state.checkpoint_sync)
+        {
+            drop(state);
+            self.finish_direct()?;
+        }
+        Ok(())
+    }
+
+    // Only on exclusive writer open or under the flush lock. Keep serving the
+    // old immutable index while writing the consolidated summary blocks.
+    fn finish_direct(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.frozen.is_some() {
+            return Err("409 outstanding publication, retry flush".into());
+        }
+        if let Some(index) = state.index.clone().filter(|i| i.needs_checkpoint()) {
+            drop(state);
+            let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                container::checkpoint(self, &index)
+            }))
+            .map_err(|_| storage("dataset checkpoint failed"))??;
+            state = self.state.lock().unwrap();
+            // The replacement is visible even if the final directory sync
+            // fails. A retry must never truncate its newly published blocks.
+            state.index = Some(Arc::new(next));
+            state.deferred_since = None;
+            state.checkpoint_sync = true;
+        }
+        if state.checkpoint_sync {
+            drop(state);
+            sync_directory(&self.root).map_err(storage)?;
+            self.state.lock().unwrap().checkpoint_sync = false;
         }
         Ok(())
     }
@@ -828,8 +1056,7 @@ fn add(groups: &mut Groups, row: &Row, dim: usize, val: usize, width: i64) {
 impl Dataset {
     fn snapshot(&self, table: &str) -> Snapshot {
         let state = self.state.lock().unwrap();
-        // Direct batches are not durable until publication and may still fail.
-        // Leave the previous committed snapshot readable throughout the flush.
+        // Direct batches are visible only after the catalog publication barrier.
         if self.direct_commit {
             return Snapshot {
                 paths: state.generations.clone(),
@@ -848,6 +1075,754 @@ impl Dataset {
         }
     }
 
+    fn analytical_query(&self, table: &str, q: &Value) -> Result<Value> {
+        let plan = self.plans.get(table).ok_or("400 unknown table")?;
+        let (start, end, interval) = plan.time.bounds(q)?;
+        let transpose = columnar(q)?;
+        let rollup = if let Some(width) = interval {
+            let (dim, val, levels) = plan.rollup.as_ref().ok_or("400 no rollups")?;
+            if !levels.contains(&width) {
+                return Err("400 unknown interval".into());
+            }
+            Some((*dim, *val, width))
+        } else {
+            None
+        };
+        let transforms = transform::compile(plan, q, interval.is_some())?;
+        let mut selection = raw_selection::Selection::new(plan, q, interval.is_some())?;
+        let mut rows = vec![];
+        let mut groups = Groups::new();
+        let mut snapshot = self.snapshot(table);
+        // Keep legacy generations ahead of the indexed stream for timestamp ties.
+        if snapshot.paths.is_empty()
+            && selection.needs_projection()
+            && let Some(index) = snapshot.index.take()
+        {
+            selection.indexed(&index, &self.root, table, plan, start..end, &mut rows)?;
+        }
+        let mut visits = 0usize;
+        let mut accept = |row: &Row, aggregate: bool| -> Result<()> {
+            let t = row[0].as_i64().ok_or("503 invalid timestamp")?;
+            if t < start || t >= end {
+                return Ok(());
+            }
+            if let Some((dim, val, width)) = rollup {
+                if aggregate {
+                    let key = row[1].as_str().ok_or("503 invalid dimension")?;
+                    let sum = row[2].as_f64().ok_or("503 invalid sum")?;
+                    let n = row[3].as_i64().ok_or("503 invalid count")?;
+                    groups.entry((t, key.into())).or_default().merge(
+                        sum,
+                        n,
+                        row[4].as_f64(),
+                        row[5].as_f64(),
+                    );
+                } else {
+                    add(&mut groups, row, dim, val, width);
+                }
+            } else {
+                selection.accept(row, t, &mut rows)?;
+            }
+            let n = groups.len() + rows.len();
+            if n > 100_000 {
+                return Err("400 narrow dataset query".into());
+            }
+            visits += 1;
+            if visits % 1024 == 0 {
+                super::memory::admit("/query")?;
+            }
+            Ok(())
+        };
+        self.scan_rows(
+            snapshot,
+            table,
+            plan,
+            start,
+            Some(end),
+            interval,
+            &mut accept,
+        )?;
+        if let Some((dim, _, _)) = rollup {
+            let rows: Vec<_> = groups
+                .into_iter()
+                .map(|((t, key), a)| {
+                    vec![
+                        json!(t),
+                        Value::String(key),
+                        json!(a.count),
+                        json!(a.sum),
+                        json!(a.min),
+                        json!(a.max),
+                        json!((a.count > 0).then(|| a.sum / a.count as f64)),
+                    ]
+                })
+                .collect();
+            Ok(query_result(
+                json!([
+                    "time",
+                    plan.columns[dim].0,
+                    "count",
+                    "sum",
+                    "min",
+                    "max",
+                    "avg"
+                ]),
+                rows,
+                transpose,
+            ))
+        } else {
+            rows.sort_by_key(|r| r[0].as_i64());
+            if rows.len() * transforms.len() > 500_000 {
+                return Err("400 narrow transform query".into());
+            }
+            let mut columns: Vec<_> = plan.columns.iter().map(|c| &c.0).collect();
+            for transform in &transforms {
+                transform.apply(&mut rows, plan)?;
+                columns.push(&transform.label);
+            }
+            Ok(query_result(json!(columns), rows, transpose))
+        }
+    }
+
+    fn query(&self, table: &str, q: &Value) -> Result<Value> {
+        let plan = self.plans.get(table).ok_or("400 unknown table")?;
+        let (start, end, interval) = plan.time.bounds(q)?;
+        let dictionary = q.get("format").and_then(Value::as_str) == Some("dictionary");
+        let transpose = !dictionary && columnar(q)?;
+        if dictionary
+            || [
+                "columns",
+                "filters",
+                "order_by",
+                "order",
+                "limit",
+                "offset",
+                "latest_by",
+            ]
+            .iter()
+            .any(|k| q.get(*k).is_some())
+        {
+            if interval.is_some() {
+                return Err("400 row options require a raw query".into());
+            }
+            return self.select_rows(table, plan, q, start, end, transpose);
+        }
+        let rollup = if let Some(width) = interval {
+            let (dim, val, levels) = plan.rollup.as_ref().ok_or("400 no rollups")?;
+            if !levels.contains(&width) {
+                return Err("400 unknown interval".into());
+            }
+            Some((*dim, *val, width))
+        } else {
+            None
+        };
+        let Snapshot {
+            paths,
+            frozen,
+            active,
+            index,
+            chunks,
+        } = self.snapshot(table);
+        let mut rows = vec![];
+        let mut groups = Groups::new();
+        // Disk decoders already own each row. Only clone borrowed live rows
+        // when they actually become part of the raw response.
+        use std::borrow::Cow;
+        let mut accept = |row: Cow<'_, Row>, aggregate: bool| -> Result<()> {
+            let t = row[0].as_i64().ok_or("503 invalid timestamp")?;
+            if t < start || t >= end {
+                return Ok(());
+            }
+            if let Some((dim, val, width)) = rollup {
+                if aggregate {
+                    let key = row[1].as_str().ok_or("503 invalid dimension")?;
+                    let sum = row[2].as_f64().ok_or("503 invalid sum")?;
+                    let n = row[3].as_i64().ok_or("503 invalid count")?;
+                    groups.entry((t, key.into())).or_default().merge(
+                        sum,
+                        n,
+                        row[4].as_f64(),
+                        row[5].as_f64(),
+                    );
+                } else {
+                    add(&mut groups, &row, dim, val, width);
+                }
+            } else {
+                rows.push(row.into_owned());
+            }
+            let n = groups.len() + rows.len();
+            if n > 100_000 {
+                return Err("400 narrow dataset query".into());
+            }
+            if n % 1024 == 0 {
+                super::memory::admit("/query")?;
+            }
+            Ok(())
+        };
+        for path in paths {
+            let Some(raw) = raw_segment(&path, table)? else {
+                continue;
+            };
+            if let Some((_, _, width)) = rollup
+                && start % width == 0
+                && end % width == 0
+            {
+                segments::range_rows(
+                    &path.join(format!("agg-{table}-{width}")),
+                    Some(start),
+                    Some(end - 1),
+                    |r| accept(Cow::Owned(r), true),
+                )?;
+            } else {
+                segments::range_rows(&raw, Some(start), Some(end - 1), |r| {
+                    accept(Cow::Owned(r), false)
+                })?;
+            }
+        }
+        if let Some(index) = index {
+            // Only incomplete edge buckets need raw data. Never double count a
+            // block straddling a boundary: the reader also filters individual rows.
+            let mut scan = |width, lo, hi| {
+                if lo >= hi {
+                    return Ok(());
+                }
+                if width == 0 && interval.is_some() && index.retained(table, lo, hi) {
+                    return Err("409 raw data expired for partial bucket".into());
+                }
+                index.scan(&self.root, table, width, plan, lo, hi, |r| {
+                    accept(Cow::Owned(r), width != 0)
+                })
+            };
+            if let Some(width) = interval.filter(|_| index.clean(table, start, end)) {
+                let lo = start.saturating_add((width - start % width) % width);
+                let hi = end - end % width;
+                if lo < hi {
+                    scan(0, start, lo)?;
+                    scan(width, lo, hi)?;
+                    scan(0, hi, end)?;
+                } else {
+                    scan(0, start, end)?;
+                }
+            } else {
+                scan(0, start, end)?;
+            }
+        }
+        for chunk in frozen
+            .iter()
+            .filter_map(|b| b.chunks.get(table))
+            .flatten()
+            .chain(&chunks)
+        {
+            chunk.visit(plan, start, end, |r| accept(Cow::Borrowed(r), false))?;
+        }
+        if let Some(b) = frozen
+            && let Some(data) = b.rows.get(table)
+        {
+            for row in data {
+                accept(Cow::Borrowed(row), false)?;
+            }
+        }
+        for row in &active {
+            accept(Cow::Borrowed(row), false)?;
+        }
+        if let Some((dim, _, _)) = rollup {
+            let rows: Vec<_> = groups
+                .into_iter()
+                .map(|((t, key), a)| {
+                    vec![
+                        json!(t),
+                        Value::String(key),
+                        json!(a.count),
+                        json!(a.sum),
+                        json!(a.min),
+                        json!(a.max),
+                        json!((a.count > 0).then(|| a.sum / a.count as f64)),
+                    ]
+                })
+                .collect();
+            Ok(query_result(
+                json!([
+                    "time",
+                    plan.columns[dim].0,
+                    "count",
+                    "sum",
+                    "min",
+                    "max",
+                    "avg"
+                ]),
+                rows,
+                transpose,
+            ))
+        } else {
+            rows.sort_by_key(|r| r[0].as_i64());
+            Ok(query_result(
+                json!(plan.columns.iter().map(|c| &c.0).collect::<Vec<_>>()),
+                rows,
+                transpose,
+            ))
+        }
+    }
+}
+
+#[derive(Default)]
+struct Catalog {
+    datasets: Mutex<BTreeMap<String, Arc<Dataset>>>,
+    // Maintenance snapshots own dataset references until the scan finishes.
+    // Always acquire before datasets. Foreground reads and appends skip this lock.
+    maintenance: Mutex<()>,
+    compaction: Mutex<()>,
+}
+
+#[derive(Default)]
+pub(crate) struct Store {
+    #[cfg(feature = "influx-native")]
+    immutable: bool,
+    #[cfg(feature = "server")]
+    runtime: Option<config::Runtime>,
+    catalog: Arc<Catalog>,
+    #[cfg(feature = "server")]
+    routes: Mutex<Option<influx::RouteCache>>,
+    #[cfg(feature = "server")]
+    influx_stats: influx::Stats,
+    #[cfg(feature = "server")]
+    row_counts: Mutex<BTreeMap<String, u64>>,
+    #[cfg(feature = "influx-query")]
+    influx_proof: Mutex<Option<influx_read::Proof>>,
+    compactor: OnceLock<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+    worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
+}
+
+fn snapshot(catalog: &Catalog) -> Vec<Arc<Dataset>> {
+    catalog.datasets.lock().unwrap().values().cloned().collect()
+}
+
+impl Store {
+    fn parse_profile(&self, _id: &str, bytes: &[u8]) -> Result<Profile> {
+        #[cfg(feature = "server")]
+        if self.runtime.is_some() {
+            return config::create_profile(bytes, self.policy(_id));
+        }
+        serde_json::from_slice(bytes).map_err(|_| "400 dataset profile".into())
+    }
+
+    fn policy(&self, _id: &str) -> Policy {
+        #[cfg(feature = "server")]
+        if let Some(runtime) = &self.runtime {
+            return runtime
+                .policies
+                .get(_id)
+                .copied()
+                .unwrap_or(runtime.defaults);
+        }
+        Policy::default()
+    }
+    fn wake(&self) {
+        #[cfg(feature = "server")]
+        if self.runtime.as_ref().is_some_and(|r| r.compaction_enabled) {
+            self.compactor.get_or_init(|| {
+                let (tx, rx) = mpsc::channel();
+                let catalog = self.catalog.clone();
+                let handle = std::thread::spawn(move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) =
+                        rx.recv_timeout(Duration::from_secs(1))
+                    {
+                        let _gate = catalog.compaction.lock().unwrap();
+                        let ids: Vec<_> =
+                            catalog.datasets.lock().unwrap().keys().cloned().collect();
+                        for id in ids {
+                            let Some(dataset) = catalog.datasets.lock().unwrap().get(&id).cloned()
+                            else {
+                                continue;
+                            };
+                            if let Err(e) = dataset.compact_closed() {
+                                eprintln!("dataset {id} background compaction: {e}");
+                            }
+                        }
+                    }
+                });
+                (tx, handle)
+            });
+        }
+        let (tx, _) = self.worker.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let catalog = self.catalog.clone();
+            let handle = std::thread::spawn(move || {
+                while !matches!(
+                    rx.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ) {
+                    let _scan = catalog.maintenance.lock().unwrap();
+                    for dataset in snapshot(&catalog) {
+                        if dataset.due()
+                            && let Err(e) = dataset.publish_buffer(false, true)
+                        {
+                            eprintln!("dataset flush: {e}");
+                        }
+                        #[cfg(feature = "server")]
+                        if let Some(windows) = &dataset.windows {
+                            windows.maintain(&dataset);
+                        }
+                    }
+                }
+            });
+            (tx, handle)
+        });
+        let _ = tx.try_send(());
+    }
+
+    /// Publish pending rows and release every writer lock. Requires that no
+    /// request is active: another process may open the datasets on return.
+    pub(crate) fn close(&self) -> Result<()> {
+        let _compaction = self.catalog.compaction.lock().unwrap();
+        let _scan = self.catalog.maintenance.lock().unwrap();
+        let mut datasets = self.catalog.datasets.lock().unwrap();
+        if self.worker.get().is_some() {
+            for dataset in datasets.values() {
+                dataset.persist(false)?;
+            }
+        }
+        datasets.clear();
+        Ok(())
+    }
+
+    fn acquire(
+        &self,
+        mut catalog: std::sync::MutexGuard<'_, BTreeMap<String, Arc<Dataset>>>,
+        dir: PathBuf,
+        key: &str,
+        readonly: bool,
+    ) -> Result<Arc<Dataset>> {
+        // Only the explicit immutable snapshot gateway can reuse open readers.
+        // Ordinary read-only SQL must see newly published generations.
+        #[cfg(feature = "influx-native")]
+        if readonly && self.immutable {
+            if let Some(dataset) = catalog.get(key) {
+                return Ok(dataset.clone());
+            }
+            let dataset = Arc::new(Dataset::open(dir, true, self.policy(key))?);
+            if catalog.len() >= 8 {
+                catalog.pop_first();
+            }
+            catalog.insert(key.into(), dataset.clone());
+            return Ok(dataset);
+        }
+        let dataset = if readonly {
+            Arc::new(Dataset::open(dir, readonly, self.policy(key))?)
+        } else if let Some(d) = catalog.get(key) {
+            d.clone()
+        } else {
+            let d = Arc::new(Dataset::open(dir, readonly, self.policy(key))?);
+            catalog.insert(key.into(), d.clone());
+            d
+        };
+        drop(catalog);
+        if !readonly && dataset.effective.durable_writes {
+            self.wake();
+        }
+        Ok(dataset)
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        root: &Path,
+        path: &str,
+        bytes: &[u8],
+        readonly: bool,
+        wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
+        let mut parts = path.trim_start_matches('/').split('/');
+        let (_, Some(id), Some(op)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err("404 dataset route".into());
+        };
+        if !valid(id) {
+            return Err("400 dataset id".into());
+        }
+        if let Some(_table) = parts.next() {
+            #[cfg(feature = "sql")]
+            if op == "tables"
+                && valid(_table)
+                && let (
+                    Some(action @ ("query" | "aggregate" | "append" | "status" | "flush")),
+                    None,
+                ) = (parts.next(), parts.next())
+            {
+                let db = sql::namespace(root, id)?;
+                return self.operation(
+                    &db,
+                    _table,
+                    &format!("{id}/{_table}"),
+                    action,
+                    bytes,
+                    readonly,
+                    wire,
+                );
+            }
+            return Err("404 dataset route".into());
+        }
+        #[cfg(feature = "sql")]
+        if op == "import" {
+            return self.import_rows(root, id, bytes, readonly);
+        }
+        self.operation(root, id, id, op, bytes, readonly, wire)
+    }
+
+    // SQL namespaces use a separate cache key per table. Legacy datasets
+    // retain their original key, writer lock and on-disk profile.
+    fn operation(
+        &self,
+        root: &Path,
+        id: &str,
+        key: &str,
+        op: &str,
+        bytes: &[u8],
+        readonly: bool,
+        wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
+        if readonly && !matches!(op, "query" | "aggregate" | "status" | "tags") {
+            return Err("403 read-only".into());
+        }
+        let parent = root.join(".datasets");
+        let dir = parent.join(format!("dataset-{id}"));
+        // An upgrade must release the old writer lock before reopening. Wait for
+        // internal scans so that strong_count only detects real concurrent users.
+        let _upgrade =
+            matches!(op, "upgrade" | "alter").then(|| self.catalog.maintenance.lock().unwrap());
+        let mut catalog = self.catalog.datasets.lock().unwrap();
+        if op == "create" {
+            if bytes.len() > 128 * 1024 {
+                return Err("413 profile".into());
+            }
+            let mut profile = self.parse_profile(id, bytes)?;
+            if profile.lifecycle == "continuous" {
+                profile
+                    .settings
+                    .partition
+                    .get_or_insert_with(|| "year".into());
+            }
+            if profile.legacy_stamp.is_some() || profile.storage_format_version.is_some() {
+                return Err("400 storage versions are assigned by BreakTest DB".into());
+            }
+            profile.compile()?;
+            self.policy(id).apply(&profile.settings)?;
+            profile.stamp();
+            if dir.try_exists().map_err(storage)? {
+                return Err("409 dataset exists".into());
+            }
+            fs::create_dir_all(&parent).map_err(storage)?;
+            sync_directory(root).map_err(storage)?;
+            let stage = parent.join(format!(".creating-{id}"));
+            if stage.exists() {
+                fs::remove_dir_all(&stage).map_err(storage)?;
+            }
+            fs::create_dir(&stage).map_err(storage)?;
+            write_json(&stage.join("profile.json"), &profile)?;
+            if profile.settings.partition.is_some() {
+                Index::init(&stage, &profile)?;
+            }
+            sync_directory(&stage).map_err(storage)?;
+            publish(stage, &dir).map_err(storage)?;
+            sync_directory(&parent).map_err(storage)?;
+            return Ok(json!({"created":id}));
+        }
+        if op == "alter" {
+            if !catalog.contains_key(id) {
+                catalog.insert(
+                    id.into(),
+                    Arc::new(Dataset::open(dir, false, self.policy(id))?),
+                );
+            }
+            let dataset = Arc::get_mut(catalog.get_mut(id).unwrap()).ok_or("409 dataset busy")?;
+            return dataset.alter(bytes);
+        }
+        if op == "upgrade" {
+            if serde_json::from_slice::<Value>(bytes).ok() != Some(json!({})) {
+                return Err("400 upgrade expects an empty object".into());
+            }
+            if let Some(dataset) = catalog.get(id) {
+                if Arc::strong_count(dataset) != 1 {
+                    return Err("409 dataset busy".into());
+                }
+                dataset.persist(false)?;
+                catalog.remove(id);
+            }
+            let mut dataset = Dataset::open(dir.clone(), false, Policy::default())?;
+            if dataset.profile.lifecycle != "continuous" {
+                return Err("409 only continuous datasets can upgrade".into());
+            }
+            if dataset.profile.settings.partition.is_some() {
+                return Ok(json!({"upgraded":false}));
+            }
+            dataset.profile.settings.partition = Some("year".into());
+            dataset.profile.stamp();
+            Index::init(&dir, &dataset.profile)?;
+            sync_directory(&dir).map_err(storage)?;
+            let tmp = dir.join(".profile.pending");
+            if tmp.try_exists().map_err(storage)? {
+                fs::remove_file(&tmp).map_err(storage)?;
+            }
+            write_json(&tmp, &dataset.profile)?;
+            publish(tmp, dir.join("profile.json")).map_err(storage)?;
+            sync_directory(&dir).map_err(storage)?;
+            return Ok(json!({"upgraded":true}));
+        }
+        let dataset = self.acquire(catalog, dir, key, readonly)?;
+        #[cfg(feature = "server")]
+        if dataset.windows.is_some() {
+            self.wake();
+        }
+        if !readonly
+            && (dataset.effective.durable_writes || dataset.effective.auto_compact_after > 0)
+        {
+            self.wake();
+        }
+        if op == "append" {
+            let result = (|| {
+                // Avoid parsing and preparing a rejected batch. Always recheck
+                // under the writer lock because other appends can race this one.
+                drop(dataset.admit_append(dataset.state.lock().unwrap())?);
+                #[derive(Deserialize)]
+                struct Append {
+                    table: String,
+                    rows: Vec<Row>,
+                }
+                if bytes.len() > super::MAX_REQUEST_BYTES {
+                    return Err("400 invalid batch size".into());
+                }
+                if bytes.starts_with(b"BTC") {
+                    let answer = dataset.append_columns(bytes)?;
+                    self.wake();
+                    return Ok(answer);
+                }
+                if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                    return Err("400 expected object".into());
+                }
+                let batch: Append =
+                    serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
+                let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
+                self.wake();
+                return Ok(answer);
+            })();
+            dataset.record_rejection(&result);
+            return result;
+        }
+        if matches!(op, "distinct" | "delete" | "compact") {
+            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return Err("400 expected object".into());
+            }
+            return dataset.maintenance(op, bytes);
+        }
+        let mut body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
+        if !body.is_object() {
+            return Err("400 expected object".into());
+        }
+        if matches!(op, "query" | "aggregate" | "tags") {
+            dataset.resolve_tag_names(&mut body)?;
+        }
+        match op {
+            "tags" => dataset.discover_tags(body),
+            "aggregate" if analytical_options(&dataset, &body, false, key != id) => {
+                dataset.analytics(&body, wire)
+            }
+            "query" if analytical_options(&dataset, &body, true, key != id) => {
+                dataset.analytical_query(body["table"].as_str().ok_or("400 table")?, &body)
+            }
+            "aggregate" => dataset.aggregate(&body, wire),
+            "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
+            "flush" | "seal" => {
+                dataset.persist(op == "seal")?;
+                Ok(json!({"flushed":true}))
+            }
+            "status" => {
+                let state = dataset.state.lock().unwrap();
+                #[cfg(feature = "server")]
+                let windows = dataset.windows.as_ref().map(
+                    |w| json!({"through_us":w.through(),"error":w.error.lock().unwrap().clone()}),
+                );
+                #[cfg(not(feature = "server"))]
+                let windows = Value::Null;
+                let mut status = json!({"windows":windows,"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
+                    "legacy_generations":state.generations.len(),
+                    "container_files":state.index.as_ref().map_or(0,|i|i.files()),
+                    "container_bytes":state.index.as_ref().map_or(0,|i|i.bytes()),
+                    "pending_rows":state.active.count+state.frozen.as_ref().map_or(0,|f|f.count),"error":state.error});
+                let index = state.index.clone();
+                drop(state);
+                if let Some(request) = body.get("storage_stats")
+                    && request.as_bool().ok_or("400 invalid storage_stats")?
+                {
+                    status["storage_stats"] = json!(index.as_ref().map(|i| i.storage_stats()));
+                }
+                if let Some(request) = body.get("maintenance_plan")
+                    && request.as_bool().ok_or("400 invalid maintenance_plan")?
+                {
+                    status["maintenance_plan"] =
+                        index.as_ref().map_or(Value::Null, |i| i.maintenance_plan());
+                }
+                #[cfg(feature = "server")]
+                if self.runtime.is_some() {
+                    status["effective_settings"] = json!(&dataset.effective);
+                    return Ok(status);
+                }
+                Ok(status)
+            }
+            _ => Err("404 dataset operation".into()),
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some((tx, worker)) = self.compactor.take() {
+            drop(tx);
+            let _ = worker.join();
+        }
+        if let Some((tx, worker)) = self.worker.take() {
+            drop(tx);
+            let _ = worker.join();
+            for dataset in snapshot(&self.catalog) {
+                if let Err(e) = dataset.persist(false) {
+                    eprintln!("dataset shutdown: {e}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn slow_append_uses_configured_backlog_while_flush_is_frozen() {
+    let root = std::env::temp_dir().join(format!("dataset-backlog-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    write_json(
+        &root.join("profile.json"),
+        &json!({
+            "version":1,"lifecycle":"continuous",
+            "settings":{"flush_ms":60000,"flush_rows":50000,"flush_bytes":64 << 20},
+            "tables":{"check":[["time","timestamp_s",false],["value","int32",false]]}
+        }),
+    )
+    .unwrap();
+    let dataset = Dataset::open(root.clone(), false, Policy::default()).unwrap();
+    let mut state = dataset.state.lock().unwrap();
+    state.active.since = Some(Instant::now() - Duration::from_secs(30));
+    state.active.bytes = 32 << 20;
+    drop(state);
+    assert!(dataset.due());
+    let mut state = dataset.state.lock().unwrap();
+    state.frozen = Some(Arc::new(Buffer::default()));
+    dataset.check_append(&state).unwrap();
+    state.active.bytes = (128 << 20) - 1;
+    dataset.check_append(&state).unwrap();
+    state.active.bytes += 1;
+    assert_eq!(
+        dataset.check_append(&state).unwrap_err(),
+        "429 dataset flush backlog"
+    );
+    drop(state);
+    drop(dataset);
+    fs::remove_dir_all(root).unwrap();
+}
+
+impl Dataset {
     // One snapshot covers committed, frozen and pending rows. Streaming
     // consumers do not need to retain, sort or page through the full result.
     fn scan_snapshot(
@@ -859,7 +1834,15 @@ impl Dataset {
         interval: Option<i64>,
         accept: impl FnMut(&Row, bool) -> Result<()>,
     ) -> Result<()> {
-        self.scan_rows(self.snapshot(table), table, plan, start, end, interval, accept)
+        self.scan_rows(
+            self.snapshot(table),
+            table,
+            plan,
+            start,
+            end,
+            interval,
+            accept,
+        )
     }
 
     fn scan_rows(
@@ -904,7 +1887,7 @@ impl Dataset {
                 if lo >= hi {
                     return Ok(());
                 }
-                index.scan(&self.root, table, width, plan, lo, Some(hi), |r| {
+                index.analytical_scan(&self.root, table, width, plan, lo, Some(hi), |r| {
                     accept(r, width != 0)
                 })
             };
@@ -919,7 +1902,9 @@ impl Dataset {
                     scan(0, start, end)?;
                 }
             } else {
-                index.scan(&self.root, table, 0, plan, start, end, |r| accept(r, false))?;
+                index.analytical_scan(&self.root, table, 0, plan, start, end, |r| {
+                    accept(r, false)
+                })?;
             }
         }
         for chunk in frozen
@@ -928,7 +1913,7 @@ impl Dataset {
             .flatten()
             .chain(&chunks)
         {
-            chunk.visit(plan, start, end, |r| accept(r, false))?;
+            chunk.visit_until(plan, start, end, |r| accept(r, false))?;
         }
         if let Some(b) = frozen
             && let Some(data) = b.rows.get(table)
@@ -942,383 +1927,133 @@ impl Dataset {
         }
         Ok(())
     }
+}
 
-    fn query(&self, table: &str, q: &Value) -> Result<Value> {
-        let plan = self.plans.get(table).ok_or("400 unknown table")?;
-        let (start, end, interval) = plan.time.bounds(q)?;
-        let transpose = columnar(q)?;
-        let rollup = if let Some(width) = interval {
-            let (dim, val, levels) = plan.rollup.as_ref().ok_or("400 no rollups")?;
-            if !levels.contains(&width) {
-                return Err("400 unknown interval".into());
-            }
-            Some((*dim, *val, width))
-        } else {
-            None
-        };
-        let transforms = transform::compile(plan, q, interval.is_some())?;
-        let mut selection = raw_selection::Selection::new(plan, q, interval.is_some())?;
-        let mut rows = vec![];
-        let mut groups = Groups::new();
-        let mut snapshot = self.snapshot(table);
-        // Keep legacy generations ahead of the indexed stream for timestamp ties.
-        if snapshot.paths.is_empty() && selection.needs_projection()
-            && let Some(index) = snapshot.index.take()
-        {
-            selection.indexed(&index, &self.root, table, plan, start..end, &mut rows)?;
-        }
-        let mut visits = 0usize;
-        let mut accept = |row: &Row, aggregate: bool| -> Result<()> {
-            let t = row[0].as_i64().ok_or("503 invalid timestamp")?;
-            if t < start || t >= end {
-                return Ok(());
-            }
-            if let Some((dim, val, width)) = rollup {
-                if aggregate {
-                    let key = row[1].as_str().ok_or("503 invalid dimension")?;
-                    let sum = row[2].as_f64().ok_or("503 invalid sum")?;
-                    let n = row[3].as_i64().ok_or("503 invalid count")?;
-                    groups.entry((t, key.into())).or_default().merge(
-                        sum,
-                        n,
-                        row[4].as_f64(),
-                        row[5].as_f64(),
-                    );
-                } else {
-                    add(&mut groups, row, dim, val, width);
-                }
-            } else {
-                selection.accept(row, t, &mut rows)?;
-            }
-            let n = groups.len() + rows.len();
-            if n > 100_000 {
-                return Err("400 narrow dataset query".into());
-            }
-            visits += 1;
-            if visits % 1024 == 0 {
-                super::memory::admit("/query")?;
-            }
-            Ok(())
-        };
-        self.scan_rows(snapshot, table, plan, start, Some(end), interval, &mut accept)?;
-        if let Some((dim, _, _)) = rollup {
-            let rows: Vec<_> = groups
-                .into_iter()
-                .map(|((t, key), a)| {
-                    vec![
-                        json!(t),
-                        Value::String(key),
-                        json!(a.count),
-                        json!(a.sum),
-                        json!(a.min),
-                        json!(a.max),
-                        json!((a.count > 0).then(|| a.sum / a.count as f64)),
-                    ]
+// Preserve the release planner for calendar, lifecycle and advanced aggregate
+// requests. Only use the optimized analytical reader for its own vocabulary.
+fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bool {
+    if namespace {
+        return true;
+    }
+    let Some(table) = q["table"].as_str() else {
+        return false;
+    };
+    let Some(plan) = db.plans.get(table) else {
+        return false;
+    };
+    if q["explain"] == "plan" || q["format"] == "dictionary" {
+        return false;
+    }
+    if !q.as_object().is_some_and(|obj| {
+        obj.keys().all(|key| match key.as_str() {
+            "table" | "start" | "start_us" | "end" | "end_us" | "interval" | "interval_us"
+            | "filters" | "format" => true,
+            "transforms" | "latest_by" => raw,
+            "origin" | "origin_us" | "aggregates" | "group_by" | "order" | "limit" | "explain"
+            | "profile" | "use_block_stats" | "use_rollups" | "fill" => !raw,
+            _ => false,
+        })
+    }) {
+        return false;
+    }
+    if q["filters"].as_array().is_some_and(|filters| {
+        filters.iter().any(|f| {
+            matches!(
+                f[1].as_str(),
+                Some("regex" | "gte" | "lte" | "ends_with" | "not_ends_with")
+            )
+        })
+    }) {
+        return false;
+    }
+    if raw {
+        return q.get("latest_by").is_some()
+            || q.get("transforms").is_some()
+            || q["filters"].as_array().is_some_and(|filters| {
+                filters.iter().any(|f| {
+                    matches!(
+                        f[1].as_str(),
+                        Some(
+                            "between"
+                                | "not_between"
+                                | "ge"
+                                | "le"
+                                | "like"
+                                | "not_like"
+                                | "regexp"
+                                | "not_regexp"
+                                | "ilike"
+                                | "not_ilike"
+                                | "in"
+                                | "not_in"
+                        )
+                    )
                 })
-                .collect();
-            Ok(query_result(
-                json!([
-                    "time",
-                    plan.columns[dim].0,
-                    "count",
-                    "sum",
-                    "min",
-                    "max",
-                    "avg"
-                ]),
-                rows,
-                transpose,
-            ))
-        } else {
-            rows.sort_by_key(|r| r[0].as_i64());
-            if rows.len() * transforms.len() > 500_000 {
-                return Err("400 narrow transform query".into());
-            }
-            let mut columns: Vec<_> = plan.columns.iter().map(|c| &c.0).collect();
-            for transform in &transforms {
-                transform.apply(&mut rows, plan)?;
-                columns.push(&transform.label);
-            }
-            Ok(query_result(json!(columns), rows, transpose))
-        }
-    }
-}
-
-#[derive(Default)]
-struct Catalog {
-    datasets: Mutex<BTreeMap<String, Arc<Dataset>>>,
-    // Maintenance snapshots own dataset references until the scan finishes.
-    // Always acquire before datasets. Foreground reads and appends skip this lock.
-    maintenance: Mutex<()>,
-}
-
-#[derive(Default)]
-pub(crate) struct Store {
-    #[cfg(feature = "influx-native")]
-    immutable: bool,
-    catalog: Arc<Catalog>,
-    worker: OnceLock<(mpsc::SyncSender<()>, std::thread::JoinHandle<()>)>,
-}
-
-fn snapshot(catalog: &Catalog) -> Vec<Arc<Dataset>> {
-    catalog.datasets.lock().unwrap().values().cloned().collect()
-}
-
-impl Store {
-    fn wake(&self) {
-        let (tx, _) = self.worker.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let catalog = self.catalog.clone();
-            let handle = std::thread::spawn(move || {
-                while !matches!(
-                    rx.recv_timeout(Duration::from_millis(100)),
-                    Err(mpsc::RecvTimeoutError::Disconnected)
-                ) {
-                    let _scan = catalog.maintenance.lock().unwrap();
-                    for dataset in snapshot(&catalog) {
-                        if dataset.due()
-                            && let Err(e) = dataset.publish_buffer(false, true)
-                        {
-                            eprintln!("dataset flush: {e}");
-                        }
-                    }
-                }
             });
-            (tx, handle)
-        });
-        let _ = tx.try_send(());
+    }
+    let mut extended = false;
+    for spec in q["aggregates"].as_array().into_iter().flatten() {
+        match spec[0].as_str() {
+            Some(
+                "count" | "sum" | "min" | "max" | "avg" | "first" | "last" | "delta" | "rate"
+                | "median",
+            ) if spec.as_array().is_some_and(|v| v.len() == 2) => (),
+            Some("percentile") if spec[2].is_f64() => extended = true,
+            Some(
+                "first_time" | "last_time" | "min_time" | "max_time" | "variance" | "var_samp"
+                | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop",
+            ) => extended = true,
+            _ => return false,
+        }
+    }
+    if extended || q.get("order").is_some() || q.get("limit").is_some() {
+        return true;
     }
 
-    pub(crate) fn drain(&self) -> Result<()> {
-        if self.worker.get().is_some() {
-            let _scan = self.catalog.maintenance.lock().unwrap();
-            for dataset in snapshot(&self.catalog) {
-                dataset.persist(false)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn acquire(
-        &self,
-        mut catalog: std::sync::MutexGuard<'_, BTreeMap<String, Arc<Dataset>>>,
-        dir: PathBuf,
-        key: &str,
-        readonly: bool,
-    ) -> Result<Arc<Dataset>> {
-        // Only the explicit immutable snapshot gateway can reuse open readers.
-        // Ordinary read-only SQL must see newly published generations.
-        #[cfg(feature = "influx-native")]
-        if readonly && self.immutable {
-            if let Some(dataset) = catalog.get(key) {
-                return Ok(dataset.clone());
-            }
-            let dataset = Arc::new(Dataset::open(dir, true)?);
-            if catalog.len() >= 8 {
-                catalog.pop_first();
-            }
-            catalog.insert(key.into(), dataset.clone());
-            return Ok(dataset);
-        }
-        let dataset = if readonly {
-            Arc::new(Dataset::open(dir, readonly)?)
-        } else if let Some(d) = catalog.get(key) {
-            d.clone()
-        } else {
-            let d = Arc::new(Dataset::open(dir, readonly)?);
-            catalog.insert(key.into(), d.clone());
-            d
-        };
-        drop(catalog);
-        if !readonly && dataset.profile.settings.durable_writes {
-            self.wake();
-        }
-        Ok(dataset)
-    }
-
-    pub(crate) fn dispatch(
-        &self,
-        root: &Path,
-        path: &str,
-        bytes: &[u8],
-        readonly: bool,
-        wire: Option<&mut Vec<u8>>,
-    ) -> Result<Value> {
-        let mut parts = path.trim_start_matches('/').split('/');
-        let (_, Some(id), Some(op)) = (parts.next(), parts.next(), parts.next()) else {
-            return Err("404 dataset route".into());
-        };
-        if !valid(id) {
-            return Err("400 dataset id".into());
-        }
-        if let Some(_table) = parts.next() {
-            #[cfg(feature = "sql")]
-            if op == "tables" && valid(_table)
-                && let (Some(action @ ("query" | "aggregate" | "append" | "status" | "flush")), None) =
-                    (parts.next(), parts.next())
-            {
-                let db = sql::namespace(root, id)?;
-                return self.operation(&db, _table, &format!("{id}/{_table}"), action, bytes, readonly, wire);
-            }
-            return Err("404 dataset route".into());
-        }
-        #[cfg(feature = "sql")]
-        if op == "import" {
-            return self.import_rows(root, id, bytes, readonly);
-        }
-        self.operation(root, id, id, op, bytes, readonly, wire)
-    }
-
-    // SQL namespaces use a separate cache key per table. Legacy datasets
-    // retain their original key, writer lock and on-disk profile.
-    fn operation(
-        &self,
-        root: &Path,
-        id: &str,
-        key: &str,
-        op: &str,
-        bytes: &[u8],
-        readonly: bool,
-        wire: Option<&mut Vec<u8>>,
-    ) -> Result<Value> {
-        if readonly && !matches!(op, "query" | "aggregate" | "status") {
-            return Err("403 read-only".into());
-        }
-        let parent = root.join(".datasets");
-        let dir = parent.join(format!("dataset-{id}"));
-        // An upgrade must release the old writer lock before reopening. Wait for
-        // internal scans so that strong_count only detects real concurrent users.
-        let _upgrade = (op == "upgrade").then(|| self.catalog.maintenance.lock().unwrap());
-        let mut catalog = self.catalog.datasets.lock().unwrap();
-        if op == "create" {
-            if bytes.len() > 128 * 1024 {
-                return Err("413 profile".into());
-            }
-            let mut profile: Profile =
-                serde_json::from_slice(bytes).map_err(|_| "400 dataset profile")?;
-            if profile.lifecycle == "continuous" {
-                profile
-                    .settings
-                    .partition
-                    .get_or_insert_with(|| "year".into());
-            }
-            if profile.legacy_stamp.is_some() || profile.storage_format_version.is_some() {
-                return Err("400 storage versions are assigned by BreakTest DB".into());
-            }
-            profile.compile()?;
-            profile.stamp();
-            if dir.try_exists().map_err(storage)? {
-                return Err("409 dataset exists".into());
-            }
-            fs::create_dir_all(&parent).map_err(storage)?;
-            sync_directory(root).map_err(storage)?;
-            let stage = parent.join(format!(".creating-{id}"));
-            if stage.exists() {
-                fs::remove_dir_all(&stage).map_err(storage)?;
-            }
-            fs::create_dir(&stage).map_err(storage)?;
-            write_json(&stage.join("profile.json"), &profile)?;
-            if profile.settings.partition.is_some() {
-                Index::init(&stage, &profile)?;
-            }
-            sync_directory(&stage).map_err(storage)?;
-            publish(stage, &dir).map_err(storage)?;
-            sync_directory(&parent).map_err(storage)?;
-            return Ok(json!({"created":id}));
-        }
-        if op == "upgrade" {
-            if serde_json::from_slice::<Value>(bytes).ok() != Some(json!({})) {
-                return Err("400 upgrade expects an empty object".into());
-            }
-            if let Some(dataset) = catalog.get(id) {
-                if Arc::strong_count(dataset) != 1 {
-                    return Err("409 dataset busy".into());
-                }
-                dataset.persist(false)?;
-                catalog.remove(id);
-            }
-            let mut dataset = Dataset::open(dir.clone(), false)?;
-            if dataset.profile.lifecycle != "continuous" {
-                return Err("409 only continuous datasets can upgrade".into());
-            }
-            if dataset.profile.settings.partition.is_some() {
-                return Ok(json!({"upgraded":false}));
-            }
-            dataset.profile.settings.partition = Some("year".into());
-            dataset.profile.stamp();
-            Index::init(&dir, &dataset.profile)?;
-            sync_directory(&dir).map_err(storage)?;
-            let tmp = dir.join(".profile.pending");
-            if tmp.try_exists().map_err(storage)? {
-                fs::remove_file(&tmp).map_err(storage)?;
-            }
-            write_json(&tmp, &dataset.profile)?;
-            publish(tmp, dir.join("profile.json")).map_err(storage)?;
-            sync_directory(&dir).map_err(storage)?;
-            return Ok(json!({"upgraded":true}));
-        }
-        let dataset = self.acquire(catalog, dir, key, readonly)?;
-        if op == "append" {
-            // Avoid parsing and preparing a rejected batch. Always recheck
-            // under the writer lock because other appends can race this one.
-            drop(dataset.admit_append(dataset.state.lock().unwrap())?);
-            #[derive(Deserialize)]
-            struct Append {
-                table: String,
-                rows: Vec<Row>,
-            }
-            if bytes.len() > 8 << 20 {
-                return Err("400 invalid batch size".into());
-            }
-            if bytes.starts_with(b"BTC") {
-                let answer = dataset.append_columns(bytes)?;
-                self.wake();
-                return Ok(answer);
-            }
-            if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-                return Err("400 expected object".into());
-            }
-            let batch: Append = serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
-            let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
-            self.wake();
-            return Ok(answer);
-        }
-        let body: Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
-        if !body.is_object() {
-            return Err("400 expected object".into());
-        }
-        match op {
-            "aggregate" => dataset.aggregate(&body, wire),
-            "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
-            "flush" | "seal" => {
-                dataset.persist(op == "seal")?;
-                Ok(json!({"flushed":true}))
-            }
-            "status" => {
-                let state = dataset.state.lock().unwrap();
-                Ok(
-                    json!({"profile":dataset.profile,"sealed":state.sealed,"generations":state.generations.len() as u64+state.index.as_ref().map_or(0,|i|i.commits),
-                    "legacy_generations":state.generations.len(),
-                    "container_files":state.index.as_ref().map_or(0,|i|i.files()),
-                    "container_bytes":state.index.as_ref().map_or(0,|i|i.bytes()),
-                    "pending_rows":state.active.count+state.frozen.as_ref().map_or(0,|f|f.count),"error":state.error}),
+    if q["filters"].as_array().is_some_and(|filters| {
+        filters.iter().any(|f| {
+            let kind = plan
+                .columns
+                .iter()
+                .find(|(name, _)| f[0] == *name)
+                .map(|(_, ty)| ty.as_str());
+            matches!(
+                f[1].as_str(),
+                Some(
+                    "between"
+                        | "not_between"
+                        | "ge"
+                        | "le"
+                        | "like"
+                        | "not_like"
+                        | "regexp"
+                        | "not_regexp"
+                        | "ilike"
+                        | "not_ilike"
                 )
-            }
-            _ => Err("404 dataset operation".into()),
-        }
+            ) || matches!(f[1].as_str(), Some("gt" | "lt" | "in" | "not_in"))
+                && matches!(
+                    kind,
+                    Some(
+                        "integer"
+                            | "bigint"
+                            | "smallint"
+                            | "uint32"
+                            | "uint64"
+                            | "real"
+                            | "double precision"
+                    )
+                )
+                && plan.summaries.is_none()
+                && plan.grouped.is_none()
+                || plan.summaries.is_none()
+                    && plan.grouped.is_none()
+                    && kind == Some("text")
+                    && matches!(f[1].as_str(), Some("eq" | "ne" | "in" | "not_in"))
+                    && q.get("group_by").is_none()
+        })
+    }) {
+        return true;
     }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        if let Some((tx, worker)) = self.worker.take() {
-            drop(tx);
-            let _ = worker.join();
-            for dataset in snapshot(&self.catalog) {
-                if let Err(e) = dataset.persist(false) {
-                    eprintln!("dataset shutdown: {e}");
-                }
-            }
-        }
-    }
+    false
 }

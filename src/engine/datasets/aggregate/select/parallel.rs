@@ -1,173 +1,48 @@
-//! Merge integer partials only after all workers successfully finish. Each
-//! worker owns its decoder, bounded scratch and at most one queued frame. If the
-//! scratch budget is exceeded, restart on the ordinary serial path.
+//! Divide ordered scans only at complete output bucket boundaries. Each worker
+//! reads its buckets in storage order, preserving even floating point sums.
+//! Use the same process-wide worker permits as other multi-block readers.
 use super::*;
-use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const SERIAL: &str = "internal: retry integer scan serially";
-
-// I/O and decoding stay on the same thread for unfiltered reductions.
-// Each worker owns a file cursor, one frame and bounded partial state.
-fn striped<T: Send>(
-    index: &Index,
-    root: &Path,
-    table: &str,
-    a: i64,
-    b: i64,
-    lanes: usize,
-    init: impl Fn() -> T,
-    consume: impl Fn(
-        &mut T,
-        &mut project::Decoder,
-        container::Location,
-        &mut std::fs::File,
-        (i64, i64),
-    ) -> Result<()>
-    + Sync,
-) -> Result<Option<(usize, Vec<T>)>> {
-    let result = thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for lane in 0..lanes {
-            let mut state = init();
-            let consume = &consume;
-            workers.push(scope.spawn(move || -> Result<_> {
-                let mut decoder = project::Decoder::streaming().map_err(storage)?;
-                let mut count = 0;
-                index.walk_lane(
-                    root,
-                    table,
-                    0,
-                    a,
-                    Some(b),
-                    container::FrameOrder::Storage,
-                    lane,
-                    lanes,
-                    |loc, f, bounds, _, _| {
-                        if loc.len > 2 << 20 {
-                            return Err(SERIAL.into());
-                        }
-                        if count % 64 == 0 {
-                            memory::admit("/query")?;
-                        }
-                        consume(&mut state, &mut decoder, loc, f, bounds)?;
-                        count += 1;
-                        Ok(None)
-                    },
-                )?;
-                Ok((count, state))
-            }));
-        }
-        let mut count = 0;
-        let mut parts = Vec::new();
-        for w in workers {
-            let (n, part) = w
-                .join()
-                .map_err(|_| storage("integer scan worker failed"))??;
-            count += n;
-            parts.push(part);
-        }
-        Ok((count, parts))
-    });
-    match result {
-        Err(e) if e == SERIAL => Ok(None),
-        other => other.map(Some),
-    }
+#[derive(Default)]
+pub(in crate::engine::datasets::aggregate) struct Budget {
+    groups: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
-pub(super) fn scan<T: Send>(
-    index: &Index,
-    root: &Path,
-    table: &str,
-    a: i64,
-    b: i64,
-    pruner: Option<&mut text_skip::Pruner<'_>>,
-    init: impl Fn() -> T,
-    consume: impl Fn(&mut T, &mut project::Decoder, project::Block<'_>, &container::Frame) -> Result<()>
-    + Sync,
-) -> Result<Option<(usize, Vec<T>)>> {
-    if !index.parallel_candidate(table, a, b) {
-        return Ok(None);
-    }
-    // Two compressed frames per worker plus a decoder and partial states.
-    let grant = memory::query::workers(8, 32);
-    if grant.width < 2 {
-        return Ok(None);
-    }
-    if pruner.is_none() && index.scan_lanes(table, a, b) > 1 {
-        return striped(
-            index,
-            root,
-            table,
-            a,
-            b,
-            grant.width,
-            init,
-            |state, decoder, loc, f, bounds| {
-                let mut frame = loc.read_from(f)?;
-                frame.time_bounds = Some(bounds);
-                frame.match_bounds = Some(bounds);
-                consume(state, decoder, frame.projected()?, &frame)
-            },
-        );
-    }
-    let result = thread::scope(|scope| {
-        let mut workers = vec![];
-        let mut queues = vec![];
-        for _ in 0..grant.width {
-            let (tx, rx) = mpsc::sync_channel::<container::Frame>(1);
-            queues.push(tx);
-            let mut state = init();
-            let consume = &consume;
-            workers.push(scope.spawn(move || -> Result<T> {
-                let mut decoder = project::Decoder::streaming().map_err(storage)?;
-                for data in rx {
-                    memory::admit("/query")?;
-                    consume(&mut state, &mut decoder, data.projected()?, &data)?;
-                }
-                Ok(state)
-            }));
+impl Budget {
+    pub(in crate::engine::datasets::aggregate) fn reserve(
+        &self,
+        bytes: usize,
+        width: usize,
+    ) -> Result<()> {
+        let n = self.groups.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 100_000
+            || n * width > MAX_CELLS
+            || self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_PAYLOAD
+        {
+            return Err(LIMIT.into());
         }
-        let mut blocks = 0;
-        let sent = index.filtered_frames(root, table, 0, a, Some(b), pruner, |data| {
-            if data.len() > 2 << 20 {
-                return Err(SERIAL.into());
-            }
-            queues[blocks % queues.len()]
-                .send(data)
-                .map_err(|_| SERIAL.to_owned())?;
-            blocks += 1;
-            Ok(())
-        });
-        drop(queues);
-        let mut results = vec![];
-        for worker in workers {
-            results.push(
-                worker
-                    .join()
-                    .map_err(|_| storage("integer scan worker failed"))??,
-            );
-        }
-        sent?;
-        Ok((blocks, results))
-    });
-    match result {
-        Err(e) if e == SERIAL => Ok(None),
-        other => other.map(Some),
+        Ok(())
     }
 }
 
 impl<'a> Query<'a> {
-    pub(super) fn mergeable(&self) -> bool {
-        self.metrics.iter().all(|m| !m.float && !m.op.raw())
-    }
-    pub(super) fn partial(&self, a: i64, b: i64) -> Self {
+    pub(super) fn partial(&self, start: i64, end: i64, budget: Arc<Budget>) -> Self {
         Self {
+            // Workers assign the same buckets as the merged query. A civil
+            // day usually spans two UTC days.
+            days: self.days.clone(),
+            zone: None,
+            retained: vec![],
+            conditions: vec![],
+            matched: 0,
             plan: self.plan,
-            start: a,
-            end: b,
+            start,
+            end,
             interval: self.interval,
             origin: self.origin,
-            projection: self.projection,
+            mask: self.mask,
             use_block_stats: self.use_block_stats,
             columns: vec![],
             columnar: false,
@@ -176,174 +51,206 @@ impl<'a> Query<'a> {
                 .metrics
                 .iter()
                 .map(|m| Metric {
+                    samples: None,
                     op: m.op,
-                    selector_time: m.selector_time,
-                    shared: m.shared,
                     float: m.float,
                     states: vec![],
                     spread: m.spread,
-                    scale: m.scale,
                 })
                 .collect(),
             buckets: BTreeMap::new(),
             spans: vec![],
             floats: vec![],
             integers: vec![],
-            budget: Budget::default(),
+            bytes: 0,
+            deadline: self.deadline,
+            budget: Some(budget),
         }
     }
-    pub(super) fn check_scratch(&self) -> Result<()> {
-        if self.metrics[0].states.len() * self.metrics.len() > 32768 || self.budget.bytes > 1 << 20
-        {
-            return Err(SERIAL.into());
+
+    pub(super) fn scan_raw(
+        &mut self,
+        index: &container::Index,
+        root: &Path,
+        table: &str,
+        decoder: &mut project::Decoder,
+        lanes: std::ops::Range<usize>,
+        parts: usize,
+        report: &mut Report,
+    ) -> Result<()> {
+        let eligible = self.use_block_stats
+            && self
+                .metrics
+                .iter()
+                .all(|m| m.op == Count || (matches!(m.op, Sum | Avg) && !m.float))
+            && self.fields[0]
+                .iter()
+                .all(|&id| self.metrics[id].op == Count)
+            && self.lower(self.start)? == self.lower(self.end - 1)?;
+        let mask = self.mask;
+        let deadline = self.deadline;
+        let mut rows = 0;
+        let mut sums = [0i128; 64];
+        let mut consume = |encoded: &str| {
+            let Some(stats) = container::totals::Totals::read(encoded, mask) else {
+                return Ok(false);
+            };
+            admit_block(deadline)?;
+            report.stats_blocks += 1;
+            rows += stats.rows;
+            for (dst, src) in sums.iter_mut().zip(stats.sums) {
+                *dst += src;
+            }
+            Ok(true)
+        };
+        index.aggregate_blocks(
+            root,
+            table,
+            self.start..self.end,
+            lanes,
+            parts,
+            if eligible { Some(&mut consume) } else { None },
+            |block, deleted, lo, hi| {
+                report.raw_blocks += 1;
+                self.block(decoder, block, deleted, Some((lo, hi)))
+            },
+        )?;
+        if rows > 0 {
+            let (_, slot) = self.slot(self.start)?;
+            for (ids, sum) in self.fields.iter().zip(sums) {
+                for &id in ids {
+                    let metric = &mut self.metrics[id];
+                    metric.states[slot].count += rows;
+                    if matches!(metric.op, Sum | Avg) {
+                        metric.states[slot].integer += sum;
+                    }
+                }
+            }
         }
         Ok(())
     }
-    pub(super) fn combine_integer(&mut self, slot: usize, src: &[Metric], from: usize) {
-        for (m, other) in self.metrics.iter_mut().zip(src) {
-            let part = &other.states[from];
-            if part.count == 0 {
-                continue;
-            }
-            let state = &mut m.states[slot];
-            State::number(m.op, state.count, &mut state.integer, part.integer);
-            state.count += part.count;
-        }
-    }
-}
 
-impl Query<'_> {
-    // A trend can use the same exact totals as a one-bucket query. Only
-    // blocks crossing a bucket edge or missing a requested sum need a scan.
-    pub(super) fn reduce_totals(
+    /// Integer totals can be reduced exactly across disjoint sets of leaves.
+    /// Keep a single snapshot and merge widened states before pending rows.
+    pub(super) fn reduce_total(
         &mut self,
-        index: &Index,
+        index: &container::Index,
         root: &Path,
         table: &str,
         report: &mut Report,
     ) -> Result<bool> {
-        if !self.use_block_stats
-            || !self.fields[0]
-                .iter()
-                .all(|&id| self.metrics[id].op == Count)
-            || !self.metrics.iter().all(|m| {
-                m.op == Count || (matches!(m.op, Sum | Avg) && !m.float && m.scale.is_none())
-            })
+        if self
+            .metrics
+            .iter()
+            .any(|m| !(m.op == Count || (matches!(m.op, Sum | Avg) && !m.float)))
+            || self.lower(self.start)? != self.lower(self.end - 1)?
         {
             return Ok(false);
         }
-        let (a, b) = (self.start, self.end);
-        let mask = self.projection.all().mask();
-        let wanted = index.scan_lanes(table, a, b);
-        if wanted > 1 {
-            let grant = memory::query::workers(wanted, 32);
-            if grant.width > 1 {
-                let Some((blocks, parts)) = striped(
-                    index,
-                    root,
-                    table,
-                    a,
-                    b,
-                    grant.width,
-                    || (self.partial(a, b), 0usize),
-                    |(q, stats), decoder, loc, file, (lo, hi)| {
-                        let full = a <= lo && hi < b && q.lower(lo)? == q.lower(hi)?;
-                        if full
-                            && let Some(totals) = loc
-                                .totals
-                                .as_deref()
-                                .and_then(|s| container::totals::Totals::read(s, mask))
-                        {
-                            q.add_totals(lo, totals.rows, &totals.sums)?;
-                            *stats += 1;
-                        } else {
-                            memory::admit("/query")?;
-                            let frame = loc.read_from(file)?;
-                            let block = frame.projected()?;
-                            if full {
-                                q.spans.clear();
-                                q.span(lo, 0, block.row_count()?)?;
-                                q.time_metrics(&[])?;
-                                q.scan_block(decoder, block, q.projection.remaining())?;
-                            } else {
-                                q.block(decoder, block)?;
-                            }
-                        }
-                        q.check_scratch()
-                    },
-                )?
-                else {
-                    return Ok(false);
-                };
-                let mut raw = blocks;
-                for (part, stats) in parts {
-                    raw -= stats;
-                    report.stats_blocks += stats;
-                    for (time, from) in part.buckets {
-                        let (_, slot) = self.slot(time)?;
-                        self.combine_integer(slot, &part.metrics, from);
-                    }
-                }
-                report.raw_blocks += raw;
-                return Ok(true);
+        let (_, _, blocks) = index.scan_size(table, self.start, self.end);
+        let parts = (blocks / 32).min(8);
+        if parts < 2 {
+            return Ok(false);
+        }
+        let budget = Arc::new(Budget::default());
+        let results = crate::engine::codec::parallel_stripes(parts, |lane, workers| {
+            let mut q = self.partial(self.start, self.end, budget.clone());
+            let mut stats = Report::default();
+            let mut decoder = project::Decoder::new().map_err(storage)?;
+            q.scan_raw(
+                index,
+                root,
+                table,
+                &mut decoder,
+                lane..lane + 1,
+                workers,
+                &mut stats,
+            )?;
+            Ok::<_, String>((q, stats))
+        });
+        let mut workers = 0;
+        for result in results {
+            let (part, stats) = result?;
+            workers += 1;
+            report.raw_blocks += stats.raw_blocks;
+            report.stats_blocks += stats.stats_blocks;
+            if part.buckets.is_empty() {
+                continue;
+            }
+            let (_, slot) = self.slot(self.start)?;
+            for (dst, src) in self.metrics.iter_mut().zip(part.metrics) {
+                dst.states[slot].count += src.states[0].count;
+                dst.states[slot].integer += src.states[0].integer;
             }
         }
-        if self.lower(a)? != self.lower(b - 1)? {
-            return Ok(false);
-        }
-        let mut blocks = 0;
-        let mut rows = 0;
-        let mut sums = [0i128; 64];
-
-        let scanned = index.walk_leaves(
-            root,
-            table,
-            0,
-            self.start,
-            Some(self.end),
-            container::FrameOrder::Storage,
-            |location, _, (lo, hi), _, _| {
-                if lo < self.start || hi >= self.end {
-                    return Err(SERIAL.into());
-                }
-                let totals = location
-                    .totals
-                    .as_deref()
-                    .and_then(|s| container::totals::Totals::read(s, mask))
-                    .ok_or(SERIAL)?;
-                if blocks % 256 == 0 {
-                    memory::admit("/query")?;
-                }
-                blocks += 1;
-                rows += totals.rows;
-                for (dst, src) in sums.iter_mut().zip(totals.sums) {
-                    *dst += src;
-                }
-                Ok(None)
-            },
-        );
-        if matches!(&scanned,Err(e) if e==SERIAL) {
-            return Ok(false);
-        }
-        scanned?;
-        if rows > 0 {
-            self.add_totals(a, rows, &sums)?;
-        }
-        report.stats_blocks += blocks;
+        report.scan_workers = report.scan_workers.max(workers);
         Ok(true)
     }
 
-    fn add_totals(&mut self, time: i64, rows: u64, sums: &[i128; 64]) -> Result<()> {
-        let (_, slot) = self.slot(time)?;
-        for (ids, &sum) in self.fields.iter().zip(sums) {
-            for &id in ids {
-                let m = &mut self.metrics[id];
-                m.states[slot].count += rows;
-                if m.op != Count {
-                    m.states[slot].integer += sum;
-                }
+    /// The caller merges partitions in order before applying pending data.
+    /// No sampled, first or last measures may allocate unbudgeted payloads.
+    pub(super) fn partitions<T: Send>(
+        &self,
+        index: &container::Index,
+        table: &str,
+        a: i64,
+        b: i64,
+        scan: impl Fn(Query<'a>, &mut Report) -> Result<T> + Sync,
+        report: &mut Report,
+    ) -> Result<Option<Vec<T>>> {
+        if self.days.is_some()
+            || report.interval.is_some()
+            || self
+                .metrics
+                .iter()
+                .any(|m| matches!(m.op, First | Last | Sample))
+        {
+            return Ok(None);
+        }
+        let (lo, hi, blocks) = index.scan_size(table, a, b);
+        if hi <= lo || blocks < 64 {
+            return Ok(None);
+        }
+        let first = self.lower(lo)? as i128;
+        let step = self.interval as i128;
+        let buckets = (self.lower(hi - 1)? as i128 - first) / step + 1;
+        let parts = (blocks / 32).min(8).min(buckets as usize);
+        if parts < 2 {
+            return Ok(None);
+        }
+        let boundary = |i: usize| (first + buckets * i as i128 / parts as i128 * step) as i64;
+        let budget = Arc::new(Budget::default());
+        let results = crate::engine::codec::parallel_chunks(parts, 1, |begin, end| {
+            if begin == end {
+                return Ok::<_, String>(None);
+            }
+            let start = if begin == 0 { a } else { boundary(begin) };
+            let stop = if end == parts { b } else { boundary(end) };
+            let mut stats = Report::default();
+            let state = scan(self.partial(start, stop, budget.clone()), &mut stats)?;
+            Ok(Some((state, stats)))
+        });
+        let mut out = Vec::new();
+        for result in results {
+            if let Some((state, stats)) = result? {
+                report.raw_blocks += stats.raw_blocks;
+                report.stats_blocks += stats.stats_blocks;
+                report.pruned_blocks += stats.pruned_blocks;
+                out.push(state);
             }
         }
-        Ok(())
+        report.scan_workers = report.scan_workers.max(out.len());
+        Ok(Some(out))
+    }
+
+    pub(super) fn append_states(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        for (m, mut src) in self.metrics.iter_mut().zip(other.metrics) {
+            if m.states.is_empty() {
+                m.states = src.states;
+            } else {
+                m.states.append(&mut src.states);
+            }
+        }
     }
 }

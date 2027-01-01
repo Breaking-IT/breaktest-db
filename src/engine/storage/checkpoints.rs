@@ -1,4 +1,4 @@
-//! Sealed metadata container: indexed compressed checkpoint records, retain only the latest recovery snapshot.
+//! Sealed metadata container: indexed compressed checkpoint records, no payload rewrite.
 use super::*;
 pub(crate) const NAME:&str="sealed-manifest.bin";
 const MAGIC:&[u8;8]=b"BTMETA02";
@@ -13,6 +13,8 @@ pub(crate) fn bundle_version(marker: &Value) -> Option<u32> {
         "breaktest-run-bundle-v1" if marker.get("storage_format_version").is_none_or(|v| v == 1) => Some(1),
         "breaktest-run-bundle-v2" if marker["storage_format_version"] == 2 => Some(2),
         "breaktest-run-bundle-v3" if marker["storage_format_version"] == 3 => Some(3),
+        "breaktest-run-bundle-v4" if marker["storage_format_version"] == 4 => Some(4),
+        "breaktest-run-bundle-v5" if marker["storage_format_version"] == 5 => Some(5),
         _ => None,
     }
 }
@@ -33,9 +35,7 @@ pub(crate) fn read(root:&Path,n:u64)->Vec<u8> {
 }
 /// Assemble the transfer container and latest segment extents in a single
 /// pass. A retry after pack publication reads the committed pack instead.
-/// The caller syncs the directory before publishing the bundle marker.
 pub(crate) fn publish(root: &Path, n: u64) -> BTreeMap<String, Value> {
-    let _pack = crate::engine::profile::span("seal_pack");
     let mut files = BTreeMap::new();
     let mut observe = |d: &Value| {
         for f in d["files"].as_array().unwrap() {
@@ -50,14 +50,20 @@ pub(crate) fn publish(root: &Path, n: u64) -> BTreeMap<String, Value> {
         if tmp.exists() { fs::remove_file(&tmp).unwrap(); }
         pack(root, &tmp, n, &mut observe);
         crate::platform::publish(tmp,root.join(NAME)).unwrap();
+        crate::platform::sync_directory(root).unwrap();
     }
     files
 }
 
-/// Preserve generation numbers and BTMETA02. Check every SHA, then
-/// copy the latest frame intact and compact earlier inventories.
+pub(crate) fn compact(source: &Path, dest: &Path, n: u64) {
+    pack(source, dest, n, |_| {});
+}
+
+/// Preserve generation numbers and BTMETA02. Check every SHA, including
+/// already rolled frames, before copying their compressed bytes unchanged.
 fn pack(source: &Path, dest: &Path, n: u64, mut observe: impl FnMut(&Value)) {
     assert!(n > 0 && live::delta_count(source) == n);
+    let sealed = count(source).is_some();
     let mut f = File::options().write(true).create_new(true).open(dest).unwrap();
     f.write_all(MAGIC).unwrap();
     f.write_all(&n.to_be_bytes()).unwrap();
@@ -66,14 +72,14 @@ fn pack(source: &Path, dest: &Path, n: u64, mut observe: impl FnMut(&Value)) {
     let mut index = Vec::new();
     let mut schemas = Value::Null;
     for i in 0..n {
-        let frame = fs::read(live::delta_path(source,i)).unwrap();
+        let frame = if sealed { read(source,i) } else { fs::read(live::delta_path(source,i)).unwrap() };
         let raw = zstd::stream::decode_all(frame.as_slice()).unwrap();
         crate::engine::memory::allocation(raw.len().saturating_mul(8));
         // Never materialize `state`: `decode_delta` still verifies the full
         // payload SHA-256, and `i + 1 == n` copies the verified `frame` verbatim.
         let mut d = live::decode_delta(&raw, i, false);
         observe(&d);
-        let bytes = if i+1 == n {
+        let bytes = if i+1 == n || d["rolled_v1"] == true {
             frame
         } else {
             if d["schemas"] == schemas {

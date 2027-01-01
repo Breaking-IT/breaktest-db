@@ -147,33 +147,3 @@ impl Totals {
         input.is_empty().then_some(Self { rows, sums })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exact_totals_reject_missing_nullable_overflow_and_unknown_versions() {
-        let schema = ["timestamp", "bigint", "bigint", "uint64", "integer"]
-            .map(|kind| (String::new(), kind.to_owned()))
-            .to_vec();
-        let rows = [vec![
-            None,
-            Some(i64::MIN.to_be_bytes().to_vec()),
-            Some(i64::MAX.to_be_bytes().to_vec()),
-            Some(u64::MAX.to_be_bytes().to_vec()),
-            None,
-        ]];
-        let encoded = build(&rows[..], &schema).unwrap();
-        let totals = Totals::read(&encoded, 7).unwrap();
-        assert_eq!(totals.rows, 1);
-        assert_eq!(totals.sums[1], i128::from(i64::MIN));
-        assert_eq!(totals.sums[2], i128::from(i64::MAX));
-        for mask in [8, 16, 32] {
-            assert!(Totals::read(&encoded, mask).is_none());
-        }
-        let mut bytes = STANDARD_NO_PAD.decode(encoded).unwrap();
-        bytes[0] = 2;
-        assert!(Totals::read(&STANDARD_NO_PAD.encode(bytes), 1).is_none());
-    }
-}

@@ -13,12 +13,17 @@ fn plain_file(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 pub(super) fn locate(root: &Path) -> Option<PathBuf> {
-    // symlink_metadata reports a symlink as a link, never a directory.
-    if !fs::symlink_metadata(root).ok()?.is_dir() { return None; }
-    if root.join(MARKER).is_file() { return Some(root.to_owned()); }
-    let data = root.join("data");
-    (fs::symlink_metadata(&data).is_ok_and(|m| m.is_dir())
-        && data.join(MARKER).is_file()).then_some(data)
+    if fs::symlink_metadata(root).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    for p in [root.to_path_buf(), root.join("data")] {
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && p.join(MARKER).is_file()
+        {
+            return Some(p);
+        }
+    }
+    None
 }
 pub(super) fn inspect(root: &Path, id: &str) -> Result<Value> {
     let path = plain_file(root, MARKER)?;
@@ -56,7 +61,7 @@ pub(super) fn inspect(root: &Path, id: &str) -> Result<Value> {
     if root.join(sealed_summary::HARDWARE).exists() && !names.contains(sealed_summary::HARDWARE) {
         return Err("409 unlisted hardware snapshot".into());
     }
-    if (version == 3) != names.contains(retained::NAME) || root.join(retained::NAME).exists() != (version == 3) {return Err("409 retained snapshot inventory/version mismatch".into());}
+    if matches!(version,3|5) != names.contains(retained::NAME) || root.join(retained::NAME).exists() != matches!(version,3|5) {return Err("409 retained snapshot inventory/version mismatch".into());}
     let complete=if version >= 2 {names.contains(storage::checkpoints::NAME) && std::panic::catch_unwind(||storage::checkpoints::count(root)).map_err(|_|"409 invalid sealed manifest")?==Some(generation)}
         else {generation<=names.len() as u64 && (0..generation).all(|n| names.contains(&format!("delta-{n:012}.json.zstd")))};
     if !names.contains("manifest.json") || !complete {
@@ -74,28 +79,22 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         if marker["format"]!="breaktest-run-bundle-v1" {storage::checkpoints::cleanup(&s.root,s.generation);}
         return Ok(marker);
     }
-    let _seal = crate::engine::profile::span("seal_bundle");
-    // These files have independent staging paths. Join even on errors or a
-    // panic so that a retry cannot race a worker from the previous attempt.
     let root = s.root.clone();
     let generation = s.generation;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     storage::live::publish_later(move || {
-        let inventory = std::panic::catch_unwind(|| {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             storage::checkpoints::publish(&root, generation)
-        });
-        let _ = tx.send(inventory);
+        }));
+        let _ = tx.send(res);
     });
-    let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        sealed_summary::publish(s)
-    }));
-    let inventory = rx.recv().expect("checkpoint pack worker stopped")
-        .unwrap_or_else(|e| std::panic::resume_unwind(e));
-    summary.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-    let _marker = crate::engine::profile::span("seal_marker");
-    serde_json::from_slice::<Value>(
-        &fs::read(s.root.join("manifest.json")).map_err(|_| "503 manifest")?,
-    ).map_err(|_| "503 manifest JSON")?;
+    // A panic must also wait for the checkpoint worker before a retry.
+    let summary_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sealed_summary::publish(s)));
+    let inventory = match rx.recv().unwrap() {
+        Ok(inv) => inv,
+        Err(e) => std::panic::resume_unwind(e),
+    };
+    summary_res.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
     let mut files = BTreeMap::<String, Value>::new();
     for file in inventory.values() {
         let name = file["file"].as_str().ok_or("503 inventory file")?;
@@ -120,7 +119,11 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         files.insert(name.clone(),json!({"name":name,"bytes":bytes,"sha256":storage::live::range_hash(&path,0,bytes),"metadata":true}));
     }
     let retained=s.root.join(retained::NAME).exists();
-    let marker = json!({"format":if retained {"breaktest-run-bundle-v3"}else{"breaktest-run-bundle-v2"},"storage_format_version":if retained {3}else{2},"run_id":id,"origin_us":s.config["origin_us"],"frontier_us":s.frontier*1_000_000,"sealed":true,"gaps":s.gaps,"unknown":s.unknown,"generation":s.generation,"files":files.into_values().collect::<Vec<_>>()});
+    // Recovery preserves checkpointed segments, which may contain DENSE_I32
+    // even though all newly appended blocks use canonical BTC3 columns.
+    let base = if s.config["compact_request_columns"] == true { 4 } else { 2 };
+    let version = base + i32::from(retained);
+    let marker = json!({"format":format!("breaktest-run-bundle-v{version}"),"storage_format_version":version,"run_id":id,"origin_us":s.config["origin_us"],"frontier_us":s.frontier*1_000_000,"sealed":true,"gaps":s.gaps,"unknown":s.unknown,"generation":s.generation,"files":files.into_values().collect::<Vec<_>>()});
     let tmp = s.root.join("bundle.json.tmp");
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_| "503 stale publication staging")?;}
     let mut f = File::options()
@@ -131,10 +134,6 @@ pub(super) fn publish(s: &State) -> Result<Value> {
     f.write_all(&serde_json::to_vec(&marker).unwrap())
         .and_then(|_| f.sync_all())
         .map_err(|_| "503 publication sync")?;
-    // Stage and sync the marker first so a journaling filesystem can
-    // commit its creation with the summary and pack renames. Both names
-    // must still be durable BEFORE the marker becomes visible, even on retry.
-    crate::platform::sync_directory(&s.root).map_err(|_| "503 seal metadata sync")?;
     crate::platform::publish(tmp, s.root.join(MARKER)).map_err(|_| "503 publication rename")?;
     crate::platform::sync_directory(&s.root)
         .map_err(|_| "503 publication directory")?;

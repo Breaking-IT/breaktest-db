@@ -1,6 +1,11 @@
-//! BreakTest DB: ingestion, aggregation and portable test results.
-#![cfg_attr(not(feature = "server"), allow(dead_code))]
-pub use engine::{Embedded, RequestTiming, schema};
+//! Time-series storage and aggregation. Use [Database] for application-defined datasets.
+#![cfg_attr(
+    any(not(feature = "server"), all(feature = "generic", not(feature = "breaktest"))),
+    allow(dead_code)
+)]
+pub use engine::{Database, Embedded, schema};
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
+pub use engine::RequestTiming;
 #[cfg(feature = "experiments")]
 use parquet::{
     basic::{Compression, ZstdLevel},
@@ -20,9 +25,9 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
 };
+#[cfg(any(feature = "server", feature = "breaktest", not(feature = "generic")))]
+use std::{sync::Arc, time::Instant};
 type Row = Vec<Option<Vec<u8>>>;
 #[cfg(any(test, feature = "experiments"))]
 const CAP: usize = 128 * 1024 * 1024;
@@ -168,7 +173,9 @@ fn usage() -> Value {
     json!({"cpu_seconds":cpu,"peak_rss_bytes":peak,"in_blocks":u.ru_inblock,"out_blocks":u.ru_oublock})
 }
 #[cfg(feature = "server")]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod monitoring;
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 mod wire;
 mod numeric;
 mod engine;
@@ -187,10 +194,20 @@ mod sql_cli;
 /// The public command line has no experiment-generation prefix.
 #[cfg(feature = "server")]
 pub fn run_cli() {
+    let usage = if cfg!(any(feature = "breaktest", not(feature = "generic"))) {
+        "BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS [--generic] | serve --config FILE [--generic] | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | compact ROOT RUN_ID | optimize-copy ..."
+    } else {
+        "BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | serve --config FILE | healthcheck"
+    };
     let args: Vec<String> = std::env::args().collect();
+    if Path::new(&args[0]).file_stem().is_some_and(|n| n == "btdb")
+        && engine::btdb(&args[1..])
+    {
+        return;
+    }
     match args.get(1).map(String::as_str) {
         Some("--help") | Some("-h") => {
-            println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ...");
+            println!("{usage}\n       breaktest-db influx inspect|import FILE [options]\n       breaktest-db bulk-import ROOT DATASET PERIOD < batches");
             #[cfg(feature = "sql-cli")]
             println!("{}", sql_cli::HELP);
             #[cfg(all(feature = "parquet-export", feature = "sql-cli"))]
@@ -221,14 +238,38 @@ pub fn run_cli() {
                 std::process::exit(1);
             }
         }
+
+        Some("bulk-import") => {
+            match engine::bulk_import(&args[2..], std::io::stdin().lock()) {
+                Ok(result) => println!("{result}"),
+                Err(error) => {
+                    eprintln!("bulk-import: {error}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some("influx") => {
+            if let Err(message) = engine::influx_cli::run(&args[2..]) {
+                eprintln!("influx: {message}");
+                std::process::exit(2);
+            }
+        }
         Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
+        #[cfg(all(feature = "generic", not(feature = "breaktest")))]
+        Some("serve") | Some("service") if args.len() == 4 => engine::serve_generic(&args[1..]),
+        Some("serve") if args.len() == 5 && args[4] == "--generic" => {
+            engine::serve_generic(&args[1..4])
+        }
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
         Some("sealed-reader") | Some("serve") | Some("service") => engine::serve(&args[1..]),
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
         Some("monitor-segment") => {
             if let Err(e) = engine::monitor_segments::run(&args[2..]) {
                 eprintln!("monitor segment: {e}");
                 std::process::exit(1);
             }
         }
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
         Some("backup") => {
             if let Err(e) = engine::monitor_backup::run(&args[2..]) {
                 eprintln!("backup: {e}");
@@ -242,7 +283,22 @@ pub fn run_cli() {
         Some("histogram-prepare-cardinality") => engine::histogram_prepare_cardinality(&args[2..]),
         #[cfg(feature = "histogram-bench")]
         Some("histogram-cardinality") => engine::histogram_cardinality(&args[2..]),
-        Some("inspect") => { assert_eq!(args.len(), 3); println!("{}", engine::inspect(Path::new(&args[2]))); }
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
+        Some("inspect") => {
+            assert_eq!(args.len(), 3);
+            println!("{}", engine::inspect(Path::new(&args[2])));
+        }
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
+        Some("compact") if args.len() == 4 => {
+            match Embedded::compact(Path::new(&args[2]), &args[3]) {
+                Ok(report) => println!("{report}"),
+                Err(error) => {
+                    eprintln!("compact: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
         Some("optimize-copy") => engine::optimize(&args[1..]),
         #[cfg(feature = "experiments")]
         Some("v2") => checkpoint_experiment::main(),
@@ -250,7 +306,10 @@ pub fn run_cli() {
         Some("v3") => engine::experiment::main(),
         #[cfg(feature = "experiments")]
         Some(_) => codec_experiment::main(),
-        _ => { eprintln!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."); std::process::exit(2); }
+        _ => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -370,4 +429,32 @@ mod tests {
         assert_ne!(f.sum, first);
         assert_ne!(f.sum, [0; 32]);
     }
+}
+
+/// Bounded catalog snapshot of committed container data, including masked blocks.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct StorageStats {
+    pub partitions: usize,
+    pub shards: usize,
+    pub committed_bytes: u64,
+    pub retired_files: usize,
+    pub dirty_tables: usize,
+    pub retained_tables: usize,
+    pub truncated: bool,
+    pub streams: Vec<StorageStream>,
+    pub recommendations: Vec<String>,
+}
+
+/// One stream in one shard. Shard totals repeat across its streams.
+/// Bounds are inclusive physical timestamps, not live coverage guarantees.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct StorageStream {
+    pub period: u32,
+    pub shard: usize,
+    pub shard_bytes: u64,
+    pub shard_masked_blocks: usize,
+    pub stream: String,
+    pub blocks: u64,
+    pub first: Option<i64>,
+    pub last: Option<i64>,
 }

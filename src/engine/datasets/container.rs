@@ -1,8 +1,7 @@
 //! Append-only payloads with immutable, time-pruned index pages. The catalog
 //! names committed prefixes. Its atomic replacement publishes all streams at once.
-use crate::engine::selection::{Match as TimeMatch, TimeRange};
 use super::buffer::Chunk;
-use super::text_skip;
+use super::rollup::endpoints;
 use super::{Buffer, Dataset, Groups, Plan, Result, Row, segments, storage};
 use crate::engine::codec;
 use crate::platform::{private_options, publish, sync_directory};
@@ -13,23 +12,58 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
 };
 
+use codec::adaptive::project;
+#[cfg(feature = "server")]
+mod automatic;
+#[cfg(feature = "server")]
+mod bulk;
+mod delta;
+mod evolution;
+mod historical;
 pub(super) mod totals;
-
+#[cfg(feature = "server")]
+pub(crate) use bulk::bulk_import;
+const EVOLVED: &[u8; 8] = b"BTCONT06";
+const INCREMENTAL: &[u8; 8] = b"BTCONT04";
+const DEFERRED: &[u8; 8] = b"BTCONT05";
 const MAGIC: &[u8; 8] = b"BTCONT01";
-const CATALOG: &str = "catalog.bt";
+// Older binaries must fail closed instead of silently ignoring deletion masks.
+const LEGACY_MASKS: &[u8; 8] = b"BTCONT02";
+const MAINTAINED: &[u8; 8] = b"BTCONT03";
+pub(super) type Address = (u32, usize, u64);
+#[derive(Default, Clone, Copy)]
+pub(super) struct Deleted<'a>(&'a [u8]);
+impl Deleted<'_> {
+    pub fn has(self, i: usize) -> bool {
+        self.0.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0)
+    }
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn hide(self, times: &mut [i64]) {
+        if !self.is_empty() {
+            for (i, t) in times.iter_mut().enumerate() {
+                if self.has(i) {
+                    *t = -1;
+                }
+            }
+        }
+    }
+}
 const PENDING: &str = ".catalog.pending";
+const CATALOG: &str = "catalog.bt";
 const FANOUT: usize = 16;
 const HEADER: u64 = 40;
 const MAX_FRAME: u64 = 128 << 20;
 
 // Roots form a base-16 counter. Carrying writes one immutable page containing
 // the last 16 equally tall subtrees. No previous block or page is rewritten.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Node {
     lo: i64,
     hi: i64,
@@ -37,19 +71,50 @@ struct Node {
     len: u64,
     depth: u8,
     digest: String,
+    // Optional raw leaf metadata. Legacy readers still check the full digest.
     #[serde(default, rename = "h", skip_serializing_if = "Option::is_none")]
     header: Option<String>,
     #[serde(default, rename = "s", skip_serializing_if = "Option::is_none")]
     totals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoints: Option<(u64, String)>,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Part {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    // An empty mask denotes an entirely dead leaf. Skip before seek and decode.
+    deleted: BTreeMap<u64, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waste: BTreeMap<u64, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<String>,
     len: u64,
     trees: BTreeMap<String, Vec<Node>>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Index {
+    // Shared by snapshots. Only partially deleted leaves need re-encoding.
+    #[serde(skip)]
+    analytic_schemas: Arc<BTreeMap<String,Arc<segments::Schema>>>,
+    #[serde(skip)]
+    link: Option<delta::Link>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<super::rollup::Deferred>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audit: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dirty: BTreeMap<String, (i64, i64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained: BTreeMap<String, Vec<(i64, i64)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<evolution::Alter>,
+    #[serde(skip)]
+    widths: BTreeMap<String, Vec<u32>>,
     schema: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    publications: BTreeMap<u32, u64>,
     pub commits: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<super::wal::Checkpoint>,
@@ -58,149 +123,34 @@ pub(super) struct Index {
     tails: super::rollup::Tails,
 }
 
-// Keep leaf bytes private until their integrity has been checked. The
-// parallel reader can move a frame to a worker before paying for SHA-256.
-pub(super) struct Frame {
-    data: Vec<u8>,
-    checked: bool,
-    // The full time extent when every row satisfies the text pruner
-    // (including the case of no pruner). Check other predicates separately.
-    pub match_bounds: Option<(i64, i64)>,
-    // Leaf time extent independent of the predicate verdict.
-    pub time_bounds: Option<(i64, i64)>,
-    pub location: Location,
-}
-
-// A latest-by query holds one location per winning block, never its payload.
-// Published extents are immutable for the lifetime of the read snapshot.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Location {
-    period: u32,
-    shard: usize,
-    at: u64,
-    pub(super) len: usize,
-    pub(super) digest: String,
-    header: Option<String>,
-    pub(super) totals: Option<String>,
-}
-
-impl Location {
-    // Match storage traversal when two observations have the same timestamp.
-    // Leaf offsets increase in append order within each shard.
-    pub(super) fn storage_rank(&self) -> u128 {
-        (u128::from(self.period) << 96) | ((self.shard as u128) << 64) | u128::from(self.at)
-    }
-
-    pub fn read(&self, root: &Path) -> Result<Frame> {
-        let mut f = File::open(root.join(file_name(self.period, self.shard))).map_err(storage)?;
-        self.clone().read_from(&mut f)
-    }
-    pub(super) fn read_from(self, f: &mut File) -> Result<Frame> {
-        f.seek(SeekFrom::Start(self.at)).map_err(storage)?;
-        let mut data = vec![0; self.len];
-        f.read_exact(&mut data).map_err(storage)?;
-        Ok(Frame {
-            data,
-            checked: false,
-            match_bounds: None,
-            time_bounds: None,
-            location: self,
-        })
-    }
-}
-
-impl Frame {
-    pub(super) fn digest(&self) -> &str {
-        &self.location.digest
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    // Segment mode verifies every decoded column. The header hash binds
-    // column order, lengths and those checksums to the immutable index.
-    pub(super) fn projected(&self) -> Result<codec::adaptive::project::Block<'_>> {
-        use codec::adaptive::project::Block;
-        if !self.checked
-            && let Some(expected) = &self.location.header
-        {
-            if header_digest(&self.data).as_ref() != Some(expected) {
-                return Err(storage("container header checksum mismatch"));
-            }
-            return Ok(Block::Segment(&self.data));
-        }
-        Ok(Block::VerifiedContainer(self.verified()?))
-    }
-
-    pub(super) fn verified(&self) -> Result<&[u8]> {
-        if !self.checked && hex::encode(Sha256::digest(&self.data)) != self.location.digest {
-            return Err(storage("container checksum mismatch"));
-        }
-        Ok(&self.data)
-    }
-}
-
-pub(super) fn read_rows(
-    data: &[u8],
-    columns: &segments::Schema,
-    start: i64,
-    end: Option<i64>,
-    mut visit: impl FnMut(&Row) -> Result<()>,
-) -> Result<()> {
-    read_matching(data, columns, start, end, &[], |row| visit(&row))
-}
-
-// An empty mask means no predicate. For filtered frames, only construct
-// JSON values for qualifying rows, retaining the original storage order.
-pub(super) fn read_matching(
-    data: &[u8],
-    columns: &segments::Schema,
-    start: i64,
-    end: Option<i64>,
-    hits: &[bool],
-    mut visit: impl FnMut(Row) -> Result<()>,
-) -> Result<()> {
-    if !hits.is_empty() && !hits.contains(&true) {
-        return Ok(());
-    }
-    if let Some(rows) = late::gather(data, columns, TimeRange::new(start, end), hits)? {
-        for row in rows {
-            visit(row)?;
-        }
-        return Ok(());
-    }
-    let mut ordinal = 0;
-    let mut result = Ok(());
-    let keep = || {
-        let i = ordinal;
-        ordinal += 1;
-        hits.is_empty() || hits[i]
-    };
-    codec::read_selected(data, keep, |raw| {
-        if result.is_err() {
-            return;
-        }
-        if raw.len() != columns.len() {
-            result = Err(storage("invalid block schema"));
-            return;
-        }
-        let time = crate::i64v(raw[0].as_ref().unwrap());
-        if !TimeRange::new(start, end).contains(time) {
-            return;
-        }
-        let r = raw
-            .into_iter()
-            .zip(columns)
-            .map(|(v, (_, k))| segments::value(v, k))
-            .collect();
-        result = visit(r);
-    });
-    result
-}
-
 fn file_name(period: u32, shard: usize) -> String {
     format!("period-{period:06}-{shard:04}.breaktest-db")
+}
+
+fn replacement_name(commits: u64, period: u32, shard: usize) -> String {
+    format!("new-{commits}-{period}-{shard}.breaktest-db")
+}
+
+// Recognize only the exact names a transaction creates.
+fn is_transaction_shard(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".breaktest-db") else {
+        return false;
+    };
+    let parts: Vec<_> = stem.split('-').collect();
+    match parts[..] {
+        ["period", period, shard] => period
+            .parse()
+            .ok()
+            .zip(shard.parse().ok())
+            .is_some_and(|(p, s)| name == file_name(p, s)),
+        ["new", commits, period, shard] => commits
+            .parse()
+            .ok()
+            .zip(period.parse().ok())
+            .zip(shard.parse().ok())
+            .is_some_and(|((c, p), s)| name == replacement_name(c, p, s)),
+        _ => false,
+    }
 }
 
 fn fingerprint(profile: &super::Profile) -> Result<String> {
@@ -213,7 +163,63 @@ fn header(schema: &str) -> Result<Vec<u8>> {
     bytes.extend(hex::decode(schema).map_err(storage)?);
     Ok(bytes)
 }
+pub(super) fn checkpoint(dataset: &Dataset, index: &Index) -> Result<Index> {
+    if index.deferred.is_some() {
+        return consolidate::consolidate(dataset, index);
+    }
+    let mut next = index.clone();
+    next.link = None;
+    next.publish(&dataset.root)?;
+    Ok(next)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Full,
+    Grouped,
+    Striped,
+}
+
+impl Node {
+    fn projection<'a>(&self, data: &'a [u8]) -> project::Block<'a> {
+        if self.header.is_some() {
+            project::Block::VerifiedHeaders(data)
+        } else {
+            project::Block::VerifiedContainer(data)
+        }
+    }
+}
+
 impl Index {
+    // Pre-counter catalogs have no per-period commit history. Use the
+    // largest raw stream's leaf count as an initial fragmentation estimate.
+    fn publications(&self, period: u32) -> u64 {
+        self.publications.get(&period).copied().unwrap_or_else(|| {
+            let mut leaves = BTreeMap::new();
+            for part in self.partitions.get(&period).into_iter().flatten() {
+                for (key, nodes) in &part.trees {
+                    if key.ends_with("/0") {
+                        let count = leaves.entry(key).or_insert(0u64);
+                        for node in nodes {
+                            *count = count
+                                .saturating_add((FANOUT as u64).saturating_pow(node.depth as u32));
+                        }
+                    }
+                }
+            }
+            leaves.into_values().max().unwrap_or(0)
+        })
+    }
+
+    fn record_publication(&mut self, period: u32) {
+        self.publications
+            .insert(period, self.publications(period).saturating_add(1));
+    }
+
+    pub fn needs_checkpoint(&self) -> bool {
+        self.link.is_some() || self.deferred.is_some()
+    }
+
     pub fn init(root: &Path, profile: &super::Profile) -> Result<()> {
         Self {
             schema: fingerprint(profile)?,
@@ -222,11 +228,14 @@ impl Index {
         .publish(root)
     }
     fn publish(&self, root: &Path) -> Result<()> {
-        let mut data = vec![0; HEADER as usize];
-        serde_json::to_writer(&mut data, self).map_err(storage)?;
-        let (prefix, body) = data.split_at_mut(HEADER as usize);
-        prefix[..8].copy_from_slice(MAGIC);
-        prefix[8..].copy_from_slice(&Sha256::digest(body));
+        self.stage(root)?;
+        publish(root.join(PENDING), root.join(CATALOG)).map_err(storage)
+    }
+    fn stage(&self, root: &Path) -> Result<()> {
+        self.write_pending(root)?.sync_all().map_err(storage)
+    }
+    fn write_pending(&self, root: &Path) -> Result<File> {
+        let (magic, data) = self.catalog_bytes()?;
         let tmp = root.join(PENDING);
         let mut f = private_options()
             .write(true)
@@ -234,37 +243,107 @@ impl Index {
             .truncate(true)
             .open(&tmp)
             .map_err(storage)?;
-        f.write_all(&data)
-            .and_then(|_| f.sync_all())
+        f.write_all(magic)
+            .and_then(|_| f.write_all(&Sha256::digest(&data)))
+            .and_then(|_| f.write_all(&data))
             .map_err(storage)?;
-        drop(f);
-        publish(tmp, root.join(CATALOG)).map_err(storage)?;
-        // The checkpoint must survive a restart before any writer is told
-        // its sequence is durable, or the previous WAL prefix is retired.
-        sync_directory(root).map_err(storage)
+        Ok(f)
+    }
+    fn catalog_bytes(&self) -> Result<(&'static [u8; 8], Vec<u8>)> {
+        if let Some(data) = delta::encode(self)? {
+            return Ok((INCREMENTAL, data));
+        }
+        let data = serde_json::to_vec(self).map_err(storage)?;
+        Ok(if !self.changes.is_empty() {
+            (EVOLVED, zstd::bulk::compress(&data, 1).map_err(storage)?)
+        } else if self.deferred.is_some() {
+            (DEFERRED, zstd::bulk::compress(&data, 1).map_err(storage)?)
+        } else if self.audit.is_empty() {
+            (MAGIC, data)
+        } else {
+            (
+                MAINTAINED,
+                zstd::encode_all(data.as_slice(), 1).map_err(storage)?,
+            )
+        })
     }
     fn read_catalog(root: &Path, schema: &str) -> Result<Self> {
         let bytes = fs::read(root.join(CATALOG)).map_err(storage)?;
         if bytes.len() < 40
-            || &bytes[..8] != MAGIC
+            || (&bytes[..8] != MAGIC
+                && &bytes[..8] != MAINTAINED
+                && &bytes[..8] != LEGACY_MASKS
+                && &bytes[..8] != INCREMENTAL
+                && &bytes[..8] != EVOLVED
+                && &bytes[..8] != DEFERRED)
             || Sha256::digest(&bytes[40..]).as_slice() != &bytes[8..40]
         {
             return Err(storage("invalid container catalog"));
         }
-        let index: Self = serde_json::from_slice(&bytes[40..]).map_err(storage)?;
+        let index: Self = if &bytes[..8] == INCREMENTAL {
+            delta::read(root, &bytes[40..], schema)?
+        } else if &bytes[..8] != MAGIC {
+            serde_json::from_reader(zstd::Decoder::new(&bytes[40..]).map_err(storage)?)
+                .map_err(storage)?
+        } else {
+            serde_json::from_slice(&bytes[40..]).map_err(storage)?
+        };
+        if index.changes.is_empty() == (&bytes[..8] == EVOLVED) {
+            return Err(storage("unexpected schema metadata"));
+        }
+        if index.deferred.is_some()
+            && &bytes[..8] != EVOLVED
+            && &bytes[..8] != INCREMENTAL
+            && &bytes[..8] != DEFERRED
+        {
+            return Err(storage("unexpected deferred rollup metadata"));
+        }
         if index.schema != schema {
             return Err(storage("container schema mismatch"));
         }
         Ok(index)
     }
-
     pub fn open(root: &Path, profile: &super::Profile, readonly: bool) -> Result<Self> {
-        let index = Self::read_catalog(root, &fingerprint(profile)?)?;
-        let expected = header(&index.schema)?;
+        let mut index = Self::read_catalog(root, &fingerprint(profile)?)?;
+        if !index.changes.is_empty() {
+            let mut tables = profile.tables.clone();
+            for change in &index.changes {
+                for (name, fields) in &change.add_columns {
+                    let before = tables.get(name).ok_or("503 invalid schema")?.len();
+                    let widths = index
+                        .widths
+                        .entry(format!("{name}/0"))
+                        .or_insert_with(|| vec![before as u32]);
+                    widths.push((before + fields.len()) as u32);
+                }
+                change.apply(&mut tables)?;
+            }
+        }
+        index.validate_deferred(profile)?;
         let mut tails = Vec::new();
+        let valid_file = |name: &str| {
+            (name.starts_with("period-")
+                || name.starts_with("compact-")
+                || name.starts_with("new-"))
+                && name.ends_with(".breaktest-db")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for name in &index.retired {
+            if !valid_file(name) || !names.insert(name.clone()) {
+                return Err(storage("invalid retired shard"));
+            }
+        }
+        let expected = header(&index.schema)?;
         for (&period, parts) in &index.partitions {
             for (shard, part) in parts.iter().enumerate() {
-                let file = root.join(file_name(period, shard));
+                let name = part.name(period, shard);
+                if !valid_file(&name) || !names.insert(name.clone()) {
+                    return Err(storage("invalid shard name"));
+                }
+                let file = root.join(name);
                 let mut f = private_options()
                     .read(true)
                     .write(!readonly)
@@ -289,37 +368,20 @@ impl Index {
                 let f = private_options().write(true).open(file).map_err(storage)?;
                 f.set_len(len).and_then(|_| f.sync_all()).map_err(storage)?;
             }
-            index.discard_unpublished(root)?;
+            Self::discard_unpublished(root, &names)?;
         }
         Ok(index)
     }
 
-    fn discard_unpublished(&self, root: &Path) -> Result<()> {
+    fn discard_unpublished(root: &Path, names: &std::collections::BTreeSet<String>) -> Result<()> {
         let mut changed = false;
         for item in fs::read_dir(root).map_err(storage)? {
             let item = item.map_err(storage)?;
             let name = item.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name != PENDING {
-                let Some((period, shard)) = name
-                    .strip_prefix("period-")
-                    .and_then(|s| s.strip_suffix(".breaktest-db"))
-                    .and_then(|s| s.split_once('-'))
-                else {
-                    continue;
-                };
-                let (Ok(period), Ok(shard)) = (period.parse::<u32>(), shard.parse::<usize>())
-                else {
-                    continue;
-                };
-                if name != file_name(period, shard)
-                    || self
-                        .partitions
-                        .get(&period)
-                        .is_some_and(|p| shard < p.len())
-                {
-                    continue;
-                }
+            // The names include every referenced and retired shard.
+            if name != PENDING && (!is_transaction_shard(name) || names.contains(name)) {
+                continue;
             }
             if item.file_type().map_err(storage)?.is_file() {
                 fs::remove_file(item.path()).map_err(storage)?;
@@ -331,6 +393,100 @@ impl Index {
         }
         Ok(())
     }
+    // Inspect at most 256 sets of stream roots. A Node length at depth >0
+    // describes an index page, so summing lengths would undercount bytes.
+    pub(super) fn storage_stats(&self) -> crate::StorageStats {
+        let mut streams = vec![];
+        let mut truncated = false;
+        'catalog: for (&period, parts) in &self.partitions {
+            for (shard, part) in parts.iter().enumerate() {
+                for (stream, nodes) in &part.trees {
+                    if streams.len() == 256 {
+                        truncated = true;
+                        break 'catalog;
+                    }
+                    streams.push(crate::StorageStream {
+                        period,
+                        shard,
+                        stream: stream.clone(),
+                        shard_bytes: part.len,
+                        shard_masked_blocks: part.deleted.len(),
+                        blocks: nodes
+                            .iter()
+                            .map(|n| (FANOUT as u64).saturating_pow(n.depth.into()))
+                            .sum(),
+                        first: nodes.iter().map(|n| n.lo).min(),
+                        last: nodes.iter().map(|n| n.hi).max(),
+                    });
+                }
+            }
+        }
+        let mut recommendations = vec![];
+        if self.deferred.is_some() {
+            recommendations.push("Inspect deferred rollup backlog before expiring raw data".into());
+        }
+        if !self.dirty.is_empty() {
+            recommendations.push("Verify rollup repair coverage before retention".into());
+        }
+        if streams.iter().any(|s| s.shard_masked_blocks > 0) {
+            recommendations.push("Preview adaptive maintenance to estimate rewrite cost".into());
+        }
+        if !self.retired.is_empty() {
+            recommendations.push("Check reader lifetimes before reclaiming retired files".into());
+        }
+        crate::StorageStats {
+            partitions: self.partitions.len(),
+            shards: self.files(),
+            committed_bytes: self.bytes(),
+            retired_files: self.retired.len(),
+            dirty_tables: self.dirty.len(),
+            retained_tables: self.retained.len(),
+            streams,
+            truncated,
+            recommendations,
+        }
+    }
+    // A catalog-only preview. Retired files can still be pinned by other
+    // processes, so neither their lengths nor their availability are assumed.
+    pub(super) fn maintenance_plan(&self) -> serde_json::Value {
+        let mut candidates = Vec::new();
+        let mut eligible = 0usize;
+        let mut rewrite = 0u64;
+        let mut drop_bytes = 0u64;
+        let mut waste = 0u64;
+        for (&period, parts) in &self.partitions {
+            let drop = Part::drop_partition(parts);
+            let mut input = 0u64;
+            let mut estimated = 0u64;
+            for part in parts {
+                if drop || part.adaptive_candidate() {
+                    input += part.len;
+                    estimated += part.waste.values().sum::<u64>();
+                }
+            }
+            if input == 0 {
+                continue;
+            }
+            if drop {
+                drop_bytes += input;
+            } else {
+                rewrite += input;
+            }
+            waste += estimated;
+            eligible += 1;
+            if candidates.len() < 128 {
+                candidates.push(
+                    json!({"period":period,"operation":if drop {"retire"} else {"rewrite"},
+                    "shard_bytes":input,"estimated_deleted_bytes":estimated}),
+                );
+            }
+        }
+        json!({"period_publications":self.publications,"commits":self.commits,"partitions":self.partitions.len(),"retired_files":self.retired.len(),
+            "deferred":self.deferred.as_ref().map(|d|json!({"table":d.table,"rows":d.rows,"blocks":d.blocks,"bytes":d.bytes})),
+            "adaptive":{"eligible_partitions":eligible,"rewrite_input_bytes":rewrite,"retire_only_bytes":drop_bytes,
+            "estimated_deleted_bytes":waste,"truncated":eligible>candidates.len(),"candidates":candidates}})
+    }
+
     pub fn files(&self) -> usize {
         self.partitions.values().map(Vec::len).sum()
     }
@@ -344,58 +500,65 @@ impl Index {
         width: i64,
         plan: &Plan,
         start: i64,
-        end: Option<i64>,
-        mut visit: impl FnMut(&Row) -> Result<()>,
+        end: i64,
+        mut visit: impl FnMut(Row) -> Result<()>,
     ) -> Result<()> {
         let summary = summary_columns();
         let columns = if width == 0 { &plan.columns } else { &summary };
-        self.frames(root, table, width, start, end, |frame| {
-            let bytes = frame.verified()?;
-            if width == 0 && frame.time_bounds.is_some_and(|(lo, hi)| {
-                TimeRange::new(start, end).classify(lo, hi) == TimeMatch::Some
-            }) {
-                let hits = late::time_mask(bytes, columns.len(), TimeRange::new(start, end))?;
-                return read_matching(bytes, columns, start, end, &hits, |row| visit(&row));
-            }
-            read_rows(bytes, columns, start, end, &mut visit)
+        self.blocks(root, table, width, start, end, |data, deleted, _| {
+            let mut i = 0;
+            let mut result = Ok(());
+            codec::read_stream(data, |raw| {
+                let skip = deleted.has(i);
+                i += 1;
+                if skip || result.is_err() {
+                    return;
+                }
+                if raw.len() != columns.len() {
+                    result = Err(storage("invalid block schema"));
+                    return;
+                }
+                let time = crate::i64v(raw[0].as_ref().unwrap());
+                if time < start || time >= end {
+                    return;
+                }
+                let r = raw
+                    .into_iter()
+                    .zip(columns)
+                    .map(|(v, (_, k))| segments::value(v, k))
+                    .collect();
+                result = visit(r);
+            });
+            result
         })
     }
 
-    // Aim for at least two 16-leaf pages per worker. A complete depth-two
-    // subtree already covers sixteen pages. Memory admission caps the grant.
-    pub(super) fn scan_lanes(&self, table: &str, start: i64, end: i64) -> usize {
-        let key = format!("{table}/0");
-        let mut pages = 0;
-        for part in self.partitions.values().flatten() {
-            if let Some(nodes) = part.trees.get(&key) {
-                for node in nodes.iter().filter(|n| n.overlaps(start, Some(end))) {
-                    if node.depth >= 2 && node.lo >= start && node.hi < end {
-                        return 8;
-                    }
-                    pages += usize::from(node.depth == 1);
-                    if pages >= 16 {
-                        return 8;
-                    }
-                }
-            }
-        }
-        (pages / 2).max(1)
+    /// Catalog roots bound the search. An overlap is a planning hint only.
+    pub(super) fn overlaps_stream(&self, key: &str, start: i64, end: i64) -> bool {
+        self.partitions.values().flatten().any(|part| {
+            part.trees
+                .get(key)
+                .is_some_and(|roots| roots.iter().any(|node| node.intersects(start, end)))
+        })
     }
 
-    pub(super) fn parallel_candidate(&self, table: &str, start: i64, end: i64) -> bool {
+    /// Approximate the number of blocks and time span for parallel scans.
+    pub(super) fn scan_size(&self, table: &str, start: i64, end: i64) -> (i64, i64, usize) {
         let key = format!("{table}/0");
-        let mut frames = 0;
+        let (mut lo, mut hi, mut blocks) = (end, start, 0.0);
         for part in self.partitions.values().flatten() {
             if let Some(nodes) = part.trees.get(&key) {
-                for node in nodes.iter().filter(|n| n.overlaps(start, Some(end))) {
-                    frames += 1;
-                    if frames >= 8 || (node.depth > 0 && node.lo >= start && node.hi < end) {
-                        return true;
-                    }
+                for n in nodes.iter().filter(|n| n.intersects(start, end)) {
+                    let a = start.max(n.lo);
+                    let b = end.min(n.hi.saturating_add(1));
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                    blocks += (FANOUT as f64).powi(n.depth.into()) * (b as i128 - a as i128) as f64
+                        / (n.hi as i128 + 1 - n.lo as i128) as f64;
                 }
             }
         }
-        false
+        (lo, hi, blocks as usize)
     }
 
     /// Traverse the same time-pruned, checksummed frames for row and column readers.
@@ -406,245 +569,366 @@ impl Index {
         width: i64,
         start: i64,
         end: i64,
-        mut visit: impl FnMut(&[u8]) -> Result<()>,
+        mut visit: impl FnMut(&[u8], Deleted, Address) -> Result<()>,
     ) -> Result<()> {
-        self.frames(root, table, width, start, end, |frame| {
-            visit(frame.verified()?)
-        })
-    }
-
-    pub(super) fn frames(
-        &self,
-        root: &Path,
-        table: &str,
-        width: i64,
-        start: i64,
-        end: impl Into<Option<i64>>,
-        mut visit: impl FnMut(Frame) -> Result<()>,
-    ) -> Result<()> {
-        self.filtered_frames(root, table, width, start, end.into(), None, &mut visit)
-    }
-
-    pub(super) fn filtered_frames(
-        &self,
-        root: &Path,
-        table: &str,
-        width: i64,
-        start: i64,
-        end: Option<i64>,
-        pruner: Option<&mut text_skip::Pruner<'_>>,
-        mut visit: impl FnMut(Frame) -> Result<()>,
-    ) -> Result<()> {
-        self.walk_frames(
+        self.walk(
             root,
-            table,
-            width,
+            &format!("{table}/{width}"),
             start,
             end,
-            FrameOrder::Storage,
-            pruner,
-            |frame, _, _| {
-                visit(frame)?;
-                Ok(None)
-            },
+            None,
+            false,
+            ReadMode::Full,
+            None,
+            |_, _, _| true,
+            |data, deleted, addr, _, _| visit(data, deleted, addr),
         )
     }
 
-    // Only a filled SQL top-N heap can tighten the range. Recheck every
-    // pending subtree because late writes can overlap earlier blocks.
-    pub(super) fn walk_frames(
+    /// All lanes visit the same upper index. Assign complete leaf pages and
+    /// any loose leaves to lanes in traversal order, even for overlapping times.
+    pub(super) fn aggregate_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        range: std::ops::Range<i64>,
+        lanes: std::ops::Range<usize>,
+        parts: usize,
+        consume: Option<&mut dyn FnMut(&str) -> Result<bool>>,
+        mut visit: impl FnMut(project::Block<'_>, Deleted, i64, i64) -> Result<()>,
+    ) -> Result<()> {
+        let mut ordinal = 0;
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            range.start,
+            range.end,
+            None,
+            false,
+            ReadMode::Striped,
+            consume,
+            |_, _, _| {
+                let selected = lanes.contains(&(ordinal % parts));
+                ordinal += 1;
+                selected
+            },
+            |data, deleted, _, node, _| visit(node.projection(data), deleted, node.lo, node.hi),
+        )
+    }
+
+    // A replay can contain thousands of disjoint time spans. Select leaves
+    // before payload I/O and visit each once, even if it crosses many gaps.
+    pub(super) fn replay_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        range: std::ops::Range<i64>,
+        spans: &[(i64, i64)],
+        mut visit: impl FnMut(project::Block<'_>, Deleted, i64, i64) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            range.start,
+            range.end,
+            None,
+            false,
+            ReadMode::Grouped,
+            None,
+            |_, lo, hi| {
+                let i = spans.partition_point(|&(_, end)| end <= lo.max(range.start));
+                spans
+                    .get(i)
+                    .is_some_and(|&(start, _)| start <= hi && start < range.end)
+            },
+            |data, deleted, _, node, _| visit(node.projection(data), deleted, node.lo, node.hi),
+        )
+    }
+
+    pub(super) fn selected_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        start: i64,
+        end: i64,
+        select: impl Fn(Address, i64, i64) -> bool,
+        mut visit: impl FnMut(&[u8], Deleted, Address) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            start,
+            end,
+            None,
+            false,
+            ReadMode::Full,
+            None,
+            select,
+            |data, deleted, addr, _, _| visit(data, deleted, addr),
+        )
+    }
+
+    pub(super) fn page_blocks(
+        &self,
+        root: &Path,
+        table: &str,
+        start: i64,
+        end: i64,
+        page: &super::raw::TimePage,
+        mut visit: impl FnMut(&[u8], Deleted) -> Result<()>,
+    ) -> Result<()> {
+        self.walk(
+            root,
+            &format!("{table}/0"),
+            start,
+            end,
+            Some(page),
+            false,
+            ReadMode::Full,
+            None,
+            |_, _, _| true,
+            |data, deleted, _, _, _| visit(data, deleted),
+        )
+    }
+
+    pub(super) fn summary_blocks(
         &self,
         root: &Path,
         table: &str,
         width: i64,
         start: i64,
-        end: Option<i64>,
-        order: FrameOrder,
-        mut pruner: Option<&mut text_skip::Pruner<'_>>,
-        mut visit: impl FnMut(Frame, i64, Option<i64>) -> Result<Option<i64>>,
+        end: i64,
+        endpoints: bool,
+        mut visit: impl FnMut(&[u8], Deleted, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        self.walk_leaves(root, table, width, start, end, order, |location, f, bounds, start, end| {
-            let mut frame = if let Some(filter) = pruner.as_deref_mut()
-            {
-                let loaded = std::cell::OnceCell::new();
-                let verdict = filter.check(&location.digest, || {
-                    if loaded.get().is_none() {
-                        let mut frame = location.clone().read_from(f)?;
-                        frame.verified()?;
-                        frame.checked = true;
-                        let _ = loaded.set(frame);
-                    }
-                    Ok(&loaded.get().unwrap().data)
-                })?;
-                if verdict == text_skip::Match::None {
-                    return Ok(None);
-                }
-                let mut frame = match loaded.into_inner() {
-                    Some(frame) => frame,
-                    None => location.read_from(f)?,
-                };
-                frame.match_bounds =
-                    (verdict == text_skip::Match::All).then_some(bounds);
-                frame
+        self.walk(
+            root,
+            &format!("{table}/{width}"),
+            start,
+            end,
+            None,
+            endpoints,
+            ReadMode::Full,
+            None,
+            |_, _, _| true,
+            |data, deleted, _, _, extra| visit(data, deleted, extra),
+        )
+    }
+
+    fn walk(
+        &self,
+        root: &Path,
+        key: &str,
+        start: i64,
+        end: i64,
+        page: Option<&super::raw::TimePage>,
+        endpoints: bool,
+        mode: ReadMode,
+        mut consume: Option<&mut dyn FnMut(&str) -> Result<bool>>,
+        mut select: impl FnMut(Address, i64, i64) -> bool,
+        mut visit: impl FnMut(&[u8], Deleted, Address, &Node, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let reverse = page.is_some_and(|p| p.reverse);
+        let mut periods = self.partitions.iter();
+        while let Some((&period, parts)) = if reverse {
+            periods.next_back()
+        } else {
+            periods.next()
+        } {
+            let mut shards = parts.iter().enumerate();
+            while let Some((shard, part)) = if reverse {
+                shards.next_back()
             } else {
-                let mut frame = location.read_from(f)?;
-                frame.match_bounds = Some(bounds);
-                frame
-            };
-            frame.time_bounds = Some(bounds);
-            visit(frame, start, end)
-        })
-    }
-
-    // A cached dictionary answers a whole-block lookup without opening the
-    // leaf. The caller only invokes load on a miss.
-    #[cfg(feature = "sql")]
-    pub(super) fn raw_leaves(
-        &self,
-        root: &Path,
-        table: &str,
-        mut visit: impl FnMut(&str, &mut dyn FnMut() -> Result<Frame>) -> Result<()>,
-    ) -> Result<()> {
-        self.walk_leaves(root, table, 0, 0, None, FrameOrder::Storage, |location, f, _, _, _| {
-            visit(&location.digest, &mut || location.clone().read_from(f))?;
-            Ok(None)
-        })
-    }
-
-    pub(super) fn walk_leaves(
-        &self,
-        root: &Path,
-        table: &str,
-        width: i64,
-        start: i64,
-        end: Option<i64>,
-        order: FrameOrder,
-        visit: impl FnMut(Location, &mut File, (i64, i64), i64, Option<i64>) -> Result<Option<i64>>,
-    ) -> Result<()> {
-        self.walk_lane(root, table, width, start, end, order, 0, 1, visit)
-    }
-
-    // Only independent, unordered reductions may use more than one lane.
-    // Share upper pages by immutable snapshot, assign each leaf page to
-    // exactly one reader, and stripe any unpaged roots individually.
-    pub(super) fn walk_lane(
-        &self,
-        root: &Path,
-        table: &str,
-        width: i64,
-        start: i64,
-        end: Option<i64>,
-        order: FrameOrder,
-        lane: usize,
-        lanes: usize,
-        mut visit: impl FnMut(Location, &mut File, (i64, i64), i64, Option<i64>) -> Result<Option<i64>>,
-    ) -> Result<()> {
-        debug_assert!(lane < lanes && (lanes == 1 || matches!(order, FrameOrder::Storage)));
-        let mut page = 0usize;
-        let mut leaf = 0usize;
-        // None means a whole-table snapshot, including the final i64 tick.
-        let mut plan = ScanPlan::new(start, end, order);
-        let key = format!("{table}/{width}");
-        for (&period, parts) in order.iter(self.partitions.iter()) {
-            for (shard, part) in order.iter(parts.iter().enumerate()) {
-                let Some(trees) = part.trees.get(&key) else {
+                shards.next()
+            } {
+                let Some(trees) = part.trees.get(key) else {
                     continue;
                 };
-                if !trees.iter().any(|n| n.overlaps(plan.start, plan.end)) {
+                if !trees
+                    .iter()
+                    .any(|n| n.intersects(start, end) && page.is_none_or(|p| p.accepts(n.lo, n.hi)))
+                {
                     continue;
                 }
-                let mut f = File::open(root.join(file_name(period, shard))).map_err(storage)?;
-                let mut stack = trees.to_vec();
-                if lanes > 1 {
-                    stack.retain(|node| {
-                        if node.depth != 0 {
-                            return true;
-                        }
-                        let take = leaf % lanes == lane;
-                        leaf += 1;
-                        take
-                    });
+                let mut f = File::open(root.join(part.name(period, shard))).map_err(storage)?;
+                let mut stack = trees.clone();
+                if !reverse {
+                    stack.reverse();
                 }
-                order.stack(&mut stack);
-                let more = plan.execute(
-                    &mut stack,
-                    Vec::pop,
-                    |node| Some((node.lo, node.hi)),
-                    |stack, node, _, scan| {
-                        if node.depth == 1 && lanes > 1 {
-                            let take = page % lanes == lane;
-                            page += 1;
-                            if !take {
-                                return Ok(Flow::Next);
-                            }
+                // Only striped scans assign whole pages. Grouped replay must
+                // still test individual leaves against disjoint time spans.
+                // A depth-one page contains exactly FANOUT contiguous leaves on
+                // the stack. Its owner decodes it once and owns every child,
+                // including pruned and deleted ones. Loose leaves stripe singly.
+                let mut buffer = Vec::new();
+                let mut owned = 0usize;
+                while let Some(node) = stack.pop() {
+                    let assigned = owned != 0;
+                    owned = owned.saturating_sub(1);
+                    if !node.intersects(start, end)
+                        || page.is_some_and(|p| !p.accepts(node.lo, node.hi))
+                    {
+                        continue;
+                    }
+                    if node.at < HEADER
+                        || node.len > MAX_FRAME
+                        || node.at.checked_add(node.len).is_none_or(|x| x > part.len)
+                    {
+                        return Err(storage("invalid container extent"));
+                    }
+                    if node.depth == 0 && part.deleted.get(&node.at).is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    if !assigned
+                        && (node.depth == 0 || (mode == ReadMode::Striped && node.depth == 1))
+                        && !select((period, shard, node.at), node.lo, node.hi)
+                    {
+                        continue;
+                    }
+                    // The catalog or a verified parent page covers the leaf
+                    // totals. Partial ranges and deletion masks require rows.
+                    if node.depth == 0
+                        && start <= node.lo
+                        && node.hi < end
+                        && !part.deleted.contains_key(&node.at)
+                        && let Some(totals) = &node.totals
+                        && let Some(accept) = &mut consume
+                        && accept(totals)?
+                    {
+                        continue;
+                    }
+                    f.seek(SeekFrom::Start(node.at)).map_err(storage)?;
+                    // Reuse ordinary leaf storage within this shard, without
+                    // retaining exceptional allocations for the rest of a scan.
+                    let len = node.len as usize;
+                    let mut large;
+                    let data = if len > 1024 * 1024 {
+                        large = vec![0; len];
+                        large.as_mut_slice()
+                    } else {
+                        if buffer.len() < len {
+                            buffer.resize(len, 0);
                         }
-                        if node.at < HEADER
-                            || node.len > MAX_FRAME
-                            || node.at.checked_add(node.len).is_none_or(|x| x > part.len)
+                        &mut buffer[..len]
+                    };
+                    f.read_exact(data).map_err(storage)?;
+                    node.verify(data, mode != ReadMode::Full)?;
+                    if node.depth > 0 {
+                        let children: Vec<Node> = serde_json::from_slice(data).map_err(storage)?;
+                        if children.len() != FANOUT
+                            || children
+                                .iter()
+                                .any(|n| n.depth != node.depth - 1 || n.at >= node.at)
                         {
-                            return Err(storage("invalid container extent"));
+                            return Err(storage("invalid container index page"));
                         }
-                        let location = Location {
-                            period,
-                            shard,
-                            at: node.at,
-                            len: node.len as usize,
-                            digest: node.digest,
-                            header: node.header,
-                            totals: node.totals,
-                        };
-                        if node.depth > 0 {
-                            let frame = location.read_from(&mut f)?;
-                            let mut children: Vec<Node> =
-                                serde_json::from_slice(frame.verified()?).map_err(storage)?;
-                            if children.len() != FANOUT
-                                || children
-                                    .iter()
-                                    .any(|n| n.depth != node.depth - 1 || n.at >= node.at)
-                            {
-                                return Err(storage("invalid container index page"));
-                            }
-                            order.stack(&mut children);
+                        if mode == ReadMode::Striped && node.depth == 1 {
+                            owned = children.len();
+                        }
+                        if reverse {
                             stack.extend(children);
-                        } else if let Some(cutoff) =
-                            visit(location, &mut f, (node.lo, node.hi), scan.start, scan.end)?
-                        {
-                            return Ok(Flow::Cutoff(cutoff));
+                        } else {
+                            stack.extend(children.into_iter().rev());
                         }
-                        Ok(Flow::Next)
-                    },
-                )?;
-                if !more {
-                    return Ok(());
+                    } else {
+                        let mut extra = vec![];
+                        if endpoints && let Some((len, digest)) = &node.endpoints {
+                            if *len == 0 || *len > MAX_FRAME || *len > part.len - node.at - node.len
+                            {
+                                return Err(storage("invalid rollup endpoint extent"));
+                            }
+                            extra.resize(*len as usize, 0);
+                            f.read_exact(&mut extra).map_err(storage)?;
+                            if &hex::encode(Sha256::digest(&extra)) != digest {
+                                return Err(storage("rollup endpoint checksum mismatch"));
+                            }
+                        }
+                        let extended = self.extend_block(key, data)?;
+                        visit(
+                            extended.as_deref().unwrap_or(data),
+                            Deleted(part.deleted.get(&node.at).map_or(&[], Vec::as_slice)),
+                            (period, shard, node.at),
+                            &node,
+                            &extra,
+                        )?;
+                    }
                 }
             }
         }
         Ok(())
     }
 }
-
-pub(super) use crate::engine::scan::Order as FrameOrder;
-use crate::engine::scan::{Plan as ScanPlan, Flow};
-
-impl FrameOrder {
-    fn iter<T>(self, mut it: impl DoubleEndedIterator<Item = T>) -> impl Iterator<Item = T> {
-        std::iter::from_fn(move || match self {
-            Self::Descending => it.next_back(),
-            _ => it.next(),
-        })
+impl Part {
+    fn drop_partition(parts: &[Self]) -> bool {
+        parts.iter().all(|p| p.expired() || p.trees.is_empty())
     }
-
-    // The stack is popped from the end. Prefer the most promising bounds
-    // within each small index page, without collecting the entire index.
-    fn stack(self, nodes: &mut [Node]) {
-        match self {
-            Self::Storage => nodes.reverse(),
-            Self::Ascending => nodes.sort_unstable_by_key(|n| std::cmp::Reverse(n.lo)),
-            Self::Descending => nodes.sort_unstable_by_key(|n| n.hi),
-        }
+    fn adaptive_candidate(&self) -> bool {
+        !self.deleted.is_empty()
+            && (self.expired() || self.waste.values().sum::<u64>() >= self.len.div_ceil(10))
+    }
+    fn expired(&self) -> bool {
+        let leaves: u64 = self
+            .trees
+            .values()
+            .flatten()
+            .map(|n| (FANOUT as u64).saturating_pow(n.depth.into()))
+            .sum();
+        leaves > 0 && self.deleted.values().filter(|v| v.is_empty()).count() as u64 == leaves
+    }
+    fn name(&self, period: u32, shard: usize) -> String {
+        self.replacement
+            .clone()
+            .unwrap_or_else(|| file_name(period, shard))
     }
 }
-
+impl Index {
+    pub fn clean(&self, table: &str, start: i64, end: i64) -> bool {
+        self.dirty
+            .get(table)
+            .is_none_or(|&(lo, hi)| start > hi || end <= lo)
+    }
+    pub fn retained_ranges(&self, table: &str) -> &[(i64, i64)] {
+        self.retained.get(table).map_or(&[], Vec::as_slice)
+    }
+    pub fn retained(&self, table: &str, start: i64, end: i64) -> bool {
+        self.retained
+            .get(table)
+            .is_some_and(|ranges| ranges.iter().any(|&(lo, hi)| start <= hi && end > lo))
+    }
+    pub fn retain(&mut self, table: &str, lo: i64, hi: i64) {
+        let ranges = self.retained.entry(table.into()).or_default();
+        ranges.push((lo, hi));
+        ranges.sort_unstable();
+        ranges.dedup_by(|b, a| {
+            if b.0 <= a.1.saturating_add(1) {
+                a.1 = a.1.max(b.1);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    pub fn remove(&mut self, (period, shard, at): Address, mask: &[u8], rows: usize, len: u64) {
+        let part = &mut self.partitions.get_mut(&period).unwrap()[shard];
+        let bits = part.deleted.entry(at).or_default();
+        bits.resize(mask.len().max(bits.len()), 0);
+        for (dst, src) in bits.iter_mut().zip(mask) {
+            *dst |= *src;
+        }
+        let n: usize = bits.iter().map(|b| b.count_ones() as usize).sum();
+        if n == rows {
+            bits.clear();
+        }
+        part.waste.insert(at, len * n as u64 / rows as u64);
+    }
+    pub fn reset_tails(&mut self, table: &str) {
+        // Do not continue a float accumulator that includes deleted samples.
+        let prefix = format!("@{table}/");
+        self.tails.retain(|stream, _| !stream.starts_with(&prefix));
+    }
+}
+// Keep the previous behavior for explicit settings. Only an unset flag
+// changes from disabled to enabled. Values are cached on first use.
 fn metadata_enabled(name: &str) -> bool {
     std::env::var_os(name).is_none_or(|value| value == "1")
 }
@@ -655,8 +939,22 @@ fn header_digest(data: &[u8]) -> Option<String> {
 }
 
 impl Node {
-    fn overlaps(&self, start: i64, end: Option<i64>) -> bool {
-        TimeRange::new(start, end).classify(self.lo, self.hi) != TimeMatch::None
+    fn verify(&self, data: &[u8], projection: bool) -> Result<()> {
+        if projection
+            && self.depth == 0
+            && let Some(expected) = &self.header
+        {
+            if header_digest(data).as_ref() != Some(expected) {
+                return Err(storage("container header checksum mismatch"));
+            }
+        } else if hex::encode(codec::frame_digest(data)) != self.digest {
+            return Err(storage("container checksum mismatch"));
+        }
+        Ok(())
+    }
+
+    fn intersects(&self, start: i64, end: i64) -> bool {
+        self.hi >= start && (self.lo < end || end == i64::MAX)
     }
     fn write(
         f: &mut BufWriter<File>,
@@ -676,9 +974,10 @@ impl Node {
             at,
             len: data.len() as u64,
             depth,
-            digest: hex::encode(Sha256::digest(data)),
+            digest: hex::encode(codec::frame_digest(data)),
             header: None,
             totals: None,
+            endpoints: None,
         })
     }
 }
@@ -697,7 +996,8 @@ struct Transaction<'a> {
     root: &'a Path,
     limit: u64,
     next: Index,
-    active: Option<((u32, usize), BufWriter<File>)>,
+    active: Option<pipeline::Writer>,
+    parked: Option<Vec<pipeline::Writer>>,
     new_shard: bool,
 }
 impl Transaction<'_> {
@@ -725,12 +1025,10 @@ impl Transaction<'_> {
                 .collect::<Result<_>>()?;
             rows.push(row);
         }
-        self.block(period, key, &rows, schema)
+        self.block(period, key, &rows, schema, &[])
     }
     fn close(&mut self) -> Result<()> {
         if let Some((_, mut f)) = self.active.take() {
-            // Drain the coalesced writes before the durability barrier. A failed
-            // flush leaves only an unpublished suffix for recovery to truncate.
             f.flush().map_err(storage)?;
             f.get_ref().sync_all().map_err(storage)?;
         }
@@ -742,7 +1040,13 @@ impl Transaction<'_> {
         key: &str,
         rows: &[crate::Row],
         columns: &segments::Schema,
+        edges: &[u8],
     ) -> Result<()> {
+        let (min, max, data) = Self::encode_block(rows, columns);
+        self.append_frame(period, key, min, max, &data, &endpoints::pack(edges)?)
+    }
+
+    fn encode_block(rows: &[crate::Row], columns: &segments::Schema) -> (i64, i64, Vec<u8>) {
         let mut data = vec![];
         codec::adaptive::write_block(&mut data, rows, columns, 3, true);
         let mut min = i64::MAX;
@@ -752,9 +1056,10 @@ impl Transaction<'_> {
             min = min.min(time);
             max = max.max(time);
         }
-        self.append_block(period, key, min, max, &data, None)
+        (min, max, data)
     }
 
+    #[cfg(test)]
     fn append_block(
         &mut self,
         period: u32,
@@ -762,19 +1067,51 @@ impl Transaction<'_> {
         min: i64,
         max: i64,
         data: &[u8],
+    ) -> Result<()> {
+        self.append_frame(period, key, min, max, data, &[])
+    }
+
+    fn append_frame(
+        &mut self,
+        period: u32,
+        key: &str,
+        min: i64,
+        max: i64,
+        data: &[u8],
+        edges: &[u8],
+    ) -> Result<()> {
+        self.append_indexed(period, key, min, max, data, edges, None)
+    }
+
+    fn append_indexed(
+        &mut self,
+        period: u32,
+        key: &str,
+        min: i64,
+        max: i64,
+        data: &[u8],
+        edges: &[u8],
         totals: Option<String>,
     ) -> Result<()> {
         let parts = self.next.partitions.entry(period).or_default();
         if parts
             .last()
-            .is_none_or(|p| p.len + data.len() as u64 > self.limit)
+            .is_none_or(|p| p.len + (data.len() + edges.len()) as u64 > self.limit)
         {
-            parts.push(Part::default());
+            let mut part = Part::default();
+            // Reusing a period before purge must not overwrite an old snapshot.
+            if self.next.retired.contains(&file_name(period, parts.len())) {
+                part.replacement = Some(replacement_name(self.next.commits, period, parts.len()));
+            }
+            parts.push(part);
         }
-        let shard = (period, parts.len() - 1);
-        if self.active.as_ref().is_none_or(|(id, _)| *id != shard) {
-            self.close()?;
-            let path = self.root.join(file_name(period, shard.1));
+        let path = self
+            .root
+            .join(parts.last().unwrap().name(period, parts.len() - 1));
+        if self.active.as_ref().is_none_or(|(p, _)| p != &path) {
+            self.switch(&path)?;
+        }
+        if self.active.is_none() {
             let part = self
                 .next
                 .partitions
@@ -802,7 +1139,7 @@ impl Transaction<'_> {
                 f.write_all(&header(&self.next.schema)?).map_err(storage)?;
                 part.len = HEADER;
             }
-            self.active = Some((shard, f));
+            self.active = Some((path, f));
         }
         let part = self
             .next
@@ -821,12 +1158,18 @@ impl Transaction<'_> {
         };
         let mut node = Node::write(f, part.len, min, max, 0, data)?;
         node.totals = totals;
-        static HEADERS: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| metadata_enabled("BREAKTEST_DB_COLUMN_INTEGRITY"));
-        if *HEADERS && key.ends_with("/0") {
+        static COLUMN_INTEGRITY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            metadata_enabled("BREAKTEST_DB_COLUMN_INTEGRITY")
+        });
+        if key.ends_with("/0") && *COLUMN_INTEGRITY {
             node.header = header_digest(data);
         }
         part.len = node.at + node.len;
+        if !edges.is_empty() {
+            f.write_all(edges).map_err(storage)?;
+            node.endpoints = Some((edges.len() as u64, hex::encode(Sha256::digest(edges))));
+            part.len += edges.len() as u64;
+        }
         while trees.len() >= FANOUT - 1 && trees[trees.len() - (FANOUT - 1)].depth == node.depth {
             let mut children = trees.split_off(trees.len() - (FANOUT - 1));
             children.push(node);
@@ -852,30 +1195,29 @@ fn compression_workers() -> usize {
         .clamp(1, cpus.min(8))
 }
 
-fn compress(chunk: &Chunk, columns: &segments::Schema) -> Vec<u8> {
+fn compress(chunk: &Chunk, columns: &segments::Schema) -> (Vec<u8>, Option<String>) {
     let ticks: Vec<_> = chunk.times().iter().map(|t| t.to_be_bytes()).collect();
     let mut data = vec![];
     codec::adaptive::write_projected(&mut data, chunk.len(), columns, 3, true, |col, values| {
         if col == 0 {
             values.extend(ticks.iter().map(|t| Some(t.as_slice())));
         } else {
-            // Null cells contribute no bytes. Only a complete fixed-width
-            // column can bypass the offset and nullable reference vectors.
-            if chunk.len() >= 512 && columns[col].1 == "bigint" {
-                let (words, tail) = chunk.packed_column(col).as_chunks::<8>();
-                if tail.is_empty() && words.len() == chunk.len() {
-                    return Some(words);
-                }
+            if columns[col].1 == "bigint"
+                && let Some(words) = chunk.bigint_words(col)
+            {
+                return Some(words);
             }
             values.extend((0..chunk.len()).map(|i| chunk.cell(col, i)));
         }
         None
     });
-    data
+    (data, totals::encode(chunk, columns))
 }
 
-pub(super) mod late;
+mod consolidate;
+mod pipeline;
 mod prepare;
+mod small;
 pub(super) use prepare::prepare_blocks;
 
 // Each helper owns a stripe of blocks. A rendezvous channel limits it to
@@ -885,10 +1227,8 @@ fn compress_ordered(
     chunks: &[Arc<Chunk>],
     columns: &segments::Schema,
     workers: usize,
-    mut write: impl FnMut(&Chunk, &[u8]) -> Result<()>,
+    mut write: impl FnMut(&Chunk, &(Vec<u8>, Option<String>)) -> Result<()>,
 ) -> Result<()> {
-    // A group may mix producer-prepared blocks with ordinary small appends.
-    // Keep the original order and never recompress a staged block on retry.
     if chunks.iter().any(|chunk| chunk.encoded.get().is_some()) {
         for chunk in chunks {
             if let Some(data) = chunk.encoded.get() {
@@ -941,7 +1281,8 @@ pub(super) fn commit(
         // Directory sync can fail *after* replacement. A retry owns the
         // same frozen buffer under the flush lock. Never truncate the bytes
         // already reachable from the new catalog, even transiently.
-        let disk = Index::read_catalog(&dataset.root, &index.schema)?;
+        let mut disk = Index::read_catalog(&dataset.root, &index.schema)?;
+        disk.widths.clone_from(&index.widths);
         if disk.commits != index.commits {
             if Some(disk.commits) != index.commits.checked_add(1)
                 || disk.checkpoint.as_ref().map(|m| m.seq)
@@ -957,36 +1298,51 @@ pub(super) fn commit(
             return Ok(disk);
         }
     }
+    let next = write_commit(dataset, index.clone(), buffer, &[], Some(index))?;
+    sync_directory(&dataset.root).map_err(storage)?;
+    Ok(next)
+}
+pub(super) fn commit_repaired(
+    dataset: &Dataset,
+    index: Index,
+    buffer: &Buffer,
+    repairs: &[super::repair::Frame],
+) -> Result<Index> {
+    write_commit(dataset, index, buffer, repairs, None)
+}
+
+fn write_batches(
+    dataset: &Dataset,
+    tx: &mut Transaction<'_>,
+    buffer: &Buffer,
+    deferred: bool,
+    small: bool,
+) -> Result<()> {
     let s = &dataset.profile.settings;
-    let mut tx = Transaction {
-        root: &dataset.root,
-        limit: s.max_file_bytes,
-        next: index.clone(),
-        active: None,
-        new_shard: false,
-    };
     let mut tails = std::mem::take(&mut tx.next.tails);
     for (name, chunks) in &buffer.chunks {
         let plan = &dataset.plans[name];
         let key = format!("{name}/0");
         for section in chunks.chunk_by(|a, b| a.period == b.period) {
             let period = section[0].period;
-            let workers = if section.len() > 1
-                && section[0].encoded.get().is_none()
-                && section.iter().map(|c| c.len()).sum::<usize>() >= 8192
-            {
-                compression_workers()
-            } else {
-                1
-            };
-            compress_ordered(section, &plan.columns, workers, |chunk, data| {
-                tx.append_block(
+            if !deferred && small && tx.append_small(name, &key, plan, section, s.max_block_rows)? {
+                continue;
+            }
+            let workers =
+                if section.len() > 1 && section.iter().map(|c| c.len()).sum::<usize>() >= 8192 {
+                    compression_workers()
+                } else {
+                    1
+                };
+            compress_ordered(section, &plan.columns, workers, |chunk, (data, totals)| {
+                tx.append_indexed(
                     period,
                     &key,
                     chunk.min,
                     chunk.max,
                     data,
-                    totals::encode(chunk, &plan.columns),
+                    &[],
+                    totals.clone(),
                 )
             })?;
             if let Some(levels) = &plan.summaries {
@@ -995,13 +1351,16 @@ pub(super) fn commit(
                     section,
                     s.max_block_rows,
                     &mut tails,
-                    |key, rows, columns| tx.block(period, key, rows, columns),
+                    |key, rows, columns, edges| tx.block(period, key, rows, columns, edges),
                 )?;
             }
-            if let Some(grouped) = &plan.grouped {
-                grouped.write(name, section, s.max_block_rows, |key, rows, columns| {
-                    tx.block(period, key, rows, columns)
-                })?;
+            if !deferred && let Some(grouped) = &plan.grouped {
+                grouped.write(
+                    name,
+                    section,
+                    s.max_block_rows,
+                    |key, rows, columns, edges| tx.block(period, key, rows, columns, edges),
+                )?;
             }
             if let Some((dim, val, levels)) = &plan.rollup {
                 let schema = summary_columns();
@@ -1038,22 +1397,68 @@ pub(super) fn commit(
             }
         }
     }
-    tx.close()?;
-    // Existing names are already durable. New ones must reach disk before
-    // replacing a catalog that would otherwise point to missing files.
-    if tx.new_shard {
-        sync_directory(&dataset.root).map_err(storage)?;
-    }
     tx.next.tails = tails;
-    tx.next.commits = index
+    Ok(())
+}
+
+fn write_commit(
+    dataset: &Dataset,
+    mut index: Index,
+    buffer: &Buffer,
+    repairs: &[super::repair::Frame],
+    previous: Option<&Index>,
+) -> Result<Index> {
+    // Every non-incremental transaction must start a fresh chain. In
+    // particular, maintenance can change masks and retire old shards.
+    index.link = None;
+    let s = &dataset.profile.settings;
+    let small = dataset.direct_commit && repairs.is_empty() && small::enabled(buffer);
+    let mut tx = Transaction {
+        root: &dataset.root,
+        limit: s.max_file_bytes,
+        next: index,
+        active: None,
+        parked: (dataset.direct_commit && pipeline::enabled()).then(Vec::new),
+        new_shard: false,
+    };
+    let deferred = tx.defer_grouped(dataset, buffer, previous.is_some())?;
+    for frame in repairs {
+        tx.append_frame(
+            frame.period,
+            &frame.key,
+            frame.lo,
+            frame.hi,
+            &frame.bytes,
+            &frame.endpoints,
+        )?;
+    }
+    for period in buffer
+        .chunks
+        .values()
+        .flatten()
+        .map(|chunk| chunk.period)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        tx.next.record_publication(period);
+    }
+    write_batches(dataset, &mut tx, buffer, deferred, small)?;
+    tx.next.commits = tx
+        .next
         .commits
         .checked_add(1)
         .ok_or("503 container commit overflow")?;
     if let Some(mark) = &buffer.checkpoint {
         tx.next.checkpoint = Some(mark.clone());
     }
-    tx.next.publish(&dataset.root)?;
-    Ok(tx.next)
+    if dataset.direct_commit
+        && buffer.count <= 16_384
+        && let Some(old) = previous
+        && tx.next.changes.is_empty()
+        && dataset.direct_delta
+    {
+        delta::append(old, &mut tx)?;
+    }
+    tx.finish(small)
 }
 
 #[cfg(test)]
@@ -1086,7 +1491,7 @@ mod tests {
         let encode = |workers| {
             let mut blocks = vec![];
             compress_ordered(&chunks, &schema, workers, |chunk, data| {
-                blocks.push((chunk.min, chunk.max, data.to_vec()));
+                blocks.push((chunk.min, chunk.max, data.clone()));
                 Ok(())
             })
             .unwrap();
@@ -1108,18 +1513,316 @@ mod tests {
             assert_eq!(count, 2);
             assert_eq!(encode(workers), serial);
         }
-        prepare_blocks(&chunks[..19], &schema).unwrap();
-        assert_eq!(encode(3), serial);
-        prepare_blocks(&chunks[19..], &schema).unwrap();
-        assert_eq!(encode(3), serial);
-        // Even a partially filled encoded tail must remain immutable.
-        let more =
-            buffer::prepare(&plans["check"], vec![vec![json!(1), json!("extra")]], false).unwrap();
-        buffer::append(&mut chunks, more, 512);
-        assert_eq!(chunks.len(), 21);
-        assert_eq!(chunks.last().unwrap().len(), 1);
+    }
+}
+
+// A compacted shard gets a new name. Readers holding the old catalog can
+// complete even after publication. Only an explicit offline purge unlinks it.
+impl Dataset {
+    pub(super) fn compact(&self, index: &Index, bytes: &[u8]) -> Result<serde_json::Value> {
+        let q: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "400 JSON")?;
+        if q.get("consolidate_grouped").is_some() {
+            return self.consolidate_grouped(index, bytes);
+        }
+        if q == json!({"purge_retired":true,"readers_stopped":true}) {
+            if index.retired.is_empty() {
+                return Ok(json!({"unlinked_bytes":0}));
+            }
+            let mut next = index.clone();
+            // A retry after a failed directory sync must make the new catalog
+            // durable before removing any file referenced by its predecessor.
+            sync_directory(&self.root).map_err(storage)?;
+            let mut removed = 0;
+            for name in next.retired.drain(..) {
+                let path = self.root.join(name);
+                if path.try_exists().map_err(storage)? {
+                    removed += path.metadata().map_err(storage)?.len();
+                    fs::remove_file(path).map_err(storage)?;
+                }
+            }
+            self.publish_compaction(next)?;
+            return Ok(json!({"unlinked_bytes":removed}));
+        }
+        let adaptive = q == json!({"confirm":true,"adaptive":true});
+        if !adaptive && q != json!({"confirm":true}) {
+            return Err("400 compact confirmation required".into());
+        }
+        let mut next = index.clone();
+        let mut written = 0;
+        let mut retired = 0;
+        let mut skipped = 0;
+        let mut dropped = Vec::new();
+        let mut attempted = 0u64;
+        let mut repacker = (!adaptive)
+            .then(codec::adaptive::project::Repacker::new)
+            .transpose()
+            .map_err(storage)?;
+        let mut saved = 0u64;
+        for (&period, parts) in &index.partitions {
+            if Part::drop_partition(parts) {
+                for (i, p) in parts.iter().enumerate() {
+                    next.retired.push(p.name(period, i));
+                    retired += p.len;
+                }
+                next.partitions.remove(&period);
+                next.publications.remove(&period);
+                dropped.push(period);
+                continue;
+            }
+            for (shard, old) in parts
+                .iter()
+                .enumerate()
+                .filter(|(_, part)| !part.deleted.is_empty())
+            {
+                if adaptive && !old.adaptive_candidate() {
+                    skipped += 1;
+                    continue;
+                }
+                let name = old.name(period, shard);
+                let mut source = old.clone();
+                source.replacement = Some(name.clone());
+                let view = Index {
+                    partitions: BTreeMap::from([(period, vec![source])]),
+                    widths: index.widths.clone(),
+                    ..Default::default()
+                };
+                let replacement =
+                    format!("compact-{}-{period}-{shard}.breaktest-db", index.commits);
+                let path = self.root.join(&replacement);
+                let mut f = private_options()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                    .map_err(storage)?;
+                f.write_all(&header(&index.schema)?).map_err(storage)?;
+                let part = Part {
+                    len: HEADER,
+                    replacement: Some(replacement),
+                    ..Default::default()
+                };
+                let mut tx = Transaction {
+                    root: &self.root,
+                    limit: u64::MAX,
+                    next: Index {
+                        schema: index.schema.clone(),
+                        partitions: BTreeMap::from([(period, vec![part])]),
+                        ..Default::default()
+                    },
+                    active: Some((path.clone(), BufWriter::with_capacity(256 << 10, f))),
+                    parked: None,
+                    new_shard: false,
+                };
+                let mut shard_saved = 0;
+                for key in old.trees.keys() {
+                    let (table, _) = key.split_once('/').ok_or("503 invalid stream")?;
+
+                    view.walk(
+                        &self.root,
+                        key,
+                        0,
+                        i64::MAX,
+                        None,
+                        true,
+                        ReadMode::Full,
+                        None,
+                        |_, _, _| true,
+                        |data, deleted, _, node, edges| {
+                            let filtered;
+                            let edges = if !edges.is_empty() && !deleted.is_empty() {
+                                let plan = &self.plans[table.trim_start_matches(['@', '#'])];
+                                let fields = if table.starts_with('#') {
+                                    plan.grouped.as_ref().unwrap().measures.fields.len()
+                                } else {
+                                    plan.summaries.as_ref().unwrap().fields.len()
+                                };
+                                let n = codec::adaptive::project::verified_rows(data)?;
+                                let raw = endpoints::unpack(edges, n, fields)?;
+                                let retained: Vec<_> = raw
+                                    .chunks_exact(fields * endpoints::SIZE)
+                                    .enumerate()
+                                    .filter(|(i, _)| !deleted.has(*i))
+                                    .flat_map(|(_, v)| v.iter().copied())
+                                    .collect();
+                                filtered = endpoints::pack(&retained)?;
+                                &filtered[..]
+                            } else {
+                                edges
+                            };
+                            let encoded;
+                            let (lo, hi, block) = if deleted.is_empty() {
+                                (node.lo, node.hi, data)
+                            } else {
+                                let mut rows = vec![];
+                                let mut i = 0;
+                                codec::read_stream(data, |row| {
+                                    if !deleted.has(i) {
+                                        rows.push(row)
+                                    }
+                                    i += 1;
+                                });
+                                if rows.is_empty() {
+                                    return Ok(());
+                                }
+                                let schema = super::repair::schema(
+                                    &self.plans[table.trim_start_matches(['@', '#'])],
+                                    key,
+                                )?;
+                                let (lo, hi, bytes) = Transaction::encode_block(&rows, &schema);
+                                encoded = bytes;
+                                (lo, hi, encoded.as_slice())
+                            };
+                            let block = if let Some(pack) = &mut repacker {
+                                let packed = pack.repack(block)?;
+                                shard_saved += (block.len() - packed.len()) as u64;
+                                packed
+                            } else {
+                                block
+                            };
+                            tx.append_indexed(
+                                period,
+                                key,
+                                lo,
+                                hi,
+                                block,
+                                edges,
+                                if deleted.is_empty() {
+                                    node.totals.clone()
+                                } else {
+                                    None
+                                },
+                            )
+                        },
+                    )?;
+                }
+                tx.close()?;
+                let new = tx.next.partitions.remove(&period).unwrap().pop().unwrap();
+                attempted += new.len;
+                // Sparse deletion can destroy regular strides and repeated sequences.
+                // Discard a losing candidate without retiring its masks or offsets.
+                let smaller = new.len < old.len;
+                #[cfg(unix)]
+                let smaller = smaller && {
+                    use std::os::unix::fs::MetadataExt;
+                    path.metadata().map_err(storage)?.blocks()
+                        <= self.root.join(&name).metadata().map_err(storage)?.blocks()
+                };
+                if !smaller {
+                    fs::remove_file(path).map_err(storage)?;
+                    skipped += 1;
+                    continue;
+                }
+                saved += shard_saved;
+                written += new.len;
+                retired += old.len;
+                next.partitions.get_mut(&period).unwrap()[shard] = new;
+                next.retired.push(name);
+            }
+        }
+        if retired > 0 {
+            self.publish_compaction(next)?;
+        }
+        Ok(
+            json!({"recompressed_bytes_saved":saved,"net_shard_bytes":retired-written,"bytes_written":attempted,"bytes_published":written,"bytes_retired":retired,"partitions_dropped":dropped,"shards_skipped":skipped}),
+        )
+    }
+    fn publish_compaction(&self, mut next: Index) -> Result<()> {
+        next.link = None;
+        next.commits += 1;
+        sync_directory(&self.root).map_err(storage)?;
+        next.publish(&self.root)?;
+        self.state.lock().unwrap().index = Some(Arc::new(next));
+        sync_directory(&self.root).map_err(storage)
     }
 }
 
 #[cfg(test)]
 mod recovery;
+
+#[cfg(feature = "server")]
+impl Index {
+    // Count raw leaves without decoding values. Cache immutable subtree totals
+    // by digest only when there are no deletion masks in the shard.
+    pub(super) fn live_rows(&self, root: &Path, cache: &mut BTreeMap<String, u64>) -> Result<u64> {
+        fn count(
+            f: &mut File,
+            part: &Part,
+            node: &Node,
+            cache: &mut BTreeMap<String, u64>,
+        ) -> Result<u64> {
+            if node.at < HEADER
+                || node.len > MAX_FRAME
+                || node.at.checked_add(node.len).is_none_or(|n| n > part.len)
+                || node.depth > 16
+            {
+                return Err(storage("invalid metrics extent"));
+            }
+            if part.deleted.is_empty()
+                && let Some(n) = cache.get(&node.digest)
+            {
+                return Ok(*n);
+            }
+            f.seek(SeekFrom::Start(node.at)).map_err(storage)?;
+            let n = if node.depth == 0 {
+                if part.deleted.get(&node.at).is_some_and(Vec::is_empty) {
+                    return Ok(0);
+                }
+                let mut header = [0; 8];
+                f.read_exact(&mut header).map_err(storage)?;
+                let n = codec::adaptive::project::verified_rows(&header)?;
+                let hidden: usize = part
+                    .deleted
+                    .get(&node.at)
+                    .into_iter()
+                    .flatten()
+                    .map(|b| b.count_ones() as usize)
+                    .sum();
+                n.checked_sub(hidden).ok_or("503 invalid metrics mask")? as u64
+            } else {
+                let mut data = vec![0; node.len as usize];
+                f.read_exact(&mut data).map_err(storage)?;
+                if hex::encode(Sha256::digest(&data)) != node.digest {
+                    return Err(storage("invalid index checksum"));
+                }
+                let children: Vec<Node> = serde_json::from_slice(&data).map_err(storage)?;
+                if children.len() != FANOUT
+                    || children
+                        .iter()
+                        .any(|c| c.depth != node.depth - 1 || c.at >= node.at)
+                {
+                    return Err(storage("invalid metrics index"));
+                }
+                let mut sum = 0;
+                for child in children {
+                    sum += count(f, part, &child, cache)?;
+                }
+                sum
+            };
+            if part.deleted.is_empty() {
+                if cache.len() >= 65536 {
+                    cache.clear();
+                }
+                cache.insert(node.digest.clone(), n);
+            }
+            Ok(n)
+        }
+        let mut rows = 0;
+        for (&period, parts) in &self.partitions {
+            for (shard, part) in parts.iter().enumerate() {
+                let mut f = File::open(root.join(part.name(period, shard))).map_err(storage)?;
+                for (key, nodes) in &part.trees {
+                    if key.ends_with("/0") {
+                        for node in nodes {
+                            rows += count(&mut f, part, node, cache)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
+include!("container/analytical.rs");
+
+pub(super) mod late;

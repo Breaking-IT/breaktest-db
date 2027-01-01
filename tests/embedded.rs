@@ -1,3 +1,4 @@
+#![cfg(any(feature = "breaktest", not(feature = "generic")))]
 //! Exercise the public API without relying on any private engine types.
 use breaktest_db::Embedded;
 use serde_json::json;
@@ -45,72 +46,10 @@ fn populated_run_survives_embedded_reopen() {
             .unwrap_err();
         assert!(err.contains("400"), "{table}: {err}");
     }
-    let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
-    for (time, success, elapsed) in [(1_i64, true, 12_i32), (2, false, 900)] {
-        let cells: &[&[u8]] = &[
-            &time.to_be_bytes(),
-            b"example",
-            b"here",
-            b"visit",
-            b"GET",
-            &[success as u8],
-            &1_i32.to_be_bytes(),
-            &4_i32.to_be_bytes(),
-            if success { b"200" } else { b"500" },
-            &0_i32.to_be_bytes(),
-            &1_i32.to_be_bytes(),
-            &elapsed.to_be_bytes(),
-        ];
-        body.extend_from_slice(&(cells.len() as i16).to_be_bytes());
-        for cell in cells {
-            body.extend_from_slice(&(cell.len() as i32).to_be_bytes());
-            body.extend_from_slice(cell);
-        }
-    }
-    #[cfg(feature = "run-sql")]
-    {
-        body.extend_from_slice(b"\xff\xff\r\n--b\r\nX-Table: public.transactions\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0");
-        let cells: &[&[u8]] = &[
-            &3_i64.to_be_bytes(),
-            b"example",
-            b"here",
-            b"visit",
-            &[1],
-            &1_i32.to_be_bytes(),
-            &4_i32.to_be_bytes(),
-            &33_i32.to_be_bytes(),
-        ];
-        body.extend_from_slice(&(cells.len() as i16).to_be_bytes());
-        for cell in cells {
-            body.extend_from_slice(&(cell.len() as i32).to_be_bytes());
-            body.extend_from_slice(cell);
-        }
-    }
-    body.extend_from_slice(b"\xff\xff\r\n--b--\r\n");
-    let compressed = zstd::bulk::compress(&body, 1).unwrap();
+    let compressed = request_batch("example", &[(1, true, 12), (2, false, 900)]);
     store
         .dispatch("/runs/example/ingest/batch", &headers, &compressed)
         .unwrap();
-    #[cfg(feature = "run-sql")]
-    {
-        assert_eq!(
-            store.admin("/runs/active", &json!({})).unwrap()["runs"][0]["run_id"],
-            "example"
-        );
-        assert!(
-            store.admin("/runs/list", &json!({})).unwrap()["runs"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(store.dispatch("/runs/active", &headers, b"{}").is_err());
-        assert!(
-            store
-                .dispatch("/runs/example/sql", &headers, b"{}")
-                .is_err()
-        );
-        check_run_sql(&store);
-    }
     store
         .dispatch("/runs/example/finish", &headers, &[])
         .unwrap();
@@ -137,142 +76,125 @@ fn populated_run_survives_embedded_reopen() {
         .unwrap();
     assert_eq!(query["requests"], requests);
     assert_eq!(query["transactions"], transactions);
-    #[cfg(feature = "run-sql")]
-    {
-        assert_eq!(
-            reader.admin("/runs/active", &json!({})).unwrap()["runs"],
-            json!([])
-        );
-        check_run_sql(&reader);
-        let sql = |q: &str| reader.admin("/runs/example/sql", &json!({"sql":q}));
-        assert!(
-            reader
-                .dispatch("/runs/example/sql", &headers, b"{}")
-                .is_err()
-        );
-        assert_eq!(
-            sql("SHOW VALUES sampler_name FROM requests_raw").unwrap()["rows"],
-            json!([["GET"]])
-        );
-        assert_eq!(
-            sql("SELECT response_time FROM requests_raw ORDER BY response_time DESC LIMIT 1")
-                .unwrap()["rows"],
-            json!([[900]])
-        );
-        assert_eq!(
-            sql("DESCRIBE requests_raw").unwrap()["rows"][0][1],
-            "timestamp_us"
-        );
-        assert_eq!(
-            sql("SELECT time,response_time FROM requests_raw ORDER BY time DESC LIMIT 1").unwrap()
-                ["rows"],
-            json!([[946684800000002_i64, 900]])
-        );
-        assert_eq!(sql("SELECT sampler_name,count(*),avg(response_time),min(response_time),max(response_time),sum(response_time) FROM requests_raw WHERE sampler_name IN ('GET','POST') GROUP BY sampler_name").unwrap()["rows"], json!([["GET",2,456.0,12,900,912]]));
-        assert_eq!(sql("SELECT response_time FROM requests_raw WHERE time >= '2000-01-01T00:00:00.000002Z' AND NOT success = true AND response_time > 100").unwrap()["rows"], json!([[900]]));
-        assert_eq!(
-            sql("SELECT transaction_name, count(*), avg(response_time) FROM transactions WHERE success=true GROUP BY transaction_name").unwrap()["rows"],
-            json!([["visit",1,33.0]])
-        );
-        assert_eq!(
-            sql("SELECT count(*), avg(response_time) FROM requests_raw WHERE time < 5").unwrap()["rows"],
-            json!([[0, null]])
-        );
-        for q in [
-            "DROP TABLE requests_raw",
-            "SELECT * FROM other",
-            "SELECT * FROM requests_raw; DROP DATABASE example",
-            "SELECT * FROM requests_raw LIMIT 10001",
-        ] {
-            assert!(sql(q).is_err());
-        }
+    let compare = json!({"baseline_run_id":"example","start_us":0,"end_us":1000000,"baseline_start_us":0,"baseline_end_us":1000000,"bucket_us":1000000});
+    // Reject invalid primary IDs before parsing the comparison or dispatching a query.
+    for id in ["", "..", "bad.id", &"x".repeat(65)] {
+        let path = format!("/runs/{id}/compare");
+        assert_eq!(reader.admin(&path, &json!({})).unwrap_err(), "400 run id");
     }
+    let mut invalid = compare.clone();
+    invalid["baseline_run_id"] = json!("..");
+    assert!(
+        reader
+            .admin("/runs/example/compare", &invalid)
+            .unwrap_err()
+            .starts_with("400")
+    );
+    let paired = reader.admin("/runs/example/compare", &compare).unwrap();
+    assert_eq!(paired["rows"][0][3], 2);
+    assert_eq!(paired["rows"][0][4], 2);
+    assert_eq!(paired["rows"][0][9], 0.0);
+    assert_eq!(paired["rows"][0][10], 0.0);
     drop(reader);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(feature = "run-sql")]
-fn check_run_sql(db: &Embedded) {
-    let sql = |q: &str| db.admin("/runs/example/sql", &json!({"sql":q})).unwrap()["rows"].clone();
-    let query = "SELECT time_bucket('1s', time) AS t, count(*), count(response_time), sum(response_time), avg(response_time), min(response_time), max(response_time) FROM requests_raw";
-    let result = db
-        .admin(
-            "/runs/example/sql",
-            &json!({"sql":format!("{query} GROUP BY t")}),
+fn request_batch(run: &str, samples: &[(i64, bool, i32)]) -> Vec<u8> {
+    let mut body = b"--b\r\nX-Table: public.requests_raw\r\nX-Format: binary\r\n\r\nPGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0".to_vec();
+    for (time, success, elapsed) in samples.iter().copied() {
+        let cells: &[&[u8]] = &[
+            &time.to_be_bytes(),
+            run.as_bytes(),
+            b"here",
+            b"visit",
+            b"GET",
+            &[success as u8],
+            &1_i32.to_be_bytes(),
+            &4_i32.to_be_bytes(),
+            if success { b"200" } else { b"500" },
+            &0_i32.to_be_bytes(),
+            &1_i32.to_be_bytes(),
+            &elapsed.to_be_bytes(),
+        ];
+        body.extend_from_slice(&(cells.len() as i16).to_be_bytes());
+        for cell in cells {
+            body.extend_from_slice(&(cell.len() as i32).to_be_bytes());
+            body.extend_from_slice(cell);
+        }
+    }
+    body.extend_from_slice(b"\xff\xff\r\n--b--\r\n");
+    zstd::bulk::compress(&body, 1).unwrap()
+}
+
+#[test]
+fn compare_shifted_windows_across_open_and_closed_seconds() {
+    let dir = std::env::temp_dir().join(format!("bt-compare-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = Embedded::open(&dir, "local-admin".repeat(4), false).unwrap();
+    let producer = "producer".repeat(6);
+    let query = json!({"baseline_run_id":"old", "start_us":1_000_000, "end_us":5_000_000,
+        "baseline_start_us":4_000_000, "baseline_end_us":8_000_000, "bucket_us":2_000_000});
+    let compare = || db.admin("/runs/new/compare", &query).unwrap();
+    for (name, samples, watermark) in [
+        ("old", vec![(4_000_100, true, 10)], 5_000_000),
+        (
+            "new",
+            vec![
+                (100, true, 500),
+                (1_000_100, true, 10),
+                (1_000_200, true, 20),
+                (2_000_100, true, 30),
+                (3_000_100, true, 50),
+                (5_000_100, true, 900),
+            ],
+            2_000_000,
+        ),
+    ] {
+        let run = db
+            .admin(
+                "/runs/create",
+                &json!({"run_id":name,"source_tokens":[producer],"origin_us":0}),
+            )
+            .unwrap();
+        let headers = HashMap::from([
+            ("authorization".into(), format!("Bearer {producer}")),
+            (
+                "x-incarnation".into(),
+                run["incarnation"].as_str().unwrap().into(),
+            ),
+            ("x-sequence".into(), "1".into()),
+            ("x-watermark-us".into(), watermark.to_string()),
+            ("content-type".into(), "multipart/mixed; boundary=b".into()),
+        ]);
+        db.dispatch(
+            &format!("/runs/{name}/ingest/batch"),
+            &headers,
+            &request_batch(name, &samples),
         )
         .unwrap();
-    assert_eq!(result["plan"]["source"], "aggregate_state");
-    assert_eq!(result["plan"]["matched_rows"], 2);
-    let grouped = db.admin("/runs/example/sql", &json!({"sql":"SELECT transaction_name,count(*),avg(response_time) FROM requests_raw WHERE sampler_name IN ('GET','POST') AND transaction_name='visit' GROUP BY transaction_name"})).unwrap();
-    assert_eq!(grouped["plan"]["source"], "aggregate_state");
-    assert_eq!(grouped["rows"], json!([["visit", 2, 456.0]]));
-    assert_eq!(
-        sql("SELECT count(*), avg(response_time) FROM requests_raw WHERE sampler_name='absent'"),
-        json!([[0, null]])
-    );
-    assert_eq!(
-        result["rows"],
-        json!([[946684800000000_i64, 2, 2, 912, 456.0, 12, 900]])
-    );
-    assert_eq!(
-        result["rows"],
-        sql(&format!("{query} WHERE response_time >= 0 GROUP BY t"))
-    );
-    assert_eq!(
-        sql("SELECT count(*),avg(response_time) FROM requests_raw WHERE time < 946684800000002"),
-        json!([[1, 12.0]])
-    );
-    let mut result = sql(
-        "SELECT time_bucket('1s', time) AS bucket, sampler_name, count(*), avg(response_time), percentile(response_time,0.5), percentile_cont(0.95) WITHIN GROUP (ORDER BY response_time) FROM requests_raw GROUP BY bucket,sampler_name",
-    );
-    let p95 = result[0]
-        .as_array_mut()
-        .unwrap()
-        .pop()
-        .unwrap()
-        .as_f64()
-        .unwrap();
-    assert!((p95 - 855.6).abs() < 1e-10);
-    assert_eq!(
-        result,
-        json!([[946684800000000_i64, "GET", 2, 456.0, 456.0]])
-    );
-    assert_eq!(
-        sql(
-            "SELECT time_bucket('2us', time) AS t, count(*) FROM requests_raw GROUP BY t ORDER BY t"
-        ),
-        json!([[946684800000000_i64, 1], [946684800000002_i64, 1]])
-    );
-    assert_eq!(
-        sql("SELECT time_bucket('2us', time, '1us') AS t, count(*) FROM requests_raw GROUP BY 1"),
-        json!([[946684800000001_i64, 2]])
-    );
-    assert_eq!(
-        sql(
-            "SELECT sampler_name, response_time FROM requests_raw WHERE sampler_name IN ('GET','POST') AND success = false"
-        ),
-        json!([["GET", 900]])
-    );
-    assert_eq!(
-        sql("SELECT percentile(response_time,0), percentile(response_time,1) FROM requests_raw"),
-        json!([[12.0, 900.0]])
-    );
-    assert_eq!(
-        sql("SELECT percentile(response_time,0.95) FROM requests_raw WHERE sampler_name='absent'"),
-        json!([[null]])
-    );
-    assert_eq!(
-        sql(
-            "SELECT transaction_name,percentile(response_time,0.99) FROM transactions GROUP BY transaction_name"
-        ),
-        json!([["visit", 33.0]])
-    );
-    for q in [
-        "SELECT percentile(response_time,1.1) FROM requests_raw",
-        "SELECT percentile(sampler_name,0.1) FROM requests_raw",
-        "SELECT time_bucket('0s',time),count(*) FROM requests_raw GROUP BY time",
-        "SELECT time_bucket('1s',time),count(*) FROM requests_raw",
-    ] {
-        assert!(db.admin("/runs/example/sql", &json!({"sql":q})).is_err());
+        if name == "new" {
+            let live = compare();
+            assert_eq!(live["coverage"]["sealed"], false);
+            assert_eq!(live["baseline_coverage"]["sealed"], true);
+            assert_eq!(
+                live["rows"],
+                json!([
+                    [0, "GET", "visit", 3, 1, 0, 0, 20.0, 10.0, 10.0, 100.0],
+                    [
+                        2_000_000, "GET", "visit", 1, null, 0, null, 50.0, null, null, null
+                    ]
+                ])
+            );
+        }
+        db.dispatch(&format!("/runs/{name}/finish"), &headers, &[])
+            .unwrap();
+        db.admin(&format!("/runs/{name}/finalize"), &json!({}))
+            .unwrap();
     }
+    let sealed = compare();
+    assert_eq!(sealed["coverage"]["sealed"], true);
+    assert_eq!(sealed["rows"][0][7], 20.0);
+    assert_eq!(sealed["rows"][1][3], 1);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

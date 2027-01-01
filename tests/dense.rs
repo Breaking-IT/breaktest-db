@@ -46,6 +46,24 @@ fn dense_interoperability() {
     w.admin("/datasets/test/flush", &json!({})).unwrap();
     drop(w);
     assert_eq!(read(4, 6), [rows[1], (5, [7.25, 8.])]);
+    let w = open(false);
+    let p = w
+        .admin(
+            "/datasets/test/delete",
+            &json!({"tables":["p"],"filters":[["x","eq",12.5]],"dry_run":true}),
+        )
+        .unwrap();
+    assert_eq!(p["total"], 1);
+    w.admin(
+        "/datasets/test/delete",
+        &json!({"confirmation":p["confirmation"],"dry_run":false}),
+    )
+    .unwrap();
+    assert_eq!(read(1, 6), [rows[0], (5, [7.25, 8.])]);
+    w.admin("/datasets/test/compact", &json!({"confirm":true}))
+        .unwrap();
+    assert!(read(1, 4)[0].1[1].is_sign_negative());
+    drop(w);
     drop(r);
     std::fs::remove_dir_all(dir).unwrap();
 }

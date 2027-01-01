@@ -238,7 +238,7 @@ impl Parser {
         };
         if explain {
             if aggregate {
-                aggregate::validate_sql(plan, &q, &proj.dims)?;
+                analytics::validate_sql(plan, &q, &proj.dims)?;
             } else {
                 raw_selection::Selection::new(plan, &q, false)?;
             }
@@ -290,7 +290,7 @@ impl Parser {
             && offset == 0
             && canonical(&items, &labels, &proj, &q)
         {
-            return rel.data.aggregate(&q, wire);
+            return rel.data.analytics(&q, wire);
         }
         // A time-first subset in storage order can be decoded directly into
         // the final layout. Exclude expressions, windows and ranked reads.
@@ -315,7 +315,7 @@ impl Parser {
         }
         let mut result = if aggregate {
             if native {
-                rel.data.aggregate(&q, None)?
+                rel.data.analytics(&q, None)?
             } else {
                 rel.data
                     .sql_scan(rel.table, &q, &proj.dims, &filters, &proj.scales)?
@@ -342,7 +342,7 @@ impl Parser {
                 None
             };
             if native && keep.is_none() {
-                rel.data.query(rel.table, &q)?
+                rel.data.analytical_query(rel.table, &q)?
             } else {
                 rel.raw(
                     &q,

@@ -1,6 +1,9 @@
 //! Optional format-3 calendar streams for ad hoc aggregates. Each field has
 //! one independent BTC4 column. The atomic catalog publishes them with raw rows.
 use super::{Result, buffer::Chunk, segments::Schema, time::Time};
+mod accumulate;
+pub(super) mod endpoints;
+pub(super) use accumulate::Accumulator;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -84,7 +87,31 @@ impl Spec {
     }
 }
 
-pub(super) use crate::engine::aggregate::Summary as Stats;
+#[derive(Default)]
+pub(super) struct Stats<T> {
+    pub endpoints: endpoints::Pair,
+    pub count: u64,
+    // Float sums can continue the last committed accumulator. Counts and
+    // extrema always describe only this fragment.
+    pub prior: u64,
+    pub sum: T,
+    pub min: T,
+    pub max: T,
+}
+
+impl<T: Copy + PartialOrd + std::ops::AddAssign> Stats<T> {
+    fn push(&mut self, x: T, time: i64, data: &[u8]) {
+        self.endpoints.observe(time, data, self.count == 0);
+        self.sum += x;
+        if self.count == 0 || x < self.min {
+            self.min = x;
+        }
+        if self.count == 0 || x > self.max {
+            self.max = x;
+        }
+        self.count += 1;
+    }
+}
 
 pub(super) enum Partial {
     Integer(Stats<i128>),
@@ -92,28 +119,36 @@ pub(super) enum Partial {
 }
 
 impl Kind {
-    fn empty(self) -> Partial {
+    pub(super) fn empty(self) -> Partial {
         match self {
             Kind::F32 | Kind::F64 => Partial::Float(Stats::default()),
             _ => Partial::Integer(Stats::default()),
         }
     }
 
-    fn push(self, state: &mut Partial, data: &[u8]) {
+    pub(super) fn push(self, state: &mut Partial, time: i64, data: &[u8]) {
         match state {
-            Partial::Integer(s) => s.push(match self {
-                Kind::I16 => i16::from_be_bytes(data.try_into().unwrap()) as i128,
-                Kind::I32 => i32::from_be_bytes(data.try_into().unwrap()) as i128,
-                Kind::I64 => i64::from_be_bytes(data.try_into().unwrap()) as i128,
-                Kind::U32 => u32::from_be_bytes(data.try_into().unwrap()) as i128,
-                Kind::U64 => u64::from_be_bytes(data.try_into().unwrap()) as i128,
-                _ => unreachable!(),
-            }),
-            Partial::Float(s) => s.push(match self {
-                Kind::F32 => f32::from_be_bytes(data.try_into().unwrap()) as f64,
-                Kind::F64 => f64::from_be_bytes(data.try_into().unwrap()),
-                _ => unreachable!(),
-            }),
+            Partial::Integer(s) => s.push(
+                match self {
+                    Kind::I16 => i16::from_be_bytes(data.try_into().unwrap()) as i128,
+                    Kind::I32 => i32::from_be_bytes(data.try_into().unwrap()) as i128,
+                    Kind::I64 => i64::from_be_bytes(data.try_into().unwrap()) as i128,
+                    Kind::U32 => u32::from_be_bytes(data.try_into().unwrap()) as i128,
+                    Kind::U64 => u64::from_be_bytes(data.try_into().unwrap()) as i128,
+                    _ => unreachable!(),
+                },
+                time,
+                data,
+            ),
+            Partial::Float(s) => s.push(
+                match self {
+                    Kind::F32 => f32::from_be_bytes(data.try_into().unwrap()) as f64,
+                    Kind::F64 => f64::from_be_bytes(data.try_into().unwrap()),
+                    _ => unreachable!(),
+                },
+                time,
+                data,
+            ),
         }
     }
 
@@ -130,6 +165,7 @@ impl Kind {
         let value = match self {
             Kind::F32 | Kind::F64 => Partial::Float(Stats {
                 count,
+                endpoints: Default::default(),
                 sum: f64::from_be_bytes(take(&mut src)?),
                 min: f64::from_be_bytes(take(&mut src)?),
                 max: f64::from_be_bytes(take(&mut src)?),
@@ -141,6 +177,7 @@ impl Kind {
             }),
             _ => Partial::Integer(Stats {
                 count,
+                endpoints: Default::default(),
                 sum: i128::from_be_bytes(take(&mut src)?),
                 min: i128::from_be_bytes(take(&mut src)?),
                 max: i128::from_be_bytes(take(&mut src)?),
@@ -155,9 +192,10 @@ impl Kind {
 }
 
 impl Partial {
-    fn encode(self) -> Vec<u8> {
+    pub(super) fn encode(self, endpoints: &mut Vec<u8>) -> Vec<u8> {
         match self {
             Self::Float(s) => {
+                s.endpoints.write(endpoints);
                 let mut out = Vec::with_capacity(if s.prior == 0 { 32 } else { 40 });
                 out.extend(s.count.to_be_bytes());
                 for value in [s.sum, s.min, s.max] {
@@ -169,6 +207,7 @@ impl Partial {
                 out
             }
             Self::Integer(s) => {
+                s.endpoints.write(endpoints);
                 let mut out = Vec::with_capacity(56);
                 out.extend(s.count.to_be_bytes());
                 for value in [s.sum, s.min, s.max] {
@@ -223,19 +262,11 @@ impl Levels {
         chunks: &[Arc<Chunk>],
         max_rows: usize,
         tails: &mut Tails,
-        mut emit: impl FnMut(&str, &[crate::Row], &Schema) -> Result<()>,
+        mut emit: impl FnMut(&str, &[crate::Row], &Schema, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let mut schema = vec![
-            ("time".into(), "timestamp with time zone".into()),
-            ("rows".into(), "bigint".into()),
-        ];
-        schema.extend(
-            self.fields
-                .iter()
-                .map(|(i, _)| (i.to_string(), "binary".into())),
-        );
+        let schema = self.schema();
         // Bound memory even for sparse data and a very wide table.
-        let limit = max_rows.min((4 << 20) / (128 + 96 * self.fields.len()));
+        let limit = max_rows.min((4 << 20) / (128 + 160 * self.fields.len()));
         for &width in &self.widths {
             let stream = format!("@{name}/{width}");
             let period = chunks[0].period;
@@ -245,6 +276,7 @@ impl Levels {
             let mut drain = |groups: &mut BTreeMap<i64, Bucket>, tail: &mut Option<Arc<Tail>>| {
                 let (&time, bucket) = groups.last_key_value().unwrap();
                 *tail = Some(Arc::new(Tail::from_bucket(period, time, bucket)));
+                let mut edges = Vec::new();
                 let rows: Vec<_> = std::mem::take(groups)
                     .into_iter()
                     .map(|(tick, bucket)| {
@@ -252,11 +284,16 @@ impl Levels {
                             Some(tick.to_be_bytes().to_vec()),
                             Some(bucket.rows.to_be_bytes().to_vec()),
                         ];
-                        row.extend(bucket.states.into_iter().map(|s| Some(s.encode())));
+                        row.extend(
+                            bucket
+                                .states
+                                .into_iter()
+                                .map(|s| Some(s.encode(&mut edges))),
+                        );
                         row
                     })
                     .collect();
-                emit(&stream, &rows, &schema)
+                emit(&stream, &rows, &schema, &edges)
             };
             for chunk in chunks {
                 for (i, &tick) in chunk.times().iter().enumerate() {
@@ -281,7 +318,7 @@ impl Levels {
                     b.rows += 1;
                     for (&(col, kind), state) in self.fields.iter().zip(&mut b.states) {
                         if let Some(cell) = chunk.cell(col, i) {
-                            kind.push(state, cell);
+                            kind.push(state, tick, cell);
                         }
                     }
                 }
@@ -310,7 +347,7 @@ pub(super) struct GroupedSpec {
 pub(super) struct GroupedLevels {
     pub dimensions: Vec<usize>,
     pub measures: Levels,
-    schema: Schema,
+    pub(super) schema: Schema,
 }
 
 pub(super) fn dimensions(names: &[String], columns: &Schema) -> Result<Vec<usize>> {
@@ -378,7 +415,7 @@ impl GroupedLevels {
         name: &str,
         chunks: &[Arc<Chunk>],
         max_rows: usize,
-        mut emit: impl FnMut(&str, &[crate::Row], &Schema) -> Result<()>,
+        mut emit: impl FnMut(&str, &[crate::Row], &Schema, &[u8]) -> Result<()>,
     ) -> Result<()> {
         for &width in &self.measures.widths {
             let stream = format!("#{name}/{width}");
@@ -387,6 +424,7 @@ impl GroupedLevels {
             let mut drain = |groups: &mut Groups<'_>| {
                 let mut entries: Vec<_> = groups.drain().collect();
                 entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                let mut edges = Vec::new();
                 let rows: Vec<_> = entries
                     .into_iter()
                     .map(|((tick, dims), bucket)| {
@@ -395,11 +433,20 @@ impl GroupedLevels {
                             Some(bucket.rows.to_be_bytes().to_vec()),
                         ];
                         row.extend(dims.into_iter().map(|v| v.map(<[u8]>::to_vec)));
-                        row.extend(bucket.states.into_iter().map(|s| Some(s.encode())));
+                        row.extend(
+                            bucket
+                                .states
+                                .into_iter()
+                                .map(|s| Some(s.encode(&mut edges))),
+                        );
                         row
                     })
                     .collect();
-                emit(&stream, &rows, &self.schema)
+                let stride = self.measures.fields.len() * endpoints::SIZE;
+                for (block, data) in rows.chunks(max_rows).zip(edges.chunks(max_rows * stride)) {
+                    emit(&stream, block, &self.schema, data)?;
+                }
+                Ok::<_, String>(())
             };
             // Borrow the dimension bytes from the frozen buffer. Allocate keys
             // and accumulators once per distinct tuple, not once per sample.
@@ -415,7 +462,7 @@ impl GroupedLevels {
                         b
                     } else {
                         bytes += 128
-                            + 96 * self.measures.fields.len()
+                            + 160 * self.measures.fields.len()
                             + key
                                 .1
                                 .iter()
@@ -434,10 +481,14 @@ impl GroupedLevels {
                     b.rows += 1;
                     for (&(col, kind), state) in self.measures.fields.iter().zip(&mut b.states) {
                         if let Some(cell) = chunk.cell(col, i) {
-                            kind.push(state, cell);
+                            kind.push(state, tick, cell);
                         }
                     }
-                    if groups.len() >= max_rows || bytes >= 4 << 20 {
+                    // A small physical block size should not split one
+                    // reduction into independent floating point sums. Keep
+                    // borrowing keys until the existing memory bound, then
+                    // emit sorted blocks respecting the physical row limit.
+                    if bytes >= 4 << 20 {
                         drain(&mut groups)?;
                         bytes = 0;
                     }
@@ -448,5 +499,48 @@ impl GroupedLevels {
             }
         }
         Ok(())
+    }
+}
+
+impl Levels {
+    pub(super) fn schema(&self) -> Schema {
+        let mut schema = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("rows".into(), "bigint".into()),
+        ];
+        schema.extend(
+            self.fields
+                .iter()
+                .map(|(i, _)| (i.to_string(), "binary".into())),
+        );
+        schema
+    }
+}
+
+/// A suffix of committed raw blocks whose grouped summaries can be built
+/// together. Only the watermark and bounds go on disk. The writer can cache
+/// either immutable chunks or their reduction. Readers only use committed data.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Deferred {
+    pub table: String,
+    pub period: u32,
+    pub first: (usize, u64),
+    pub lo: i64,
+    pub hi: i64,
+    pub rows: usize,
+    pub bytes: usize,
+    pub blocks: usize,
+    #[serde(skip)]
+    pub chunks: Vec<Arc<Chunk>>,
+    #[serde(skip)]
+    pub accumulator: Option<Arc<std::sync::Mutex<Option<Accumulator>>>>,
+}
+
+impl Deferred {
+    // Writers serialize publication. Consume the previous view's cache before
+    // modifying it and install a fresh slot only in the candidate view. On a
+    // failed commit the old slot stays empty, forcing recovery from raw frames.
+    pub fn take_accumulator(&self) -> Option<Accumulator> {
+        self.accumulator.as_ref()?.lock().unwrap().take()
     }
 }

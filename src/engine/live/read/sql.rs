@@ -193,7 +193,7 @@ impl State {
             if let Some(plan) = plan {
                 let mut status = Ok(true);
                 if partials {
-                    plan.scan_numeric_while(|r| {
+                    plan.scan_numeric_while(false, |r| {
                         status = emit(
                             r[0].unwrap(),
                             r[1].unwrap() as u32,
@@ -206,7 +206,7 @@ impl State {
                         matches!(status, Ok(true))
                     });
                 } else {
-                    plan.scan_numeric_while(|r| {
+                    plan.scan_numeric_while(false, |r| {
                         status = visit(RunInput::Response(r[0].unwrap(), r[1]));
                         matches!(status, Ok(true))
                     });
@@ -270,7 +270,7 @@ impl State {
                 })
                 .collect::<Vec<_>>();
             if !filters.is_empty() || !labels.is_empty() {
-                for series in &engine.series.rows {
+                for series in engine.series.rows.iter() {
                     budget = budget.checked_sub(64).ok_or(narrow)?;
                     if !filters.iter().all(|&(i, wanted)| {
                         label_matches(
@@ -303,7 +303,7 @@ impl State {
             let mut row = vec![Value::Null; p.c.len()];
             let mut status = Ok(true);
             if requests {
-                plan.scan_numeric_while(|values| {
+                plan.scan_numeric_while(false, |values| {
                     if !dictionary.is_empty() {
                         let Some(series) = &dictionary[values[1].unwrap() as usize] else {
                             return true;
@@ -332,4 +332,139 @@ impl State {
             status.map(|_| ())
         })
     }
+}
+
+use crate::engine::selection::label_matches;
+#[path = "../request_filter.rs"]
+mod request_filter;
+enum Field {
+    Series(usize),
+    Number(usize),
+}
+
+fn request_field(i: usize) -> Field {
+    match i {
+        1..=5 => Field::Series([6, 4, 1, 0, 2][i - 1]),
+        8 => Field::Series(3),
+        0 => Field::Number(0),
+        6 | 7 => Field::Number(i - 4),
+        9..=11 => Field::Number(i - 5),
+        _ => unreachable!(),
+    }
+}
+
+/// Keep filtering and the scan-order limit identical for the embedded and
+/// HTTP paths. A series predicate has the same answer for every sample.
+fn scan_requests(
+    engine: &storage::live::LiveFiles,
+    v: &Value,
+    start: i64,
+    end: i64,
+    p: &Projection,
+    mut take: impl FnMut(&[Option<i64>], &[(usize, Field)]) -> bool,
+) {
+    let field = |i| match request_field(i) {
+        Field::Number(col) => Field::Number(p.physical.binary_search(&col).unwrap()),
+        series => series,
+    };
+    let mut series_filters = Vec::new();
+    let mut sample_filters = Vec::new();
+    for (name, wanted) in v["filters"].as_object().into_iter().flatten() {
+        let Some(i) = p.c.iter().position(|(n, _)| n == name) else {
+            return;
+        };
+        match field(i) {
+            Field::Series(j) => series_filters.push((i, j, wanted)),
+            Field::Number(j) => {
+                sample_filters.push((j, request_filter::IntegerFilter::new(wanted)))
+            }
+        }
+    }
+    let check = |id: usize| {
+        let series = &engine.series.rows[id];
+        series_filters.iter().all(|&(i, j, wanted)| {
+            if p.c[i].1 == "text" {
+                let actual = series[j]
+                    .as_deref()
+                    .map(|b| std::str::from_utf8(b).unwrap());
+                return label_matches(actual, wanted);
+            }
+            let actual = cell(&series[j], &p.c[i].1);
+            wanted
+                .as_array()
+                .map_or_else(|| *wanted == actual, |options| options.contains(&actual))
+        })
+    };
+    let limit = v["limit"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(usize::MAX);
+    let mut remaining = limit;
+    if limit == 0 {
+        return;
+    }
+    use crate::engine::selection::Match;
+    // A complete dictionary can rule out the entire run, including pending
+    // rows. For larger dictionaries amortize classification only over full
+    // scans. Keep narrow windows and LIMIT queries lazy.
+    let count = engine.series.rows.len();
+    let allowed = crate::engine::selection::Dictionary::new(if series_filters.is_empty() {
+        0
+    } else {
+        count.min(4096)
+    });
+    let mut filtered = allowed.len() != 0;
+    let classify = count <= 256
+        || (limit == usize::MAX
+            && engine
+                .raw_inventory()
+                .0
+                .is_some_and(|(lo, hi)| start <= lo && hi < end));
+    if filtered
+        && count == allowed.len()
+        && classify
+        && series_filters
+            .iter()
+            .all(|(_, _, v)| v.as_array().is_none_or(|a| a.len() <= 64))
+    {
+        let hits = (0..count).map(|id| allowed.matches(id, || check(id)));
+        match Match::classify(hits) {
+            Match::None => return,
+            Match::All => filtered = false,
+            Match::Some => {}
+        }
+    }
+    let accept = |id: usize| allowed.matches(id, || check(id));
+    let columns: Vec<_> = p.selected.iter().map(|&i| (i, field(i))).collect();
+    // Keep block checks conservative for IDs outside the cache.
+    let possible = |id: usize| id >= allowed.len() || accept(id);
+    let ids = (filtered && count <= 4096).then(|| {
+        (0..count)
+            .filter(|&i| possible(i))
+            .map(|i| i as u32)
+            .collect::<Vec<_>>()
+    });
+    engine.scan_numeric_blocks_while(
+        "requests_raw",
+        start,
+        end,
+        &p.physical,
+        ids.as_deref(),
+        limit != usize::MAX,
+        |values| {
+            if filtered && !accept(values[1].unwrap() as usize) {
+                return true;
+            }
+            if !sample_filters
+                .iter()
+                .all(|(j, filter)| filter.matches(values[*j]))
+            {
+                return true;
+            }
+            if take(values, &columns) {
+                remaining -= 1;
+            }
+            remaining != 0
+        },
+    );
 }

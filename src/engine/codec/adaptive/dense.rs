@@ -1,6 +1,6 @@
 //! Hot path for long, non-null continuous columns. Pick one lossless BTC4
 //! transform instead of compressing every candidate and discarding all but one.
-use super::{encode_cells, i64v, numbers, put, timestamps, zig};
+use super::{encode_cells, get, i64v, numbers, plain, put, timestamps, zig};
 
 pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Option<Vec<u8>> {
     if !container || rows.len() < 512 || rows.iter().any(Option::is_none) {
@@ -9,9 +9,20 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
     match kind {
         "timestamp with time zone" => {
             let mut out = Vec::with_capacity(rows.len() * 2 + 10);
-            out.push(timestamps::SECOND);
+            // For clustered events, second differences tend to encode the
+            // same gap twice (positive then negative). Unit-scale deltas
+            // preserve the zeros using the existing BTC4 representation.
+            let clustered = rows[..65].windows(2).filter(|w| w[0] == w[1]).count() >= 24;
+            out.push(if clustered {
+                timestamps::SCALED
+            } else {
+                timestamps::SECOND
+            });
             let mut last = i64v(rows[0].unwrap());
             put(last as u64, &mut out);
+            if clustered {
+                put(1, &mut out);
+            }
             let first = last;
             let stride = i64v(rows[1].unwrap()) - first;
             let mut regular = true;
@@ -21,7 +32,9 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
                 let d = t - last;
                 put(zig(d.wrapping_sub(step)), &mut out);
                 regular &= d == stride;
-                step = d;
+                if !clustered {
+                    step = d;
+                }
                 last = t;
             }
             if regular {
@@ -33,7 +46,18 @@ pub(super) fn encode(rows: &[Option<&[u8]>], kind: &str, container: bool) -> Opt
             Some(out)
         }
         "bigint" => bigint(rows.iter().map(|cell| i64v(cell.unwrap()))),
-        "text" => short_tags(rows).or_else(|| Some(encode_cells(rows.iter().copied(), kind))),
+        "text" => {
+            if let Some(dict) = short_tags(rows) {
+                return Some(dict);
+            }
+            let dict = encode_cells(rows.iter().copied(), kind);
+            // Do not store a second stream of mostly unique dictionary IDs.
+            if get(&mut &dict[1..]) as usize > rows.len() / 2 {
+                Some(plain(rows, false))
+            } else {
+                Some(dict)
+            }
+        }
         _ => None,
     }
 }
@@ -75,7 +99,11 @@ fn short_tags(rows: &[Option<&[u8]>]) -> Option<Vec<u8>> {
 pub(super) fn bigint(rows: impl ExactSizeIterator<Item = i64> + Clone) -> Option<Vec<u8>> {
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
+    let mut last = rows.clone().next().unwrap();
+    let mut small_steps = 0;
     for v in rows.clone() {
+        small_steps += usize::from(v.abs_diff(last) < 64);
+        last = v;
         lo = lo.min(v);
         hi = hi.max(v);
     }
@@ -91,6 +119,17 @@ pub(super) fn bigint(rows: impl ExactSizeIterator<Item = i64> + Clone) -> Option
     out[0] = numbers::PACKED;
     out[1] = 8;
     out[header - 1] >>= (8 - rows.len() % 8) % 8;
+    // Smooth counters can be thousands of times smaller as a
+    // stream of repeated deltas than as independent packed values.
+    if width > 8 && small_steps * 4 > rows.len() * 3 {
+        out[0] = numbers::DELTA;
+        let mut previous = 0;
+        for v in rows {
+            put(zig(v.wrapping_sub(previous)), &mut out);
+            previous = v;
+        }
+        return Some(out);
+    }
     out.push(width as u8);
     put(lo as u64, &mut out);
     if width > 0 {
@@ -129,23 +168,48 @@ mod tests {
     }
 
     #[test]
-    fn short_tags_preserve_ids_and_collisions_fall_back() {
-        let tags = [
-            Some(b"eu".as_slice()),
-            Some(b"us".as_slice()),
-            Some(b"".as_slice()),
-        ]
-        .repeat(200);
-        assert_eq!(
-            short_tags(&tags).unwrap(),
-            encode_cells(tags.iter().copied(), "text")
-        );
-        let collision = [Some(b"x-same".as_slice()), Some(b"y-same".as_slice())].repeat(256);
-        assert!(short_tags(&collision).is_none());
-        assert_eq!(
-            encode(&collision, "text", true).unwrap(),
-            encode_cells(collision.iter().copied(), "text")
-        );
+    fn short_tags_match_first_seen_ids_and_handle_collisions() {
+        for tags in [
+            vec!["api03", "", "api01", "api02", "api03"],
+            vec!["north-meter", "south-meter"],
+            vec!["aa", "bb", "cc"],
+        ] {
+            let rows = tags
+                .iter()
+                .cycle()
+                .take(1024)
+                .map(|s| Some(s.as_bytes()))
+                .collect::<Vec<_>>();
+            let general = encode_cells(rows.iter().copied(), "text");
+            if tags[0] == "north-meter" {
+                assert!(short_tags(&rows).is_none());
+            } else {
+                assert_eq!(short_tags(&rows).unwrap(), general);
+            }
+            assert_eq!(encode(&rows, "text", true).unwrap(), general);
+        }
+    }
+
+    #[test]
+    fn contiguous_bigints_match_projected_frames() {
+        let schema = [("value".to_owned(), "bigint".to_owned())];
+        for n in [511, 512, 523] {
+            for step in [0i64, 1, 3719, i64::MAX] {
+                let data: Vec<_> = (0..n)
+                    .map(|i| step.wrapping_mul(i as i64).to_be_bytes())
+                    .collect();
+                let mut reference = Vec::new();
+                super::super::write_projected(&mut reference, n, &schema, 3, true, |_, cells| {
+                    cells.extend(data.iter().map(|word| Some(word.as_slice())));
+                    None
+                });
+                let mut contiguous = Vec::new();
+                super::super::write_projected(&mut contiguous, n, &schema, 3, true, |_, _| {
+                    Some(&data)
+                });
+                assert_eq!(reference, contiguous);
+            }
+        }
     }
 
     #[test]
@@ -165,6 +229,47 @@ mod tests {
         let hi = i64::MAX.to_be_bytes();
         let rows = [Some(lo.as_slice()), Some(hi.as_slice())].repeat(256);
         assert!(encode(&rows, "bigint", true).is_none());
+    }
+
+    #[test]
+    fn smooth_counters_and_unique_labels_avoid_expensive_references() {
+        let data: Vec<_> = (0..4096i64).map(|i| (i64::MIN + i).to_be_bytes()).collect();
+        let cells: Vec<_> = data.iter().map(|x| Some(x.as_slice())).collect();
+        assert_eq!(encode(&cells, "bigint", true).unwrap()[0], numbers::DELTA);
+        assert_eq!(
+            encode(&cells, "text", true).unwrap()[0],
+            super::super::PLAIN
+        );
+        round_trip("bigint", data);
+    }
+
+    #[test]
+    fn clustered_timestamp_deltas_keep_regular_and_out_of_order_ticks() {
+        let kind = "timestamp with time zone";
+        for constant in [false, true] {
+            let ticks: Vec<_> = (0..8192i64)
+                .map(|i| {
+                    let t = if constant {
+                        5
+                    } else if i == 8000 {
+                        1
+                    } else {
+                        (i / 2) * 1579
+                    };
+                    t.to_be_bytes()
+                })
+                .collect();
+            let cells: Vec<_> = ticks.iter().map(|x| Some(x.as_slice())).collect();
+            assert_eq!(
+                encode(&cells, kind, true).unwrap()[0],
+                if constant {
+                    timestamps::REGULAR
+                } else {
+                    timestamps::SCALED
+                }
+            );
+            round_trip(kind, ticks);
+        }
     }
 
     #[test]

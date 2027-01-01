@@ -1,5 +1,5 @@
-//! Bound native producer decode and commit work across all stores in this process.
-//! Callers must acquire before the run lock. Queries and barriers bypass this gate.
+//! Bound native producer decode scratch across all stores in this process.
+//! Release the slot before waiting for a run lock. Queries and barriers bypass this gate.
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -52,7 +52,16 @@ impl Pool {
     }
 }
 
+#[cfg(all(test, feature = "server"))]
+thread_local! {
+    pub(super) static TEST_SLOTS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 fn slots() -> usize {
+    #[cfg(all(test, feature = "server"))]
+    if let Some(limit) = TEST_SLOTS.get() {
+        return limit;
+    }
     use crate::engine::memory;
     static CORES: OnceLock<usize> = OnceLock::new();
     let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
@@ -103,12 +112,15 @@ impl Drop for Permit {
 }
 
 impl Permit {
-    pub(super) fn feedback(&self, lock_wait: Duration) -> serde_json::Value {
-        use crate::engine::memory;
-        let wait = self.wait + lock_wait;
-        let pct = memory::working().saturating_mul(100) / memory::limit().max(1);
-        serde_json::json!({"wait_us":wait.as_micros() as u64, "memory_pct":pct})
+    pub(super) fn release(self) -> Duration {
+        self.wait
     }
+}
+
+pub(super) fn feedback(wait: Duration) -> serde_json::Value {
+    use crate::engine::memory;
+    let pct = memory::working().saturating_mul(100) / memory::limit().max(1);
+    serde_json::json!({"wait_us":wait.as_micros() as u64, "memory_pct":pct})
 }
 
 #[cfg(test)]

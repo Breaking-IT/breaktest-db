@@ -1,5 +1,4 @@
 //! Dense timestamp and cell buffers. Snapshots share sealed chunks with the writer.
-use crate::engine::selection::{Match as TimeMatch, TimeRange};
 use super::{Plan, Result, Row, segments};
 use std::sync::{Arc, OnceLock};
 type Cells = crate::Row;
@@ -7,6 +6,9 @@ const NULL: u32 = 1 << 31;
 
 #[derive(Clone, Default)]
 struct Column {
+    // Nonzero only for complete fixed-width payloads. Keep charging the
+    // original logical bytes so block boundaries and flow control agree.
+    stride: usize,
     data: Vec<u8>,
     ends: Vec<u32>,
 }
@@ -44,6 +46,31 @@ impl Column {
     }
 
     fn extend(&mut self, source: &Column, start: usize, end: usize) {
+        if source.stride != 0 && self.ends.is_empty() {
+            debug_assert!(self.stride == 0 || self.stride == source.stride);
+            self.stride = source.stride;
+            self.data
+                .extend_from_slice(&source.data[start * self.stride..end * self.stride]);
+            return;
+        }
+        // JSON rows and deferred blocks can share a chunk with columnar
+        // batches. Expand offsets only when the representations actually mix.
+        if self.stride != 0 {
+            self.ends.extend(
+                (self.stride..=self.data.len())
+                    .step_by(self.stride)
+                    .map(|i| i as u32),
+            );
+            self.stride = 0;
+        }
+        if source.stride != 0 {
+            let base = self.data.len();
+            self.data
+                .extend_from_slice(&source.data[start * source.stride..end * source.stride]);
+            self.ends
+                .extend((1..=end - start).map(|i| (base + i * source.stride) as u32));
+            return;
+        }
         let lo = if start == 0 {
             0
         } else {
@@ -58,6 +85,9 @@ impl Column {
             .extend(source.ends[start..end].iter().map(|&v| (v - lo) + base));
     }
     fn get(&self, i: usize) -> Option<&[u8]> {
+        if self.stride != 0 {
+            return Some(&self.data[i * self.stride..(i + 1) * self.stride]);
+        }
         let end = self.ends[i];
         if end & NULL != 0 {
             return None;
@@ -71,7 +101,7 @@ impl Column {
 pub(super) struct Chunk {
     pub period: u32,
     // Direct writers can encode a sealed block before taking the sequence lock.
-    pub(super) encoded: OnceLock<Vec<u8>>,
+    pub(super) encoded: OnceLock<(Vec<u8>, Option<String>)>,
     times: Vec<i64>,
     columns: Vec<Column>,
     bytes: usize,
@@ -100,7 +130,7 @@ impl Chunk {
             bytes: 8 * times.len()
                 + columns
                     .iter()
-                    .map(|c| c.data.len() + 4 * c.ends.len())
+                    .map(|c| c.data.len() + 4 * (hi - lo))
                     .sum::<usize>(),
             times,
             columns,
@@ -110,11 +140,18 @@ impl Chunk {
     pub fn len(&self) -> usize {
         self.times.len()
     }
+    pub(super) fn times(&self) -> &[i64] {
+        &self.times
+    }
+    /// Fixed-width scalar values are packed consecutively, omitting nulls.
     pub(super) fn packed_column(&self, column: usize) -> &[u8] {
         &self.columns[column - 1].data
     }
-    pub(super) fn times(&self) -> &[i64] {
-        &self.times
+    // Validated bigint cells contribute exactly eight bytes or zero for
+    // null. A full payload therefore proves every row is present.
+    pub(super) fn bigint_words(&self, column: usize) -> Option<&[[u8; 8]]> {
+        let data = self.packed_column(column);
+        (data.len() == self.len() * 8).then(|| data.as_chunks::<8>().0)
     }
     pub(super) fn cell(&self, column: usize, row: usize) -> Option<&[u8]> {
         self.columns[column - 1].get(row)
@@ -153,16 +190,23 @@ impl Chunk {
         &self,
         plan: &Plan,
         start: i64,
-        end: impl Into<Option<i64>>,
+        end: i64,
+        visit: impl FnMut(&Row) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_until(plan, start, Some(end), visit)
+    }
+    pub fn visit_until(
+        &self,
+        plan: &Plan,
+        start: i64,
+        end: Option<i64>,
         mut visit: impl FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        let range = TimeRange::new(start, end);
-        let coverage = range.classify(self.min, self.max);
-        if coverage == TimeMatch::None {
+        if self.max < start || end.is_some_and(|e| self.min >= e) {
             return Ok(());
         }
         for (i, &t) in self.times.iter().enumerate() {
-            if coverage == TimeMatch::All || range.contains(t) {
+            if t >= start && end.is_none_or(|e| t < e) {
                 let row = self
                     .cells(i)
                     .into_iter()
@@ -193,7 +237,12 @@ impl Prepared {
 
     pub(super) fn lengths(&self, index: usize) -> impl Iterator<Item = Option<u32>> + '_ {
         let mut start = 0;
-        self.columns[index - 1].ends.iter().map(move |end| {
+        let column = &self.columns[index - 1];
+        (0..self.rows.len()).map(move |i| {
+            if column.stride != 0 {
+                return Some(column.stride as u32);
+            }
+            let end = column.ends[i];
             let size = (end & !NULL) - start;
             start += size;
             (end & NULL == 0).then_some(size)
@@ -207,6 +256,7 @@ pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prep
         columns: plan.columns[1..]
             .iter()
             .map(|_| Column {
+                stride: 0,
                 data: Vec::new(),
                 ends: Vec::with_capacity(rows.len()),
             })
@@ -248,6 +298,7 @@ pub(super) fn prepare_f64<const N: usize>(
     let mut batch = Prepared {
         columns: (0..N)
             .map(|_| Column {
+                stride: 0,
                 data: Vec::with_capacity(rows.len() * 8),
                 ends: Vec::with_capacity(rows.len()),
             })
@@ -421,3 +472,66 @@ mod tests {
 
 mod columns;
 pub(super) use columns::{columns, decode_frame};
+
+impl Chunk {
+    pub(super) fn size(&self) -> usize {
+        self.bytes
+    }
+
+    /// Recover a deferred suffix in the original binary representation.
+    /// No JSON conversions, including for large counters and signed zero.
+    pub(super) fn restore(
+        decoder: &mut crate::engine::codec::adaptive::project::Decoder,
+        data: &[u8],
+        width: usize,
+        period: u32,
+        mut budget: usize,
+    ) -> Result<Arc<Self>> {
+        use crate::engine::codec::adaptive::project;
+        let mut times = Vec::new();
+        let mut columns = Vec::with_capacity(width - 1);
+        let bytes = budget;
+        decoder.scan(
+            project::Block::VerifiedContainer(data),
+            width,
+            u64::MAX,
+            |c, n, data| {
+                if c == 0 {
+                    budget = budget
+                        .checked_sub((8 + 4 * (width - 1)) * n)
+                        .ok_or("503 invalid deferred block size")?;
+                    times = project::times(data, n);
+                    return Ok(());
+                }
+                let mut column = Column {
+                    stride: 0,
+                    data: vec![],
+                    ends: Vec::with_capacity(n),
+                };
+                project::visit_bytes(data, n, |_, value| {
+                    if let Some(value) = value {
+                        budget = budget
+                            .checked_sub(value.len())
+                            .ok_or("503 invalid deferred cell size")?;
+                        column.data.extend_from_slice(value);
+                    }
+                    column
+                        .ends
+                        .push(column.data.len() as u32 | if value.is_none() { NULL } else { 0 });
+                    Ok(())
+                })?;
+                columns.push(column);
+                Ok(())
+            },
+        )?;
+        Ok(Arc::new(Self {
+            period,
+            encoded: OnceLock::new(),
+            min: *times.iter().min().ok_or("503 empty deferred block")?,
+            max: *times.iter().max().unwrap(),
+            bytes: bytes - budget,
+            times,
+            columns,
+        }))
+    }
+}

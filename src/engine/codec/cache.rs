@@ -2,6 +2,7 @@
 //! bytes are shared. Cursors, dictionary materialization and filters stay local.
 //! Always read the current compressed bytes. A path or offset can be reused,
 //! and a checksum in a damaged column header is not proof of an intact frame.
+#[cfg(test)]
 use super::{Digest, Sha256};
 use crate::engine::memory;
 use std::collections::{HashMap, VecDeque};
@@ -140,14 +141,14 @@ impl Admission<'_> {
         shard.insert(self.key, self.frame, data, max);
         POPULATED.store(true, Ordering::Relaxed);
     }
-    pub(super) fn save_live(self, data: Bytes) {
-        // The segment reader checked the column hash before calling us.
+    pub(super) fn save_verified(self, data: Bytes) {
+        // The decoder checked the column hash before calling us.
         self.save(data);
     }
     pub(super) fn save_dataset(self, data: &[u8]) {
         // Verified containers normally skip per-column hashes. Only cache
         // bytes we can safely share with hash-checking segment readers.
-        if Sha256::digest(data)[..] == self.key.0 {
+        if super::frame_digest(data) == self.key.0 {
             self.save(Arc::new(data.to_vec()));
         }
     }

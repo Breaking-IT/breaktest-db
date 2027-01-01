@@ -23,14 +23,20 @@ import (
 )
 
 var (
-	url     = flag.String("url", "http://127.0.0.1:8099", "BreakTest DB base URL")
-	scale   = flag.Int("scale", 100, "hosts (8 to 10000)")
-	repeats = flag.Int("queries", 5, "timed queries per family")
-	seed    = flag.Int64("seed", 123, "TSBS random seed")
-	rollups = flag.Bool("rollups", false, "maintain minute and hourly summaries")
-	start   = time.Date(2016, 1, 1, 0, 0, 0, 0, time.UTC)
-	end     = start.Add(24 * time.Hour)
-	client  = http.Client{Timeout: 5 * time.Minute}
+	stages        = flag.Bool("stages", false, "report time in HTTP calls and response bytes per timed query")
+	httpElapsed   time.Duration
+	responseBytes int
+	routes        = flag.Bool("routes", false, "print PR 36 bucket route and exit")
+	mode          = flag.String("mode", "native", "native or influxql")
+	calls         int
+	baseURL       = flag.String("url", "http://127.0.0.1:8099", "BreakTest DB base URL")
+	scale         = flag.Int("scale", 100, "hosts (8 to 10000)")
+	repeats       = flag.Int("queries", 5, "timed queries per family")
+	seed          = flag.Int64("seed", 123, "TSBS random seed")
+	rollups       = flag.Bool("rollups", false, "maintain minute and hourly summaries")
+	start         = time.Date(2016, 1, 1, 0, 0, 0, 0, time.UTC)
+	end           = start.Add(24 * time.Hour)
+	client        = http.Client{Timeout: 5 * time.Minute}
 )
 
 const step = 10 * time.Second
@@ -46,14 +52,25 @@ func encode(v any) []byte { b, e := json.Marshal(v); check(e); return b }
 func report(v any)        { fmt.Println(string(encode(v))) }
 
 func post(path string, b []byte) []byte {
+	calls++
+	var before time.Time
+	if *stages {
+		before = time.Now()
+	}
 	token, kind := "BREAKTEST_DB_ADMIN_TOKEN", "application/json"
 	if path == "write" {
 		path = "/write?db=tsbs"
 		token, kind = "BREAKTEST_DB_INFLUX_TOKEN", "text/plain"
+	} else if path == "influxql" {
+		path = "/query"
+		token, kind = "BREAKTEST_DB_DATASET_READ_TOKEN", "application/x-www-form-urlencoded"
 	} else {
+		if path == "query" || path == "aggregate" {
+			token = "BREAKTEST_DB_DATASET_READ_TOKEN"
+		}
 		path = "/datasets/tsbs/" + path
 	}
-	req, e := http.NewRequest("POST", *url+path, bytes.NewReader(b))
+	req, e := http.NewRequest("POST", *baseURL+path, bytes.NewReader(b))
 	check(e)
 	req.Header.Set("Authorization", "Bearer "+os.Getenv(token))
 	req.Header.Set("Content-Type", kind)
@@ -64,6 +81,10 @@ func post(path string, b []byte) []byte {
 	check(e)
 	if resp.StatusCode/100 != 2 {
 		panic(fmt.Sprintf("%s %s: %s", path, resp.Status, out))
+	}
+	if *stages {
+		httpElapsed += time.Since(before)
+		responseBytes += len(out)
 	}
 	return out
 }
@@ -103,6 +124,7 @@ func load(f *os.File, ref *reference) {
 	for _, key := range d.GetAllCPUMetrics() {
 		cols = append(cols, []any{key, "int64", false})
 	}
+	cols = append(cols, []any{"measurement", "text", false})
 	profile := object{"version": 1, "lifecycle": "continuous", "tables": object{"cpu": cols}, "settings": object{"flush_ms": 60000, "flush_rows": 50000, "flush_bytes": 33554432, "durable_writes": true}}
 	if *rollups {
 		profile["grouped_rollups"] = object{"cpu": object{"dimensions": []string{"hostname"}, "fields": d.GetAllCPUMetrics(), "intervals": []int64{int64(time.Minute), int64(time.Hour)}}}
@@ -133,12 +155,20 @@ func load(f *os.File, ref *reference) {
 	if len(rows) != 1 || rows[0][1].(json.Number).String() != fmt.Sprint(len(ref.values)) {
 		panic("loaded count mismatch")
 	}
-	report(object{"hosts": *scale, "seed": *seed, "rollups": *rollups, "rows": n, "ack_s": ack, "flush_inclusive_s": total, "rows_s": float64(n) / ack, "metrics_s": 10 * float64(n) / ack})
+	report(object{"mode": *mode, "hosts": *scale, "seed": *seed, "rollups": *rollups, "rows": n, "ack_s": ack, "flush_inclusive_s": total, "rows_s": float64(n) / ack, "metrics_s": 10 * float64(n) / ack})
 }
 
 type row = []any
 
 func execute(r request) []row {
+	if r.Order == "desc" {
+		n := r.Limit
+		r.Limit = 0
+		r.Order = ""
+		rows := execute(r)
+		slices.Reverse(rows)
+		return rows[:min(n, len(rows))]
+	}
 	path := "aggregate"
 	if r.Interval == 0 {
 		path = "query"
@@ -159,6 +189,15 @@ func execute(r request) []row {
 		if r.End < end && r.Interval > 0 {
 			r.End -= r.End % r.Interval
 		}
+		if path == "query" {
+			r.Columns = cpuColumns()
+			if len(r.Latest) == 0 {
+				r.Format = "dictionary"
+				rows = append(rows, decodeColumns(post(path, encode(r)), r.Columns)...)
+				r.Start = r.End
+				continue
+			}
+		}
 		var result struct{ Rows []row }
 		dec := json.NewDecoder(bytes.NewReader(post(path, encode(r))))
 		dec.UseNumber()
@@ -178,27 +217,61 @@ func run(ref *reference) {
 		filler := family.make(g)
 		fingerprint := sha256.New()
 		var ms []float64
+		var warmup float64
+		var requests int
+		var httpMS []float64
+		var sizes []int
 		for i := 0; i <= *repeats; i++ {
 			q := filler.Fill(g.GenerateEmptyQuery()).(*cpuQuery)
 			fingerprint.Write(encode(q.request))
+			calls = 0
+			httpElapsed, responseBytes = 0, 0
 			t := time.Now()
-			rows := execute(q.request)
+			var rows []row
+			if *mode == "influxql" {
+				rows = influxQuery(q.request)
+			} else {
+				rows = execute(q.request)
+			}
 			elapsed := time.Since(t).Seconds() * 1000
 			ref.verify(family.name, q.request, rows)
-			if i > 0 {
+			if i == 0 {
+				warmup = elapsed
+			} else {
+				requests += calls
+				if *stages {
+					httpMS = append(httpMS, httpElapsed.Seconds()*1000)
+					sizes = append(sizes, responseBytes)
+				}
 				ms = append(ms, elapsed)
 			}
 			q.Release()
 		}
 		slices.Sort(ms)
 		pct := func(p float64) float64 { return ms[int(math.Ceil(p*float64(len(ms))))-1] }
-		report(object{"query": family.name, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)})
+		result := object{"query": family.name, "timed_http_calls": requests, "warmup_ms": warmup, "requests_sha256": fmt.Sprintf("%x", fingerprint.Sum(nil)), "verified": true, "samples_ms": ms, "p50_ms": pct(.50), "p95_ms": pct(.95), "p99_ms": pct(.99)}
+		if *stages {
+			// samples_ms is sorted. Keep these arrays in original request order.
+			result["http_ms"] = httpMS
+			result["response_bytes"] = sizes
+		}
+		report(result)
 	}
 }
 func main() {
 	flag.Parse()
-	if *scale < 8 || *scale > 10000 || *repeats < 1 || os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" {
-		log.Fatal("require 8..10000 hosts, positive query count and admin + influx tokens")
+	if *routes {
+		report(route())
+		return
+	}
+	if *mode != "native" && *mode != "influxql" {
+		log.Fatal("unknown mode")
+	}
+	if *mode == "influxql" && *scale > 1000 {
+		log.Fatal("InfluxQL supports up to 1000 hosts within the snapshot validation budget")
+	}
+	if *scale < 8 || *scale > 10000 || *repeats < 1 || os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" || os.Getenv("BREAKTEST_DB_DATASET_READ_TOKEN") == "" {
+		log.Fatal("require 8..10000 hosts, positive query count and admin, reader and influx tokens")
 	}
 	f, e := os.CreateTemp("", "tsbs-*.lp")
 	check(e)

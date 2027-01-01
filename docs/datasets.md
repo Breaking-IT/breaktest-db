@@ -16,7 +16,7 @@ Roll out the DB first, then update the application dependency pins once a DB rev
 
 ## Generic datasets
 
-Use the [installation environment](install.md#check-readiness) over HTTP or the embedded admin method. The example uses a new ID under the storage root. IDs and table and column names accept 1–64 lowercase ASCII letters, digits or underscores. The application must enforce tenant access and choose distinct IDs. Each dataset has one writable owner and an immutable version 1 profile.
+Use the [installation environment](install.md#check-readiness) over HTTP or the embedded admin method. The example uses a new ID under the storage root. IDs and table and column names accept 1–64 lowercase ASCII letters, digits or underscores. The application must enforce tenant access and choose distinct IDs. Each dataset has one writable owner and an immutable version 1 profile. The standalone server supports [runtime overrides](configuration.md) for durability and flush thresholds.
 
 ```sh
 post_dataset() {
@@ -36,6 +36,8 @@ post_dataset flush '{}'
 ```
 
 The first column must be non-null `time` in the declared integer ticks since the Unix epoch. The third tuple element allows nulls. A request can append up to 65,536 rows and 8 MiB. Retrying an accepted batch can duplicate data.
+
+For existing calendar datasets, see [additive schema changes, bulk import and monthly compaction](schema-bulk.md). The [synthetic benchmark](benchmarks/schema-bulk.md) compares publication counts, throughput and active bytes.
 
 ### Field types
 
@@ -57,7 +59,18 @@ Text, decimal, decoded binary and serialized JSON each have a 64 KiB limit per c
 
 ### Block encoding
 
-At flush time the generic writer tries plain values, dictionaries, runs of values and runs of dictionary IDs for every column. It also tries the existing timestamp delta and signed 32/64-bit frame-of-reference codecs where applicable. Each candidate is compressed with Zstandard level 3. The smallest compressed frame wins, with ties favoring the original codec. The comparison includes dictionary and run headers. This uses additional flush CPU and temporary memory. No extra encoding trials run on native performance-test or host telemetry writes.
+For calendar containers, a block with at least 512 rows can encode
+fully populated timestamp, signed 64-bit integer and text columns
+using a single lossless transform per column. Timestamps can use a
+regular stride or second differences. Integer values with a narrow
+range can use packed offsets. Text can use dictionary IDs or plain
+values when most labels are unique. One compression context serves
+these columns across the block. This reduces flush CPU and can
+increase final size slightly.
+
+Other columns use adaptive selection, comparing compressed candidates
+such as plain values, dictionaries, runs, timestamp deltas and packed
+integers. Both paths write existing BTC4 encodings.
 
 New continuous datasets use [calendar containers](continuous-storage.md) with additional time and numeric encodings. Bounded and legacy datasets write `breaktest-dataset-segment-v2` segments with BTC4 blocks. The reader also supports previous BTC3 dataset segments in the same history. Upgrade all readers before writing new segments. Older readers cannot read BTC4. Native run bundles keep their existing format.
 
@@ -71,13 +84,19 @@ Changing this setting leaves the storage profile and format version unchanged. T
 
 ### Ingestion and queries
 
-**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log](telegraf-live.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
+Calendar datasets also accept [binary columns](dataset-wal.md#optional-columnar-http-append)
+in schema order, either uncompressed or in one Zstandard frame.
+JSON clients can keep sending their existing payloads.
+
+**By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log or direct publication](dataset-wal.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
 
 Queries include pending rows. Use `start` inclusive and `end` exclusive for bounds in the declared table ticks, with `interval` for a configured rollup. The aliases `start_us`, `end_us` and `interval_us` always mean microseconds. Conversion must be exact and fit the target unit. Use one pair of bounds. Omit the interval for raw rows. Returned times are always in table ticks. For nanoseconds and other large integers use a lossless JSON client. Each table may summarize one numeric field per required text dimension at up to eight intervals. Each larger interval must be a multiple of the previous one. Buckets align to zero. The query combines count, sum, min and max across flushes, including late arrivals, and computes the average from sum and count. Sums use double precision. Partial buckets read raw data.
 
 Each flush of a new continuous dataset appends immutable blocks and publishes the committed file lengths and index roots in `catalog.bt`. Older generic datasets continue using generations until an administrator explicitly upgrades them. Bounded datasets keep generation storage. There is no automatic expiration. Include `--offline-include-host-metrics` for generic datasets in offline backups. A run bundle alone does not include them.
 
 See [performance verification](schema-benchmark.md) for the comparison with the two application pins.
+
+For raw rows, [select columns, filter, sort and page](queries.md#filter-and-page-raw-rows). For filtered summaries, use `aggregate` with the same filter conditions.
 
 ### Ad hoc server-side aggregation
 
@@ -103,47 +122,14 @@ post_dataset aggregate '{
 ```
 
 - Supply a positive fixed `interval` and a half-open range `[start,end)`. The optional integer `origin` defaults to zero. Set it to the chart's anchor to align intervals such as 47 seconds. All four values are in table ticks. The corresponding `_us` options require exact conversion. Use the same unit for both range bounds and specify each option once.
-- A sample at time `t` belongs to `origin + floor((t - origin) / interval) * interval`. The output contains occupied buckets in time order. Only samples inside the range contribute to partial edge buckets. The first bucket can start before the requested range or before the epoch.
+- A sample at time `t` belongs to `origin + floor((t - origin) / interval) * interval`. By default the output contains occupied buckets in time order. Only samples inside the range contribute to partial edge buckets. The first bucket can start before the requested range or before the epoch.
+- [Percentiles, standard deviation and reset-aware counter measures](queries.md#percentiles-and-reset-aware-counters) read raw samples. Use [calculated fields, gap filling and comparison windows](queries.md#calculate-fill-and-compare) to turn aggregate results into a chart.
 - `avg`, `sum`, `min` and `max` accept integer and floating-point fields. Integer sums and extrema preserve exact integer values. Averages and floating sums use double precision. An integer result outside the JSON integer range from signed 64-bit minimum to unsigned 64-bit maximum or a nonfinite floating sum returns HTTP 400.
 - `count`, `first` and `last` work with every field, including decimal strings, JSON and timestamps. All operations ignore nulls. A bucket containing only nulls for that field returns zero for its count and null for the other measures. `["count","*"]` counts all rows. First and last use sample time, with insertion order breaking ties.
 - Measures appear in request order. Each label is the operation followed by an underscore and field name. The row count uses `count_all`. Duplicate labels and unknown options are errors.
 - Each request can select 1–64 measures and return up to 100,000 occupied buckets and 500,000 measure values. The selected variable-length first/last values have a 32 MiB JSON budget. Exceeding these bounds returns HTTP 400. Increase the interval or narrow the request. The raw read limit does not cap the number of input rows.
 
 By default, aggregation combines all rows of the selected table into one series. Add [group_by](#multidimensional-rollups) for a separate result per dimension tuple. It reads a snapshot including pending rows, skips unrelated blocks by time, and only decompresses time and selected fields. Calendar containers validate the full compressed block against the index. Generation segments validate each selected column. Regular ascending timestamps allow direct calculation of row offsets. Neither operation creates a cache or writes additional data. For a recurring dimension breakdown at a configured resolution, use `query` with the rollup declared in the profile. It can read precomputed summaries and avoid scanning raw samples.
-
-### Numeric statistics
-
-Use the existing dataset `aggregate` endpoint with ordinary operation and field pairs.
-
-```json
-{
-  "table": "readings",
-  "start": 0,
-  "end": 86400000000000,
-  "interval": 3600000000000,
-  "group_by": ["measurement"],
-  "aggregates": [["variance", "value"], ["stddev", "value"], ["median", "value"],
-                 ["min", "value"], ["min_time", "value"], ["max", "value"], ["max_time", "value"]]
-}
-```
-
-The example uses nanoseconds. All seven measures skip nulls and return null
-for a group with no numeric samples. `variance` and `stddev` are sample
-statistics (aliases `var_samp` and `stddev_samp`), returning null for a single
-sample. `var_pop` and `stddev_pop` use population statistics and return zero
-for a singleton. `min_time` and `max_time` return the earliest sample time
-tied at the corresponding extreme. Integer comparisons preserve all 64 bits.
-
-Use `["percentile","value",0.95]` for an exact, linearly interpolated P95. The result column is `p95_value`. Fractions must be JSON numbers in [0, 1]. Each column shares one sample buffer per group across requested ranks, including median. The percentile limit is one million non-null samples across fields and groups. Percentiles use the same projected reader as SQL.
-
-`["first_time","field"]` and `["last_time","field"]` return table ticks for the first and last non-null observation. They pair with `first` and `last` and reuse the winning sample even when fields have different null patterns. Null-only groups return null.
-
-Moments and extrema use constant space per group. Exact `median` retains
-non-null float64 values and selects the middle rank or averages the two
-middle ranks. Allocated sample capacity shares the 32 MiB aggregate budget
-with variable-length selectors and group keys. Narrow the time range if a
-query exceeds this limit. These measures require raw observations and bypass
-existing rollups, including when mixed with ordinary measures.
 
 ### Automatic rollup selection
 
@@ -171,16 +157,10 @@ Use a fresh dataset ID for the example. `aggregate_rollups` is optional and can 
 
 - For counts, integer arithmetic and extrema, a stored interval must divide the requested interval and have compatible boundaries. For example, a 15-minute average of integer watts can use one-minute summaries. Averages use total sum and non-null count.
 - For floating sums and averages, use a level matching the chart interval and alignment. The planner preserves the order of addition of a raw scan of the same snapshot. Flushing late samples into different calendar partitions can change the raw scan order and hence rounding. A 15-minute average of floating volts in the example reads raw data. An hourly average uses hourly summaries.
-- The example reads raw samples from the partial first and last hours. Complete hours can use summaries. Late writes or interruptions may require a raw replay of individual buckets. First/last, uncovered fields, incompatible intervals and queries without any complete compatible buckets use raw data.
-- `"explain":true` executes the query and adds `plan`. Its `interval` is the chosen level in table ticks or null for a raw scan. `summary_blocks` and `raw_blocks` count persisted blocks read. `replayed_buckets` counts buckets that needed exact recomputation. `full_raw_fallback` indicates a switch to an entire raw scan after examining summaries. For differential checks use `"use_rollups":false` on an unchanged snapshot.
-
-### Exact block totals
-
-New indexed raw blocks with at least 512 rows can store an exact row count and sums for integer columns without nulls whose block sums fit in a signed 64-bit integer. Unfiltered counts, sums and averages without grouping dimensions can use those totals when an entire block lies inside one requested time bucket. Large parallel scans decide separately for each block. They decode blocks that cross bucket boundaries, cover partial ranges or lack a required total. Small or serial scans can use totals for a single bucket when all intersecting blocks qualify. Both paths merge pending rows. Existing data needs no conversion.
-
-With `"explain":true`, `plan.stats_blocks` appears when the reader uses block totals. These statistics are independent of time rollups. To compare with a decoded scan on the same snapshot, pass both `"use_rollups":false` and `"use_block_stats":false` to the JSON aggregate endpoint.
-
-Set `BREAKTEST_DB_BLOCK_STATS=0` to omit totals from newly written blocks. Independently, `BREAKTEST_DB_COLUMN_INTEGRITY=0` omits the optional header digest. With a header digest, parallel projected scans verify the block layout and each decoded column. Without it they verify the full block. Queries that use only totals read the index and do not verify the raw payload.
+- The example reads raw samples from the partial first and last hours. Complete hours can use summaries. Late writes or interruptions may require a raw replay of individual buckets. Uncovered fields, incompatible intervals and queries without any complete compatible buckets use raw data.
+- New aggregate and grouped summaries store the earliest and latest non-null sample per configured numeric field. Each sample keeps its original timestamp and numeric bits, including unsigned integers and signed zero. Only queries requesting `first` or `last` read the compressed sample data. Ties follow raw order, taking the earliest occurrence for `first` and the latest for `last`.
+- Older summaries remain readable. For `first` and `last`, the engine replays affected buckets from raw data when samples are missing or a tie across grouped keys cannot be resolved. If retention removed required raw rows, the query returns HTTP 409. Use `consolidate_grouped` on eligible historical periods while raw data is available to accelerate existing grouped history. See the [Home Assistant measurements](benchmarks/first-last.md).
+- `"explain":true` executes the query and adds `plan`. Its `interval` is the chosen level in table ticks or null when no rollup level is selected. `summary_blocks` and `raw_blocks` count persisted blocks read. `stats_blocks` counts blocks answered from [exact metadata](continuous-storage.md#raw-block-metadata). `replayed_buckets` counts buckets that needed exact recomputation. `full_raw_fallback` indicates a switch to an entire raw scan after examining summaries. For a forced raw scan use both `"use_rollups":false` and `"use_block_stats":false` on an unchanged snapshot.
 
 Materialization adds work at flush and stores extra streams. The database never creates new levels during reads. Use a small set of recurring resolutions. See [storage compatibility and conversion](operations.md#compatibility-matrix) before enabling this profile.
 
@@ -217,37 +197,48 @@ The example combines both transactions. The result columns are `time`, `scenario
 
 - Each table can declare one dimension list and one or more numeric fields. The combined width must be at most 62. The same interval and origin rules apply as for `aggregate_rollups`. Global levels can coexist with grouped levels and use different intervals or measurements.
 - Dimensions can be text, booleans, signed or unsigned integers, UUIDs or UUIDv7 values. Each dimension must occur once. The result lists dimensions in request order before the aggregate values. Rows are ordered by bucket and then by encoded tuple.
-- A query can select a subset of the configured dimensions in any order. The planner chooses the largest compatible level for complete buckets. It merges sums and non-null counts for weighted averages. Pending rows and incomplete edges are read directly. First/last, unconfigured dimensions or measures, and incompatible intervals fall back to raw data. When merging floating-point fragments would risk changing rounding or the sign of zero, the engine can replay the raw window. Use `explain` and `use_rollups` to check the plan.
+- A query can select a subset of the configured dimensions in any order. The planner chooses the largest compatible level for complete buckets. It merges sums and non-null counts for weighted averages. Pending rows and incomplete edges are read directly. Unconfigured dimensions or measures, and incompatible intervals fall back to raw data. When merging floating-point fragments would risk changing rounding or the sign of zero, the engine can replay the raw window. Use `explain` and `use_rollups` to check the plan.
 - A query can return at most 100,000 occupied bucket/tuple pairs and 500,000 dimension and measure cells. Keys and variable-length first/last selections share a 32 MiB budget. Split large dashboards by time or use fewer dimensions. A dimension such as a unique request ID can produce nearly one summary per sample.
 - A nonempty grouped profile selects [dataset storage version 4](operations.md#compatibility-matrix). Adding a materialized level to existing data requires a new dataset and replay. Reading with `group_by` leaves storage unchanged.
+
+### Reading fragmented grouped rollups
+
+With `explain` enabled, `replayed_buckets` counts output buckets needing raw input for exact aggregation. For grouped calendar queries on supported integer and float64 measures, the reader selects blocks intersecting those buckets and any incomplete edges in one traversal per worker. A block can span gaps, so the reader also checks each selected timestamp. The 64-range fallback remains for paths that require separate seeks. If every bucket needs replay, `full_raw_fallback` can still be true.
+
+Workers split eligible scans at output bucket boundaries and preserve storage order within each bucket. A dimension fixed by equality stays in the output at its requested position. Its value is known after filtering, so the key reader can omit that column. The plan reports `scan_workers`, `raw_blocks` and `pruned_blocks`. Parallel workers can visit the same physical block at a partition boundary.
+
+Grouped writes can reduce multiple physical blocks together within the existing 4 MiB grouping budget. On reads, a short constant-valued fragment of a fully identified series can continue the running sum by adding its original value repeatedly. Mixed fragments still require replay when the exact prior sum cannot be established. This optimization does not rewrite existing files.
+
+### Consolidating a historical grouped level
+
+After a fragmented backfill, inspect `explain` for repeated raw replay on otherwise aligned sums and averages. An administrator can rebuild a single configured grouped interval from the published raw samples in one calendar period. This example uses hourly buckets on a microsecond table for November 2026.
+
+```http
+POST /datasets/homeassistant/compact
+Content-Type: application/json
+Authorization: Bearer <admin-token>
+
+{"confirm":true,"consolidate_grouped":{"table":"states","period":202611,"interval":3600000000}}
+```
+
+- Specify `YYYYMM` for a month or `YYYY00` for a year as an integer. The interval is in table ticks, must divide one UTC day and must align with midnight. The grouped level must already exist.
+- Flush the backfill first. Schedule a quiet period and allow space for a second copy of the entire partition. The operation holds the flush lock, so ingestion can experience backpressure. Readers keep using their pinned snapshots. Each request rewrites that period, even when repeated.
+- The server refuses unresolved deferred summaries, shards with deletion masks, and incomplete raw coverage. Each UTC day is reduced separately with a 128 MiB group budget. A budget or coverage failure aborts publication.
+- The reducer processes samples in storage order, preserving floating-point addition order and null counts. Other streams, including other grouped intervals, retain their original compressed payloads. The response includes `raw_rows`, `summary_rows`, `bytes_published` and `bytes_retired`.
+- Check results against `use_rollups:false` on an unchanged window. For best coverage, group by all dimensions or fix omitted dimensions with equality filters. Late writes may fragment a bucket again. Reclaim old files only through the [offline purge procedure](selective-delete.md) after stopping readers.
+
+The same summaries support `sum`, `avg`, `min`, `max`, `count` of a field, `count` of `*`, `delta` and `rate`. A field count excludes nulls. A row count includes them. See the [benchmark and correctness checks](benchmarks/grouped-replay.md).
 
 ### Aggregate predicates and counter ranges
 
 An aggregate may supply 1–32 ANDed `filters` with or without `group_by`.
 For example, to group by host while filtering a separate interface dimension, use
 `"group_by":["host"],"filters":[["interface","ne","lo"],["interface","not_starts_with","veth"]]`.
-Text supports case-sensitive `eq`, `ne`, `starts_with`, `not_starts_with`, `in` and `not_in`. Membership takes 1–1,024 strings, for example
-`["hostname","in",["host_1","host_3"]]`. Aggregate filters also accept `in` and `not_in` on signed and unsigned integer fields with 1–1,024 integer literals, such as `["metric_id","not_in",[107,179,183,300]]`. Values outside the field's range never match. Both membership operators exclude nulls. Use `["column","is_null"]` or `["column","is_not_null"]`
+Use `eq`, `ne`, `in` and `not_in` for typed values and lists. Text also supports
+`starts_with`, `not_starts_with`, `ends_with` and `regex`. Numeric comparisons
+use `gt`, `gte`, `lt` and `lte`. See [filter limits and retention](selective-delete.md).
+These predicates exclude nulls. Use `["column","is_null"]` or `["column","is_not_null"]`
 for presence checks on any non-time column. Use start and end for time bounds.
-
-Raw `query` and `aggregate` both accept `lt`, `le`, `gt`, `ge`, `between` and `not_between` on signed integers, unsigned integers, float32 and float64. Supply integer bounds for integer fields. Both range operators exclude nulls. `between` includes both endpoints and `not_between` selects values strictly below the lower bound or above the upper bound. Bounds stay in the supplied order.
-
-For example, to count and average readings outside the range 10 through 20, use the following aggregate request. Change `not_between` to `between` to include only that range.
-
-```json
-{
-  "table": "readings",
-  "start": 0,
-  "end": 86400000000000,
-  "interval": 86400000000000,
-  "filters": [["value", "not_between", [10, 20]]],
-  "aggregates": [["count", "*"], ["avg", "value"]]
-}
-```
-
-For a half-open range, use `"filters":[["metric_id","ge",100],["metric_id","lt",200]]`. On indexed data the aggregate profile reports `numeric_skipped_blocks` when cached bounds exclude blocks before reading them.
-
-Builds with the `patterns` feature (included by `sql`) also accept `like`, `ilike`, `regexp` and the corresponding `not_like`, `not_ilike` and `not_regexp` for text on both endpoints. For example, `["name","regexp","^PV-"]` finds names starting with PV-. The [SQL pattern rules](sql.md#text-patterns) apply.
 Grouped summaries must include all predicate columns as dimensions. Otherwise the engine reads raw rows.
 
 For a numeric counter, `["delta","bytes_recv"]` computes max minus min within
@@ -257,50 +248,15 @@ in seconds, including at clipped edges. Both return null without a non-null
 sample and zero for one sample. A reset inside a bucket can overstate traffic.
 For reset-aware totals use ordered samples with a preceding sample and sum positive changes.
 
-### Selecting rows and time buckets
+### Dictionary responses for raw queries
 
-On the raw `query` endpoint, omit the interval and use up to 32 ANDed
-`filters` with the same text comparisons, text membership tests and numeric ranges as aggregates. For example,
-`"filters":[["hostname","eq","host_1"],["usage_user","gt",90]]` excludes nulls
-and values equal to 90. Add `"latest_by":["hostname"]` to return the complete
-latest matching observation for each value of one text column. Null keys form
-one group. The last encountered row wins timestamp ties. Both options apply
-before the raw output cap.
+The server accepts `"format":"dictionary"` for raw `query` requests. This option is useful for repeated tags and integer values. It preserves the same rows as the ordinary projection, including nulls, time ordering and hidden filter columns. Filter-only values are excluded from the response.
 
-On indexed datasets, SQL and native JSON reads can evaluate filters against
-individual columns before constructing complete rows. Numeric predicate reads learn bounded per-block minima and maxima for later queries. Full blocks in time aggregations can reuse a compact list of bucket transitions. These in-memory caches require no changes to stored data or ingestion. For `latest_by`, the
-engine tracks the winning row per key and then fetches the blocks containing
-those rows. A narrow time range still saves work, especially for absent values.
-See the [Domoticz query benchmark](benchmarks/domoticz-queries.md) for
-equivalent SQL and JSON examples.
+```json
+{"columns":["time","state"],"data":[[1,2,3,4],["a",null]],"codes":[null,"AAEBAA=="]}
+```
 
-On `aggregate` without `group_by` or `filters`, use `"order":"desc","limit":5`
-for the last five occupied time buckets. The default order is `asc`. The limit
-accepts 1–100,000 and controls output after aggregation. The normal scan and
-bucket budgets still apply.
-
-### Text block skipping
-
-SQL, raw JSON `query` and JSON `aggregate` share a small in-memory index for
-text conditions on raw container blocks. The first filtered read verifies the
-block and examines its text column. It can skip decoding the other columns.
-Later queries can skip reading the entire leaf, even when the filter value
-changes. A restart, eviction or memory pressure can cause a fresh lookup.
-Existing databases need no migration or extra files.
-
-Each entry represents one column of one block, keyed by the full block
-checksum and column position. The engine retains at most four distinct values
-and 96 bytes of text per entry. Null and the empty string are distinct.
-The process shares up to 24,576 entries, scaled down under smaller memory
-limits. Incomplete dictionaries fall back to ordinary filtering. A mixed
-SQL `OR` can only exclude a block if every branch rules it out. Pending rows
-and older segment formats still use the existing read path.
-
-Set `"explain":true` on an aggregate to see `plan.text_skipped_blocks` when
-blocks were excluded. This counts blocks eliminated from aggregation,
-including those whose text column was checked on the first read.
-`raw_blocks` counts those passed to the raw aggregate reader. See the
-[timings and resource measurements](benchmarks/domoticz-text-skipping.md).
+For each column `i`, if `codes[i]` is null, use `data[i]` directly. Otherwise decode standard Base64 into unsigned bytes. Each byte gives the zero-based index into that column's `data[i]`. Here the codes are 0, 1, 1, 0, giving `["a",null,null,"a"]`. Dictionary IDs only apply within one response. A column can switch between plain and dictionary encoding from one response to the next. Preserve integer precision when decoding both forms.
 
 ### Columnar responses
 
@@ -330,7 +286,7 @@ For time index `i`, iterate `j` from `offsets[i]` up to but excluding
 IDs are local to the response. A null value occupies a cell. An absent group
 has no cell. Ungrouped results use the empty tuple. An empty result has
 `offsets:[0]` and one empty values array per aggregate. See
-[the expansion and parity benchmark](../tools/grafana/bench_columns.py).
+[the expansion and parity benchmark](../tools/bench_columns.py).
 
 ### Aligning background flushes to rollups
 
@@ -357,21 +313,43 @@ published in parts. A crash before a successful explicit flush can leave only
 the earlier part persisted. There is no write-ahead log or automatic retry
 deduplication. Use an explicit flush for a durability barrier.
 
-## Ordered transforms and interpolated aggregates
+## Materialize completed windows
 
-Use `transforms` on a raw `query` to append columns after filtering and time ordering. The existing row shape is unchanged when omitted. Each transform reads an original numeric column. Optional `partition_by` names a single column. Optional `as` replaces the default operation_field label.
-
-```json
-{"table":"power","start_us":0,"end_us":90000000,"transforms":[
-  {"op":"derivative","field":"watts","partition_by":"meter","unit":"1s","as":"change_per_second"},
-  {"op":"moving_average","field":"watts","partition_by":"meter","period":3}
-]}
-```
-
-See [ordered functions](sql.md#ordered-functions) for operations, units and null handling. Use up to 16 transforms and 500,000 transform cells. Raw transforms cannot read rollup intervals.
-
-The row-oriented `aggregate` endpoint accepts `fill` with `"linear"`, `"previous"`, a number or JSON null. Omit it for sparse output. Supply a finite time range and omit order and limit. Buckets align to the existing signed origin. Interpolation only bridges numeric observations within a series. Dense output is limited to 100,000 rows and 500,000 cells.
+Create the target tables in the profile. Place a file named `windows.json` in the dataset directory before the writer opens it. The example uses a sample Unix timestamp in microseconds. Choose the first aligned window that still needs to be produced.
 
 ```json
-{"table":"power","start_us":0,"end_us":90000000,"interval_us":10000000,"origin_us":5000000,"group_by":["meter"],"aggregates":[["avg","watts"]],"fill":"linear"}
+{
+  "start_us": 1800000000000000,
+  "width_us": 300000000,
+  "delay_us": 180000000,
+  "rules": [
+    {
+      "source": "cpu",
+      "target": "cpu_5m",
+      "dimensions": ["host"],
+      "present": "usage_idle",
+      "metrics": [["avg", "usage_idle"], ["min", "usage_idle"]]
+    }
+  ]
+}
 ```
+
+Source and target tables use microsecond timestamps. Output columns are the start of the half-open window, text dimensions in order, then one column per metric. Rules can filter by exact text `matches` or require a non-null `present` field. Aggregates ignore nulls and support `avg`, `min`, `max` and `delta` (maximum minus minimum). The writer checks column types when opening the dataset. Use numeric inputs and outputs. Averages require a float32, float64 or decimal target, even when the input is integral. For min, max and delta, use integer targets only when every result is integral and fits the target range. Keep each source window within raw query limits and each output within one append batch. Each rule needs a distinct target that is never a window source.
+
+After the configured delay the maintenance worker flushes the dataset and advances `windows-through.json`. This can shorten the buffered write interval. Status exposes `windows.through_us` and `windows.error`. Recovery checks previously written results and stops at a conflicting window. A `windows.paused` file in the same directory holds processing during migrations. Remove it once raw data has been verified. Data arriving after finalization stays available in raw tables and requires separate reconciliation for closed windows.
+
+For monitoring servers where floating-point approximation is acceptable, `BREAKTEST_DB_APPROXIMATE_DECIMAL=1` enables decimal arithmetic in ad hoc aggregate queries via float64. This applies to the whole process and can lose precision for large counters. Stored decimal values and decimal window calculations retain their own precision.
+
+## Local calendar days and counter endpoints
+
+For day boundaries in an IANA zone send the following aggregate request on a seconds table. This Amsterdam spring day spans 23 hours. Timestamps remain UTC ticks and ranges are half-open.
+
+```json
+{"table":"states","start":1743289200,"end":1743372000,
+ "calendar":"day","timezone":"Europe/Amsterdam",
+ "aggregates":[["counter_delta","kwh"],["count","*"]]}
+```
+
+The two fields replace the fixed interval, origin and point budget. Rates use the actual length of each civil day, including 23- and 25-hour days. The result labels each occupied day by its local midnight in epoch ticks. Clipped days include only requested samples. Existing weighted aggregates keep their within-bucket sampling rules. Compatible aligned summaries can serve complete intervals. Calendar mode supports groups, filters and panels. Omit fill, calculations, comparisons and distribution. A range can cover at most 100,000 days. Repeated midnights use the earliest occurrence. A nonexistent midnight returns an error.
+
+`counter_delta` subtracts the first non-null numeric sample from the last by timestamp. An empty field returns null and a single value returns zero. Decreases remain negative. Integer subtraction precedes conversion to JSON and out-of-range results are rejected. Existing `delta` computes maximum minus minimum. Use `increase` for reset-aware counters.

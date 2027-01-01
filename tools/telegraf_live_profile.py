@@ -1,5 +1,6 @@
-"""Generate the durable dataset profile for Telegraf's host and Docker inputs."""
+"""Generate the dataset profile for Telegraf's host and Docker inputs."""
 
+import argparse
 import json
 
 DOCKER = "container_name container_image container_status container_version engine_host git_commit server_version maintainer container_id"
@@ -95,6 +96,13 @@ table(
 )
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--durable-writes",
+        action="store_true",
+        help="Sync each batch to the WAL before acknowledging it",
+    )
+    args = parser.parse_args()
     print(
         json.dumps(
             dict(
@@ -103,7 +111,7 @@ if __name__ == "__main__":
                 tables=tables,
                 grouped_rollups=rollups,
                 settings=dict(
-                    durable_writes=True,
+                    durable_writes=args.durable_writes,
                     flush_ms=300000,
                     flush_rows=50000,
                     flush_bytes=33554432,

@@ -73,6 +73,7 @@ fn bytes(s: &str) -> Option<Vec<u8>> {
 
 #[test]
 #[ignore = "local error storage measurements"]
+#[cfg(any(feature = "breaktest", not(feature = "generic")))]
 fn error_storage_study() {
     for (count, unique, padding) in [
         (64, 64, 0),

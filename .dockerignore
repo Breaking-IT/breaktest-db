@@ -5,7 +5,9 @@
 !src/**
 !tests/
 !tests/**
+!LICENSE
 
 !ingest/
-!ingest/**
-ingest/target/
+!ingest/Cargo.toml
+!ingest/src/
+!ingest/src/**

@@ -32,6 +32,9 @@ var suite = []family{
 
 type generator struct{ *d.Core }
 type request struct {
+	Format     string      `json:"format,omitempty"`
+	Columns    []string    `json:"columns,omitempty"`
+	Origin     int64       `json:"origin,omitempty"`
 	Order      string      `json:"order,omitempty"`
 	Limit      int         `json:"limit,omitempty"`
 	Table      string      `json:"table"`

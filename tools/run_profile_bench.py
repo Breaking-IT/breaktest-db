@@ -23,6 +23,8 @@ def managed(binary, fixture, root, profile, repeats, sealed_cycles=1):
     run = "/runs/example"
     with serve(binary, root) as post:
         config = dict(run_id="example", source_tokens=[PRODUCER], origin_us=0)
+        if os.environ.get("BT_BENCH_LEGACY_COLUMNS") == "1":
+            config["compact_request_columns"] = False
         if profile:
             config["profile"] = json.loads(profile.read_text())
             config["profile"]["settings"]["block_seconds"] = seconds
@@ -293,6 +295,11 @@ def main():
                             parser.error("profile required for baseline")
                         cmd += ["--profile", profile]
                     env = os.environ.copy()
+                    if name == "profile" and os.getenv("BT_COMPARE_LEGACY_PAYLOAD") == "1":
+                        # Only the candidate understands this option. Compare
+                        # identical codecs in the byte-for-byte compatibility job.
+                        env["BT_BENCH_LEGACY_COLUMNS"] = "1"
+
                     if a.candidate_live_sql and name == "profile":
                         env["BT_BENCH_LIVE_SQL"] = "1"
                     row = json.loads(subprocess.check_output(cmd, env=env))

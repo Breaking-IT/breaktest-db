@@ -30,7 +30,7 @@ impl Store {
             }
             match catalog.remove(&key) {
                 Some(d) => d,
-                None => Arc::new(Dataset::open(dir.clone(), false)?),
+                None => Arc::new(Dataset::open(dir.clone(), false, self.policy(&key))?),
             }
         };
         // Preserve accepted WAL writes even if validation or staging fails.
@@ -61,7 +61,7 @@ impl Store {
         let build = || -> Result<(Dataset, usize)> {
             write_json(&stage.join("profile.json"), &profile)?;
             Index::init(&stage, &profile)?;
-            let target = Dataset::open(stage.clone(), false)?;
+            let target = Dataset::open(stage.clone(), false, self.policy(&key))?;
             let mut rows = Vec::new();
             let mut bytes = 0;
             let mut count = 0;

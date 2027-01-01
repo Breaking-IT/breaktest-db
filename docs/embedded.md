@@ -1,25 +1,33 @@
 # Embed in Rust
 
-Use `Embedded` to store datasets and performance runs in a Rust process. The application owns the data directory and can call the same JSON routes as an HTTP controller. No listener is required.
+## Choose an embedded API
+
+Use `breaktest_db::Database::open(root, admin, readonly)` for application-defined datasets. It supports `admin`, `dispatch`, `append_f64_us` and `committed_f64_us`. It never starts a run worker, even when the binary also contains BreakTest. The dataset example below works with `use breaktest_db::Database as Embedded;`.
+
+When developing against this checkout, to omit the workload at compile time, set `default-features = false, features = ["generic"]` on the dependency. In that build `Embedded` aliases `Database` and `schema::builtins()` is empty. The catalog describes compiled workloads, independent of which handle is open.
+
+Use `Embedded` with the standard features to store datasets and performance runs in a Rust process. The application owns the data directory and can call the same JSON routes as an HTTP controller. No listener is required.
+
+Use `Embedded::ingest_typed` to submit a borrowed `bt_ingest::Batch` directly for a performance run. See the [batch format and limits](../ingest/README.md).
 
 ## Add the library
 
-With stable Rust and a C compiler installed, create a sibling project from the root of the BreakTest DB checkout.
+With stable Rust and a C compiler installed, create a new project.
 
 ```sh
-cargo new --bin ../shop-reader
-cd ../shop-reader
+cargo new --bin shop-reader
+cd shop-reader
 ```
 
-Replace the empty `[dependencies]` section in `Cargo.toml` with the following. Adjust the path if you renamed the checkout.
+Replace the empty `[dependencies]` section in `Cargo.toml` with the following.
 
 ```toml
 [dependencies]
-breaktest-db = { path = "../breaktest-db", default-features = false }
+breaktest-db = { version = "0.4", default-features = false }
 serde_json = "1"
 ```
 
-Disabling default features leaves the dataset and run APIs available. The HTTP server, dedicated host and synthetic monitoring APIs and backup command require the `server` feature. For a release, pin an immutable repository revision and commit the consumer lockfile.
+Disabling default features alone leaves the dataset and run APIs available for compatibility. If Cargo unifies `generic` and `breaktest`, `breaktest` takes precedence. The HTTP server, dedicated host and synthetic monitoring APIs and backup command require the `server` feature. Commit your application lockfile. To develop against a local checkout, replace `version = "0.4"` with `path = "../breaktest-db"`.
 
 ## Write and reopen a dataset
 

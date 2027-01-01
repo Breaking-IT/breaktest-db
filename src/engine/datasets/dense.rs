@@ -43,15 +43,16 @@ impl Store {
                 let d = Arc::new(Dataset::open(
                     root.join(".datasets").join(format!("dataset-{id}")),
                     false,
+                    self.policy(id),
                 )?);
                 catalog.insert(id.to_owned(), d.clone());
                 d
             }
         };
         let p = plan::<N>(&dataset, table)?;
-        dataset.check_append(&dataset.state.lock().unwrap())?;
+        drop(dataset.admit_append(dataset.state.lock().unwrap())?);
         let monthly = dataset.profile.settings.partition.as_deref() == Some("month");
-        if dataset.profile.settings.durable_writes {
+        if dataset.effective.durable_writes {
             let batch = rows
                 .iter()
                 .map(|(t, fields)| {
@@ -88,7 +89,11 @@ impl Store {
         if !valid(id) || !(1..=63).contains(&N) || start < 0 || end <= start {
             return Err("400 invalid dense query".into());
         }
-        let dataset = Dataset::open(root.join(".datasets").join(format!("dataset-{id}")), true)?;
+        let dataset = Dataset::open(
+            root.join(".datasets").join(format!("dataset-{id}")),
+            true,
+            self.policy(id),
+        )?;
         plan::<N>(&dataset, table)?;
         let state = dataset.state.lock().unwrap();
         if !state.generations.is_empty() {
@@ -101,7 +106,7 @@ impl Store {
         let mut decoder = project::Decoder::new().map_err(storage)?;
         let mut output = Vec::new();
         let mut columns: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
-        index.blocks(&dataset.root, table, 0, start, end, |block| {
+        index.blocks(&dataset.root, table, 0, start, end, |block, deleted, _| {
             let mut times = Vec::new();
             decoder.scan(
                 project::Block::VerifiedContainer(block),
@@ -117,7 +122,7 @@ impl Store {
                 },
             )?;
             for (i, t) in times.into_iter().enumerate() {
-                if t >= start && t < end {
+                if !deleted.has(i) && t >= start && t < end {
                     if output.len() >= 65536
                         || (output.len() + 1) * std::mem::size_of::<(i64, [f64; N])>() > 8 << 20
                     {

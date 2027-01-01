@@ -1,4 +1,4 @@
-"""Read-only live comparison of dockerserver samples in a closed UTC window."""
+"""Read-only live comparison of host samples in a closed UTC window."""
 
 import argparse
 import datetime as dt
@@ -65,7 +65,7 @@ def matches(x, y):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:18099")
-    parser.add_argument("--host", default="dockerserver")
+    parser.add_argument("--host", required=True)
     parser.add_argument("--container", default="timescaledb")
     parser.add_argument("--user", default="timescaledb")
     parser.add_argument("--end", type=int, default=int(time.time()) - 30)

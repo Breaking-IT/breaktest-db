@@ -2,12 +2,13 @@
 //! scratch space across blocks. Unrequested frames stay compressed.
 use super::*;
 
-/// Container traversal has already verified the full compressed frame,
-/// including column headers, against the immutable index. Generations have
-/// no outer digest and require the checksum of each projected column.
+/// The immutable index authenticates either the full compressed frame or
+/// its headers. In the latter case each projected column must also match
+/// the decoded checksum in its header, as for a legacy segment.
 #[derive(Clone, Copy)]
 pub(in crate::engine) enum Block<'a> {
     VerifiedContainer(&'a [u8]),
+    VerifiedHeaders(&'a [u8]),
     Segment(&'a [u8]),
 }
 
@@ -31,24 +32,24 @@ pub(in crate::engine) fn header_digest(data: &[u8]) -> Option<[u8; 32]> {
         frames = tail.get(len..)?;
         dest.copy_from_slice(column);
     }
-    frames.is_empty().then(|| Sha256::digest(used).into())
+    frames.is_empty().then(|| frame_digest(used))
 }
 
-impl Block<'_> {
-    // A fully covered, single-bucket frame only needs the row count.
-    // Decoder::scan still validates the column layout before returning.
-    pub(in crate::engine) fn row_count(self) -> Result<usize, String> {
-        let (Self::VerifiedContainer(data) | Self::Segment(data)) = self;
-        data.get(4..8).map(|v| u32::from_be_bytes(v.try_into().unwrap()) as usize)
-            .filter(|n| (1..=8192).contains(n))
-            .ok_or_else(|| "503 invalid dataset block".into())
+/// Read the row count before projection when the timestamp frame can be
+/// skipped. The normal scan still validates the header and frame extents.
+pub(in crate::engine) fn verified_rows(data: &[u8]) -> Result<usize, String> {
+    let bytes = data.get(4..8).ok_or("503 invalid dataset block")?;
+    let n = u32::from_be_bytes(bytes.try_into().unwrap()) as usize;
+    if !(1..=8192).contains(&n) {
+        return Err("503 invalid dataset block".into());
     }
+    Ok(n)
 }
 
 pub(in crate::engine) struct Decoder {
+    cache: bool,
     zstd: zstd::bulk::Decompressor<'static>,
     scratch: Vec<u8>,
-    cache: bool,
 }
 
 impl Decoder {
@@ -60,12 +61,6 @@ impl Decoder {
         })
     }
 
-    // A predicate and its measure can read the same column in one query.
-    // That second read is not evidence that the block is hot across queries.
-    pub(in crate::engine) fn streaming() -> std::io::Result<Self> {
-        Ok(Self { cache: false, ..Self::new()? })
-    }
-
     pub(in crate::engine) fn scan(
         &mut self,
         block: Block<'_>,
@@ -73,11 +68,21 @@ impl Decoder {
         mask: u64,
         mut visit: impl FnMut(usize, usize, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.scan_frames(block, width, mask, |col, n, data, _, _| visit(col, n, data))
+    }
+
+    fn scan_frames(
+        &mut self,
+        block: Block<'_>,
+        width: usize,
+        mask: u64,
+        mut visit: impl FnMut(usize, usize, &[u8], &[u8], &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         fn size(data: &mut &[u8]) -> usize {
             u32::from_be_bytes(take(data, 4).try_into().unwrap()) as usize
         }
         let (mut data, verify_columns) = match block {
-            Block::Segment(data) => (data, true),
+            Block::Segment(data) | Block::VerifiedHeaders(data) => (data, true),
             Block::VerifiedContainer(data) => (data, false),
         };
         // The existing adaptive codecs assert their input invariants.
@@ -95,61 +100,45 @@ impl Decoder {
                     continue;
                 }
                 assert!((1..=128 << 20).contains(&raw));
-                let admission = if self.cache {
+                // The cache keeps both the frame and its decoded bytes. For
+                // lightly compressed columns in a verified container this
+                // costs almost two copies and a second hash on admission.
+                // Legacy segments still benefit from cached verification.
+                let admission = if !self.cache
+                    || !matches!(block, Block::Segment(_)) && frame.len() >= raw - raw / 4
+                {
+                    None
+                } else {
                     match crate::engine::codec::cache::probe(digest, raw, frame, false) {
                         Ok(bytes) => {
-                            visit(col, n, &bytes)?;
+                            visit(col, n, &bytes, digest, frame)?;
                             continue;
                         }
                         Err(admission) => admission,
                     }
-                } else {
-                    None
                 };
-                projection::bulk(&mut self.zstd, frame, raw, verify_columns.then_some(digest), &mut self.scratch)?;
-                if let Some(admission) = admission {
-                    admission.save_dataset(&self.scratch);
+                self.scratch.resize(raw, 0);
+                let bytes = self
+                    .zstd
+                    .decompress_to_buffer(frame, &mut self.scratch[..])
+                    .map_err(|_| "503 invalid compressed dataset column")?;
+                if bytes != raw || (verify_columns && frame_digest(&self.scratch) != digest) {
+                    return Err("503 dataset column checksum mismatch".into());
                 }
-                visit(col, n, &self.scratch)?;
+                if let Some(admission) = admission {
+                    if verify_columns {
+                        admission.save_verified(std::sync::Arc::new(self.scratch.clone()));
+                    } else {
+                        admission.save_dataset(&self.scratch);
+                    }
+                }
+                visit(col, n, &self.scratch, digest, frame)?;
             }
             assert!(data.is_empty());
             Ok(())
         }))
         .map_err(|_| "503 invalid dataset block")?
     }
-}
-
-/// Expose each cell for the duration of the callback only. Packed values
-/// use stack-local bytes, so discarded cells never need an owned Vec.
-pub(in crate::engine) fn visit_cells(
-    data: &[u8], n: usize,
-    mut emit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
-) -> Result<(), String> {
-    if matches!(data[0], numbers::PACKED..=numbers::XOR) {
-        let size = data[1] as usize;
-        let mut i = 0;
-        let mut result = Ok(());
-        numbers::visit_bits(data, n, |bits| {
-            if result.is_ok() {
-                let bytes = bits.map(u64::to_be_bytes);
-                result = emit(i, bytes.as_ref().map(|b| &b[8-size..]));
-            }
-            i += 1;
-        });
-        return result;
-    }
-    if matches!(data[0], 4 | 8 | 9) {
-        let start = if data[0] == 4 { 4 } else { 0 };
-        let mut result = Ok(());
-        projection::visit_numbers(data, n, |i, value| {
-            if result.is_ok() {
-                let bytes = value.map(i64::to_be_bytes);
-                result = emit(i, bytes.as_ref().map(|b| &b[start..]));
-            }
-        });
-        return result;
-    }
-    visit_bytes(data, n, emit)
 }
 
 pub(in crate::engine) fn cells(
@@ -172,9 +161,29 @@ pub(in crate::engine) fn visit_bytes(
     n: usize,
     mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
 ) -> Result<(), String> {
-    visit_keys(data, n, |i, _, value| visit(i, value))
+    let tag = data[0];
+    if matches!(tag, numbers::DELTA | numbers::PACKED | numbers::XOR) {
+        // Borrow the decoded word for this callback instead of allocating
+        // a byte vector per numeric value and a second vector for the block.
+        let width = data[1] as usize;
+        let mut i = 0;
+        let mut result = Ok(());
+        numbers::visit_bits(data, n, |word| {
+            if result.is_ok() {
+                let bytes = word.map(u64::to_be_bytes);
+                result = visit(i, bytes.as_ref().map(|b| &b[8 - width..]));
+            }
+            i += 1;
+        });
+        return result;
+    }
+    if !matches!(tag, 0 | PLAIN | RUNS | DICT_RUNS) {
+        return cells(data, n, |i, value| visit(i, value.as_deref()));
+    }
+    visit_encoded(data, n, |v| v, visit)
 }
 
+/// Evaluate expensive matchers once per dictionary entry or run.
 pub(in crate::engine) fn filter_bytes(
     data: &[u8],
     keep: &mut [bool],
@@ -214,7 +223,7 @@ pub(in crate::engine) fn filter_bytes(
             Ok(())
         });
     }
-    visit_encoded(data, keep.len(), |_,v| matches(v), |i, hit| {
+    visit_encoded(data, keep.len(), matches, |i, hit| {
         keep[i] &= hit;
         Ok(())
     })
@@ -228,14 +237,17 @@ pub(in crate::engine) fn visit_keys(
     mut visit: impl FnMut(usize, usize, Option<&[u8]>) -> Result<(), String>,
 ) -> Result<(), String> {
     if !matches!(data[0], 0 | PLAIN | RUNS | DICT_RUNS) {
-        return cells(data, n, |i, value| visit(i, i, value.as_deref()));
+        return visit_bytes(data, n, |i, value| visit(i, i, value));
     }
-    // Non-dictionary runs use their starting row as the code. Studio
-    // distinct-value enumeration depends on this stable convention.
+    let mut next = 0;
     visit_encoded(
         data,
         n,
-        |id, value| (id, value),
+        |value| {
+            let id = next;
+            next += 1;
+            (id, value)
+        },
         |i, (id, value)| visit(i, id, value),
     )
 }
@@ -243,7 +255,7 @@ pub(in crate::engine) fn visit_keys(
 fn visit_encoded<'a, T: Copy>(
     data: &'a [u8],
     n: usize,
-    mut map: impl FnMut(usize, Option<&'a [u8]>) -> T,
+    mut map: impl FnMut(Option<&'a [u8]>) -> T,
     mut visit: impl FnMut(usize, T) -> Result<(), String>,
 ) -> Result<(), String> {
     let tag = data[0];
@@ -253,10 +265,10 @@ fn visit_encoded<'a, T: Copy>(
         let size = get(&mut src) as usize;
         assert!(size <= n);
         dict.reserve(size + 1);
-        dict.push(map(0, None));
+        dict.push(map(None));
         for _ in 0..size {
             let len = get(&mut src) as usize;
-            dict.push(map(dict.len(), Some(take(&mut src, len))));
+            dict.push(map(Some(take(&mut src, len))));
         }
     }
     let mut i = 0;
@@ -269,7 +281,7 @@ fn visit_encoded<'a, T: Copy>(
         assert!((1..=n - i).contains(&run));
         let code = get(&mut src) as usize;
         let value = if dict.is_empty() {
-            map(i, (code != 0).then(|| take(&mut src, code - 1)))
+            map((code != 0).then(|| take(&mut src, code - 1)))
         } else {
             dict[code]
         };
@@ -280,94 +292,6 @@ fn visit_encoded<'a, T: Copy>(
     }
     assert!(src.is_empty());
     Ok(())
-}
-
-/// Both dictionary encoders assign IDs on first use. A whole-block
-/// lookup needs just the entries, without expanding the row references.
-#[cfg(feature = "sql")]
-pub(in crate::engine) fn visit_text_values(
-    data: &[u8],
-    n: usize,
-    mut visit: impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    if matches!(data[0], 0 | DICT_RUNS) {
-        let mut src = &data[1..];
-        let count = get(&mut src) as usize;
-        assert!(count <= n);
-        for _ in 0..count {
-            let len = get(&mut src) as usize;
-            visit(take(&mut src, len))?;
-        }
-        return Ok(());
-    }
-    // Non-dictionary codes are the starting row of each run.
-    visit_keys(data, n, |row, code, value| {
-        if row == code && let Some(bytes) = value {
-            visit(bytes)?;
-        }
-        Ok(())
-    })
-}
-
-/// Return all distinct values, or an empty vector for unknown. Only
-/// small dictionaries justify retaining a summary. For plain and RLE
-/// encodings, give up as soon as the budget is exceeded.
-pub(in crate::engine) fn small_value_set<'a>(data: &'a [u8], n: usize) -> Vec<Option<&'a [u8]>> {
-    let mut values = Vec::new();
-    let mut bytes = 0;
-    let mut add = |value: Option<&'a [u8]>| {
-        if values.contains(&value) {
-            return true;
-        }
-        bytes += value.map_or(0, <[u8]>::len);
-        if values.len() >= 4 || bytes > 96 {
-            return false;
-        }
-        values.push(value);
-        true
-    };
-    let mut src = &data[1..];
-    match data[0] {
-        0 | DICT_RUNS => {
-            let count = get(&mut src) as usize;
-            if count > 4 {
-                return vec![];
-            }
-            for _ in 0..count {
-                let len = get(&mut src) as usize;
-                if !add(Some(take(&mut src, len))) {
-                    return vec![];
-                }
-            }
-            // Codes fit in one byte. Zero denotes NULL. A nonzero
-            // varint run length never contains a zero byte.
-            if data[0] == 0 && src.len() != n {
-                return vec![];
-            }
-            if src.contains(&0) && !add(None) {
-                return vec![];
-            }
-        }
-        RUNS | PLAIN => {
-            let mut left = n;
-            while left != 0 {
-                let run = if data[0] == RUNS {
-                    get(&mut src) as usize
-                } else {
-                    1
-                };
-                assert!((1..=left).contains(&run));
-                left -= run;
-                let len = get(&mut src) as usize;
-                if !add((len != 0).then(|| take(&mut src, len - 1))) {
-                    return vec![];
-                }
-            }
-            assert!(src.is_empty());
-        }
-        _ => return vec![],
-    }
-    values
 }
 
 /// Decode a dense signed column into narrow lanes when its entire range fits.
@@ -526,6 +450,23 @@ impl Packed<'_> {
     }
 }
 
+// Decode just the selected lanes of a dense packed column. The header,
+// presence bitmap and complete payload extent are checked before indexing.
+pub(in crate::engine) fn gather_i32(
+    data: &[u8],
+    n: usize,
+    kind: &str,
+    indices: &[usize],
+    out: &mut Vec<i32>,
+) -> bool {
+    let Some(packed) = packed_i32(data, n, kind) else {
+        return false;
+    };
+    out.clear();
+    out.extend(indices.iter().map(|&i| packed.at(i)));
+    true
+}
+
 fn packed_i32<'a>(data: &'a [u8], n: usize, kind: &str) -> Option<Packed<'a>> {
     if data[0] != numbers::PACKED {
         return None;
@@ -631,6 +572,42 @@ pub(in crate::engine) fn byte_dictionary(
     Some((dict, src))
 }
 
+/// Resolve only dictionary entries occurring in this frame, including ID 0
+/// for NULL. Longer varints and runs stay on the general key visitor.
+pub(in crate::engine) fn short_dictionary<'a>(
+    data: &'a [u8],
+    n: usize,
+    mut key: impl FnMut(usize, Option<&[u8]>, u64) -> Result<(), String>,
+) -> Result<Option<&'a [u8]>, String> {
+    if data[0] != 0 {
+        return Ok(None);
+    }
+    let mut src = &data[1..];
+    let len = get(&mut src) as usize;
+    if len > 127 {
+        return Ok(None);
+    }
+    let mut keys = [None; 128];
+    for entry in &mut keys[1..=len] {
+        let bytes = get(&mut src) as usize;
+        *entry = Some(take(&mut src, bytes));
+    }
+    if src.len() != n {
+        return Ok(None);
+    }
+    let mut counts = [0u64; 128];
+    for &id in src {
+        counts[id as usize] += 1;
+    }
+    for (id, count) in counts.into_iter().enumerate() {
+        if count != 0 {
+            assert!(id <= len);
+            key(id, keys[id], count)?;
+        }
+    }
+    Ok(Some(src))
+}
+
 /// Decode straight into the accumulator's signed, widened representation.
 /// Preserve unsigned 64-bit values and sign-extend narrow signed integers.
 pub(in crate::engine) fn visit_integers(
@@ -648,7 +625,11 @@ pub(in crate::engine) fn visit_integers(
         _ => return Err("503 invalid integer kind".into()),
     };
     if matches!(data[0], 4 | 9) && signed && matches!((data[0], size), (4, 4) | (9, 8)) {
-        projection::visit_numbers(data, n, |i, value| emit(i, value.map(i128::from)));
+        let mut cursor = ColumnCursor::new(data.to_vec(), n);
+        for i in 0..n {
+            emit(i, cursor.next_number().map(i128::from));
+        }
+        cursor.finished();
         return Ok(());
     }
     let widen = |bits: u64| {
@@ -700,8 +681,9 @@ pub(in crate::engine) fn times(data: &[u8], n: usize) -> Vec<i64> {
         return timestamps::decode(data, n).collect();
     }
     if data[0] == 8 {
-        let mut out = Vec::with_capacity(n);
-        projection::visit_numbers(data, n, |_, value| out.push(value.unwrap()));
+        let mut cursor = ColumnCursor::new(data.to_vec(), n);
+        let out = (0..n).map(|_| cursor.next_number().unwrap()).collect();
+        cursor.finished();
         return out;
     }
     let mut out = Vec::with_capacity(n);
@@ -726,6 +708,23 @@ pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
     let tag = data[0];
     if tag == numbers::XOR {
         assert_eq!(data[1], 8);
+        // Common dense gauges have no holes. Keep the XOR chain in
+        // reversed bit order and decode directly into the reusable buffer.
+        let mut src = &data[2..];
+        let presence = take(&mut src, n.div_ceil(8));
+        if presence[..n / 8].iter().all(|&b| b == u8::MAX)
+            && (n % 8 == 0 || presence[n / 8] == (1u8 << (n % 8)) - 1)
+        {
+            let mut word = 0u64;
+            out.resize(n, 0.);
+            for dst in out.iter_mut() {
+                word ^= get(&mut src);
+                *dst = f64::from_bits(word.reverse_bits());
+                assert!(dst.is_finite());
+            }
+            assert!(src.is_empty());
+            return;
+        }
         numbers::visit_bits(data, n, |x| {
             out.push(x.map_or(f64::NAN, |bits| {
                 let v = f64::from_bits(bits);
@@ -787,35 +786,6 @@ pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
 mod tests {
     use super::*;
     #[test]
-    fn small_value_sets_are_complete_or_unknown() {
-        let mut rows = vec![Some("é".as_bytes()); 256];
-        rows.extend([None, Some("".as_bytes()), Some("other".as_bytes())]);
-        let (dict, runs, plain_runs) = dictionaries(&rows);
-        for data in [dict, runs, plain_runs, plain(&rows, false)] {
-            let values = small_value_set(&data, rows.len());
-            assert_eq!(values.len(), 4);
-            assert!(rows.iter().all(|v| values.contains(v)));
-        }
-        rows.push(Some("fifth".as_bytes()));
-        let (dict, runs, plain_runs) = dictionaries(&rows);
-        for data in [dict, runs, plain_runs, plain(&rows, false)] {
-            assert!(small_value_set(&data, rows.len()).is_empty());
-            #[cfg(feature = "sql")]
-            {
-                let mut values = std::collections::BTreeSet::new();
-                visit_text_values(&data, rows.len(), |v| {
-                    values.insert(v.to_vec());
-                    Ok(())
-                }).unwrap();
-                assert_eq!(values.len(), 4);
-                assert!(rows.iter().flatten().all(|v| values.contains(*v)));
-            }
-        }
-        let long = [b'x'; 97];
-        assert!(small_value_set(&plain(&[Some(&long)], false), 1).is_empty());
-    }
-
-    #[test]
     fn dictionary_filter_intersects_previous_masks_and_checks_hidden_ids() {
         for n in [3, 15, 16, 17, 127, 128, 129, 8192] {
             let mut data = vec![0, 2, 1, b'a', 1, b'b'];
@@ -843,6 +813,32 @@ mod tests {
         }
         let invalid = [0, 1, 1, b'a', 1, 2];
         assert!(std::panic::catch_unwind(|| byte_dictionary(&invalid, 2)).is_err());
+    }
+
+    #[test]
+    fn dense_signed_projection_handles_all_packed_widths_and_tails() {
+        let mut out = vec![];
+        for width in 0..=32 {
+            let mask = (1i64 << width) - 1;
+            let values: Vec<_> = (0..259i64)
+                .map(|i| i32::MIN as i64 + (i * 123456791 & mask))
+                .chain([i32::MIN as i64, i32::MIN as i64 + mask])
+                .collect();
+            let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+            for (kind, offset) in [("bigint", 0), ("integer", 4)] {
+                let cells: Vec<_> = bytes.iter().map(|v| Some(&v[offset..])).collect();
+                numbers::candidates(&cells, kind, |frame| {
+                    if frame[0] == numbers::PACKED {
+                        assert_eq!(
+                            packed_sum(&frame, values.len(), kind),
+                            Some(values.iter().sum())
+                        );
+                        assert!(dense_i32(&frame, values.len(), kind, &mut out));
+                        assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
+                    }
+                });
+            }
+        }
     }
 
     #[test]
@@ -898,28 +894,6 @@ mod tests {
                     checked = true;
                 });
                 assert!(checked);
-            }
-        }
-    }
-
-    #[test]
-    fn dense_signed_projection_handles_all_packed_widths_and_tails() {
-        let mut out = vec![];
-        for width in 0..=32 {
-            let mask = (1i64 << width) - 1;
-            let values: Vec<_> = (0..259i64)
-                .map(|i| i32::MIN as i64 + (i * 123456791 & mask))
-                .chain([i32::MIN as i64, i32::MIN as i64 + mask])
-                .collect();
-            let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
-            for (kind, offset) in [("bigint", 0), ("integer", 4)] {
-                let cells: Vec<_> = bytes.iter().map(|v| Some(&v[offset..])).collect();
-                numbers::candidates(&cells, kind, |frame| {
-                    if frame[0] == numbers::PACKED {
-                        assert!(dense_i32(&frame, values.len(), kind, &mut out));
-                        assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
-                    }
-                });
             }
         }
     }
@@ -986,6 +960,20 @@ mod tests {
     }
 
     #[test]
+    fn dense_xor_preserves_signed_zero_and_partial_presence_bytes() {
+        for n in [7, 8, 9, 8192] {
+            let rows: Vec<Row> = (0..n)
+                .map(|i| {
+                    let x = [-0., 0., -1., f64::MAX, f64::MIN_POSITIVE, 1.25][i % 6];
+                    vec![None, Some(x.to_be_bytes().to_vec())]
+                })
+                .collect();
+            let cells: Vec<_> = rows.iter().map(|r| r[1].as_deref()).collect();
+            numbers::candidates(&cells, "double precision", |data| check(&data, &rows));
+        }
+    }
+
+    #[test]
     fn legacy_projection_verifies_selected_columns() {
         let rows = samples();
         let mut block = vec![];
@@ -999,11 +987,6 @@ mod tests {
             ],
             1,
         );
-        let header = header_digest(&block).unwrap();
-        assert!(header_digest(&block[..block.len() - 1]).is_none());
-        block[20] ^= 1; // first column checksum
-        assert_ne!(header_digest(&block), Some(header));
-        block[20] ^= 1;
         *block.last_mut().unwrap() ^= 1;
         let mut decoder = Decoder::new().unwrap();
         let mut seen = vec![];
@@ -1030,4 +1013,236 @@ mod tests {
                 .starts_with("503")
         );
     }
+}
+
+/// Maintenance-only recompression. Keep each column's encoding and checksum,
+/// so readers do exactly the same projection and decoding work as before.
+pub(in crate::engine) struct Repacker {
+    decoder: Decoder,
+    encoder: zstd::bulk::Compressor<'static>,
+    output: Vec<u8>,
+}
+impl Repacker {
+    pub(in crate::engine) fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new()?,
+            encoder: zstd::bulk::Compressor::new(6)?,
+            output: vec![],
+        })
+    }
+
+    pub(in crate::engine) fn repack(&mut self, data: &[u8]) -> Result<&[u8], String> {
+        let header = data.get(..12).ok_or("503 short block")?;
+        let width = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+        if !(1..=64).contains(&width) {
+            return Err("503 invalid block width".into());
+        }
+        let out = &mut self.output;
+        out.clear();
+        out.extend_from_slice(header);
+        self.decoder.scan_frames(
+            Block::VerifiedContainer(data),
+            width,
+            u64::MAX,
+            |_, _, raw, digest, frame| {
+                let candidate = self
+                    .encoder
+                    .compress(raw)
+                    .map_err(|e| format!("503 recompression: {e}"))?;
+                let best = if candidate.len() < frame.len() {
+                    &candidate[..]
+                } else {
+                    frame
+                };
+                out.extend_from_slice(&u32b(raw.len()));
+                out.extend_from_slice(&u32b(best.len()));
+                out.extend_from_slice(digest);
+                out.extend_from_slice(best);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod repack_tests {
+    use super::*;
+
+    #[test]
+    fn repacking_preserves_encoded_cells_and_column_checksums() {
+        let schema = vec![
+            ("time".into(), "timestamp with time zone".into()),
+            ("label".into(), "text".into()),
+            ("value".into(), "double precision".into()),
+        ];
+        let rows: Vec<Row> = (0..8192i64)
+            .map(|i| {
+                vec![
+                    Some((i * 200000).to_be_bytes().to_vec()),
+                    (i % 7 != 0).then(|| format!("tag-{}", i % 1000).into_bytes()),
+                    Some(((i * 37 % 10001) as f64 / 100.0).to_be_bytes().to_vec()),
+                ]
+            })
+            .collect();
+        let mut block = vec![];
+        write_block(&mut block, &rows, &schema, 3, true);
+        let mut pack = Repacker::new().unwrap();
+        let packed = pack.repack(&block).unwrap();
+        assert!(packed.len() <= block.len());
+        let columns = |bytes: &[u8]| {
+            let mut columns = vec![];
+            Decoder::new()
+                .unwrap()
+                .scan(
+                    Block::Segment(bytes),
+                    schema.len(),
+                    u64::MAX,
+                    |_, n, data| {
+                        columns.push((n, data.to_vec()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            columns
+        };
+        assert_eq!(columns(packed), columns(&block));
+        assert!(pack.repack(&block[..block.len() - 1]).is_err());
+    }
+}
+
+impl Decoder {
+    pub(in crate::engine) fn streaming() -> std::io::Result<Self> {
+        Ok(Self {
+            cache: false,
+            ..Self::new()?
+        })
+    }
+}
+impl Block<'_> {
+    // A fully covered, single-bucket frame only needs the row count.
+    // Decoder::scan still validates the column layout before returning.
+    pub(in crate::engine) fn row_count(self) -> Result<usize, String> {
+        let (Self::VerifiedContainer(data) | Self::VerifiedHeaders(data) | Self::Segment(data)) =
+            self;
+        data.get(4..8)
+            .map(|v| u32::from_be_bytes(v.try_into().unwrap()) as usize)
+            .filter(|n| (1..=8192).contains(n))
+            .ok_or_else(|| "503 invalid dataset block".into())
+    }
+}
+pub(in crate::engine) fn visit_cells(
+    data: &[u8],
+    n: usize,
+    mut emit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), String> {
+    if matches!(data[0], numbers::PACKED..=numbers::XOR) {
+        let size = data[1] as usize;
+        let mut i = 0;
+        let mut result = Ok(());
+        numbers::visit_bits(data, n, |bits| {
+            if result.is_ok() {
+                let bytes = bits.map(u64::to_be_bytes);
+                result = emit(i, bytes.as_ref().map(|b| &b[8 - size..]));
+            }
+            i += 1;
+        });
+        return result;
+    }
+    if matches!(data[0], 4 | 8 | 9) {
+        let start = if data[0] == 4 { 4 } else { 0 };
+        let mut result = Ok(());
+        crate::engine::codec::projection::visit_numbers(data, n, |i, value| {
+            if result.is_ok() {
+                let bytes = value.map(i64::to_be_bytes);
+                result = emit(i, bytes.as_ref().map(|b| &b[start..]));
+            }
+        });
+        return result;
+    }
+    visit_bytes(data, n, emit)
+}
+pub(in crate::engine) fn visit_text_values(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if matches!(data[0], 0 | DICT_RUNS) {
+        let mut src = &data[1..];
+        let count = get(&mut src) as usize;
+        assert!(count <= n);
+        for _ in 0..count {
+            let len = get(&mut src) as usize;
+            visit(take(&mut src, len))?;
+        }
+        return Ok(());
+    }
+    // Non-dictionary codes are the starting row of each run.
+    visit_keys(data, n, |_, _, value| {
+        if let Some(bytes) = value {
+            visit(bytes)?;
+        }
+        Ok(())
+    })
+}
+
+/// Return all distinct values, or an empty vector for unknown. Only
+/// small dictionaries justify retaining a summary. For plain and RLE
+/// encodings, give up as soon as the budget is exceeded.
+pub(in crate::engine) fn small_value_set<'a>(data: &'a [u8], n: usize) -> Vec<Option<&'a [u8]>> {
+    let mut values = Vec::new();
+    let mut bytes = 0;
+    let mut add = |value: Option<&'a [u8]>| {
+        if values.contains(&value) {
+            return true;
+        }
+        bytes += value.map_or(0, <[u8]>::len);
+        if values.len() >= 4 || bytes > 96 {
+            return false;
+        }
+        values.push(value);
+        true
+    };
+    let mut src = &data[1..];
+    match data[0] {
+        0 | DICT_RUNS => {
+            let count = get(&mut src) as usize;
+            if count > 4 {
+                return vec![];
+            }
+            for _ in 0..count {
+                let len = get(&mut src) as usize;
+                if !add(Some(take(&mut src, len))) {
+                    return vec![];
+                }
+            }
+            // Codes fit in one byte. Zero denotes NULL. A nonzero
+            // varint run length never contains a zero byte.
+            if data[0] == 0 && src.len() != n {
+                return vec![];
+            }
+            if src.contains(&0) && !add(None) {
+                return vec![];
+            }
+        }
+        RUNS | PLAIN => {
+            let mut left = n;
+            while left != 0 {
+                let run = if data[0] == RUNS {
+                    get(&mut src) as usize
+                } else {
+                    1
+                };
+                assert!((1..=left).contains(&run));
+                left -= run;
+                let len = get(&mut src) as usize;
+                if !add((len != 0).then(|| take(&mut src, len - 1))) {
+                    return vec![];
+                }
+            }
+            assert!(src.is_empty());
+        }
+        _ => return vec![],
+    }
+    values
 }

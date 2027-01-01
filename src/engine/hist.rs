@@ -20,17 +20,8 @@ pub struct Hist {
     sparse_limit: usize,
 }
 impl Hist {
-    #[cfg(feature = "run-sql")]
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.dense.capacity() * size_of::<u64>() + self.sparse.capacity() * size_of::<(i32,u64)>()
-    }
-
     pub fn len(&self) -> usize {
         self.dense_len + self.sparse.len()
-    }
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
     fn slot(&self, k: i32) -> Option<usize> {
         let i = k as i64 - self.lo;
@@ -70,10 +61,75 @@ impl Hist {
         }
     }
     pub fn merge(&mut self, other: &Hist) {
+        if other.dense_len > 0 && self.dense.is_empty() && self.sparse.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        // A producer usually contributes a sorted batch of sparse values.
+        // Merge it once under the run lock instead of shifting the tail for
+        // every insertion. Keep the existing dense promotion threshold.
+        let len = self.sparse.len() + other.sparse.len();
+        if self.dense.is_empty() && other.dense.is_empty()
+            && other.sparse.len() >= 4 && len <= SPARSE_LIMIT
+        {
+            let (mut i, mut j, mut end) = (self.sparse.len(), other.sparse.len(), len);
+            self.sparse.resize(len, (0, 0));
+            while i > 0 && j > 0 {
+                let a = self.sparse[i - 1];
+                let b = other.sparse[j - 1];
+                end -= 1;
+                self.sparse[end] = match a.0.cmp(&b.0) {
+                    std::cmp::Ordering::Greater => { i -= 1; a }
+                    std::cmp::Ordering::Less => { j -= 1; b }
+                    std::cmp::Ordering::Equal => { i -= 1; j -= 1; (a.0, a.1 + b.1) }
+                };
+            }
+            // Unconsumed left entries are already in place. Each equal key
+            // leaves one unused slot between the prefix and merged suffix.
+            self.sparse[..j].copy_from_slice(&other.sparse[..j]);
+            if end > i + j {
+                self.sparse.copy_within(end.., i + j);
+                self.sparse.truncate(len - end + i + j);
+            }
+            return;
+        }
         for &(k, n) in &other.sparse {
             self.add(k, n);
         }
         if other.dense_len > 0 {
+            // Fast path when `other.dense` overlaps `self.dense`.
+            if !self.dense.is_empty() {
+                let s_lo = self.lo;
+                let s_hi = s_lo + self.dense.len() as i64;
+                let o_lo = other.lo;
+                let o_hi = o_lo + other.dense.len() as i64;
+                let lo = s_lo.max(o_lo);
+                let hi = s_hi.min(o_hi);
+                if lo < hi {
+                    let len = (hi - lo) as usize;
+                    let s_off = (lo - s_lo) as usize;
+                    let o_off = (lo - o_lo) as usize;
+                    // Add the overlapping range first while `self.lo`/`self.dense`
+                    // are unchanged; prefix/suffix `self.add()` calls may rebalance.
+                    let dst = &mut self.dense[s_off..s_off + len];
+                    let src = &other.dense[o_off..o_off + len];
+                    let mut added_new = 0usize;
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        if s != 0 {
+                            added_new += usize::from(*d == 0);
+                            *d += s;
+                        }
+                    }
+                    self.dense_len += added_new;
+                    for (i, &n) in other.dense[..o_off].iter().enumerate() {
+                        if n != 0 { self.add((o_lo + i as i64) as i32, n); }
+                    }
+                    for (i, &n) in other.dense[o_off + len..].iter().enumerate() {
+                        if n != 0 { self.add((hi + i as i64) as i32, n); }
+                    }
+                    return;
+                }
+            }
             for (i, &n) in other.dense.iter().enumerate() {
                 if n != 0 {
                     self.add((other.lo + i as i64) as i32, n);
@@ -130,15 +186,12 @@ impl Hist {
             )
             .chain(self.sparse[split..].iter().copied())
     }
-    #[cfg(any(feature = "experiments", feature = "run-sql"))]
     pub fn total(&self) -> u64 {
         self.iter().map(|(_, n)| n).sum()
     }
-    #[cfg(feature = "experiments")]
     pub fn first(&self) -> Option<(i32, u64)> {
         self.iter().next()
     }
-    #[cfg(feature = "experiments")]
     pub fn last(&self) -> Option<(i32, u64)> {
         self.iter().last()
     }
@@ -170,6 +223,26 @@ impl From<BTreeMap<i32, u64>> for Hist {
 mod tests {
     use super::*;
     #[test]
+    fn sparse_merge_matches_individual_adds() {
+        for left in [0, 1, 4, 17, 64, 124] {
+            for right in [4, 13, 64, 128] {
+                for offset in [-130, -3, 0, 5, 130] {
+                    let mut a = Hist::default();
+                    let mut b = Hist::default();
+                    for i in 0..left { a.add(i, 2); }
+                    let mut expected = a.clone();
+                    for i in 0..right {
+                        b.add(i + offset, 3);
+                        expected.add(i + offset, 3);
+                    }
+                    a.merge(&b);
+                    assert_eq!(a, expected, "left={left} right={right} offset={offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn matches_btreemap_for_spread_outliers_and_extremes() {
         let mut seed = 7u64;
         let mut next = || {
@@ -197,5 +270,32 @@ mod tests {
             assert_eq!(Hist::from(map.clone()), h);
             assert!(h.dense.len() <= MAX_WINDOW);
         }
+    }
+
+    #[test]
+    fn merge_overlapping_dense_when_prefix_triggers_rebalance() {
+        let mut a = Hist::default();
+        let mut b = Hist::default();
+        let mut expected = BTreeMap::<i32, u64>::new();
+        for x in 500..700 {
+            a.add(x, 2);
+            *expected.entry(x).or_default() += 2;
+        }
+        for x in 200..650 {
+            b.add(x, 3);
+            *expected.entry(x).or_default() += 3;
+        }
+        assert!(!a.dense.is_empty() && !b.dense.is_empty() && b.lo < a.lo);
+        a.merge(&b);
+        let got: Vec<_> = a.iter().collect();
+        let want: Vec<_> = expected.into_iter().collect();
+        assert_eq!(got, want);
+        assert_eq!(a.len(), want.len());
+    }
+}
+
+impl Hist {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.dense.capacity() * size_of::<u64>() + self.sparse.capacity() * size_of::<(i32,u64)>()
     }
 }
