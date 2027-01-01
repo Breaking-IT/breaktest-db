@@ -6,7 +6,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from lab import B, Lab, T, batch, emit, root
+from lab import B, Lab, T, batch, emit, keyed, root
 
 N = int(sys.argv[1])
 db = Lab(sys.argv[2], True)
@@ -18,7 +18,7 @@ stop = threading.Event()
 
 
 def write(i):
-    data, expect = batch(i)
+    data, expect = (keyed if sys.argv[3:] == ["--ids"] else batch)(i)
     while not stop.is_set():
         code, r = db.request("append", data)
         if code == 429:

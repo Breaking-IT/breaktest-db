@@ -55,3 +55,16 @@ The crash test allows an in-flight batch to be wholly present or wholly absent, 
 Collect only the named logs in a results directory. Run `python3 tools/p0/report.py RESULTS_DIRECTORY` from the repository root to verify completeness and emit the measurements as JSON. The checker uses assertions. Do not run these programs with Python optimization enabled.
 
 Remove the final reader from its own private working directory after collecting the logs with `python3 -c 'from lab import Lab; Lab("corrected").remove()'`. Fault tests remove their own containers on success. On failure check the container label against the private directory name and remove only that run's containers. Remove the generated scratch directories after inspecting the results. Never prune shared volumes or clear host caches.
+
+## Request IDs
+
+Run these in a fresh private lab as above with the candidate binary. For the unkeyed baseline omit `--ids` and use a different, new store name for each run.
+
+```sh
+python3 load.py 1000 keyed --ids > keyed.log
+python3 check.py keyed audit > keyed.audit
+python3 -c 'from lab import Lab; Lab("keyed").remove()'
+python3 failures.py retry tries 16 > tries.log
+```
+
+The retry test kills the server during four concurrent producers, validates the recovered prefix and resends every attempt with its original ID, checking the duplicate flag, counts and three sums for each batch. Each round keeps fewer than 128 requests in flight or pending reconciliation. The local Rust test `cargo test --locked --lib power_loss_before_directory_sync_both_namespace_outcomes` models both outcomes of a renamed WAL file before its directory sync. It never powers down the host.

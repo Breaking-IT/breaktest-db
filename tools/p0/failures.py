@@ -9,7 +9,7 @@ import threading
 import time
 
 from check import verify
-from lab import B, Lab, T, batch, docker, emit
+from lab import B, Lab, T, batch, docker, emit, keyed
 
 
 def counts(db, n):
@@ -41,7 +41,7 @@ def validate(db, n, ack, attempt):
     return ids
 
 
-def crashes(db, rounds):
+def crashes(db, rounds, retry=False):
     db.create()
     rng = random.Random(8082)
     known = set()
@@ -56,7 +56,7 @@ def crashes(db, rounds):
         def write(worker):
             for j in range(worker, 128, 4):
                 i = r * 128 + j
-                data, _ = batch(i)
+                data, _ = (keyed if retry else batch)(i)
                 with lock:
                     if gate.is_set():
                         return
@@ -95,12 +95,22 @@ def crashes(db, rounds):
         db.start()
         previous = known
         known = validate(db, (r + 1) * 128, previous | ack, previous | attempt)
+        recovered = len(known - previous)
+        if retry:
+            # Retry every attempt, including writes for which the client
+            # never saw a reply. All fit inside the 128-key horizon.
+            for i in sorted(attempt):
+                reply = db.post("append", keyed(i)[0])
+                assert reply["durable"] and reply.get("duplicate", False) == (
+                    i in known
+                )
+            known = validate(db, (r + 1) * 128, previous | attempt, previous | attempt)
         emit(
             "crash",
             round=r,
             ack=len(ack),
             attempts=len(attempt),
-            recovered=len(known - previous),
+            recovered=recovered,
             total=len(known),
             flush_race=r % 2 == 1,
             stats=db.stats(),
@@ -154,10 +164,10 @@ def full(db):
 
 if __name__ == "__main__":
     mode, key = sys.argv[1:3]
-    assert mode in ("crash", "full")
+    assert mode in ("crash", "full", "retry")
     db = Lab(key, True, mode == "full")
-    if mode == "crash":
-        crashes(db, int(sys.argv[3]))
+    if mode != "full":
+        crashes(db, int(sys.argv[3]), mode == "retry")
     else:
         full(db)
     db.remove()

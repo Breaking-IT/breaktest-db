@@ -88,6 +88,8 @@ Calendar datasets also accept [binary columns](dataset-wal.md#optional-columnar-
 in schema order, either uncompressed or in one Zstandard frame.
 JSON clients can keep sending their existing payloads.
 
+For retry protection on durable JSON appends, see [request IDs and the 128-key window](dataset-wal.md#retrying-json-appends).
+
 **By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log or direct publication](dataset-wal.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
 
 Queries include pending rows. Use `start` inclusive and `end` exclusive for bounds in the declared table ticks, with `interval` for a configured rollup. The aliases `start_us`, `end_us` and `interval_us` always mean microseconds. Conversion must be exact and fit the target unit. Use one pair of bounds. Omit the interval for raw rows. Returned times are always in table ticks. For nanoseconds and other large integers use a lossless JSON client. Each table may summarize one numeric field per required text dimension at up to eight intervals. Each larger interval must be a multiple of the previous one. Buckets align to zero. The query combines count, sum, min and max across flushes, including late arrivals, and computes the average from sum and count. Sums use double precision. Partial buckets read raw data.

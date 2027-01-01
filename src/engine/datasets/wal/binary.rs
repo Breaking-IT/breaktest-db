@@ -221,7 +221,7 @@ fn dense_json_matches_the_validated_wal_and_replays() {
         MAGIC,
         encode(&d.plans, &[("a".into(), prepared)], size).unwrap(),
     );
-    write_entry(&mut expected, 1, false, &payload).unwrap();
+    write_entry(&mut expected, 1, None, &payload).unwrap();
     // Reject unsupported forms before mutation. The normal decoder remains
     // authoritative for escaped strings, nulls and error messages.
     for bad in [

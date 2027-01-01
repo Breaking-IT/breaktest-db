@@ -45,6 +45,11 @@ def batch(i):
     return c.string_at(p, z.value), list(a)
 
 
+def keyed(i):
+    data, expected = batch(i)
+    return b'{"request_id":"batch-' + str(i).encode() + b'",' + data[1:], expected
+
+
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
 

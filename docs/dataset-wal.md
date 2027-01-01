@@ -4,6 +4,20 @@ The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for a
 
 See the [ingestion-time accumulation results](accumulation.md), [incremental publication results](incremental-direct.md), [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
 
+## Retrying JSON appends
+
+Include an optional `request_id` in the JSON body of `POST /datasets/{id}/append` when durable writes are enabled. Generate one ID per batch, persist it with the original payload on the producer and reuse both after an uncertain response.
+
+```json
+{"request_id":"collector-7:8fb4cda2-62e2-4595-b38d-5e8c1fd7f5a1","table":"samples","rows":[[1735689600000000,42]]}
+```
+
+- IDs are case-sensitive strings of 1–128 printable ASCII characters without spaces. A malformed ID returns 400. A keyed append to a buffered dataset returns 409. Omitting the field preserves the ordinary append behavior, including repeated identical batches.
+- The first successful write returns `{"accepted":1,"durable":true}`. An identical retry also returns `"duplicate":true`. The accepted count describes the original batch. No extra rows are inserted. A different valid table or different typed rows under that ID return 409. JSON field order and whitespace may change. Row order is significant.
+- **The window is the most recent 128 distinct keyed writes per dataset**, shared with timestamped Influx retries. A duplicate does not refresh its position. Unkeyed JSON appends do not consume slots. After eviction a reused ID can append again. At 100 keyed writes/s this is about 1.28 seconds of history. Stop or bound later keyed writes while resolving an uncertain batch, including writes from other producers. Reconcile older unknown outcomes before retrying them.
+- In WAL mode, the checksummed `BTR1` envelope stores the ID and typed payload fingerprints together with the original record. The current reader also accepts legacy records. Flush and direct publication checkpoint the fingerprints with the data. Before downgrading, stop producers, successfully flush using the new reader and shut it down cleanly. Older releases cannot replay pending keyed records or enforce request IDs.
+- This field applies to JSON dataset appends. Binary column frames, native performance runs and Influx line protocol keep their own contracts.
+
 ## Direct durable commits
 
 Set `BREAKTEST_DB_DIRECT_COMMIT=1` on the writer process before opening a **continuous** dataset with `settings.durable_writes=true` or an effective `durability="sync"` override. The process reads the flag once per dataset open. The setting affects all eligible writes in that process, including Influx-compatible writes. It leaves buffered datasets and native performance runs unchanged. Unset the variable and restart the writer to return to WAL mode.

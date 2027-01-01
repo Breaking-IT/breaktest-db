@@ -11,7 +11,7 @@ pub(in crate::engine::datasets) fn dense_json(
     plans: &BTreeMap<String, Plan>,
     bytes: &[u8],
     monthly: bool,
-) -> Option<(String, Prepared, usize)> {
+) -> Option<(String, Prepared, usize, Option<String>)> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
     let parsed = decoder.deserialize_map(Append { plans, monthly }).ok()?;
     decoder.end().ok()?;
@@ -24,14 +24,20 @@ struct Append<'a> {
 }
 
 impl<'de> Visitor<'de> for Append<'_> {
-    type Value = (String, Prepared, usize);
+    type Value = (String, Prepared, usize, Option<String>);
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a table and its rows")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        if map.next_key::<&str>()? != Some("table") {
+        let mut id = None;
+        let mut key = map.next_key::<&str>()?;
+        if key == Some("request_id") {
+            id = Some(map.next_value::<String>()?);
+            key = map.next_key::<&str>()?;
+        }
+        if key != Some("table") {
             return Err(M::Error::custom("table first"));
         }
         let name = map.next_value::<&str>()?;
@@ -39,7 +45,12 @@ impl<'de> Visitor<'de> for Append<'_> {
             .plans
             .get(name)
             .ok_or_else(|| M::Error::custom("table"))?;
-        if map.next_key::<&str>()? != Some("rows") {
+        let mut key = map.next_key::<&str>()?;
+        if key == Some("request_id") && id.is_none() {
+            id = Some(map.next_value::<String>()?);
+            key = map.next_key::<&str>()?;
+        }
+        if key != Some("rows") {
             return Err(M::Error::custom("rows"));
         }
         let mut columns = Vec::with_capacity(plan.columns.len() - 1);
@@ -69,10 +80,15 @@ impl<'de> Visitor<'de> for Append<'_> {
             },
         };
         map.next_value_seed(&mut rows)?;
-        if rows.batch.rows.is_empty() || map.next_key::<&str>()?.is_some() {
+        let mut key = map.next_key::<&str>()?;
+        if key == Some("request_id") && id.is_none() {
+            id = Some(map.next_value::<String>()?);
+            key = map.next_key::<&str>()?;
+        }
+        if rows.batch.rows.is_empty() || key.is_some() {
             return Err(M::Error::custom("expected only table and nonempty rows"));
         }
-        Ok((name.to_owned(), rows.batch, rows.logical))
+        Ok((name.to_owned(), rows.batch, rows.logical, id))
     }
 }
 

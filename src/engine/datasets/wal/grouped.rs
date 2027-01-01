@@ -33,6 +33,8 @@ impl Job {
         barrier?;
         Ok(if seq.is_some() {
             json!({"accepted":self.count,"durable":true})
+        } else if self.key.as_deref().is_some_and(|k| k.starts_with('r')) {
+            json!({"accepted":self.count,"duplicate":true,"durable":true})
         } else {
             json!({"accepted":self.count,"duplicate":true})
         })
@@ -43,7 +45,13 @@ impl Job {
             Payload::Json(data) | Payload::Compressed(_, data) => data.len(),
         };
         // Include group manifest, SHA-256, sequence, and JSON wrapper.
-        bytes + 160
+        bytes
+            + 160
+            + if self.key.is_some() {
+                REQUEST.len() + KEY_LEN
+            } else {
+                0
+            }
     }
 }
 
@@ -197,8 +205,15 @@ impl Dataset {
         let previous = mark.seq;
         let (mut count, mut bytes) = (0, 0);
         for job in jobs.iter_mut() {
-            if job.key.as_ref().is_some_and(|k| mark.recent.contains(k)) {
-                continue;
+            if let Some(key) = &job.key {
+                match duplicate(&mark, key) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        job.decision = Err(error);
+                        continue;
+                    }
+                }
             }
             if let Err(error) = self.check_append_after(&state, count, bytes) {
                 job.decision = Err(error);
@@ -286,7 +301,7 @@ fn write_group(out: &mut impl Write, jobs: &[Job]) -> std::io::Result<()> {
         })
         .collect();
     if let &[(seq, job)] = entries.as_slice() {
-        return write_entry(out, seq, job.key.is_some(), &job.payload);
+        return write_entry(out, seq, job.key.as_deref(), &job.payload);
     }
     let mut bytes = Vec::with_capacity(entries.iter().map(|(_, job)| job.bound()).sum());
     bytes.resize(32, 0);
@@ -298,7 +313,7 @@ fn write_group(out: &mut impl Write, jobs: &[Job]) -> std::io::Result<()> {
     let mut digest = Sha256::new();
     for (i, (seq, job)) in entries.into_iter().enumerate() {
         let start = bytes.len();
-        write_entry(&mut bytes, seq, job.key.is_some(), &job.payload)?;
+        write_entry(&mut bytes, seq, job.key.as_deref(), &job.payload)?;
         let len = (bytes.len() - start) as u32;
         bytes[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&len.to_le_bytes());
         digest.update(&bytes[start..start + 32]);

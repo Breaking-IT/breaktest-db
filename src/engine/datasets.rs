@@ -1683,6 +1683,8 @@ impl Store {
                 drop(dataset.admit_append(dataset.state.lock().unwrap())?);
                 #[derive(Deserialize)]
                 struct Append {
+                    #[serde(default, deserialize_with = "wal::request_id")]
+                    request_id: Option<String>,
                     table: String,
                     rows: Vec<Row>,
                 }
@@ -1704,7 +1706,11 @@ impl Store {
                 }
                 let batch: Append =
                     serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
-                let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
+                let answer = if let Some(id) = batch.request_id {
+                    dataset.request_batch(BTreeMap::from([(batch.table, batch.rows)]), &id)?
+                } else {
+                    dataset.append(&batch.table, batch.rows, bytes.len())?
+                };
                 self.wake();
                 return Ok(answer);
             })();

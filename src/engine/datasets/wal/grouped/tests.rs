@@ -388,3 +388,86 @@ fn opportunistic_publication_uses_ordinary_singletons_and_reopens_in_single_mode
     drop(reopened);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn same_request_concurrent_and_checkpointed() {
+    let (dir, d) = open("request", 500);
+    let root = d.root.clone();
+    let answers = together(&d, 6, |_| d.request_batch(row(1), "job:1"))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert!(answers.iter().all(|v| v["durable"] == true));
+    assert_eq!(answers.iter().filter(|v| v["duplicate"] == true).count(), 5);
+    assert!(
+        d.request_batch(row(2), "job:1")
+            .unwrap_err()
+            .starts_with("409")
+    );
+    assert_eq!(d.request_batch(row(1), "job:2").unwrap()["durable"], true);
+    d.persist(false).unwrap();
+    drop(d);
+    let d = Dataset::open_with_direct(root.clone(), false, true).unwrap();
+    assert_eq!(d.request_batch(row(1), "job:1").unwrap()["duplicate"], true);
+    assert!(
+        d.request_batch(row(2), "job:1")
+            .unwrap_err()
+            .starts_with("409")
+    );
+    d.request_batch(row(3), "direct").unwrap();
+    drop(d);
+    let d = Dataset::open_with_direct(root, false, false).unwrap();
+    assert_eq!(
+        d.request_batch(row(3), "direct").unwrap()["duplicate"],
+        true
+    );
+    assert_eq!(Dataset::watermark(&d.state.lock().unwrap()).seq, 3);
+    drop(d);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn power_loss_before_directory_sync_both_namespace_outcomes() {
+    for retained in [false, true] {
+        let (dir, d) = open(&format!("power-{retained}"), 500);
+        let root = d.root.clone();
+        d.request_batch(row(1), "prior").unwrap();
+        let data = row(2);
+        let prepared = buffer::prepare(&d.plans["a"], data["a"].clone(), true).unwrap();
+        let key = request_key("uncertain", "a", &prepared, &d.plans["a"]).unwrap();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let mut job = Job {
+            prepared: vec![("a".to_owned(), prepared)],
+            count: 1,
+            logical: bytes.len(),
+            key: Some(key),
+            payload: Payload::Json(bytes),
+            decision: Ok(None),
+            reply: None,
+        };
+        let barrier = d.publish_group(std::slice::from_mut(&mut job), |root| {
+            assert!(path(root, 2).exists());
+            Err(std::io::Error::other("simulated power loss"))
+        });
+        assert!(job.answer(barrier).is_err());
+        drop(d);
+        // Model the rename being lost or persisted when power failed before
+        // directory sync. Never remove an acknowledged file.
+        if !retained {
+            fs::remove_file(path(&root, 2)).unwrap();
+        }
+        let d = Dataset::open_with_direct(root, false, false).unwrap();
+        assert_eq!(d.request_batch(row(1), "prior").unwrap()["duplicate"], true);
+        assert_eq!(
+            d.request_batch(row(2), "uncertain").unwrap()["duplicate"] == true,
+            retained
+        );
+        assert_eq!(
+            d.request_batch(row(2), "uncertain").unwrap()["duplicate"],
+            true
+        );
+        assert_eq!(d.state.lock().unwrap().active.count, 2);
+        drop(d);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
