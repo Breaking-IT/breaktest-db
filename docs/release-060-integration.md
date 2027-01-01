@@ -44,4 +44,4 @@ The same 75,000-request example ran on macOS in both builds, with Studio enabled
 | Ingestion during SQL, million rows/s | 4.679 | 4.709 |
 | Live RSS during SQL, MiB | 23.75 | 22.36 |
 
-Sealing and live tail latency need further profiling. These short local measurements cannot establish throughput or latency on the 10M and 100M Linux workloads.
+These were the pre-optimization local measurements. The [Linux follow-up](benchmarks/durable-query-replay/README.md) covers sealing, live tail latency, crash recovery and the 10M and 100M replays.
