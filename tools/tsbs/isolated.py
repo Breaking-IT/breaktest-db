@@ -1,6 +1,8 @@
 """One disposable peer per run, with only private bind mounts and ephemeral ports."""
 
 import json
+import shutil
+import threading
 import os
 import pathlib
 import secrets
@@ -23,9 +25,21 @@ def docker(*args, env=None):
 def run(engine, scale, repeats, label):
     assert label.isalnum()
     data = root / label
-    data.mkdir()
+    scaled = os.environ.get("TSBS_SCALED") == "1"
+    if scaled:
+        assert (root / ("f" + scale + ".json")).is_file()
+        assert shutil.disk_usage(root).free > 12 * 2**30
+        assert shutil.disk_usage("/").free > 2**30
+    repeat_last = (
+        scaled and engine == "clickhouse" and os.environ.get("TSBS_ARGMAX") == "1"
+    )
+    if repeat_last:
+        assert label in ("ch1", "ch10") and data.is_dir() and not data.is_symlink()
+    else:
+        data.mkdir()
     # Only accessible through the private parent. Images run under different UIDs.
-    data.chmod(0o777)
+    if not repeat_last:
+        data.chmod(0o777)
     env = dict(os.environ, TMPDIR=str(root))
     envs = {}
     flags = []
@@ -54,6 +68,8 @@ def run(engine, scale, repeats, label):
     elif engine == "influx1":
         port, mount, img = 8086, "/var/lib/influxdb", "influxdb:1.8.10"
         envs.update(INFLUXDB_DB="tsbs", INFLUXDB_REPORTING_DISABLED="true")
+        if scaled and os.environ.get("TSBS_HOST_PAGES") == "1":
+            envs.update(GOGC="50", GOMAXPROCS="4")
     elif engine == "clickhouse":
         port, mount, img = 8123, "/var/lib/clickhouse", images["clickhouse"]
         envs.update(CLICKHOUSE_SKIP_USER_SETUP="1")
@@ -79,6 +95,18 @@ def run(engine, scale, repeats, label):
             "--wal-flush-interval",
             "10ms",
         ]
+        if scaled and os.environ.get("TSBS_BOUNDS") != "default":
+            args.extend(
+                [
+                    "--disable-file-cache",
+                    "--num-datafusion-threads",
+                    "2",
+                    "--wal-files-per-snapshot",
+                    "60",
+                    "--exec-mem-pool-size",
+                    "35%",
+                ]
+            )
     elif engine == "timescale":
         port, mount, img = (
             5432,
@@ -148,6 +176,18 @@ def run(engine, scale, repeats, label):
                 dict(line.split() for line in (cg / f).read_text().splitlines())[k]
             )
 
+        assert int((cg / "memory.max").read_text()) == 2**31
+        assert int((cg / "memory.swap.max").read_text()) == 0
+        assert (cg / "cpu.max").read_text().strip() == "400000 100000"
+
+        def allocated():
+            return int(
+                subprocess.check_output(
+                    ["sudo", "-n", "du", "-sx", "-B1", "--", str(data)], text=True
+                ).split()[0]
+            )
+
+        base = allocated() if scaled else 0
         cpu = counter("cpu.stat", "usage_usec")
         peak = 0
         if engine == "timescale":
@@ -161,6 +201,27 @@ def run(engine, scale, repeats, label):
         mode = (
             ["-mode", engine] if engine in ("native", "influxql") else ["-peer", engine]
         )
+        extra = []
+        if scaled:
+            extra = [
+                "-paged",
+                "-fixture",
+                "f" + scale,
+                "-batch",
+                os.environ.get("TSBS_BATCH", "5000"),
+            ]
+            if engine == "influx3" and os.environ.get("TSBS_BOUNDS") in (
+                "default",
+                "tuned",
+            ):
+                extra.append("-compare-bounds")
+            if engine == "influx1" and os.environ.get("TSBS_HOST_PAGES") == "1":
+                extra.append("-host-pages")
+            if repeat_last:
+                extra.extend(["-family", "lastpoint", "-read-only", "-arg-max"])
+            if engine == "native":
+                extra.append("-both")
+            env.update(GOMEMLIMIT="2200MiB", GOMAXPROCS="4")
         with subprocess.Popen(
             [
                 "./tsbs",
@@ -171,17 +232,55 @@ def run(engine, scale, repeats, label):
                 "-queries",
                 repeats,
                 *mode,
+                *extra,
             ],
             env=env,
+            stdout=subprocess.PIPE if scaled else None,
+            text=True,
         ) as proc:
+            if scaled:
+
+                def read():
+                    last = cpu
+                    for line in proc.stdout:
+                        record = json.loads(line)
+                        now = counter("cpu.stat", "usage_usec")
+                        record["cpu_delta"] = (now - last) / 1e6
+                        last = now
+                        record["at"] = time.time()
+                        print(json.dumps(record), flush=True)
+
+                worker = threading.Thread(target=read)
+                worker.start()
+            marker = 0
+            shared = 0
             while proc.poll() is None:
                 peak = max(peak, counter("memory.stat", "anon"))
-                time.sleep(0.05)
+                shared = max(
+                    shared,
+                    counter("memory.stat", "shmem") + counter("memory.stat", "anon"),
+                )
+                if scaled and time.monotonic() > marker:
+                    marker = time.monotonic() + 3
+                    if (
+                        shutil.disk_usage(root).free < 9 * 2**30
+                        or shutil.disk_usage("/").free < 850 * 2**20
+                    ):
+                        proc.kill()
+                        raise RuntimeError("disk reserve")
+                time.sleep(0.1)
+            if scaled:
+                worker.join()
             assert proc.returncode == 0
         print(
             json.dumps(
                 dict(
                     engine=engine,
+                    **(
+                        dict(allocated=allocated(), empty=base, working_peak=shared)
+                        if scaled
+                        else {}
+                    ),
                     server_cpu=(counter("cpu.stat", "usage_usec") - cpu) / 1e6,
                     anon_peak=peak,
                     peak=int((cg / "memory.peak").read_text()),
@@ -189,6 +288,17 @@ def run(engine, scale, repeats, label):
                 )
             )
         )
+    except Exception:
+        print(
+            docker(
+                "inspect",
+                "-f",
+                "exit={{.State.ExitCode}} oom={{.State.OOMKilled}}",
+                cid,
+            ),
+            file=sys.stderr,
+        )
+        raise
     finally:
         docker("rm", "-fv", cid)
 

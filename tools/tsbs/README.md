@@ -79,3 +79,36 @@ python3 summarize.py *.jsonl
 ```
 
 The runner removes its own container and anonymous volumes. Inspect the results and remove the private work directory after use. Some files belong to container users. The resource timer measures the server cgroup through client generation, ingestion, verification and reads. Peak memory includes file cache. Each engine has four CPUs, 2 GiB and no swap. InfluxDB 3 uses two timed requests for the latest row per host. The first finds each host's latest timestamp. The second fetches rows at those times, and the adapter retains only the matching pairs. This assumes an unchanged fixture. PostgreSQL COPY and ClickHouse JSONCompactEachRow encode simulator values during load. Line-protocol clients read a pre-generated file. Compare these as end-to-end adapters with differing durability policies.
+
+## Scaling to 1,000 and 10,000 hosts
+
+The [scale report](../../docs/benchmarks/tsbs-scale/README.md) uses the same pinned simulation as the small comparison. These commands require the isolated working directory, binary, images, and server described above, plus zstd. The host needs sufficient capacity for the 86.4M-row reference, database files and WAL. The scaled wrapper uses sudo for disk measurements on container-owned files, checks the CPU and memory settings and stops the load if either disk reaches the configured reserve. Run on a disposable Linux host with local Docker and no untrusted tenants. Keep the parent directory private.
+
+Generate each fixture once. Compressed line protocol, original tags and ten bytes of reference fields per row are reused for every target. The fingerprint identifies the uncompressed fixture. Select only missing labels and use a new store after a failed attempt. Each full iteration produces one warm-up and three timed samples per family. Example commands from the fresh private directory follow.
+
+```bash
+set -eu
+umask 077
+export TSBS_SCALED=1
+for k in 1 10; do
+  n=${k}000
+  ./tsbs -make-fixture "f$n" -scale "$n" > "gen$n.jsonl"
+  for pair in native:bt timescale:pg influx1:i influx3:core clickhouse:ch questdb:q; do
+    label=${pair#*:}$k
+    python3 isolated.py "${pair%:*}" "$n" 3 "$label" > "$label.jsonl"
+  done
+done
+```
+
+Staging the engines one at a time and reclaiming only completed test directories reduces space requirements. Run `python3 tools/tsbs/scale_report.py RESULTS_DIRECTORY` locally against the collected logs. This checks fingerprints and refuses missing samples. Failed families are marked with a dash and cannot contribute to a complete-suite time. The scaled Go client continues after a failed family to test the rest.
+
+The standalone `TSBS_ARGMAX=1 TSBS_SCALED=1 python3 isolated.py clickhouse 10000 3 ch10` command reopens only the synthetic ClickHouse directory from a completed test to run a latest-per-host variant. Keep this output separate from the main results. Reopening can allow pending merges to run.
+
+For the paired InfluxDB 3 time filter control use the following commands with the 1,000-host fixture. Both variants keep the 10 ms WAL flush interval. Each pair uses identical host and time parameters, alternates the order of the SQL forms and checks both answers. The control covers three selective query families only.
+
+```bash
+TSBS_SCALED=1 TSBS_BOUNDS=default python3 isolated.py influx3 1000 10 core1d > core1d.jsonl
+TSBS_SCALED=1 TSBS_BOUNDS=tuned python3 isolated.py influx3 1000 10 core1t > core1t.jsonl
+```
+
+Use `TSBS_HOST_PAGES=1 TSBS_SCALED=1 python3 isolated.py influx1 10000 3 i10` in place of the standard InfluxDB 1.8 invocation for the adjusted 10,000-host run. This sets GOGC to 50 and GOMAXPROCS to 4 on the server and splits wide groups, latest per host, and all-host threshold reads by the final digit of the simulator hostname. Every request counts toward latency and all results are verified together.

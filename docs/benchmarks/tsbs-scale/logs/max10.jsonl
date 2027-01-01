@@ -1,0 +1,3 @@
+{"fixture_sha256": "05acd2d54fc66db78b1e08b4711dd6d902e461dae170deebc2f2e3ad29be9edd", "cpu_delta": 0.070568, "at": 1798827260.1093402}
+{"mode": "native", "p50_ms": 10369.086161000001, "p95_ms": 10726.281255, "p99_ms": 10726.281255, "query": "lastpoint", "requests_sha256": "fa2d3d2a3555704259fa3e44233904a8ce5316b3756c5880b7584cfdb171dccb", "samples_ms": [10201.623728999999, 10369.086161000001, 10726.281255], "timed_http_calls": 3, "verified": true, "warmup_ms": 10325.357169, "cpu_delta": 50.430599, "at": 1798827301.9435556}
+{"engine": "clickhouse", "allocated": 910487552, "empty": 1090965504, "working_peak": 339066880, "server_cpu": 50.510565, "anon_peak": 339066880, "peak": 998522880, "oom": 0}

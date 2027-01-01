@@ -19,6 +19,8 @@ import (
 	"github.com/lib/pq"
 )
 
+var castTimeBounds bool
+var argMax = flag.Bool("arg-max", false, "use grouped ClickHouse argMax for lastpoint")
 var peer = flag.String("peer", "", "fresh local peer: influx1, influx3, timescale, clickhouse, questdb")
 var pg *sql.DB
 
@@ -120,6 +122,12 @@ func peerRead(r request) []row {
 		tick = "cast(time as bigint)"
 	}
 	where := fmt.Sprintf(" WHERE %s >= %d AND %s < %d", tick, r.Start, tick, r.End)
+	if *peer == "influx3" && !castTimeBounds {
+		where = fmt.Sprintf(" WHERE time >= to_timestamp_nanos(%d) AND time < to_timestamp_nanos(%d)", r.Start, r.End)
+	}
+	if *peer == "questdb" {
+		where = fmt.Sprintf(" WHERE timestamp >= %d AND timestamp < %d", (r.Start+999)/1000, (r.End+999)/1000)
+	}
 	for _, f := range r.Filters {
 		switch f[1] {
 		case "eq":
@@ -144,7 +152,15 @@ func peerRead(r request) []row {
 			case "timescale":
 				q = "SELECT DISTINCT ON (hostname) " + fields + " FROM cpu" + where + " ORDER BY hostname,ts DESC"
 			case "clickhouse":
-				q += " ORDER BY ts DESC LIMIT 1 BY hostname"
+				if *argMax {
+					projection := []string{"max(ts) AS stamp", "hostname"}
+					for _, col := range names[2:] {
+						projection = append(projection, "argMax("+col+",ts)")
+					}
+					q = "SELECT " + strings.Join(projection, ",") + " FROM cpu" + where + " GROUP BY hostname"
+				} else {
+					q += " ORDER BY ts DESC LIMIT 1 BY hostname"
+				}
 			case "influx3":
 				// Two timed requests on the immutable fixture avoid a full-width
 				// sort or hash join. Match each row to its own host's last time.
@@ -247,7 +263,7 @@ func peerLoad(f *os.File, ref *reference) {
 	}
 	t := time.Now()
 	if *peer == "timescale" || *peer == "clickhouse" {
-		for i := 0; i < len(ref.values); i += 5000 {
+		for i := 0; i < len(ref.values); i += *loadBatch {
 			var b bytes.Buffer
 			var tx *sql.Tx
 			var stmt *sql.Stmt
@@ -258,7 +274,7 @@ func peerLoad(f *os.File, ref *reference) {
 				stmt, e = tx.Prepare(pq.CopyIn("cpu", cols...))
 				check(e)
 			}
-			for j := i; j < min(i+5000, len(ref.values)); j++ {
+			for j := i; j < min(i+*loadBatch, len(ref.values)); j++ {
 				vals := make(row, len(cols))
 				vals[0] = start.UnixNano() + int64(j/len(ref.tags))*int64(step)
 				copy(vals[1:], ref.tags[j%len(ref.tags)])
@@ -289,7 +305,7 @@ func peerLoad(f *os.File, ref *reference) {
 		for i := 1; scan.Scan(); i++ {
 			b.Write(scan.Bytes())
 			b.WriteByte('\n')
-			if i%5000 == 0 {
+			if i%*loadBatch == 0 {
 				send(path, b.Bytes(), "text/plain")
 				b.Reset()
 			}
