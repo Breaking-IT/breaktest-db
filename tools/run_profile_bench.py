@@ -15,7 +15,7 @@ from time import perf_counter as clock
 from roundtrip import PRODUCER, serve
 
 
-def managed(binary, fixture, root, profile, repeats):
+def managed(binary, fixture, root, profile, repeats, sealed_cycles=1):
     seconds = int(os.environ.get("BT_BENCH_BLOCK_SECONDS", "300"))
     batches = [(fixture / str(i)).read_bytes() for i in range(50)]
     times, live, sealed = [], [], []
@@ -29,7 +29,27 @@ def managed(binary, fixture, root, profile, repeats):
             created = post("/profiles/create", config)
         else:
             created = post("/runs/create", dict(config, block_seconds=seconds))
+        reads = []
+        if os.environ.get("BT_BENCH_LIVE_SQL"):
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(max_workers=1)
+
+            def live_sql(seconds):
+                end = 946684800000000 + seconds * 1000000
+                sql = ("SELECT time_bucket('1s', time) AS bucket, count(*), avg(response_time), "
+                       f"percentile(response_time,0.95) FROM requests_raw WHERE time < {end} "
+                       "GROUP BY bucket ORDER BY bucket")
+                if os.environ.get("BT_BENCH_SCALAR"):
+                    sql = sql.replace("percentile(response_time,0.95)", "max(response_time)")
+                start = clock()
+                rows = post(run + "/sql", {"sql": sql})["rows"]
+                elapsed = clock() - start
+                assert len(rows) == seconds and all(r[1] == 1500 and r[3] is not None for r in rows)
+                return elapsed
+
         for i, batch in enumerate(batches):
+            if os.environ.get("BT_BENCH_LIVE_SQL") and i and i % 10 == 0:
+                reads.append(pool.submit(live_sql, i))
             headers = {
                 "X-Incarnation": created["incarnation"],
                 "X-Sequence": str(i + 1),
@@ -60,6 +80,9 @@ def managed(binary, fixture, root, profile, repeats):
                     live.append(clock() - start)
                     assert rows
                     answers.update(json.dumps(rows).encode())
+        if reads:
+            pool.shutdown()
+            sql_us = statistics.mean(task.result() for task in reads) * 1e6
         rss = post("/status")["memory"]["rss_bytes"] / 1048576
         scopes = post("/profile")["scopes"]
         ingest_cpu = 0
@@ -73,7 +96,8 @@ def managed(binary, fixture, root, profile, repeats):
         assert (
             post(run + "/query", {"table": "summary_bounds"})["total_requests"] == 75000
         )
-        for i in range(40):
+        for query in range(40 * sealed_cycles):
+            i = query % 40
             start = clock()
             rows = post(
                 run + "/query",
@@ -87,8 +111,35 @@ def managed(binary, fixture, root, profile, repeats):
             sealed.append(clock() - start)
             assert len(rows) == 500
             answers.update(json.dumps(rows).encode())
+        aggregate = []
+        if os.environ.get("BT_BENCH_AGGREGATES") == "1":
+            for i in range(1, 6):
+                query = dict(table="requests_aggregated_1s", start_us=i * 1000000,
+                             end_us=(i + 5) * 1000000, collapse_time=True,
+                             histograms=True, final_statistics=True)
+                start = clock()
+                rows = post(run + "/query", query)["rows"]
+                aggregate.append(clock() - start)
+                assert rows
+                answers.update(json.dumps(rows).encode())
+        grouped = []
+        if os.environ.get("BT_BENCH_GROUPED") == "1":
+            for i in range(5):
+                query = dict(table="requests_reduced", start_us=i * 10000000,
+                             end_us=(i + 1) * 10000000, bucket_us=1000000)
+                start = clock()
+                rows = post(run + "/query", query)["rows"]
+                grouped.append(clock() - start)
+                assert len(rows) == 320
+                answers.update(json.dumps(rows).encode())
+        # Sample only after all timed calls. These scopes include the final
+        # checkpoint and any background publications during ingestion.
+        published = post("/profile")["scopes"]
+        checkpoint = published.get("checkpoint_encode_publish", {})
+        sync = published.get("checkpoint_sync_hash", {})
     (marker,) = root.rglob("bundle.json")
     files = json.loads(marker.read_text())["files"]
+    sizes = {f["name"]: f["bytes"] for f in files}
     hashes = sorted(
         hashlib.sha256((marker.parent / f["name"]).read_bytes()).digest()
         for f in files
@@ -96,12 +147,29 @@ def managed(binary, fixture, root, profile, repeats):
     )
     assert hashes
     return dict(
+        **({"live_sql_us": sql_us} if reads else {}),
+        **({"aggregate_us": statistics.median(aggregate) * 1e6} if aggregate else {}),
+        **({"grouped_us": statistics.median(grouped) * 1e6} if grouped else {}),
+        checkpoint_encode_cpu_ms=checkpoint.get("thread_cpu_seconds", 0) * 1000,
+        checkpoint_sync_ms=sync.get("wall_seconds", 0) * 1000,
+        checkpoint_count=checkpoint.get("calls", 0),
         ingest_cpu_ms=ingest_cpu,
+        decode_cpu_ms=scopes["full_decode"]["thread_cpu_seconds"] * 1000,
+        apply_cpu_ms=scopes["full_ingest"]["thread_cpu_seconds"] * 1000,
         live_rss_mib=rss,
         rows_per_s=75000 / sum(times),
         peak_rows_s=7500 / min(sum(times[i : i + 5]) for i in range(46)),
         live_p95_us=sorted(live)[(95 * len(live) - 1) // 100] * 1e6,
-        query_p95_us=sorted(sealed)[37] * 1e6,
+        query_p50_us=statistics.median(sealed) * 1e6,
+        query_p95_us=sorted(sealed)[(95 * len(sealed) - 1) // 100] * 1e6,
+        # The first two slices of each nominal block exercise second-touch
+        # admission. Checkpoint timing can shift the physical boundaries.
+        block_start_us=statistics.median(
+            t for i, t in enumerate(sealed) if (i % 40) % seconds < 2
+        ) * 1e6,
+        segment_bytes=sum(f["bytes"] for f in files if not f.get("metadata")),
+        checkpoint_bytes=sizes.get("sealed-manifest.bin", 0),
+        summary_bytes=sizes.get("summary-v1.json.zstd", 0),
         seal_ms=seal_ms,
         payload_sha256=hashlib.sha256(b"".join(hashes)).hexdigest(),
         results_sha256=answers.hexdigest(),
@@ -129,7 +197,14 @@ def main():
         action="store_true",
         help="report variable block layouts for checkpoint trials, still enforce identical query hashes",
     )
+    parser.add_argument("--candidate-live-sql", action="store_true", help="Run four concurrent live SQL reads on the candidate only")
     parser.add_argument("--server-only", action="store_true")
+    parser.add_argument(
+        "--sealed-cycles",
+        type=int,
+        default=1,
+        help="repeat the 40 sealed HTTP queries per reader process for stall testing",
+    )
     parser.add_argument(
         "--live-repeats",
         type=int,
@@ -161,7 +236,7 @@ def main():
                 result = json.loads(subprocess.check_output([binary], env=env))
             else:
                 result = managed(
-                    binary, a.fixture, Path(root), a.profile, a.live_repeats
+                    binary, a.fixture, Path(root), a.profile, a.live_repeats, a.sealed_cycles
                 )
             usage = resource.getrusage(resource.RUSAGE_CHILDREN)
             result["cpu_ms"] = 1000 * (usage.ru_utime + usage.ru_stime)
@@ -170,7 +245,7 @@ def main():
             )
             print(json.dumps(result))
         return
-    if min(a.rounds, a.live_repeats) < 1:
+    if min(a.rounds, a.live_repeats, a.sealed_cycles) < 1:
         parser.error("sample counts must be positive")
     if (a.candidate or a.baseline_profile or a.http_profile) and not a.profile:
         parser.error("--profile is required for product comparisons")
@@ -205,6 +280,8 @@ def main():
                         fixture,
                         "--live-repeats",
                         str(a.live_repeats),
+                        "--sealed-cycles",
+                        str(a.sealed_cycles),
                     ]
                     if name == "profile" or a.baseline_profile:
                         profile = (
@@ -215,7 +292,10 @@ def main():
                         if not profile:
                             parser.error("profile required for baseline")
                         cmd += ["--profile", profile]
-                    row = json.loads(subprocess.check_output(cmd))
+                    env = os.environ.copy()
+                    if a.candidate_live_sql and name == "profile":
+                        env["BT_BENCH_LIVE_SQL"] = "1"
+                    row = json.loads(subprocess.check_output(cmd, env=env))
                     for key in row:
                         if (
                             key.endswith("sha256")

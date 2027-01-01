@@ -27,6 +27,49 @@ pub struct RequestTiming {
 }
 
 impl Embedded {
+    /// Append nonempty (Unix microseconds, required float64 fields) rows to a
+    /// continuous calendar table in schema order. Maximum 65,536 rows and 8 MiB.
+    /// Like the JSON route, acceptance precedes durability. Flush before closing.
+    pub fn append_f64_us<const N: usize>(
+        &self,
+        id: &str,
+        table: &str,
+        rows: &[(i64, [f64; N])],
+    ) -> Result<()> {
+        if self.0.readonly {
+            return Err("403 read-only".into());
+        }
+        self.0
+            .datasets
+            .get_or_init(Default::default)
+            .append_f64(&self.0.root, id, table, rows)
+    }
+
+    /// Read persisted rows from a continuous calendar table in storage order,
+    /// excluding in-memory rows. Bounds are Unix microseconds, end exclusive.
+    /// Requires a read-only handle, no legacy history and the same schema and
+    /// result size limits as append_f64_us.
+    pub fn committed_f64_us<const N: usize>(
+        &self,
+        id: &str,
+        table: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<(i64, [f64; N])>> {
+        if !self.0.readonly {
+            return Err("409 read-only handle required".into());
+        }
+        self.0.datasets.get_or_init(Default::default).committed_f64(
+            &self.0.root,
+            id,
+            table,
+            start,
+            end,
+        )
+    }
+}
+
+impl Embedded {
     pub fn open(root: &Path, admin: String, readonly: bool) -> Result<Self> {
         if !readonly {
             fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -112,7 +155,7 @@ impl Embedded {
             .collect();
         std::panic::catch_unwind(|| -> Result<()> {
             for n in 0..storage::live::delta_count(dir) {
-                let delta = storage::live::read_delta(dir, n);
+                let delta = storage::live::read_inventory(dir, n);
                 for key in ["files", "blocks"] {
                     for entry in delta[key]
                         .as_array()
@@ -144,7 +187,7 @@ impl Embedded {
     pub fn has_request_blocks(bundle: &Path) -> Result<bool> {
         std::panic::catch_unwind(|| {
             (0..storage::live::delta_count(bundle)).any(|n| {
-                let delta = storage::live::read_delta(bundle, n);
+                let delta = storage::live::read_inventory(bundle, n);
                 delta["blocks"]
                     .as_array()
                     .is_some_and(|blocks| blocks.iter().any(|b| b["stream"] == "requests_raw"))
@@ -465,6 +508,24 @@ impl Embedded {
         Ok(Some(pairs))
     }
 
+    /// Deliver a typed Rust writer batch without multipart, COPY or compression.
+    /// The same producer credentials, sequencing and watermark checks apply.
+    pub fn ingest_typed(
+        &self,
+        path: &str,
+        headers: &HashMap<String, String>,
+        batch: &bt_ingest::Batch,
+    ) -> Result<Value> {
+        if !path.strip_prefix("/runs/").and_then(|s| s.strip_suffix("/ingest/batch")).is_some_and(valid_id) {
+            return Err("400 invalid typed route".into());
+        }
+        crate::engine::memory::admit(path)?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.0.dispatch_input(path, headers, &[], None, Some(batch))
+        }))
+        .unwrap_or_else(|_| Err("500 storage engine panicked".into()))
+    }
+
     pub fn dispatch(
         &self,
         path: &str,
@@ -721,5 +782,28 @@ mod compatibility {
         }
         drop(db);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(feature = "csv")]
+impl Embedded {
+    /// Stream one generic table snapshot in storage order, with a CSV header.
+    pub fn export_csv(&self, database: &str, table: &str, out: &mut dyn std::io::Write) -> Result<()> {
+        self.0.datasets.get_or_init(Default::default)
+            .export_csv(&self.0.root, database, table, self.0.readonly, out)
+    }
+}
+
+#[cfg(feature = "parquet-export")]
+impl Embedded {
+    /// Write one typed Parquet snapshot in storage order, including pending samples.
+    pub fn export_parquet(
+        &self,
+        database: &str,
+        table: &str,
+        out: &mut (dyn std::io::Write + Send),
+    ) -> Result<()> {
+        self.0.datasets.get_or_init(Default::default)
+            .export_parquet(&self.0.root, database, table, self.0.readonly, out)
     }
 }

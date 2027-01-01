@@ -20,6 +20,11 @@ pub struct Hist {
     sparse_limit: usize,
 }
 impl Hist {
+    #[cfg(feature = "run-sql")]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.dense.capacity() * size_of::<u64>() + self.sparse.capacity() * size_of::<(i32,u64)>()
+    }
+
     pub fn len(&self) -> usize {
         self.dense_len + self.sparse.len()
     }
@@ -40,6 +45,19 @@ impl Hist {
             self.dense_len += usize::from(*c == 0);
             *c += n;
             return;
+        }
+        if let Some(last) = self.sparse.last_mut() {
+            if k == last.0 {
+                last.1 += n;
+                return;
+            }
+            if k > last.0 {
+                self.sparse.push((k, n));
+                if self.sparse.len() > self.sparse_limit.max(SPARSE_LIMIT) {
+                    self.rebalance();
+                }
+                return;
+            }
         }
         match self.sparse.binary_search_by_key(&k, |&(x, _)| x) {
             Ok(i) => self.sparse[i].1 += n,
@@ -112,12 +130,15 @@ impl Hist {
             )
             .chain(self.sparse[split..].iter().copied())
     }
+    #[cfg(any(feature = "experiments", feature = "run-sql"))]
     pub fn total(&self) -> u64 {
         self.iter().map(|(_, n)| n).sum()
     }
+    #[cfg(feature = "experiments")]
     pub fn first(&self) -> Option<(i32, u64)> {
         self.iter().next()
     }
+    #[cfg(feature = "experiments")]
     pub fn last(&self) -> Option<(i32, u64)> {
         self.iter().last()
     }

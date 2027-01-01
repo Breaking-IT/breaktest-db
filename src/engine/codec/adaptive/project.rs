@@ -5,14 +5,50 @@ use super::*;
 /// Container traversal has already verified the full compressed frame,
 /// including column headers, against the immutable index. Generations have
 /// no outer digest and require the checksum of each projected column.
+#[derive(Clone, Copy)]
 pub(in crate::engine) enum Block<'a> {
     VerifiedContainer(&'a [u8]),
     Segment(&'a [u8]),
 }
 
+/// Authenticate the block shape and the ordered list of column extents
+/// and decoded checksums. Treat lengths as untrusted until the hash matches.
+pub(in crate::engine) fn header_digest(data: &[u8]) -> Option<[u8; 32]> {
+    let (header, mut frames) = data.split_at_checked(12)?;
+    if !matches!(&header[..4], b"BTC3" | b"BTC4") {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[8..].try_into().ok()?) as usize;
+    if !(1..=64).contains(&width) {
+        return None;
+    }
+    let mut headers = [0; 12 + 40 * 64];
+    let used = &mut headers[..12 + width * 40];
+    used[..12].copy_from_slice(header);
+    for dest in used[12..].chunks_exact_mut(40) {
+        let (column, tail) = frames.split_at_checked(40)?;
+        let len = u32::from_be_bytes(column[4..8].try_into().ok()?) as usize;
+        frames = tail.get(len..)?;
+        dest.copy_from_slice(column);
+    }
+    frames.is_empty().then(|| Sha256::digest(used).into())
+}
+
+impl Block<'_> {
+    // A fully covered, single-bucket frame only needs the row count.
+    // Decoder::scan still validates the column layout before returning.
+    pub(in crate::engine) fn row_count(self) -> Result<usize, String> {
+        let (Self::VerifiedContainer(data) | Self::Segment(data)) = self;
+        data.get(4..8).map(|v| u32::from_be_bytes(v.try_into().unwrap()) as usize)
+            .filter(|n| (1..=8192).contains(n))
+            .ok_or_else(|| "503 invalid dataset block".into())
+    }
+}
+
 pub(in crate::engine) struct Decoder {
     zstd: zstd::bulk::Decompressor<'static>,
     scratch: Vec<u8>,
+    cache: bool,
 }
 
 impl Decoder {
@@ -20,7 +56,14 @@ impl Decoder {
         Ok(Self {
             zstd: zstd::bulk::Decompressor::new()?,
             scratch: Vec::new(),
+            cache: true,
         })
+    }
+
+    // A predicate and its measure can read the same column in one query.
+    // That second read is not evidence that the block is hot across queries.
+    pub(in crate::engine) fn streaming() -> std::io::Result<Self> {
+        Ok(Self { cache: false, ..Self::new()? })
     }
 
     pub(in crate::engine) fn scan(
@@ -52,14 +95,20 @@ impl Decoder {
                     continue;
                 }
                 assert!((1..=128 << 20).contains(&raw));
-                self.scratch.resize(raw, 0);
-                let bytes = self
-                    .zstd
-                    .decompress_to_buffer(frame, &mut self.scratch[..])
-                    .map_err(|_| "503 invalid compressed dataset column")?;
-                if bytes != raw || (verify_columns && &Sha256::digest(&self.scratch)[..] != digest)
-                {
-                    return Err("503 dataset column checksum mismatch".into());
+                let admission = if self.cache {
+                    match crate::engine::codec::cache::probe(digest, raw, frame, false) {
+                        Ok(bytes) => {
+                            visit(col, n, &bytes)?;
+                            continue;
+                        }
+                        Err(admission) => admission,
+                    }
+                } else {
+                    None
+                };
+                projection::bulk(&mut self.zstd, frame, raw, verify_columns.then_some(digest), &mut self.scratch)?;
+                if let Some(admission) = admission {
+                    admission.save_dataset(&self.scratch);
                 }
                 visit(col, n, &self.scratch)?;
             }
@@ -68,6 +117,39 @@ impl Decoder {
         }))
         .map_err(|_| "503 invalid dataset block")?
     }
+}
+
+/// Expose each cell for the duration of the callback only. Packed values
+/// use stack-local bytes, so discarded cells never need an owned Vec.
+pub(in crate::engine) fn visit_cells(
+    data: &[u8], n: usize,
+    mut emit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), String> {
+    if matches!(data[0], numbers::PACKED..=numbers::XOR) {
+        let size = data[1] as usize;
+        let mut i = 0;
+        let mut result = Ok(());
+        numbers::visit_bits(data, n, |bits| {
+            if result.is_ok() {
+                let bytes = bits.map(u64::to_be_bytes);
+                result = emit(i, bytes.as_ref().map(|b| &b[8-size..]));
+            }
+            i += 1;
+        });
+        return result;
+    }
+    if matches!(data[0], 4 | 8 | 9) {
+        let start = if data[0] == 4 { 4 } else { 0 };
+        let mut result = Ok(());
+        projection::visit_numbers(data, n, |i, value| {
+            if result.is_ok() {
+                let bytes = value.map(i64::to_be_bytes);
+                result = emit(i, bytes.as_ref().map(|b| &b[start..]));
+            }
+        });
+        return result;
+    }
+    visit_bytes(data, n, emit)
 }
 
 pub(in crate::engine) fn cells(
@@ -81,6 +163,522 @@ pub(in crate::engine) fn cells(
     }
     cursor.finished();
     Ok(())
+}
+
+/// Summary counts and accumulators are consumed during the column visit.
+/// Borrow plain runs and dictionary entries instead of allocating each cell.
+pub(in crate::engine) fn visit_bytes(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), String> {
+    visit_keys(data, n, |i, _, value| visit(i, value))
+}
+
+pub(in crate::engine) fn filter_bytes(
+    data: &[u8],
+    keep: &mut [bool],
+    mut matches: impl FnMut(Option<&[u8]>) -> bool,
+) -> Result<(), String> {
+    if let Some((dict, ids)) = byte_dictionary(data, keep.len()) {
+        let mut allowed = [false; 128];
+        for (i, key) in dict.iter().enumerate() {
+            allowed[i] = matches(*key);
+        }
+        // A single matching dictionary entry turns an indexed lookup into
+        // a contiguous byte comparison that the compiler can vectorize.
+        let mut hits = allowed[..dict.len()]
+            .iter()
+            .enumerate()
+            .filter_map(|(id, &hit)| hit.then_some(id as u8));
+        match (hits.next(), hits.next()) {
+            (None, _) => keep.fill(false),
+            (Some(code), None) => {
+                for (ok, &id) in keep.iter_mut().zip(ids) {
+                    *ok &= id == code;
+                }
+            }
+            _ => {
+                for (ok, &id) in keep.iter_mut().zip(ids) {
+                    *ok &= allowed[id as usize];
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !matches!(data[0], 0 | RUNS | DICT_RUNS) {
+        return visit_bytes(data, keep.len(), |i, value| {
+            if keep[i] {
+                keep[i] = matches(value);
+            }
+            Ok(())
+        });
+    }
+    visit_encoded(data, keep.len(), |_,v| matches(v), |i, hit| {
+        keep[i] &= hit;
+        Ok(())
+    })
+}
+
+/// Group keys need the code as well as the bytes. A repeated dictionary
+/// value or plain run can reuse its last bucket lookup within this frame.
+pub(in crate::engine) fn visit_keys(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(usize, usize, Option<&[u8]>) -> Result<(), String>,
+) -> Result<(), String> {
+    if !matches!(data[0], 0 | PLAIN | RUNS | DICT_RUNS) {
+        return cells(data, n, |i, value| visit(i, i, value.as_deref()));
+    }
+    // Non-dictionary runs use their starting row as the code. Studio
+    // distinct-value enumeration depends on this stable convention.
+    visit_encoded(
+        data,
+        n,
+        |id, value| (id, value),
+        |i, (id, value)| visit(i, id, value),
+    )
+}
+
+fn visit_encoded<'a, T: Copy>(
+    data: &'a [u8],
+    n: usize,
+    mut map: impl FnMut(usize, Option<&'a [u8]>) -> T,
+    mut visit: impl FnMut(usize, T) -> Result<(), String>,
+) -> Result<(), String> {
+    let tag = data[0];
+    let mut src = &data[1..];
+    let mut dict = Vec::new();
+    if matches!(tag, 0 | DICT_RUNS) {
+        let size = get(&mut src) as usize;
+        assert!(size <= n);
+        dict.reserve(size + 1);
+        dict.push(map(0, None));
+        for _ in 0..size {
+            let len = get(&mut src) as usize;
+            dict.push(map(dict.len(), Some(take(&mut src, len))));
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        let run = if matches!(tag, RUNS | DICT_RUNS) {
+            get(&mut src) as usize
+        } else {
+            1
+        };
+        assert!((1..=n - i).contains(&run));
+        let code = get(&mut src) as usize;
+        let value = if dict.is_empty() {
+            map(i, (code != 0).then(|| take(&mut src, code - 1)))
+        } else {
+            dict[code]
+        };
+        for j in i..i + run {
+            visit(j, value)?;
+        }
+        i += run;
+    }
+    assert!(src.is_empty());
+    Ok(())
+}
+
+/// Both dictionary encoders assign IDs on first use. A whole-block
+/// lookup needs just the entries, without expanding the row references.
+#[cfg(feature = "sql")]
+pub(in crate::engine) fn visit_text_values(
+    data: &[u8],
+    n: usize,
+    mut visit: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if matches!(data[0], 0 | DICT_RUNS) {
+        let mut src = &data[1..];
+        let count = get(&mut src) as usize;
+        assert!(count <= n);
+        for _ in 0..count {
+            let len = get(&mut src) as usize;
+            visit(take(&mut src, len))?;
+        }
+        return Ok(());
+    }
+    // Non-dictionary codes are the starting row of each run.
+    visit_keys(data, n, |row, code, value| {
+        if row == code && let Some(bytes) = value {
+            visit(bytes)?;
+        }
+        Ok(())
+    })
+}
+
+/// Return all distinct values, or an empty vector for unknown. Only
+/// small dictionaries justify retaining a summary. For plain and RLE
+/// encodings, give up as soon as the budget is exceeded.
+pub(in crate::engine) fn small_value_set<'a>(data: &'a [u8], n: usize) -> Vec<Option<&'a [u8]>> {
+    let mut values = Vec::new();
+    let mut bytes = 0;
+    let mut add = |value: Option<&'a [u8]>| {
+        if values.contains(&value) {
+            return true;
+        }
+        bytes += value.map_or(0, <[u8]>::len);
+        if values.len() >= 4 || bytes > 96 {
+            return false;
+        }
+        values.push(value);
+        true
+    };
+    let mut src = &data[1..];
+    match data[0] {
+        0 | DICT_RUNS => {
+            let count = get(&mut src) as usize;
+            if count > 4 {
+                return vec![];
+            }
+            for _ in 0..count {
+                let len = get(&mut src) as usize;
+                if !add(Some(take(&mut src, len))) {
+                    return vec![];
+                }
+            }
+            // Codes fit in one byte. Zero denotes NULL. A nonzero
+            // varint run length never contains a zero byte.
+            if data[0] == 0 && src.len() != n {
+                return vec![];
+            }
+            if src.contains(&0) && !add(None) {
+                return vec![];
+            }
+        }
+        RUNS | PLAIN => {
+            let mut left = n;
+            while left != 0 {
+                let run = if data[0] == RUNS {
+                    get(&mut src) as usize
+                } else {
+                    1
+                };
+                assert!((1..=left).contains(&run));
+                left -= run;
+                let len = get(&mut src) as usize;
+                if !add((len != 0).then(|| take(&mut src, len - 1))) {
+                    return vec![];
+                }
+            }
+            assert!(src.is_empty());
+        }
+        _ => return vec![],
+    }
+    values
+}
+
+/// Decode a dense signed column into narrow lanes when its entire range fits.
+/// This is an optional projection. Sparse, wide or differently encoded blocks
+/// fall back to visit_integers, including validation of the remaining frame.
+pub(in crate::engine) fn dense_i32(data: &[u8], n: usize, kind: &str, out: &mut Vec<i32>) -> bool {
+    let size = match kind {
+        "bigint" => 8,
+        "integer" => 4,
+        _ => return false,
+    };
+    let signed = |bits: u64| {
+        if size == 8 {
+            bits as i64
+        } else {
+            bits as i32 as i64
+        }
+    };
+    let mut src = &data[1..];
+    out.clear();
+    if data[0] == 0 {
+        // With one-byte dictionary IDs there is no per-row varint decoding.
+        let len = get(&mut src) as usize;
+        if len > 127 {
+            return false;
+        }
+        let mut dict = [0i32; 128];
+        for value in &mut dict[1..=len] {
+            assert_eq!(get(&mut src) as usize, size);
+            let mut word = [0; 8];
+            word[8 - size..].copy_from_slice(take(&mut src, size));
+            let Ok(x) = i32::try_from(signed(u64::from_be_bytes(word))) else {
+                return false;
+            };
+            *value = x;
+        }
+        if src.len() != n || src.iter().any(|&id| id == 0 || id as usize > len) {
+            return false;
+        }
+        out.extend(src.iter().map(|&id| dict[id as usize]));
+        return true;
+    }
+    let Some(packed) = packed_i32(data, n, kind) else {
+        return false;
+    };
+    let Packed {
+        width, base, src, ..
+    } = packed;
+    match width {
+        0 => out.resize(n, base),
+        8 => out.extend(src.iter().map(|&v| base + v as i32)),
+        16 => out.extend(
+            src.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&v| base + u16::from_le_bytes(v) as i32),
+        ),
+        _ => {
+            out.reserve(n);
+            let start = packed.unpack(|group| out.extend_from_slice(&group));
+            out.extend((start..n).map(|i| packed.at(i)));
+        }
+    }
+    true
+}
+
+/// Sum a whole, required integer column without expanding it to n i32s.
+/// The input is at most 8192 values and both endpoints fit in i32.
+pub(in crate::engine) fn packed_sum(data: &[u8], n: usize, kind: &str) -> Option<i64> {
+    let p = packed_i32(data, n, kind)?;
+    // Eight deltas occupy exactly W bytes. Specializing the widths keeps
+    // shifts constant and avoids a bounds check per individual value.
+    fn deltas<const W: usize>(p: &Packed<'_>) -> i64 {
+        let (groups, _) = p.src.as_chunks::<W>();
+        let mut sum = 0i64;
+        for group in groups {
+            let mut word = [0; 16];
+            word[..W].copy_from_slice(group);
+            let word = u128::from_le_bytes(word);
+            for j in 0..8 {
+                sum += ((word >> (W * j)) & ((1 << W) - 1)) as i64;
+            }
+        }
+        let tail = (groups.len() * 8..p.n).map(|i| i64::from(p.at(i)) - i64::from(p.base));
+        sum + tail.sum::<i64>()
+    }
+    let offsets = match p.width {
+        0 => 0,
+        1 => p.src.iter().map(|x| i64::from(x.count_ones())).sum(),
+        8 => p.src.iter().map(|&x| i64::from(x)).sum(),
+        9 => deltas::<9>(&p),
+        10 => deltas::<10>(&p),
+        11 => deltas::<11>(&p),
+        12 => deltas::<12>(&p),
+        13 => deltas::<13>(&p),
+        14 => deltas::<14>(&p),
+        15 => deltas::<15>(&p),
+        16 => p
+            .src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&x| i64::from(u16::from_le_bytes(x)))
+            .sum(),
+        _ => {
+            let mut sum = 0i64;
+            let start = p.unpack(|group| sum += group.into_iter().map(i64::from).sum::<i64>());
+            return Some(sum + (start..n).map(|i| i64::from(p.at(i))).sum::<i64>());
+        }
+    };
+    Some(i64::from(p.base) * n as i64 + offsets)
+}
+
+struct Packed<'a> {
+    src: &'a [u8],
+    n: usize,
+    base: i32,
+    width: usize,
+    mask: u64,
+}
+
+impl Packed<'_> {
+    // Groups of four start on a byte or half-byte boundary. Through
+    // width 16 the last bit fits in one word (15 * 4 + 4 or 16 * 4).
+    fn unpack(&self, mut emit: impl FnMut([i32; 4])) -> usize {
+        if self.width > 16 {
+            return 0;
+        }
+        let mut i = 0;
+        while i + 4 <= self.n {
+            let bit = i * self.width;
+            let Some(bytes) = self.src[bit / 8..].first_chunk::<8>() else {
+                break;
+            };
+            let word = u64::from_le_bytes(*bytes) >> (bit % 8);
+            emit(std::array::from_fn(|lane| {
+                self.base + ((word >> (lane * self.width)) & self.mask) as i32
+            }));
+            i += 4;
+        }
+        i
+    }
+
+    fn at(&self, i: usize) -> i32 {
+        let bit = i * self.width;
+        let bytes = &self.src[bit / 8..];
+        let word = if let Some(word) = bytes.first_chunk::<8>() {
+            u64::from_le_bytes(*word)
+        } else {
+            let mut tail = [0; 8];
+            tail[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(tail)
+        };
+        self.base
+            .wrapping_add(((word >> (bit % 8)) & self.mask) as i32)
+    }
+}
+
+fn packed_i32<'a>(data: &'a [u8], n: usize, kind: &str) -> Option<Packed<'a>> {
+    if data[0] != numbers::PACKED {
+        return None;
+    }
+    let size = match kind {
+        "bigint" => 8,
+        "integer" => 4,
+        _ => return None,
+    };
+    let mut src = &data[1..];
+    assert_eq!(take(&mut src, 1)[0] as usize, size);
+    let valid = take(&mut src, n.div_ceil(8));
+    if valid.iter().map(|b| b.count_ones() as usize).sum::<usize>() != n
+        || (n % 8 != 0 && valid.last().unwrap() >> (n % 8) != 0)
+    {
+        return None;
+    }
+    let width = take(&mut src, 1)[0] as usize;
+    if width > 32 {
+        return None;
+    }
+    let bits = get(&mut src);
+    let base = if size == 8 {
+        bits as i64
+    } else {
+        bits as i32 as i64
+    };
+    let mask = (1u64 << width) - 1;
+    if base < i32::MIN as i64 || base > i32::MAX as i64 - mask as i64 {
+        return None;
+    }
+    let base = base as i32;
+    assert_eq!(src.len(), (width * n).div_ceil(8));
+    let used = width * n % 8;
+    assert!(used == 0 || src.last().unwrap() >> used == 0);
+    Some(Packed {
+        src,
+        n,
+        base,
+        width,
+        mask,
+    })
+}
+
+/// A validated dense, nonnegative packed frame needs no row scratch buffer.
+pub(in crate::engine) fn packed_histogram(
+    data: &[u8],
+    n: usize,
+    kind: &str,
+    counts: &mut Vec<u64>,
+) -> bool {
+    let Some(packed) = packed_i32(data, n, kind) else {
+        return false;
+    };
+    if packed.base < 0 || packed.base as u64 + packed.mask >= 65536 {
+        return false;
+    }
+    let len = packed.base as usize + packed.mask as usize + 1;
+    if counts.len() < len {
+        counts.resize(len.next_power_of_two(), 0);
+    }
+    if packed.width == 0 {
+        counts[packed.base as usize] += n as u64;
+    } else {
+        let start = packed.unpack(|group| {
+            for x in group {
+                counts[x as usize] += 1;
+            }
+        });
+        for i in start..n {
+            counts[packed.at(i) as usize] += 1;
+        }
+    }
+    true
+}
+
+// A short dictionary has exactly one byte per row. Check even unselected
+// IDs so a sparse gather cannot silently accept an invalid code.
+pub(in crate::engine) fn byte_dictionary(
+    data: &[u8],
+    n: usize,
+) -> Option<(Vec<Option<&[u8]>>, &[u8])> {
+    if data[0] != 0 {
+        return None;
+    }
+    let mut src = &data[1..];
+    let len = get(&mut src) as usize;
+    if len > 127 {
+        return None;
+    }
+    assert!(len <= n);
+    let mut dict = Vec::with_capacity(len + 1);
+    dict.push(None);
+    for _ in 0..len {
+        let size = get(&mut src) as usize;
+        dict.push(Some(take(&mut src, size)));
+    }
+    if src.len() != n {
+        return None;
+    }
+    // Reduce the entire vector before branching, including masked IDs.
+    assert!(src.iter().copied().max().unwrap_or(0) as usize <= len);
+    Some((dict, src))
+}
+
+/// Decode straight into the accumulator's signed, widened representation.
+/// Preserve unsigned 64-bit values and sign-extend narrow signed integers.
+pub(in crate::engine) fn visit_integers(
+    data: &[u8],
+    n: usize,
+    kind: &str,
+    mut emit: impl FnMut(usize, Option<i128>),
+) -> Result<(), String> {
+    let (size, signed) = match kind {
+        "smallint" => (2, true),
+        "integer" => (4, true),
+        "bigint" => (8, true),
+        "uint32" => (4, false),
+        "uint64" => (8, false),
+        _ => return Err("503 invalid integer kind".into()),
+    };
+    if matches!(data[0], 4 | 9) && signed && matches!((data[0], size), (4, 4) | (9, 8)) {
+        projection::visit_numbers(data, n, |i, value| emit(i, value.map(i128::from)));
+        return Ok(());
+    }
+    let widen = |bits: u64| {
+        if signed {
+            let shift = 64 - size * 8;
+            ((bits << shift) as i64 >> shift) as i128
+        } else {
+            bits as i128
+        }
+    };
+    if matches!(data[0], numbers::DELTA | numbers::PACKED) {
+        assert_eq!(data[1] as usize, size);
+        let mut i = 0;
+        numbers::visit_bits(data, n, |x| {
+            emit(i, x.map(widen));
+            i += 1;
+        });
+        return Ok(());
+    }
+    visit_bytes(data, n, |i, v| {
+        emit(
+            i,
+            v.map(|bytes| {
+                let mut word = [0; 8];
+                word[8 - size..].copy_from_slice(bytes);
+                widen(u64::from_be_bytes(word))
+            }),
+        );
+        Ok(())
+    })
 }
 
 /// A positive constant stride permits exact row offsets at bucket boundaries.
@@ -100,6 +698,11 @@ pub(in crate::engine) fn regular(data: &[u8], n: usize) -> Option<(i64, i64)> {
 pub(in crate::engine) fn times(data: &[u8], n: usize) -> Vec<i64> {
     if matches!(data[0], timestamps::REGULAR..=timestamps::EXCEPTIONS) {
         return timestamps::decode(data, n).collect();
+    }
+    if data[0] == 8 {
+        let mut out = Vec::with_capacity(n);
+        projection::visit_numbers(data, n, |_, value| out.push(value.unwrap()));
+        return out;
     }
     let mut out = Vec::with_capacity(n);
     cells(data, n, |_, cell| {
@@ -183,6 +786,160 @@ pub(in crate::engine) fn floats(data: &[u8], n: usize, out: &mut Vec<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_value_sets_are_complete_or_unknown() {
+        let mut rows = vec![Some("é".as_bytes()); 256];
+        rows.extend([None, Some("".as_bytes()), Some("other".as_bytes())]);
+        let (dict, runs, plain_runs) = dictionaries(&rows);
+        for data in [dict, runs, plain_runs, plain(&rows, false)] {
+            let values = small_value_set(&data, rows.len());
+            assert_eq!(values.len(), 4);
+            assert!(rows.iter().all(|v| values.contains(v)));
+        }
+        rows.push(Some("fifth".as_bytes()));
+        let (dict, runs, plain_runs) = dictionaries(&rows);
+        for data in [dict, runs, plain_runs, plain(&rows, false)] {
+            assert!(small_value_set(&data, rows.len()).is_empty());
+            #[cfg(feature = "sql")]
+            {
+                let mut values = std::collections::BTreeSet::new();
+                visit_text_values(&data, rows.len(), |v| {
+                    values.insert(v.to_vec());
+                    Ok(())
+                }).unwrap();
+                assert_eq!(values.len(), 4);
+                assert!(rows.iter().flatten().all(|v| values.contains(*v)));
+            }
+        }
+        let long = [b'x'; 97];
+        assert!(small_value_set(&plain(&[Some(&long)], false), 1).is_empty());
+    }
+
+    #[test]
+    fn dictionary_filter_intersects_previous_masks_and_checks_hidden_ids() {
+        for n in [3, 15, 16, 17, 127, 128, 129, 8192] {
+            let mut data = vec![0, 2, 1, b'a', 1, b'b'];
+            let ids: Vec<_> = (0..n).map(|i| (i % 3) as u8).collect();
+            data.extend_from_slice(&ids);
+            for mask in 0..8 {
+                let mut keep: Vec<_> = (0..n).map(|i| i % 5 != 0).collect();
+                let expected: Vec<_> = keep
+                    .iter()
+                    .zip(&ids)
+                    .map(|(&ok, &id)| ok && mask & (1 << id) != 0)
+                    .collect();
+                filter_bytes(&data, &mut keep, |cell| {
+                    let id = match cell {
+                        None => 0,
+                        Some(b"a") => 1,
+                        Some(b"b") => 2,
+                        _ => unreachable!(),
+                    };
+                    mask & (1 << id) != 0
+                })
+                .unwrap();
+                assert_eq!(keep, expected);
+            }
+        }
+        let invalid = [0, 1, 1, b'a', 1, 2];
+        assert!(std::panic::catch_unwind(|| byte_dictionary(&invalid, 2)).is_err());
+    }
+
+    #[test]
+    fn packed_totals_match_scalar_for_every_tail_and_reject_nulls() {
+        for width in 0..=16 {
+            for n in 16..24 {
+                let max = (1i64 << width) - 1;
+                let values: Vec<_> = (0..n)
+                    .map(|i| (if i % 2 == 0 { max } else { 0 }) - 900)
+                    .collect();
+                let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+                let mut cells: Vec<_> = bytes.iter().map(|v| Some(&v[..])).collect();
+                for nullable in [false, true] {
+                    if nullable {
+                        cells[3] = None;
+                    }
+                    let mut checked = false;
+                    numbers::candidates(&cells, "bigint", |frame| {
+                        if frame[0] == numbers::PACKED {
+                            let expected = (!nullable).then(|| values.iter().sum());
+                            assert_eq!(packed_sum(&frame, n, "bigint"), expected);
+                            checked = true;
+                        }
+                    });
+                    assert!(checked);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_histogram_matches_scalar_for_partial_groups() {
+        for width in 0..=16 {
+            let max = (1u32 << width) - 1;
+            for n in 64..72 {
+                let mut values: Vec<_> = (0..n).map(|i| (i * 3719) & max).collect();
+                values[1] = max;
+                let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+                let cells: Vec<_> = bytes.iter().map(|x| Some(&x[..])).collect();
+                let mut checked = false;
+                numbers::candidates(&cells, "integer", |data| {
+                    if data[0] != numbers::PACKED {
+                        return;
+                    }
+                    let mut counts = vec![1];
+                    assert!(packed_histogram(&data, cells.len(), "integer", &mut counts));
+                    let mut expected = vec![0; counts.len()];
+                    expected[0] = 1;
+                    for &x in &values {
+                        expected[x as usize] += 1;
+                    }
+                    assert_eq!(counts, expected);
+                    checked = true;
+                });
+                assert!(checked);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_signed_projection_handles_all_packed_widths_and_tails() {
+        let mut out = vec![];
+        for width in 0..=32 {
+            let mask = (1i64 << width) - 1;
+            let values: Vec<_> = (0..259i64)
+                .map(|i| i32::MIN as i64 + (i * 123456791 & mask))
+                .chain([i32::MIN as i64, i32::MIN as i64 + mask])
+                .collect();
+            let bytes: Vec<_> = values.iter().map(|x| x.to_be_bytes()).collect();
+            for (kind, offset) in [("bigint", 0), ("integer", 4)] {
+                let cells: Vec<_> = bytes.iter().map(|v| Some(&v[offset..])).collect();
+                numbers::candidates(&cells, kind, |frame| {
+                    if frame[0] == numbers::PACKED {
+                        assert!(dense_i32(&frame, values.len(), kind, &mut out));
+                        assert!(out.iter().map(|&x| i64::from(x)).eq(values.iter().copied()));
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn dense_dictionary_projection_rejects_null_and_wide_values() {
+        let mut out = vec![];
+        let a = (-5i64).to_be_bytes();
+        let b = (9i64).to_be_bytes();
+        let wide = i64::MAX.to_be_bytes();
+        for last in [Some(&a[..]), None, Some(&wide[..])] {
+            let cells = [Some(&a[..]), Some(&b[..]), last];
+            let data = dictionaries(&cells).0;
+            assert_eq!(dense_i32(&data, 3, "bigint", &mut out), last == cells[0]);
+            if last == cells[0] {
+                assert_eq!(out, [-5, 9, -5]);
+            }
+        }
+    }
+
     fn samples() -> Vec<Row> {
         (0..259i64)
             .map(|i| {
@@ -195,6 +952,15 @@ mod tests {
             .collect()
     }
     fn check(data: &[u8], rows: &[Row]) {
+        let mut seen = 0;
+        visit_bytes(data, rows.len(), |i, v| {
+            assert_eq!(i, seen);
+            assert_eq!(v, rows[i][1].as_deref());
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, rows.len());
         let mut out = vec![];
         floats(data, rows.len(), &mut out);
         assert_eq!(out.len(), rows.len());
@@ -233,6 +999,11 @@ mod tests {
             ],
             1,
         );
+        let header = header_digest(&block).unwrap();
+        assert!(header_digest(&block[..block.len() - 1]).is_none());
+        block[20] ^= 1; // first column checksum
+        assert_ne!(header_digest(&block), Some(header));
+        block[20] ^= 1;
         *block.last_mut().unwrap() ^= 1;
         let mut decoder = Decoder::new().unwrap();
         let mut seen = vec![];

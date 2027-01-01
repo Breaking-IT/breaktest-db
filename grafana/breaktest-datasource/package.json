@@ -1,0 +1,11 @@
+{
+  "name": "breaktest-grafana-datasource",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build": "tsc --strict --target ES2020 --module none --outDir dist src/module.ts && cp src/plugin.json src/logo.svg dist/"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

@@ -84,29 +84,7 @@ impl Spec {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Stats<T> {
-    pub count: u64,
-    // Float sums can continue the last committed accumulator. Counts and
-    // extrema always describe only this fragment.
-    pub prior: u64,
-    pub sum: T,
-    pub min: T,
-    pub max: T,
-}
-
-impl<T: Copy + PartialOrd + std::ops::AddAssign> Stats<T> {
-    fn push(&mut self, x: T) {
-        self.sum += x;
-        if self.count == 0 || x < self.min {
-            self.min = x;
-        }
-        if self.count == 0 || x > self.max {
-            self.max = x;
-        }
-        self.count += 1;
-    }
-}
+pub(super) use crate::engine::aggregate::Summary as Stats;
 
 pub(super) enum Partial {
     Integer(Stats<i128>),

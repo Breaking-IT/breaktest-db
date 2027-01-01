@@ -1,10 +1,18 @@
 //! Production storage engine: compressed blocks, watermark aggregates and portable sealed runs.
 pub(crate) mod memory;
+mod ingest_buffer;
 use super::*;
 mod codec;
 #[cfg(feature = "server")]
 pub(crate) mod host_metrics;
 mod datasets;
+mod selection;
+mod scan;
+mod aggregate;
+#[cfg(feature = "pgwire")]
+pub(crate) use datasets::postgres;
+#[cfg(feature = "studio")]
+pub(crate) use datasets::studio_projection;
 pub(crate) mod monitor_segments;
 #[cfg(feature = "server")]
 pub(crate) mod monitor_store;

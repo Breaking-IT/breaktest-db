@@ -38,11 +38,14 @@ impl Groups {
     pub(super) fn add(&mut self, row: &Row) {
         let Some(bytes) = row[3].as_deref() else { return };
         let name = std::str::from_utf8(bytes).unwrap();
-        let group = match self.0.get_mut(name) {
+        self.add_named(name, int64(&row[0]), row[4].as_ref().map(|v| v[0] != 0), row[7].as_ref().map(|v| i32v(v)));
+    }
+
+    fn add_named(&mut self, name: &str, t: i64, ok: Option<bool>, rt: Option<i32>) {
+        match self.0.get_mut(name) {
             Some(group) => group,
             None => self.0.entry(name.to_owned()).or_default(),
-        };
-        group.add(int64(&row[0]), row[4].as_ref().map(|v| v[0] != 0), row[7].as_ref().map(|v| i32v(v)));
+        }.add(t, ok, rt);
     }
 
     pub(super) fn finish(self, s: &State) -> Value {
@@ -50,6 +53,76 @@ impl Groups {
         json!({"columns":["run_id","transaction_name","min_response_time","avg_response_time","p50_response_time","p75_response_time","p90_response_time","p95_response_time","p99_response_time","max_response_time","max_rpm","count","failed_count"],
         "rows":groups.iter().map(|(name,g)|g.row(&s.config["run_id"],name)).collect::<Vec<_>>()})
     }
+}
+
+/// Merge integer states before deriving percentiles and rolling peaks. A
+/// second may span any number of blocks, even when their times overlap.
+#[derive(Default)]
+pub(super) struct Sealed {
+    pub bounds: Option<(i64, i64)>,
+    pub groups: Groups,
+    places: std::collections::BTreeSet<String>,
+    missing_place: bool,
+}
+
+impl Sealed {
+    fn include(&mut self, first: i64, last: i64) {
+        self.bounds = Some(self.bounds.map_or((first, last),
+            |(lo, hi)| (lo.min(first), hi.max(last))));
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Some((lo, hi)) = other.bounds { self.include(lo, hi); }
+        self.missing_place |= other.missing_place;
+        self.places.extend(other.places);
+        for (name, group) in other.groups.0 {
+            let dst = self.groups.0.entry(name).or_default();
+            dst.count += group.count;
+            dst.failed += group.failed;
+            for (rt, n) in group.hist { *dst.hist.entry(rt).or_default() += n; }
+            for (sec, n) in group.seconds { *dst.seconds.entry(sec).or_default() += n; }
+        }
+    }
+
+    pub(super) fn locations(&self) -> impl Iterator<Item=Option<String>> + '_ {
+        self.missing_place.then_some(None).into_iter().chain(self.places.iter().cloned().map(Some))
+    }
+}
+
+pub(super) fn sealed(plan: &storage::live::ScanPlan, index:Option<&LiveIndex>) -> Sealed {
+    if let Some(summary)=index.and_then(|i|i.cache.finish(&i.groups,plan)) {return summary;}
+    let ranges: Vec<_> = plan.sealed_ranges().collect();
+    // Bound per-run scratch and partial aggregates. Small runs stay serial.
+    let grant = crate::engine::memory::query::workers((ranges.len() / 8).min(4), 64);
+    let workers = grant.width;
+    reduce_ranges(&ranges, workers)
+}
+
+fn reduce_ranges(ranges: &[(std::path::PathBuf, u64, u64)], workers: usize) -> Sealed {
+    let scan = |part: &[(std::path::PathBuf, u64, u64)]| {
+        let mut acc = Sealed::default();
+        for (file, offset, end) in part {
+            codec::read_transaction_summary(file, *offset, *end, |t, location, name, ok, rt| {
+                acc.include(t, t);
+                match location {
+                    Some(loc) if !acc.places.contains(loc) => { acc.places.insert(loc.to_owned()); }
+                    None => acc.missing_place = true,
+                    _ => {}
+                }
+                if let Some(name) = name { acc.groups.add_named(name, t, ok, rt); }
+            });
+        }
+        acc
+    };
+    if workers == 1 || ranges.is_empty() { return scan(ranges); }
+    std::thread::scope(|scope| {
+        let mut parts = ranges.chunks(ranges.len().div_ceil(workers));
+        let first = parts.next().unwrap();
+        let jobs: Vec<_> = parts.map(|part| scope.spawn(move || scan(part))).collect();
+        let mut total = scan(first);
+        for job in jobs { total.merge(job.join().unwrap()); }
+        total
+    })
 }
 
 pub(super) fn calculate(s:&State)->Result<Value> {
@@ -61,6 +134,48 @@ pub(super) fn calculate(s:&State)->Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_transaction_summary_matches_rows_across_overlapping_blocks() {
+        let root = std::env::temp_dir().join(format!("bt-tx-parts-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let config = json!({"epochs":[1],"run_id":"parts","origin_us":0,"block_seconds":10});
+        let s = State::empty(&root, config).unwrap();
+        let cols = columns(&[
+            ("time", "timestamp with time zone"), ("run_id", "text"), ("location", "text"),
+            ("transaction_name", "text"), ("success", "boolean"), ("request_size", "integer"),
+            ("response_size", "integer"), ("response_time", "integer"),
+        ]);
+        let mut ranges = Vec::new();
+        let mut expected = Groups::default();
+        for part in 0..9 {
+            let path = root.join(format!("test-{part}"));
+            let mut rows = vec![];
+            for second in 0..70 {
+                let r = vec![
+                    i64cell(second * 1_000_000 + part), Some(b"parts".to_vec()),
+                    (part != 0).then(|| b"east".to_vec()),
+                    (part != 8).then(|| b"checkout".to_vec()),
+                    (second != 1).then(|| vec![u8::from(second % 8 != 0)]),
+                    None, None, if second == 2 { None } else { i32cell((second - part) as i32) },
+                ];
+                expected.add(&r);
+                rows.push(r);
+            }
+            codec::write(&mut File::create(&path).unwrap(), &rows, &cols, 1);
+            let length = fs::metadata(&path).unwrap().len();
+            ranges.push((path, 0, length));
+        }
+        let expected = expected.finish(&s);
+        for workers in [1, 2, 4] {
+            let result = reduce_ranges(&ranges, workers);
+            assert_eq!(result.bounds, Some((0, 69_000_008)));
+            assert_eq!(result.locations().collect::<Vec<_>>(), vec![None, Some("east".to_owned())]);
+            assert_eq!(result.groups.finish(&s), expected);
+        }
+        drop(s);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn transaction_summary_exceeds_former_64_mib_state_without_dropping_rows() {
         let root=std::env::temp_dir().join(format!("bt-large-transactions-{}",now_inc()));fs::create_dir(&root).unwrap();
@@ -109,25 +224,47 @@ pub(super) fn index_aligned(width:i64,origin:i64)->bool {
 #[derive(Default,Clone)]
 pub(super) struct Live {count:i64,passed:i64,failed:i64,n:i64,sum:i64,min:Option<i32>,max:Option<i32>}
 impl Live {
+    fn sample(&mut self, ok: Option<bool>, rt: Option<i32>) {
+        self.count += 1;
+        self.passed += i64::from(ok == Some(true));
+        self.failed += i64::from(ok == Some(false));
+        if let Some(x) = rt {
+            self.sum += i64::from(x);
+            self.n += 1;
+            self.min = Some(self.min.map_or(x, |v| v.min(x)));
+            self.max = Some(self.max.map_or(x, |v| v.max(x)));
+        }
+    }
+
     fn add(&mut self,r:&Row) {
-        self.count+=1;self.passed+=i64::from(r[4].as_ref().is_some_and(|v|v[0]!=0));self.failed+=i64::from(r[4].as_ref().is_some_and(|v|v[0]==0));
-        if let Some(v)=&r[7] {let x=i32v(v);self.sum+=x as i64;self.n+=1;self.min=Some(self.min.map_or(x,|v|v.min(x)));self.max=Some(self.max.map_or(x,|v|v.max(x)));}
+        self.sample(r[4].as_ref().map(|v| v[0] != 0), r[7].as_ref().map(|v| i32v(v)));
     }
     fn merge(&mut self,b:&Self) {self.count+=b.count;self.passed+=b.passed;self.failed+=b.failed;self.n+=b.n;self.sum+=b.sum;if let Some(v)=b.min {self.min=Some(self.min.map_or(v,|a|a.min(v)));}if let Some(v)=b.max {self.max=Some(self.max.map_or(v,|a|a.max(v)));}}
 }
 pub(super) type LiveGroups=BTreeMap<(i64,Option<String>),Live>;
 #[derive(Default)]
-pub(super) struct LiveIndex {groups:LiveGroups,charge:usize}
+pub(super) struct LiveIndex {groups:LiveGroups,charge:usize,cache:incremental::Cache}
+mod incremental;
+const INDEX_LIMIT: usize = 32 * 1024 * 1024;
+
 impl LiveIndex {
+    fn entry(&mut self, key: (i64, Option<String>)) -> Option<&mut Live> {
+        use std::collections::btree_map::Entry;
+        match self.groups.entry(key) {
+            Entry::Occupied(e) => Some(e.into_mut()),
+            Entry::Vacant(e) => {
+                self.charge += 256 + e.key().1.as_ref().map_or(0, String::len);
+                (self.charge <= INDEX_LIMIT).then(|| e.insert(Live::default()))
+            }
+        }
+    }
+
+
     pub(super) fn snapshot(&self,start:i64,end:i64)->LiveGroups {self.groups.range((start,None)..(end,None)).map(|(k,v)|(k.clone(),v.clone())).collect()}
 }
 pub(super) fn index_rows(s:&mut State,rows:&[Row]) {
-    let Some(index)=&mut s.transaction_index else {return;};
-    for r in rows {
-        let key=(int64(&r[0]).div_euclid(1_000_000)*1_000_000,text(&r[3]));
-        if !index.groups.contains_key(&key) {index.charge+=256+key.1.as_ref().map_or(0,String::len);}
-        if index.charge>32*1024*1024 {s.transaction_index=None;return;}
-        index.groups.entry(key).or_default().add(r);
+    if s.transaction_index.as_mut().is_some_and(|index| incremental::update(index,rows).is_none()) {
+        s.transaction_index=None;
     }
 }
 

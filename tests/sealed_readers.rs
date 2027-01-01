@@ -45,6 +45,15 @@ fn post(address: SocketAddr, path: &str, token: &str, body: &[u8], extra: &str) 
 
 #[test]
 fn stopped_reader_leaves_other_cold_reads_and_live_ingestion_available() {
+    stopped_reader(false);
+}
+
+#[test]
+fn stalled_reader_times_out_and_next_read_reopens_run() {
+    stopped_reader(true);
+}
+
+fn stopped_reader(timeout: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -58,6 +67,7 @@ fn stopped_reader_leaves_other_cold_reads_and_live_ingestion_available() {
         .arg(&root)
         .arg(address.to_string())
         .env("BREAKTEST_DB_ADMIN_TOKEN", ADMIN)
+        .env("BT_SEALED_READER_TIMEOUT_SECONDS", if timeout { "2" } else { "0" })
         .env_remove("BREAKTEST_DB_ROLE")
         .stdout(Stdio::null())
         .spawn()
@@ -145,9 +155,17 @@ fn stopped_reader_leaves_other_cold_reads_and_live_ingestion_available() {
     assert_eq!(code, 200, "{accepted}");
     assert_eq!(accepted["watermark_us"], 1_000_000);
     assert!(!waiting.is_finished());
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    kill.0 = 0;
-    assert_eq!(waiting.join().unwrap().0, 503);
+    if !timeout {
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        kill.0 = 0;
+    }
+    let (status, response) = waiting.join().unwrap();
+    assert_eq!(status, 503);
+    if timeout {
+        kill.0 = 0;
+        assert_eq!(response["error"], "503 sealed reader timed out");
+        assert!(!readers().iter().any(|r| r["pid"] == pid));
+    }
     assert_eq!(
         ok("/runs/large/snapshot", json!({}))["sealed"],
         original["sealed"]

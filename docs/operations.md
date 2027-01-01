@@ -36,6 +36,8 @@ Check the listed flags, schema and inventory before offering a feature.
 
 At creation, nonempty [grouped_rollups](datasets.md#multidimensional-rollups) select dataset format 4. With only global `aggregate_rollups`, the storage version remains 3. A `group_by` read works against older formats using their raw rows. Application profiles still use `version: 1`. Existing datasets, native run storage, retention and synthetic monitoring are unchanged. Profiles and their fingerprints are immutable. To add or change materialized levels for existing data, create a new dataset with the desired profile and replay the retained raw rows in their original order. Check counts and aggregate responses against the original, including partial windows and any late rows, before switching clients. Keep the original for rollback. The `upgrade` operation enables calendar writes for legacy continuous generations and does not backfill new levels.
 
+When sealing a run, DB verifies each checkpoint and retains its block inventory, file extents, labels and series additions. The indexed pack keeps the latest recovery snapshot intact. Earlier records can omit superseded snapshots and repeated schemas. Readers restore the final state and apply dictionary additions in generation order. Keep the whole pack with the segment files listed in the bundle. This compaction runs during sealing and leaves existing sealed bundles and live recovery checkpoints untouched.
+
 ### Migration policy
 
 - **Compatible.** Continue using the existing reader. A missing version is
@@ -79,6 +81,35 @@ readers understand historical data. Older binaries may reject new profiles.
 POST /health, /ready and /status with admin credentials. The healthcheck command probes loopback port 8099. Readiness also checks free disk space, inodes and memory. BT_MIN_FREE_BYTES defaults to 64 MiB. BT_MEMORY_LIMIT_BYTES can set a lower admission budget. Producers should back off on HTTP 429. Set BREAKTEST_DB_ROLE=main only for a read-only service over published runs.
 
 A batch acknowledgment is not a crash-durability guarantee. Periodic checkpoints publish in the background. Stop gracefully with SIGTERM and allow more than BT_SHUTDOWN_TIMEOUT_SECONDS (default 30) for draining. Check the exit code and logs. A restart can leave coverage gaps. Inspect source coverage and reconcile before sealing. Avoid concurrent directory replacement, trimming or deletion while making a backup.
+
+### Encoding workers and aligned checkpoints
+
+The shared encoding pool starts workers as needed. Its default maximum is the
+smaller of eight and the available CPU count. `BREAKTEST_DB_ENCODE_THREADS`
+can override the maximum with a positive integer. Checkpoint publication gets
+priority over queued encodes.
+
+When aligned checkpoints are enabled, a busy publisher can miss a block
+boundary. The next opportunistic checkpoint waits for another exact boundary
+to avoid splitting a block. Configured exposure, time, explicit checkpoint
+and finalization triggers still apply. A watermark advances query visibility
+independently of the on-disk checkpoint.
+
+### Sealed HTTP reader stalls
+
+The HTTP server normally waits for a sealed reader without an internal deadline.
+To bound periods with no progress on the private reader socket, set
+`BT_SEALED_READER_TIMEOUT_SECONDS` to a positive whole number of seconds.
+Leaving it unset or setting it to zero preserves the default. Choose a value
+above the longest expected gap between reads and below the HTTP client timeout.
+A legitimate long query can exceed this bound before returning its first byte.
+
+Before the HTTP response starts, a reader socket timeout logs
+`sealed_reader_timeout`, returns HTTP 503 and retires that reader from the
+pool. An independent request can reopen the same sealed run. Other in-flight
+calls keep their reader handles. A timeout after streaming starts interrupts
+the response. Clients should discard incomplete bodies. This setting does
+not limit total query duration, TCP connection setup or embedded reads.
 
 ## Backup and restore
 

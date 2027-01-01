@@ -184,6 +184,8 @@ python3 tools/sustained_run_bench.py "$ROLLBACK_DB" target/release/breaktest-db 
 
 By default four producers each submit 1,500 requests every 50 ms for 30 seconds of elapsed time. Each process receives the same 3.6 million samples with millisecond timestamps. A client queries the most recently completed two seconds eight times per second. Every query must return the expected count and consistent values. A fresh process reads the saved charts and checks the live results and the ordered digest against the other build. Any service error, dropped sample, gap or inconsistent chart fails the run.
 
+For short trials use `--saved-passes 24` to repeat the saved chart sweep in the reopened process. A ten-second trial has nine saved windows, so the first sweep’s nearest-rank p95 is its maximum. The report keeps that measurement in `first_saved_p95_ms` and calculates `saved_p95_ms` across all 216 reads. Each additional sweep must reproduce the first sweep’s results. The default is one pass. Compare runs with the same pass count and report first-sweep latency separately from repeated reads.
+
 The report includes the batch and chart p95 latencies, CPU on the ingest threads, service CPU through ingestion and finalization, live and peak RSS and logical bundle size. Each pair alternates execution order. Memory and CPU come from the service process and exclude the client and any separate reader processes. The producer rate is fixed by design. Use [the saturation test](../tools/parallel_run_bench.py) separately to measure maximum throughput. Both tests generate disposable data on loopback.
 
 ### Phase 1 release checks on 16 December 2026

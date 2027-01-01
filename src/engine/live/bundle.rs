@@ -13,17 +13,12 @@ fn plain_file(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 pub(super) fn locate(root: &Path) -> Option<PathBuf> {
-    if fs::symlink_metadata(root).ok()?.file_type().is_symlink() {
-        return None;
-    }
-    for p in [root.to_path_buf(), root.join("data")] {
-        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-            && p.join(MARKER).is_file()
-        {
-            return Some(p);
-        }
-    }
-    None
+    // symlink_metadata reports a symlink as a link, never a directory.
+    if !fs::symlink_metadata(root).ok()?.is_dir() { return None; }
+    if root.join(MARKER).is_file() { return Some(root.to_owned()); }
+    let data = root.join("data");
+    (fs::symlink_metadata(&data).is_ok_and(|m| m.is_dir())
+        && data.join(MARKER).is_file()).then_some(data)
 }
 pub(super) fn inspect(root: &Path, id: &str) -> Result<Value> {
     let path = plain_file(root, MARKER)?;
@@ -79,18 +74,30 @@ pub(super) fn publish(s: &State) -> Result<Value> {
         if marker["format"]!="breaktest-run-bundle-v1" {storage::checkpoints::cleanup(&s.root,s.generation);}
         return Ok(marker);
     }
-    sealed_summary::publish(s)?;
-    storage::checkpoints::publish(&s.root,s.generation);
-    let manifest = storage::live::reader_manifest(
-        &s.root,
-        serde_json::from_slice(
-            &fs::read(s.root.join("manifest.json")).map_err(|_| "503 manifest")?,
-        )
-        .map_err(|_| "503 manifest JSON")?,
-    )
-    .0;
+    let _seal = crate::engine::profile::span("seal_bundle");
+    // These files have independent staging paths. Join even on errors or a
+    // panic so that a retry cannot race a worker from the previous attempt.
+    let root = s.root.clone();
+    let generation = s.generation;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    storage::live::publish_later(move || {
+        let inventory = std::panic::catch_unwind(|| {
+            storage::checkpoints::publish(&root, generation)
+        });
+        let _ = tx.send(inventory);
+    });
+    let summary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sealed_summary::publish(s)
+    }));
+    let inventory = rx.recv().expect("checkpoint pack worker stopped")
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+    summary.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+    let _marker = crate::engine::profile::span("seal_marker");
+    serde_json::from_slice::<Value>(
+        &fs::read(s.root.join("manifest.json")).map_err(|_| "503 manifest")?,
+    ).map_err(|_| "503 manifest JSON")?;
     let mut files = BTreeMap::<String, Value>::new();
-    for file in manifest["files"].as_array().ok_or("503 inventory")? {
+    for file in inventory.values() {
         let name = file["file"].as_str().ok_or("503 inventory file")?;
         // Delta hashes cover appended extents; a portable sealed bundle names
         // each physical segment once, with a full-file transfer checksum.
@@ -124,6 +131,10 @@ pub(super) fn publish(s: &State) -> Result<Value> {
     f.write_all(&serde_json::to_vec(&marker).unwrap())
         .and_then(|_| f.sync_all())
         .map_err(|_| "503 publication sync")?;
+    // Stage and sync the marker first so a journaling filesystem can
+    // commit its creation with the summary and pack renames. Both names
+    // must still be durable BEFORE the marker becomes visible, even on retry.
+    crate::platform::sync_directory(&s.root).map_err(|_| "503 seal metadata sync")?;
     crate::platform::publish(tmp, s.root.join(MARKER)).map_err(|_| "503 publication rename")?;
     crate::platform::sync_directory(&s.root)
         .map_err(|_| "503 publication directory")?;

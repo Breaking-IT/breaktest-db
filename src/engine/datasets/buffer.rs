@@ -1,6 +1,7 @@
 //! Dense timestamp and cell buffers. Snapshots share sealed chunks with the writer.
+use crate::engine::selection::{Match as TimeMatch, TimeRange};
 use super::{Plan, Result, Row, segments};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 type Cells = crate::Row;
 const NULL: u32 = 1 << 31;
 
@@ -21,6 +22,12 @@ impl Column {
             "text" | "decimal" => self
                 .data
                 .extend_from_slice(value.as_str().unwrap().as_bytes()),
+            "bigint" => self
+                .data
+                .extend_from_slice(&value.as_i64().unwrap().to_be_bytes()),
+            "uint64" => self
+                .data
+                .extend_from_slice(&value.as_u64().unwrap().to_be_bytes()),
             "integer" => self
                 .data
                 .extend_from_slice(&(value.as_i64().unwrap() as i32).to_be_bytes()),
@@ -63,6 +70,8 @@ impl Column {
 #[derive(Clone)]
 pub(super) struct Chunk {
     pub period: u32,
+    // Direct writers can encode a sealed block before taking the sequence lock.
+    pub(super) encoded: OnceLock<Vec<u8>>,
     times: Vec<i64>,
     columns: Vec<Column>,
     bytes: usize,
@@ -70,8 +79,39 @@ pub(super) struct Chunk {
     pub max: i64,
 }
 impl Chunk {
+    // A cut can cross one sealed chunk. Copy just that chunk without
+    // invalidating snapshots or decoding nullable variable-length cells.
+    fn slice(&self, lo: usize, hi: usize) -> Arc<Self> {
+        let times = self.times[lo..hi].to_vec();
+        let columns: Vec<_> = self
+            .columns
+            .iter()
+            .map(|source| {
+                let mut column = Column::default();
+                column.extend(source, lo, hi);
+                column
+            })
+            .collect();
+        Arc::new(Self {
+            period: self.period,
+            encoded: OnceLock::new(),
+            min: *times.iter().min().unwrap(),
+            max: *times.iter().max().unwrap(),
+            bytes: 8 * times.len()
+                + columns
+                    .iter()
+                    .map(|c| c.data.len() + 4 * c.ends.len())
+                    .sum::<usize>(),
+            times,
+            columns,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.times.len()
+    }
+    pub(super) fn packed_column(&self, column: usize) -> &[u8] {
+        &self.columns[column - 1].data
     }
     pub(super) fn times(&self) -> &[i64] {
         &self.times
@@ -113,14 +153,16 @@ impl Chunk {
         &self,
         plan: &Plan,
         start: i64,
-        end: i64,
+        end: impl Into<Option<i64>>,
         mut visit: impl FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        if self.max < start || self.min >= end {
+        let range = TimeRange::new(start, end);
+        let coverage = range.classify(self.min, self.max);
+        if coverage == TimeMatch::None {
             return Ok(());
         }
         for (i, &t) in self.times.iter().enumerate() {
-            if t >= start && t < end {
+            if coverage == TimeMatch::All || range.contains(t) {
                 let row = self
                     .cells(i)
                     .into_iter()
@@ -140,6 +182,25 @@ pub(super) struct Prepared {
     rows: Vec<(u32, i64, usize)>,
 }
 
+impl Prepared {
+    pub(super) fn ticks(&self) -> impl ExactSizeIterator<Item = i64> + '_ {
+        self.rows.iter().map(|r| r.1)
+    }
+
+    pub(super) fn column_bytes(&self, index: usize) -> &[u8] {
+        &self.columns[index - 1].data
+    }
+
+    pub(super) fn lengths(&self, index: usize) -> impl Iterator<Item = Option<u32>> + '_ {
+        let mut start = 0;
+        self.columns[index - 1].ends.iter().map(move |end| {
+            let size = (end & !NULL) - start;
+            start += size;
+            (end & NULL == 0).then_some(size)
+        })
+    }
+}
+
 // Prepare outside the writer lock. Invalid input cannot publish a partial batch.
 pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prepared> {
     let mut batch = Prepared {
@@ -152,8 +213,17 @@ pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prep
             .collect(),
         rows: Vec::with_capacity(rows.len()),
     };
+    // A UTC day belongs to one calendar partition. Dense streams rarely
+    // need a second calendar conversion within the same batch.
+    let mut previous_day = None;
+    let mut period = 0;
     for row in rows {
         let t = row[0].as_i64().ok_or("400 time")?;
+        let day = t / (plan.time.0 * 86400);
+        if previous_day != Some(day) {
+            period = plan.time.period(t, monthly)?;
+            previous_day = Some(day);
+        }
         let mut bytes = 8;
         for ((column, value), (_, kind)) in batch
             .columns
@@ -165,7 +235,36 @@ pub(super) fn prepare(plan: &Plan, rows: Vec<Row>, monthly: bool) -> Result<Prep
             column.push(value, kind)?;
             bytes += 4 + column.data.len() - before;
         }
-        batch.rows.push((plan.time.period(t, monthly)?, t, bytes));
+        batch.rows.push((period, t, bytes));
+    }
+    Ok(batch)
+}
+
+pub(super) fn prepare_f64<const N: usize>(
+    plan: &Plan,
+    rows: &[(i64, [f64; N])],
+    monthly: bool,
+) -> Result<Prepared> {
+    let mut batch = Prepared {
+        columns: (0..N)
+            .map(|_| Column {
+                data: Vec::with_capacity(rows.len() * 8),
+                ends: Vec::with_capacity(rows.len()),
+            })
+            .collect(),
+        rows: Vec::with_capacity(rows.len()),
+    };
+    for (t, values) in rows {
+        if *t < 0 || !values.iter().all(|v| v.is_finite()) {
+            return Err("400 invalid dense row".into());
+        }
+        batch
+            .rows
+            .push((plan.time.period(*t, monthly)?, *t, 8 + 12 * N));
+        for (c, v) in batch.columns.iter_mut().zip(values) {
+            c.data.extend_from_slice(&v.to_be_bytes());
+            c.ends.push(c.data.len() as u32);
+        }
     }
     Ok(batch)
 }
@@ -175,10 +274,15 @@ pub(super) fn append(chunks: &mut Vec<Arc<Chunk>>, batch: Prepared, limit: usize
     while start < batch.rows.len() {
         let (period, t, _) = batch.rows[start];
         if chunks.last().is_none_or(|c| {
-            c.period != period || c.len() >= limit || c.bytes >= 4 << 20 || Arc::strong_count(c) > 1
+            c.encoded.get().is_some()
+                || c.period != period
+                || c.len() >= limit
+                || c.bytes >= 4 << 20
+                || Arc::strong_count(c) > 1
         }) {
             chunks.push(Arc::new(Chunk {
                 period,
+                encoded: OnceLock::new(),
                 times: vec![],
                 columns: vec![Column::default(); batch.columns.len()],
                 bytes: 0,
@@ -203,6 +307,37 @@ pub(super) fn append(chunks: &mut Vec<Arc<Chunk>>, batch: Prepared, limit: usize
         }
         start = end;
     }
+}
+
+// Keep only a contiguous suffix. If the last bucket overlaps older
+// out-of-order batches, decline the cut instead of reordering any samples.
+pub(super) fn take_tail(chunks: &mut Vec<Arc<Chunk>>, width: i64, origin: i64) -> Vec<Arc<Chunk>> {
+    let Some(last) = chunks.last() else {
+        return vec![];
+    };
+    let t = i128::from(*last.times.last().unwrap());
+    let boundary = t - (t - i128::from(origin)).rem_euclid(i128::from(width));
+    let Ok(boundary) = i64::try_from(boundary) else {
+        return vec![];
+    };
+    let i = chunks.iter().position(|c| c.max >= boundary).unwrap();
+    if chunks[i + 1..].iter().any(|c| c.min < boundary) {
+        return vec![];
+    }
+    let c = &chunks[i];
+    if c.min >= boundary {
+        return chunks.split_off(i);
+    }
+    let cut = c.times.iter().position(|&x| x >= boundary).unwrap();
+    if c.times[cut..].iter().any(|&x| x < boundary) {
+        return vec![];
+    }
+    let prefix = c.slice(0, cut);
+    let suffix = c.slice(cut, c.len());
+    chunks[i] = suffix;
+    let tail = chunks.split_off(i);
+    chunks.push(prefix);
+    tail
 }
 
 #[cfg(test)]
@@ -283,3 +418,6 @@ mod tests {
         assert_eq!(index, expected.len());
     }
 }
+
+mod columns;
+pub(super) use columns::{columns, decode_frame};

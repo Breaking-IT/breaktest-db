@@ -42,11 +42,32 @@ pub(super) fn snapshot_hardware(s:&State, stats:&Value) -> Result<()> {
     Ok(())
 }
 fn load(s:&State)->Result<Value> {
+    load_fields(s, false)
+}
+
+fn load_fields(s: &State, bounds_only: bool) -> Result<Value> {
     let bytes=fs::read(s.root.join(NAME)).map_err(|_|"503 sealed summary read")?;
     let mut raw=vec![];
-    zstd::stream::read::Decoder::new(bytes.as_slice()).map_err(|_|"503 summary compression")?
+    zstd::stream::read::Decoder::with_buffer(bytes.as_slice()).map_err(|_|"503 summary compression")?
         .read_to_end(&mut raw).map_err(|_|"503 summary decode")?;
-    let v:Value=serde_json::from_slice(&raw).map_err(|_|"503 summary JSON")?;
+    // A bounds request needs the identity and query statistics only. Avoid
+    // building a JSON tree for every histogram bin and per-second metric.
+    let v = if bounds_only {
+        #[derive(serde::Deserialize)]
+        struct Bounds {
+            format: Value,
+            run_id: Value,
+            generation: Value,
+            #[serde(default)]
+            queries: Value,
+        }
+        let b: Bounds = serde_json::from_slice(&raw).map_err(|_| "503 summary JSON")?;
+        let mut v = json!({"format": b.format, "run_id": b.run_id, "generation": b.generation});
+        v["queries"] = b.queries;
+        v
+    } else {
+        serde_json::from_slice(&raw).map_err(|_| "503 summary JSON")?
+    };
     if v["format"]!="breaktest-sealed-summary-v1" || v["run_id"]!=s.config["run_id"] || v["generation"]!=s.generation {
         return Err("503 summary identity".into());
     }
@@ -55,7 +76,7 @@ fn load(s:&State)->Result<Value> {
 pub(super) fn answer(s:&State,q:&Value)->Result<Option<Value>> {
     if q["table"]=="summary_bounds" {
         if !s.sealed || !s.root.join(NAME).exists() {return Ok(Some(json!({})));}
-        let v=load(s)?;
+        let v=load_fields(s, true)?;
         let bounds:Vec<_>=["requests_raw","transactions"].iter().filter_map(|k| {
             let b=&v["queries"][k];
             if b["empty"]==true {None} else {Some((b["min"].as_i64()?,b["max"].as_i64()?))}
@@ -72,6 +93,22 @@ pub(super) fn answer(s:&State,q:&Value)->Result<Option<Value>> {
         return Ok(Some(json!({"statistics":if s.sealed {hardware(s)?} else {Value::Null}})));
     }
     if !s.sealed || q["filters"].as_object().is_some_and(|v|!v.is_empty()) {return Ok(None);}
+    if q["table"]=="window_statistics" && q["source"]=="requests" && s.root.join(NAME).exists() {
+        let mut v=load(s)?;
+        let b=&v["queries"]["requests_raw"];
+        // Use exact raw microsecond bounds, never the rounded aggregate bounds.
+        if v["request_window_rows"].is_array() && b["empty"]==false
+            && q["start_us"].as_i64().zip(b["min"].as_i64()).is_some_and(|(t,min)|t<=min)
+            && q["end_us"].as_i64().zip(b["max"].as_i64()).is_some_and(|(t,max)|t>max)
+        {
+            let mut answer=json!({
+                "columns":["transaction_name","sampler_name","count","failed_count","histogram"],
+                "coverage":{"frontier_us":s.frontier*1_000_000,"sealed":s.sealed,"gaps":s.gaps,"unknown":s.unknown}
+            });
+            answer["rows"]=v["request_window_rows"].take();
+            return Ok(Some(answer));
+        }
+    }
     if q["table"]=="transactions_run_aggregated" && s.root.join(NAME).exists() {
         let v=load(s)?;
         if let Some(response)=v.get("transactions_run_aggregated") {return Ok(Some(response.clone()));}
@@ -119,21 +156,28 @@ pub(super) fn run_peaks(s:&State)->Result<Value> {
     }
     run_peaks::calculate(s)
 }
-struct SummaryBuffer(Vec<u8>);
-impl Write for SummaryBuffer {
-    fn write(&mut self,b:&[u8])->std::io::Result<usize> {
-        self.0.extend_from_slice(b);Ok(b.len())
-    }
-    fn flush(&mut self)->std::io::Result<()> {Ok(())}
+// Keep the existing JSON keys and order while streaming typed histogram bins.
+#[derive(serde::Serialize)]
+struct Summary<'a> {
+    format: &'static str,
+    generation: u64,
+    metrics_1s: Vec<Value>,
+    queries: serde_json::Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_window_rows: Option<Vec<window_statistics::rollup::SummaryRow>>,
+    run_id: &'a Value,
+    run_peaks: Value,
+    transactions_run_aggregated: Value,
 }
+
+/// The bundle publisher syncs the directory after both metadata renames.
 pub(super) fn publish(s:&State)->Result<()> {
+    let _summary = crate::engine::profile::span("seal_summary");
     if s.root.join(NAME).exists() {load(s)?;return Ok(());}
     let engine=s.engine.as_ref().ok_or("503 shared engine")?;
     let mut queries=serde_json::Map::new();
-    let mut req_bounds=None::<(i64,i64)>;
-    engine.scan_projected("aggregate_state",0,i64::MAX,&[0],|r| {
-        let t=int64(&r[0]);req_bounds=Some(req_bounds.map_or((t,t),|(a,b)|(a.min(t),b.max(t))));
-    });
+    // Peak calculation already visits every aggregate timestamp.
+    let (peaks, req_bounds) = run_peaks::calculate_with_bounds(s)?;
     let (min,max)=req_bounds.unwrap_or((s.frontier*1_000_000,s.frontier*1_000_000));
     // Only final statistics are served from here; per-group histograms ("groups")
     // were never read by the application and are no longer saved.
@@ -143,11 +187,17 @@ pub(super) fn publish(s:&State)->Result<()> {
     }
     let mut groups = transaction_summary::Groups::default();
     for table in ["requests_raw","transactions"] {
-        let mut bounds=None::<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
+        let mut bounds:Option<(i64,i64)>;let mut locations=std::collections::BTreeSet::new();
         if table=="requests_raw" {
             // The immutable block index has exact timestamp bounds and only the
             // series actually in each block, but only once every buffer is flushed.
             if engine.raw_buffered() {return Err("409 raw rows not flushed before summary".into());}
+            let (published, ids)=engine.raw_inventory();
+            bounds=published;
+            for id in ids {
+                let row=engine.series.rows.get(id as usize).ok_or("503 raw series")?;
+                locations.insert(text(&row[4]));
+            }
             for block in &engine.files.blocks {
                 if block["stream"]!=table {continue;}
                 if let (Some(a),Some(b))=(block["min_time"].as_i64(),block["max_time"].as_i64()) {
@@ -159,13 +209,11 @@ pub(super) fn publish(s:&State)->Result<()> {
                 }
             }
         } else {
-            // Collect the index and statistics together. Unnamed transactions
-            // still contribute to the bounds and location list.
-            engine.scan_projected(table,0,i64::MAX,&[0,2,3,4,7],|mut r| {
-                let t=int64(&r[0]);bounds=Some(bounds.map_or((t,t),|(a,b)|(a.min(t),b.max(t))));
-                locations.insert(r[2].take().map(|v| String::from_utf8(v).unwrap()));
-                groups.add(&r);
-            });
+            let plan = engine.plan_projected(table, 0, i64::MAX, &[0, 2, 3, 4, 7]);
+            let tx = transaction_summary::sealed(&plan,s.transaction_index.as_ref());
+            bounds = tx.bounds;
+            locations.extend(tx.locations());
+            groups = tx.groups;
         }
         let (min,max)=bounds.unwrap_or((0,0));
         let coverage=queries["statistics"]["response"]["coverage"].clone();
@@ -174,26 +222,44 @@ pub(super) fn publish(s:&State)->Result<()> {
     let transactions = groups.finish(s);
     // Only 1-second states. Mergeable decimal states retain the exact legacy
     // mean-of-means weighting for any requested coarser view.
+    let metrics_span = crate::engine::profile::span("seal_metrics");
     let mut metrics=vec![];
     // Imported runs serve these charts from their authoritative retained snapshot.
     // Building a native cache would scan that whole snapshot for each time window.
     if let Some((mut left,max))=req_bounds.filter(|_| !s.root.join(retained::NAME).exists()) {
     while left<=max {
         let right=(left+40_000_000).min(max+1_000_000);
-        let response=s.read(&json!({"table":"requests_aggregated_1s","start_us":left,"end_us":right,"metrics_bucket_us":1_000_000,"metric_states":true,"correct_connect":true}))?;
-        metrics.extend(response["rows"].as_array().ok_or("503 metric rows")?.iter().cloned());left=right;
+        let mut response=s.read(&json!({"table":"requests_aggregated_1s","start_us":left,"end_us":right,"metrics_bucket_us":1_000_000,"metric_states":true,"correct_connect":true}))?;
+        metrics.append(response["rows"].as_array_mut().ok_or("503 metric rows")?);left=right;
     }
     }
-    let peaks=run_peaks::calculate(s)?;
-    let v=json!({"transactions_run_aggregated":transactions,"run_peaks":peaks,"format":"breaktest-sealed-summary-v1","run_id":s.config["run_id"],"generation":s.generation,"queries":queries,"metrics_1s":metrics});
-    let mut raw=SummaryBuffer(vec![]);serde_json::to_writer(&mut raw,&v).map_err(|_|"503 summary encoding")?;
-    let compressed=zstd::encode_all(raw.0.as_slice(),3).map_err(|_|"503 summary compress")?;
+    drop(metrics_span);
+    let request_window_rows = window_statistics::rollup::snapshot(
+        s, &queries["statistics"]["response"]["rows"],
+    );
+    let raw = serde_json::to_vec(&Summary {
+        format: "breaktest-sealed-summary-v1",
+        generation: s.generation,
+        metrics_1s: metrics,
+        queries,
+        request_window_rows,
+        run_id: &s.config["run_id"],
+        run_peaks: peaks,
+        transactions_run_aggregated: transactions,
+    }).map_err(|_| "503 summary encoding")?;
+    // Small, write-once summaries contain repetitive JSON histogram and
+    // decimal states. Bound the stronger encoder's workspace by input size.
+    let compressed = if raw.len() <= 128 * 1024 {
+        zstd::bulk::compress(&raw, 9)
+    } else {
+        crate::engine::codec::compress_metadata(&raw)
+    }.map_err(|_| "503 summary compress")?;
+    let _sync = crate::engine::profile::span("seal_summary_sync");
     let tmp=s.root.join(format!("{NAME}.tmp"));
     if tmp.exists() {fs::remove_file(&tmp).map_err(|_|"503 stale summary staging")?;}
     let mut file=File::options().create_new(true).write(true).open(&tmp).map_err(|_|"503 summary staging")?;
     file.write_all(&compressed).and_then(|_|file.sync_all()).map_err(|_|"503 summary sync")?;
     crate::platform::publish(tmp,s.root.join(NAME)).map_err(|_|"503 summary publication")?;
-    crate::platform::sync_directory(&s.root).map_err(|_|"503 summary directory sync")?;
     Ok(())
 }
 

@@ -1,18 +1,37 @@
 //! v3: timestamp deltas, numeric frame-of-reference, dictionary byte columns; zstd 1/3.
 use super::*;
+pub(super) mod cache;
 pub(super) mod jvm;
 pub(super) mod adaptive;
+mod requests;
+mod projection;
 pub(super) const MAX_ROWS: usize = 1_000_000;
+#[inline]
 fn put(mut x: u64, b: &mut Vec<u8>) {
+    if x < 128 {
+        b.push(x as u8);
+        return;
+    }
     while x >= 128 {
         b.push((x as u8) | 128);
         x >>= 7;
     }
     b.push(x as u8);
 }
+#[inline]
 fn get(b: &mut &[u8]) -> u64 {
-    let mut x = 0;
-    for shift in (0..=63).step_by(7) {
+    let first = take(b, 1)[0];
+    if first < 128 {
+        return first as u64;
+    }
+    let second = take(b, 1)[0];
+    let x = u64::from(first & 127) | (u64::from(second & 127) << 7);
+    if second < 128 { x } else { get_rest(b, x) }
+}
+#[cold]
+#[inline(never)]
+fn get_rest(b: &mut &[u8], mut x: u64) -> u64 {
+    for shift in (14..=63).step_by(7) {
         let v = take(b, 1)[0];
         assert!(shift < 63 || v <= 1);
         x |= ((v & 127) as u64) << shift;
@@ -154,32 +173,57 @@ fn decode(mut b: &[u8], rows: &mut [Row]) {
 }
 // Keep columns encoded in memory and materialize only the current callback row.
 // Large physical blocks must not allocate millions of per-cell byte vectors.
-struct ColumnCursor { data:Vec<u8>, pos:usize, tag:u8, base:i64, previous:i64, dictionary:Vec<Option<Vec<u8>>> }
+struct ColumnCursor { data:std::sync::Arc<Vec<u8>>, pos:usize, tag:u8, base:i64, previous:i64, dictionary:Vec<std::ops::Range<usize>> }
 impl ColumnCursor {
-    fn new(data:Vec<u8>, rows:usize)->Self {
+    fn new(data:impl Into<std::sync::Arc<Vec<u8>>>, rows:usize)->Self {
+        let data=data.into();
         let mut b=data.as_slice();let tag=take(&mut b,1)[0];
         let mut base=0;let mut dictionary=vec![];
         if matches!(tag,4|8|9) {if tag!=8 {base=i64v(take(&mut b,8));}}
-        else {assert_eq!(tag,0);let n=get(&mut b) as usize;assert!(n<=rows);dictionary.push(None);
-            for _ in 0..n {let len=get(&mut b) as usize;dictionary.push(Some(take(&mut b,len).to_vec()));}}
+        else {assert_eq!(tag,0);let n=get(&mut b) as usize;assert!(n<=rows);dictionary.push(0..0);
+            for _ in 0..n {let len=get(&mut b) as usize;let start=data.len()-b.len();take(&mut b,len);dictionary.push(start..start+len);}}
         let pos=data.len()-b.len();Self{data,pos,tag,base,previous:0,dictionary}
     }
     fn next(&mut self)->Option<Vec<u8>> {
-        let mut b=&self.data[self.pos..];
-        let value=if self.tag==0 {self.dictionary[get(&mut b) as usize].clone()} else {
-            let present=take(&mut b,1)[0];assert!(present<=1);
-            if present==0 {None} else {let v=get(&mut b);let x=if self.tag==8 {self.previous.wrapping_add(unzig(v))} else {i64::try_from(self.base as i128+v as i128).unwrap()};self.previous=x;
-                Some(if self.tag==4 {i32::try_from(x).unwrap().to_be_bytes().to_vec()} else {x.to_be_bytes().to_vec()})}
-        };self.pos=self.data.len()-b.len();value
+        if self.tag == 0 {
+            return self.next_bytes().map(<[u8]>::to_vec);
+        }
+        let x = self.next_number()?;
+        Some(if self.tag == 4 { (x as i32).to_be_bytes().to_vec() } else { x.to_be_bytes().to_vec() })
+    }
+    fn skip(&mut self) {
+        if self.tag == 0 {
+            self.next_bytes();
+        } else {
+            self.next_number();
+        }
+    }
+    fn next_bytes(&mut self) -> Option<&[u8]> {
+        assert_eq!(self.tag, 0);
+        let mut input = &self.data[self.pos..];
+        let index = get(&mut input) as usize;
+        self.pos = self.data.len() - input.len();
+        (index != 0).then(|| &self.data[self.dictionary[index].clone()])
     }
     fn next_number(&mut self)->Option<i64> {
         assert!(matches!(self.tag,4|8|9));let mut b=&self.data[self.pos..];
-        let present=take(&mut b,1)[0];assert!(present<=1);
-        let value=if present==0 {None}else{let v=get(&mut b);let x=if self.tag==8 {self.previous.wrapping_add(unzig(v))}else{i64::try_from(self.base as i128+v as i128).unwrap()};
-            if self.tag==4 {i32::try_from(x).unwrap();}self.previous=x;Some(x)};
+        let value = projection::number(&mut b, self.tag, self.base, &mut self.previous);
         self.pos=self.data.len()-b.len();value
     }
     fn finished(&self) {assert_eq!(self.pos,self.data.len());}
+}
+
+// One streaming context per block. Reset between columns to preserve
+// independent, byte-identical BTC3 frames and avoid a mapping per column.
+type ColumnEncoder = zstd::zstd_safe::CCtx<'static>;
+
+fn compress_column(context: &mut ColumnEncoder, bytes: &[u8], level: i32) -> Vec<u8> {
+    use zstd::zstd_safe::{CParameter, ResetDirective};
+    context.reset(ResetDirective::SessionAndParameters).unwrap();
+    context.set_parameter(CParameter::CompressionLevel(level)).unwrap();
+    let mut encoder = zstd::stream::write::Encoder::with_context(Vec::new(), context);
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
 }
 
 // Same BTC3 numeric encoding, directly from the packed canonical fields.
@@ -191,14 +235,41 @@ pub(super) fn write_numeric(f:&mut File,n:usize,columns:&[(String,String)],level
 /// run lock and appended to its segment afterwards.
 pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:impl Fn(usize,usize)->Option<i64> + Sync)->Vec<u8> {
     assert!(n>0 && n<=MAX_ROWS);let mut out=Vec::new();out.extend(b"BTC3");out.extend(u32b(n));out.extend(u32b(columns.len()));
-    let encode=|col:usize| {
+    let encode=|col:usize, context: &mut ColumnEncoder| {
         let kind=&columns[col].1;
         assert!(matches!(kind.as_str(),"integer"|"bigint"|"timestamp with time zone"));
-        let delta=kind=="timestamp with time zone";let mut b=vec![if kind=="integer" {4} else if delta {8} else {9}];
-        let base=if delta {0} else {(0..n).filter_map(|r|value(r,col)).min().unwrap_or(0)};
-        if !delta {b.extend(base.to_be_bytes());}let mut previous=0i64;
-        for r in 0..n {match value(r,col) {None=>b.push(0),Some(x)=>{b.push(1);put(if delta {zig(x.wrapping_sub(previous))} else {(x as i128-base as i128) as u64},&mut b);previous=x;}}}
-        let z=zstd::encode_all(b.as_slice(),level).unwrap();
+        let delta=kind=="timestamp with time zone";
+        let base=if delta {0} else {(0..n).filter_map(|r| value(r,col)).min().unwrap_or(0)};
+        let mut b = Vec::with_capacity(n * 3 + 9);
+        b.push(if kind == "integer" {
+            4
+        } else if delta {
+            8
+        } else {
+            9
+        });
+        if !delta {
+            b.extend(base.to_be_bytes());
+        }
+        let mut previous = 0i64;
+        for r in 0..n {
+            match value(r, col) {
+                None => b.push(0),
+                Some(x) => {
+                    b.push(1);
+                    put(
+                        if delta {
+                            zig(x.wrapping_sub(previous))
+                        } else {
+                            (x as i128 - base as i128) as u64
+                        },
+                        &mut b,
+                    );
+                    previous = x;
+                }
+            }
+        }
+        let z=compress_column(context, &b, level);
         (b.len(),Sha256::digest(&b),z)
     };
     let mut emit=|(len,hash,z):(usize,_,Vec<u8>)| {out.extend(u32b(len));out.extend(u32b(z.len()));out.extend(hash);out.extend(z);};
@@ -206,12 +277,13 @@ pub(super) fn encode_numeric(n:usize,columns:&[(String,String)],level:i32,value:
     // Large packed blocks have independent numeric columns; use spare cores.
     let workers=if n>=65536 {std::thread::available_parallelism().map_or(1,|n|n.get()).min(4).min(columns.len())} else {1};
     if workers==1 {
-        for col in 0..columns.len() {emit(encode(col));}
+        let mut context = ColumnEncoder::create();
+        for col in 0..columns.len() {emit(encode(col, &mut context));}
         return out;
     }
     for base in (0..columns.len()).step_by(workers) {
         let encoded=std::thread::scope(|scope| {
-            let tasks:Vec<_>=(base..(base+workers).min(columns.len())).map(|col|scope.spawn(move || encode(col))).collect();
+            let tasks:Vec<_>=(base..(base+workers).min(columns.len())).map(|col|scope.spawn(move || encode(col, &mut ColumnEncoder::create()))).collect();
             tasks.into_iter().map(|t|t.join().unwrap()).collect::<Vec<_>>()
         });
         for part in encoded {emit(part);}
@@ -237,9 +309,10 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
     f.write_all(b"BTC3").unwrap();
     f.write_all(&u32b(rows.len())).unwrap();
     f.write_all(&u32b(columns.len())).unwrap();
+    let mut context = ColumnEncoder::create();
     for (i, (_, kind)) in columns.iter().enumerate() {
         let b = encode(rows, i, kind);
-        let z = zstd::encode_all(b.as_slice(), level).unwrap();
+        let z = compress_column(&mut context, &b, level);
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
@@ -249,6 +322,16 @@ fn write_columns(f: &mut impl Write, rows: &[Row], columns: &[(String, String)],
 pub fn read(path: &Path, mut consume: impl FnMut(Row)) {
     read_stream(File::open(path).unwrap(), &mut consume);
 }
+/// Checkpoint metadata is already in memory. Size zstd's workspace for
+/// small snapshots, and avoid worst-case reservations for large ones.
+pub(super) fn compress_metadata(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    if bytes.len() <= 1 << 20 {
+        zstd::bulk::compress(bytes, 3)
+    } else {
+        zstd::encode_all(bytes, 3)
+    }
+}
+
 fn read_column(f: &mut impl Read) -> Vec<u8> {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
@@ -270,7 +353,13 @@ fn read_column(f: &mut impl Read) -> Vec<u8> {
     assert_eq!(Sha256::digest(&b).as_slice(), hash);
     b
 }
-pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
+pub fn read_stream(f: impl Read, consume: impl FnMut(Row)) {
+    read_selected(f, || true, consume);
+}
+
+// Advance all cursors even for rejected rows. Dictionary references, deltas
+// and frame checksums still get validated without cloning discarded cells.
+pub(super) fn read_selected(mut f: impl Read, mut keep: impl FnMut() -> bool, mut consume: impl FnMut(Row)) {
     loop {
         let mut h = [0; 4];
         match f.read(&mut h).unwrap() {
@@ -279,11 +368,11 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             _ => panic!("short header"),
         };
         if &h == b"BTC4" {
-            adaptive::read(&mut f, &mut consume);
+            adaptive::read(&mut f, &mut keep, &mut consume);
             continue;
         }
         if &h == jvm::MAGIC {
-            jvm::expand(&jvm::read(&mut f), &[0,1,2,3,4,5,6,7,8], &mut consume);
+            jvm::expand(&jvm::read(&mut f), &[0,1,2,3,4,5,6,7,8], |row| if keep() { consume(row) });
             continue;
         }
         assert_eq!(&h, b"BTC3");
@@ -298,7 +387,14 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             let b = read_column(&mut f);
             columns.push(ColumnCursor::new(b,n));
         }
-        for _ in 0..n {crate::engine::memory::row();consume(columns.iter_mut().map(ColumnCursor::next).collect());}
+        for _ in 0..n {
+            crate::engine::memory::row();
+            if keep() {
+                consume(columns.iter_mut().map(ColumnCursor::next).collect());
+            } else {
+                columns.iter_mut().for_each(ColumnCursor::skip);
+            }
+        }
         for c in &columns {c.finished();}
     }
 }
@@ -353,22 +449,73 @@ pub(super) enum JvmRow<'a> {
     Named(&'a [Option<Vec<u8>>]),
 }
 
+#[cfg(test)]
 pub fn read_numeric_range(path: &Path, offset: u64, end: u64, selected: &[usize], mut consume: impl FnMut(&[Option<i64>])) {
+    read_numeric_while(path, offset, end, selected, |row| { consume(row); true });
+}
+
+pub(super) fn read_numeric_while(path: &Path, offset: u64, end: u64, selected: &[usize],
+    mut consume: impl FnMut(&[Option<i64>]) -> bool) {
+    let mut more = true;
     projected_blocks(path, offset, end, selected, |block| {
+        if !more { return; }
         let Projected::Columns(mut columns, count) = block else {
             panic!("numeric projection requires numeric columns");
         };
+        if requests::scan(&columns, count, &mut |row| { more = consume(row); more }) {
+            return;
+        }
         let mut values = vec![None; columns.len()];
         for _ in 0..count {
             crate::engine::memory::row();
             for (value, column) in values.iter_mut().zip(&mut columns) {
                 *value = column.next_number();
             }
-            consume(&values);
+            more = consume(&values);
+            if !more { return; }
         }
         for column in columns {
             column.finished();
         }
+    });
+}
+
+pub(super) fn checked_transaction_count(path:&Path, offset:u64, end:u64)->u64 {
+    let mut total=0;
+    projected_blocks(path,offset,end,&[0,2,3,4,7],|block| {
+        let Projected::Columns(_, count)=block else {panic!("expected transaction columns");};
+        total+=count as u64;
+    });
+    total
+}
+
+/// Decode the sealed transaction projection directly from the checked BTC3
+/// column cursors. Both dictionary fields borrow their block for this call.
+pub(super) fn read_transaction_summary(
+    path: &Path,
+    offset: u64,
+    end: u64,
+    mut consume: impl FnMut(i64, Option<&str>, Option<&str>, Option<bool>, Option<i32>),
+) {
+    projected_blocks(path, offset, end, &[0, 2, 3, 4, 7], |block| {
+        let Projected::Columns(mut columns, count) = block else {
+            panic!("expected transaction columns");
+        };
+        let [times, locations, names, outcomes, durations] = columns.as_mut_slice() else { unreachable!() };
+        for _ in 0..count {
+            crate::engine::memory::row();
+            let t = times.next_number().expect("missing transaction timestamp");
+            let location = locations.next_bytes();
+            let name = names.next_bytes();
+            let ok = outcomes.next_bytes();
+            let duration = durations.next_number();
+            if (0..i64::MAX).contains(&t) {
+                consume(t, location.map(|b| std::str::from_utf8(b).unwrap()),
+                        name.map(|b| std::str::from_utf8(b).unwrap()),
+                        ok.map(|b| b[0] != 0), duration.map(|n| i32::try_from(n).unwrap()));
+            }
+        }
+        for column in columns { column.finished(); }
     });
 }
 
@@ -381,11 +528,14 @@ fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:
     use std::io::{Seek, SeekFrom};
     assert!(selected.windows(2).all(|w| w[0] < w[1]));
     let mut f=File::open(path).unwrap();assert!(offset<=end && end<=f.metadata().unwrap().len());f.seek(SeekFrom::Start(offset)).unwrap();
-    while f.stream_position().unwrap()<end {
+    // Buffer the many small column headers. Track the remaining extent
+    // locally so checking each frame boundary needs no position syscall.
+    let mut f = std::io::BufReader::new(f).take(end - offset);
+    let mut decoder = None;
+    while f.limit() != 0 {
         let mut h=[0;4];f.read_exact(&mut h).unwrap();
         if &h == jvm::MAGIC {
-            let remaining = end.checked_sub(f.stream_position().unwrap()).unwrap();
-            consume(Projected::Jvm(jvm::read(&mut (&mut f).take(remaining))));
+            consume(Projected::Jvm(jvm::read(&mut f)));
             continue;
         }
         assert_eq!(&h,b"BTC3");
@@ -398,11 +548,35 @@ fn projected_blocks(path:&Path,offset:u64,end:u64,selected:&[usize],mut consume:
             f.read_exact(&mut h).unwrap();let len=u32::from_be_bytes(h) as usize;
 
             let mut hash=[0;32];f.read_exact(&mut hash).unwrap();
-            assert!(f.stream_position().unwrap()+len as u64<=end,"truncated column");
-            if selected.binary_search(&i).is_err() {f.seek(SeekFrom::Current(len as i64)).unwrap();continue;}
-            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();let mut b=Vec::new();
-            zstd::stream::read::Decoder::new(z.as_slice()).unwrap().take(raw as u64 + 1).read_to_end(&mut b).unwrap();
-            assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);columns.push(ColumnCursor::new(b,n));
+            let remaining = f.limit().checked_sub(len as u64).expect("truncated column");
+            if selected.binary_search(&i).is_err() {
+                f.get_mut().seek_relative(len as i64).unwrap();
+                f.set_limit(remaining);
+                continue;
+            }
+            crate::engine::memory::allocation(raw.saturating_mul(2).saturating_add(len).saturating_add(n.saturating_mul(16)));let mut z=vec![0;len];f.read_exact(&mut z).unwrap();
+            // Reuse a decoder for ordinary columns. Bound the reservation
+            // from the file header and stream larger frames as before.
+            let stream = raw > 2 << 20;
+            let admission = match cache::probe(&hash, raw, &z, stream) {
+                Ok(data) => {
+                    columns.push(ColumnCursor::new(data,n));
+                    continue;
+                }
+                Err(admit) => admit,
+            };
+            let mut b = Vec::new();
+            if stream {
+                zstd::stream::read::Decoder::with_buffer(z.as_slice()).unwrap()
+                    .take(raw as u64 + 1).read_to_end(&mut b).unwrap();
+                assert_eq!(raw,b.len());assert_eq!(Sha256::digest(&b).as_slice(),hash);
+            } else {
+                projection::bulk(decoder.get_or_insert_with(|| zstd::bulk::Decompressor::new().unwrap()),
+                    &z, raw, Some(&hash), &mut b).expect("invalid column frame");
+            }
+            let data=std::sync::Arc::new(b);
+            if let Some(admit)=admission {admit.save_live(data.clone());}
+            columns.push(ColumnCursor::new(data,n));
         }
         consume(Projected::Columns(columns,n));
     }

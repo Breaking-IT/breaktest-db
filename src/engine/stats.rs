@@ -187,46 +187,87 @@ pub fn hist_encode(h: &impl Pairs) -> Vec<u8> {
     }
     b
 }
-pub fn hist_decode(mut b: &[u8]) -> BTreeMap<i32, u64> {
+pub fn hist_decode(b: &[u8]) -> BTreeMap<i32, u64> {
     let mut h = BTreeMap::new();
+    visit_hist(b, |x, count| { h.insert(x, count); });
+    h
+}
+/// Visit a sorted delta-coded histogram without allocating a temporary tree.
+pub(super) fn visit_hist(mut b: &[u8], mut consume: impl FnMut(i32, u64)) {
     let n = get(&mut b);
     assert!(n <= 1_000_000);
     let mut prev = i32::MIN as i64;
-    for _ in 0..n {
-        prev += get(&mut b) as i64;
+    for i in 0..n {
+        let delta = i64::try_from(get(&mut b)).unwrap();
+        assert!(i == 0 || delta > 0);
+        prev = prev.checked_add(delta).unwrap();
         let x = i32::try_from(prev).unwrap();
         let count = get(&mut b);
-        assert!(count > 0 && h.insert(x, count).is_none());
+        assert!(count > 0);
+        consume(x, count);
     }
     assert!(b.is_empty());
-    h
 }
 pub fn percentiles(h: &impl Pairs) -> Value {
     let n: u64 = h.pairs().map(|(_, n)| n).sum();
+    percentiles_with_count(h, n)
+}
+
+pub(super) fn percentiles_with_count(h: &impl Pairs, n: u64) -> Value {
     if n == 0 {
         return Value::Null;
     }
-    let rank = |rank: u64| {
-        let mut total = 0;
-        for (x, count) in h.pairs() {
+    json!(sorted_quantiles(h, n, [0.5, 0.75, 0.9, 0.95, 0.99]))
+}
+
+pub(super) fn sorted_quantiles<const N: usize>(h: &impl Pairs, n: u64, fractions: [f64;N]) -> [f64;N] {
+    // Quantiles are sorted. When adjacent quantiles share a floor,
+    // the cursor may already be at its ceiling, so retain that floor.
+    let mut bins = h.pairs();
+    let mut total = 0;
+    let mut value = 0;
+    let mut rank = |index: u64| {
+        while total <= index {
+            let (x, count) = bins.next().expect("hist rank");
             total += count;
-            if total > rank {
-                return x as f64;
-            }
+            value = x;
         }
-        panic!("hist rank")
+        value as f64
     };
-    json!([0.5, 0.75, 0.9, 0.95, 0.99].map(|p| {
+    let mut last_floor = None;
+    fractions.map(|p| {
         let x = p * (n - 1) as f64;
-        let lo = rank(x.floor() as u64);
+        let floor = x.floor() as u64;
+        let lo = match last_floor {
+            Some((index, previous)) if index == floor => previous,
+            _ => rank(floor),
+        };
+        last_floor = Some((floor, lo));
         // Match the PostgreSQL benchmark build's single-rounding float8 lerp.
         // Separate multiplication/addition differs by one ULP on real NLO tails.
         (rank(x.ceil() as u64) - lo).mul_add(x - x.floor(), lo)
-    }))
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn percentile_cursor_matches_expanded_ranks() {
+        for n in 1..=250 {
+            let values: Vec<_> = (0..n).map(|i| (i / 3) * 7 - 20).collect();
+            let mut bins = BTreeMap::new();
+            for &value in &values {
+                *bins.entry(value).or_insert(0u64) += 1;
+            }
+            let expected = [0.5, 0.75, 0.9, 0.95, 0.99].map(|p| {
+                let x = p * (values.len() - 1) as f64;
+                let lo = values[x.floor() as usize] as f64;
+                (values[x.ceil() as usize] as f64 - lo).mul_add(x - x.floor(), lo)
+            });
+            assert_eq!(percentiles(&bins), json!(expected));
+        }
+    }
+
     #[test]
     fn postgres_float8_lerp_large_nlo_tails() {
         let buy = percentiles(&BTreeMap::from([(11536,119),(12220,2)]));

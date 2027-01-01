@@ -1,5 +1,5 @@
 //! Monitoring has a tenant/time lifecycle independent of load-test bundles.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

@@ -32,10 +32,12 @@ fn admits(path:&str,working:u64,limit:u64)->bool {
     if query {working<=limit/100*QUERY_SHARE} else if work {working<=limit} else {true}
 }
 fn admission_path(path: &str) -> &str {
-    if path.starts_with("/datasets/") {
+    if path.starts_with("/api/v2/write?") || path.starts_with("/write?") {
+        "/ingest/batch"
+    } else if path.starts_with("/datasets/") {
         match path.rsplit('/').next() {
-            Some("aggregate" | "query") => "/query",
-            Some("append") => "/ingest/batch",
+            Some("aggregate" | "query" | "export") => "/query",
+            Some("append" | "import") => "/ingest/batch",
             _ => path,
         }
     } else if path.starts_with("/monitoring/") {
@@ -55,6 +57,10 @@ fn admission_path(path: &str) -> &str {
 pub(crate) fn admit(path:&str)->Result<(),String> {
     let path = admission_path(path);
     if admits(path,working(),limit()) && host_admits(path,host_memory()) {return Ok(());}
+    crate::engine::codec::cache::clear();
+    crate::engine::datasets::text_skip::clear();
+    crate::engine::datasets::latest_skip::clear();
+    crate::engine::datasets::bucket_runs::clear();
     REJECTED.fetch_add(1,Ordering::Relaxed);
     Err("429 process memory pressure; retry after pressure subsides".into())
 }
@@ -150,7 +156,7 @@ pub(crate) fn rss()->u64 {
     fs::read_to_string("/proc/self/status").ok().and_then(|s|s.lines().find(|l|l.starts_with("VmRSS:")).and_then(|l|l.split_whitespace().nth(1)).and_then(|n|n.parse::<u64>().ok())).unwrap_or(0)*1024
 }
 /// Cache telemetry briefly to avoid repeated procfs/cgroup reads during polling.
-fn working()->u64 {
+pub(crate) fn working()->u64 {
 
     static START:OnceLock<Instant>=OnceLock::new();
     static AT:AtomicU64=AtomicU64::new(u64::MAX);
@@ -302,3 +308,5 @@ pub(crate) fn encode(value:&serde_json::Value)->Result<Vec<u8>,String> {serde_js
   allocation(usize::MAX);
  }
 }
+
+pub(crate) mod query;

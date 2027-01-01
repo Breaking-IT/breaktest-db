@@ -50,7 +50,7 @@ def chart(post, end):
     return elapsed, count, digest
 
 
-def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_reads=True):
+def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_reads=True, saved_passes=1):
     period = batch_ms / 1000
     seconds = len(batches) * batch_ms // 1000
     rows_per_second = ROWS * workers * (1000 // batch_ms)
@@ -171,13 +171,16 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_
             summary = post(RUN + "/query", {"table": "summary_bounds"})
             assert summary["total_requests"] == seconds * rows_per_second
             saved, digest = [], hashlib.sha256()
-            for second in range(2, seconds + 1):
-                ms, count, result = chart(post, second)
-                saved.append(ms)
-                assert count == 2 * rows_per_second
-                if second in windows:
-                    assert windows[second] == result
-                digest.update(result)
+            # Preserve the first sweep for cold-reader comparisons. Every sweep
+            # must reproduce its rows, including the final window absent live.
+            for sweep in range(saved_passes):
+                for second in range(2, seconds + 1):
+                    ms, count, result = chart(post, second)
+                    saved.append(ms)
+                    assert count == 2 * rows_per_second
+                    assert windows.setdefault(second, result) == result
+                    if sweep == 0:
+                        digest.update(result)
             assert post(RUN + "/snapshot")["run_complete"]
         (marker,) = Path(root).rglob("bundle.json")
         size = marker.stat().st_size + sum(
@@ -195,6 +198,7 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0, live_
             live_p95_ms=p95(live) if live else None,
             scopes=scopes,
             saved_p95_ms=p95(saved),
+            first_saved_p95_ms=p95(saved[:seconds - 1]),
             seal_ms=seal_ms,
             ingest_cpu_ms=ingest_cpu * 1000,
             live_cpu_ms=(usage["cpu_seconds"] - initial_cpu) * 1000,
@@ -217,6 +221,10 @@ def main():
     parser.add_argument("profile", type=Path)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument(
+        "--saved-passes", type=int, default=1,
+        help="Repeat the saved chart sweep in the reopened process, checking every response",
+    )
     parser.add_argument("--batch-ms", type=int, default=50)
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument(
@@ -230,6 +238,8 @@ def main():
         help="Skip live chart requests while retaining status sampling and reopened checks",
     )
     args = parser.parse_args()
+    if args.saved_passes < 1:
+        parser.error("saved passes must be positive")
     if args.probe_every < 0:
         parser.error("probe interval must be nonnegative")
     if (
@@ -276,6 +286,7 @@ def main():
                 args.batch_ms,
                 probe_every=args.probe_every,
                 live_reads=not args.no_live_reads,
+                saved_passes=args.saved_passes,
             )
             if (
                 samples["baseline"]
@@ -301,6 +312,7 @@ def main():
                 seconds=args.seconds,
                 workers=args.workers,
                 batch_ms=args.batch_ms,
+                saved_passes=args.saved_passes,
                 sha256=hashes,
                 medians=medians,
                 samples=samples,

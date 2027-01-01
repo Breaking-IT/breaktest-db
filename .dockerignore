@@ -5,3 +5,7 @@
 !src/**
 !tests/
 !tests/**
+
+!ingest/
+!ingest/**
+ingest/target/

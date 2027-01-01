@@ -709,6 +709,45 @@ fn late_data_in_an_empty_second_survives_recovery() {
 }
 
 #[test]
+fn scalar_chart_wire_matches_embedded_and_numeric_disk_reads() {
+    let dir = std::env::temp_dir().join(format!("bt-chart-wire-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = State::empty(
+        &dir,
+        json!({"epochs":[1,1],"run_id":"chart","block_seconds":10,"grace_ms":0}),
+    ).unwrap();
+    s.checkpoint().unwrap();
+    let check = |s: &State, q: &Value| {
+        let expected = s.read(q).unwrap();
+        let mut wire = Vec::new();
+        assert_eq!(s.read_into(q, Some(&mut wire)).unwrap(), Value::Null);
+        assert_eq!(serde_json::from_slice::<Value>(&wire).unwrap(), expected);
+        expected
+    };
+    let q = json!({"table":"requests_aggregated_1s","start_us":0,"end_us":2_000_000});
+    for second in 0..2 {
+        s.accept_full(0, 1, second as u64 + 1, "test-boundary",
+            &full_batch("chart", second * 1_000_000 + 5)).unwrap();
+        check(&s, &q);
+        mark(&mut s, 0, (second + 1) * 1_000_000).unwrap();
+    }
+    s.checkpoint().unwrap();
+    s.accept_full(1, 1, 1, "test-boundary", &full_batch("chart", 12)).unwrap();
+    mark(&mut s, 1, 2_000_000).unwrap();
+    let cached = check(&s, &q);
+    assert_eq!(cached["rows"][0][3], 2);
+    let partial = json!({"start_us":1,"end_us":1_000_001,"table":"requests_aggregated_1s"});
+    let clipped = check(&s, &partial);
+    assert_eq!(clipped["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(clipped["rows"][0][0], 1_000_000);
+    s.checkpoint().unwrap();
+    s.chart_cache.clear();
+    assert_eq!(check(&s, &q), cached);
+    assert_eq!(check(&s, &partial), clipped);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn typed_recent_cache_matches_disk_and_does_not_resurrect_evicted_holes() {
     let p = std::env::temp_dir().join(format!("bt-typed-cache-{}", now_inc()));
     fs::create_dir(&p).unwrap();
@@ -762,6 +801,36 @@ fn request_reductions_exclude_negative_connect_times_and_preserve_zero() {
 }
 
 #[test]
+fn failed_summary_joins_pack_and_leaves_retryable_checkpoint() {
+    let root = std::env::temp_dir().join(format!("bt-pack-retry-{}", now_inc()));
+    fs::create_dir(&root).unwrap();
+    let cfg = json!({"epochs":[1],"run_id":"pack-retry","origin_us":0,"block_seconds":1});
+    let mut s = State::empty(&root, cfg.clone()).unwrap();
+    s.accept_full(0, 1, 1, "test-boundary", &full_batch("pack-retry", 123)).unwrap();
+    mark(&mut s, 0, 1_000_000).unwrap();
+    s.control("/seal", json!({"incarnation":s.inc,"before_us":1_000_000,
+        "allow_incomplete":true,"compact":true})).unwrap();
+
+    // Interrupt summary generation without preventing the pack rename.
+    let staging = root.join(format!("{}.tmp", sealed_summary::NAME));
+    fs::create_dir(&staging).unwrap();
+    assert!(bundle::publish(&s).unwrap_err().contains("summary staging"));
+    assert!(!root.join("bundle.json").exists());
+    assert!(storage::live::delta_path(&root, 0).is_file());
+    let pack = root.join(storage::checkpoints::NAME);
+    let original = fs::read(&pack).unwrap();
+    drop(s);
+
+    fs::remove_dir(staging).unwrap();
+    let s = State::restore(&root, cfg).unwrap();
+    bundle::publish(&s).unwrap();
+    assert_eq!(fs::read(pack).unwrap(), original);
+    assert_eq!(s.read(&json!({"table":"summary_bounds"})).unwrap()["total_requests"], 1);
+    assert!(!storage::live::delta_path(&root, 0).exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn sealed_summary_is_portable_checked_and_old_bundles_fall_back() {
     let p=std::env::temp_dir().join(format!("bt-seal-summary-{}",now_inc()));fs::create_dir(&p).unwrap();
     let origin=800_000_000_000_000i64;
@@ -796,6 +865,12 @@ fn sealed_summary_is_portable_checked_and_old_bundles_fall_back() {
     assert_eq!(s.read(&peaks_q).unwrap(),peaks_before);
     let saved:Value=serde_json::from_slice(&zstd::decode_all(fs::read(p.join(sealed_summary::NAME)).unwrap().as_slice()).unwrap()).unwrap();
     assert_eq!(saved["run_peaks"],peaks_before);
+    assert_eq!(saved["request_window_rows"],window_before["rows"]);
+    assert_eq!(sealed_summary::answer(&s,&window).unwrap(),Some(window_before.clone()));
+    let mut partial=window.clone();
+    partial["end_us"]=json!(origin+123);
+    assert_eq!(sealed_summary::answer(&s,&partial).unwrap(),None);
+    assert_eq!(s.read(&partial).unwrap()["rows"],json!([]));
     assert_eq!(s.read(&window).unwrap(),window_before);
     // Simulate failure after summary rename but before marker publication.
     let hash_before=hash(&p.join(sealed_summary::NAME)).unwrap();
@@ -877,6 +952,49 @@ fn chart_aggregates_watermark_late_retry_restart_and_raw_edges() {
         let restored=State::restore_mode(&copy,s.config.clone(),false).unwrap();check(&restored);sampler(&restored);
         fs::remove_dir_all(p).unwrap();fs::remove_dir_all(copy).unwrap();
     }
+}
+
+#[test]
+fn missed_aligned_checkpoint_does_not_split_the_next_block() {
+    let dir = std::env::temp_dir().join(format!("bt-missed-cut-{}", now_inc()));
+    fs::create_dir(&dir).unwrap();
+    let config = json!({
+        "epochs":[1], "run_id":"cuts", "origin_us":0, "block_seconds":5,
+        "aligned_checkpoints":true, "checkpoint_ms":3600000
+    });
+    let mut s = State::empty(&dir, config.clone()).unwrap();
+    s.checkpoint().unwrap();
+    let initial = s.generation;
+    for second in 0..10 {
+        let body = full_batch("cuts", second * 1_000_000 + 100);
+        s.accept_full(0, 1, second as u64 + 1, "test-boundary", &body).unwrap();
+        // Miss the first boundary deterministically, as when a previous
+        // checkpoint is still publishing when the watermark arrives.
+        s.checkpoint_paused = second == 4;
+        mark(&mut s, 0, (second + 1) * 1_000_000).unwrap();
+        assert_eq!(s.generation, initial + u64::from(second == 9));
+    }
+    assert_eq!(s.checkpoint_seq, vec![10]);
+    let delta = storage::live::read_delta(&dir, initial);
+    let counts: Vec<_> = delta["blocks"].as_array().unwrap().iter()
+        .filter(|b| b["stream"] == "requests_raw")
+        .map(|b| b["rows"].as_u64().unwrap())
+        .collect();
+    assert_eq!(counts, [5, 5]);
+
+    // A configured exposure limit must still cut a partial block.
+    s.config["checkpoint_exposure_bytes"] = json!(1);
+    s.accept_full(0, 1, 11, "test-boundary", &full_batch("cuts", 10_000_100)).unwrap();
+    mark(&mut s, 0, 11_000_000).unwrap();
+    s.tick().unwrap();
+    assert_eq!(s.checkpoint_seq, vec![11]);
+    let before = s.verify_full();
+    let config = s.config.clone();
+    drop(s);
+    let restored = State::restore(&dir, config).unwrap();
+    assert_eq!(restored.verify_full(), before);
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1440,4 +1558,22 @@ fn retained_frames_preserve_split_rows_and_exact_bucket_means() {
         );
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn snapshot_preserves_distinct_success_and_all_histograms() {
+    let (path, mut state) = setup();
+    let batch = wire(&[
+        (0, 1, 7, Some(10), Some(true)),
+        (0, 2, 7, Some(20), Some(false)),
+    ]);
+    state.accept(0, 1, 1, &batch).unwrap();
+    mark(&mut state, 0, 1_000_000).unwrap();
+    mark(&mut state, 1, 1_000_000).unwrap();
+    let response = state.snapshot();
+    let row = &response["rows"][0];
+    assert_eq!(row["all_histogram"], json!({"10":1, "20":1}));
+    assert_eq!(row["success_histogram"], json!({"10":1}));
+    assert_eq!(row["percentiles"], json!([10.0, 10.0, 10.0, 10.0, 10.0]));
+    fs::remove_dir_all(path).unwrap();
 }

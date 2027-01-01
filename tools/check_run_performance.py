@@ -47,6 +47,12 @@ def report(samples):
         "| --- | --- | ---: | ---: | ---: | ---: | --- |",
     ]
     failures = []
+    metrics = METRICS
+    for optional in ("aggregate_us", "grouped_us"):
+        if any(optional in row for rows in samples.values() for row in rows):
+            if any(optional not in row for rows in samples.values() for row in rows):
+                raise ValueError(f"{optional} requires matching benchmark drivers")
+            metrics += (optional,)
     for mode in ("embedded", "server"):
         base, candidate = [samples[f"{mode}_{name}"] for name in ("base", "profile")]
         if len(base) != len(candidate) or len(base) < 12:
@@ -56,13 +62,13 @@ def report(samples):
                 continue
             if len({r[key] for r in base + candidate}) != 1:
                 raise ValueError(f"{mode} {key} mismatch")
-        for key in METRICS:
+        for key in metrics:
             a, b = ([r[key] for r in rows] for rows in (base, candidate))
             if not all(math.isfinite(x) and x > 0 for x in a + b):
                 raise ValueError(f"invalid {mode} {key}")
             changes = [100 * (y / x - 1) for x, y in zip(a, b)]
             adverse = [-v for v in changes] if key in FASTER_WHEN_HIGHER else changes
-            alert = sign_probability(adverse) <= 0.05 / (2 * len(METRICS))
+            alert = sign_probability(adverse) <= 0.05 / (2 * len(metrics))
             if alert:
                 failures.append(f"{mode}.{key}")
             lines.append(

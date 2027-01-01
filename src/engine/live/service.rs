@@ -1,6 +1,11 @@
 //! Multi-run BreakTest DB service. Each producer token is scoped to one
 //! immutable run/source binding; application operations require the admin token.
 use super::*;
+mod dashboard;
+#[cfg(all(feature="server",feature="csv"))]
+mod csv_http;
+#[cfg(feature="server")]
+mod influx_http;
 use std::sync::RwLock;
 #[cfg(windows)]
 use crate::platform::windows::directory_identity;
@@ -13,6 +18,7 @@ struct Run {
     directory_identity: (u64,u64),
     state: RwLock<State>,
     writer_gate: Mutex<()>,
+    dashboard: dashboard::Dashboard,
     sealing_metrics: Mutex<Option<Arc<metric_charts::Snapshot>>>,
     source_by_hash: HashMap<String, usize>,
     /// Queries waiting for `state`. The lock lets a waiting writer block new
@@ -170,10 +176,11 @@ impl Service {
         if !valid_id(id) {
             return Err("400 run id".into());
         }
-        if !self.root.join(id).is_dir() { return Err("404 run".into()); }
+        // A matching directory identity already proves its parent exists.
         if let Some(run) = self.resident(id) {
             return Ok(run);
         }
+        if !self.root.join(id).is_dir() { return Err("404 run".into()); }
         let gate = self.open_gate(id);
         let _opening = gate.lock().unwrap();
         if let Some(run) = self.resident(id) {
@@ -213,6 +220,7 @@ impl Service {
                 state: RwLock::new(attempt),
                 writer_gate: Mutex::new(()),
                 sealing_metrics: Mutex::new(None),
+                dashboard: Default::default(),
                 readers_waiting: AtomicUsize::new(0),
                 summary_cache: Mutex::new(std::collections::VecDeque::new()),
                 _lock: None,
@@ -250,6 +258,7 @@ impl Service {
                 .map_err(|_| "503 invalid run")??),
             writer_gate: Mutex::new(()),
                 sealing_metrics: Mutex::new(None),
+                dashboard: Default::default(),
             readers_waiting: AtomicUsize::new(0),
                 summary_cache: Mutex::new(std::collections::VecDeque::new()),
             _lock: Some(lock),
@@ -286,18 +295,105 @@ impl Service {
             }
             return Ok(response);
         }
-        crate::engine::memory::encode(&self.dispatch(path, headers, body)?).map(readers::Body::Bytes)
+        let mut bytes = Vec::new();
+        let value = self.dispatch_into(path, headers, body, Some(&mut bytes))?;
+        if bytes.is_empty() {
+            bytes = crate::engine::memory::encode(&value)?;
+        }
+        Ok(readers::Body::Bytes(bytes))
     }
 
     fn dispatch(&self, path: &str, h: &HashMap<String, String>, body: &[u8]) -> Result<Value> {
+        self.dispatch_into(path, h, body, None)
+    }
+
+    // Embedded callers consume Values. HTTP queries can emit their response
+    // directly into the private buffer after the same authorization checks.
+    fn dispatch_into(&self, path: &str, h: &HashMap<String, String>, body: &[u8], wire: Option<&mut Vec<u8>>) -> Result<Value> {
+        self.dispatch_input(path,h,body,wire,None)
+    }
+
+    #[cfg(feature = "run-sql")]
+    #[cold]
+    #[inline(never)]
+    fn active_runs(&self) -> Result<Value> {
+        // Release the registry lock before consulting any run state.
+        let runs: Vec<_> = self.runs.lock().unwrap().iter()
+            .map(|(id, run)| (id.clone(), run.clone())).collect();
+        let mut active = Vec::new();
+        for (id, run) in runs {
+            let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
+            if !state.sealed && !state.halted {
+                active.push(json!({"run_id":id,"sealed":false}));
+            }
+        }
+        Ok(json!({"runs":active}))
+    }
+
+    // Keep SQL parsing and planning out of the producer and native query dispatcher.
+    #[cfg(feature = "run-sql")]
+    #[inline(never)]
+    fn run_sql(&self, id: &str, body: &[u8]) -> Result<Value> {
+        // An SQL reader must never recover a writer or create gaps on disk.
+        let resident = self.resident(id);
+        if resident.is_none() && bundle::locate(&self.root.join(id)).is_none() {
+            return Err("404 no active or published run".into());
+        }
+        let request: Value = serde_json::from_slice(body).map_err(|_| "400 JSON")?;
+        let sql = request["sql"].as_str().ok_or("400 expected SQL")?;
+        crate::engine::memory::admit("/query")?;
+        // Catalog navigation and EXPLAIN need only the static schema.
+        // Restore a reader only when the plan actually scans this run.
+        crate::engine::datasets::run_sql(sql, |q, visit| {
+            let run = match resident { Some(r) => r, None => self.load(id)? };
+            let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
+            if state.halted { return Err("409 run unavailable".into()); }
+            let result = if q["response_only"] == true || (q["allow_partials"] == true && state.has_request_aggregates()) {
+                let snapshot = match state.response_snapshot(q) {
+                    // Sealed runs can stream descriptors without a snapshot.
+                    Err(e) if state.sealed && e.starts_with("413 ") => return state.scan_run_sql(q, visit),
+                    other => other?,
+                };
+                drop(state);
+                metric_charts::guarded(|| snapshot(visit))
+            } else {
+                if state.sealed { return state.scan_run_sql(q, visit); }
+                let snapshot = state.live_sql_snapshot(q)?;
+                drop(state);
+                metric_charts::guarded(|| snapshot(visit))
+            };
+            if directory_identity(&run.directory) != Some(run.directory_identity) {
+                return Err("409 run changed during read; retry".into());
+            }
+            result
+        })
+    }
+    fn dispatch_input(&self, path: &str, h: &HashMap<String, String>, body: &[u8], mut wire: Option<&mut Vec<u8>>, typed: Option<&bt_ingest::Batch>) -> Result<Value> {
         let token = h
             .get("authorization")
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or("401 bearer token required")?;
         let admin = equal(token, &self.admin);
+        #[cfg(feature = "sql")]
+        if path == "/sql" || (path.starts_with("/datasets/") && path.ends_with("/sql")) {
+            let scope = path.strip_prefix("/datasets/").and_then(|p| p.strip_suffix("/sql"));
+            if !admin {
+                #[cfg(feature = "server")]
+                if scope.is_none() || !dataset_reader(path, token) { return Err("403 admin required".into()); }
+                #[cfg(not(feature = "server"))]
+                return Err("403 admin required".into());
+            }
+            return self.datasets.get_or_init(Default::default)
+                .sql(&self.root, scope, body, self.readonly, admin, wire);
+        }
         if path.starts_with("/datasets/") {
-            if !admin {return Err("403 admin required".into());}
-            return self.datasets.get_or_init(Default::default).dispatch(&self.root,path,body,self.readonly);
+            if !admin {
+                #[cfg(feature="server")]
+                if !dataset_reader(path,token){return Err("403 admin required".into());}
+                #[cfg(not(feature="server"))]
+                return Err("403 admin required".into());
+            }
+            return self.datasets.get_or_init(Default::default).dispatch(&self.root,path,body,self.readonly,wire);
         }
         #[cfg(feature = "server")]
         if path.starts_with("/monitoring/") || path == "/ingest/batch" || path.starts_with("/upsert/") {
@@ -308,7 +404,6 @@ impl Service {
             if !admin {return Err("403 admin required".into());}
             return crate::engine::host_metrics::dispatch(&self.root, path, body, self.readonly);
         }
-        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
         let json = || serde_json::from_slice::<Value>(body).map_err(|_| "400 JSON".to_string());
         if path == "/profile" && std::env::var("BT_STORAGE_PROFILE").as_deref()==Ok("1") {
             if !admin {return Err("403 admin required".into());}
@@ -341,6 +436,11 @@ impl Service {
             return Ok(
                 json!({"ready":!operations::STOP.load(Ordering::SeqCst),"memory":crate::engine::memory::status(),"protocol":"breaktest-db-v1","engines":["BreakTest"],"full_schema":true,"role":if self.readonly {"main"} else {"live"},"directory_handoff":"breaktest-run-bundle-v2","readable_bundle_versions":[1,2,3],"block_seconds_supported":storage::live::BLOCK_SECONDS,"retained_timescaledb_v1":true,"watermarks":"explicit source barriers; BreakTest start/completion barriers","scope":"local-development"}),
             );
+        }
+        #[cfg(feature = "run-sql")]
+        if path == "/runs/active" {
+            if !admin { return Err("403 admin required".into()); }
+            return self.active_runs();
         }
         if path == "/runs/list" {
             if !admin {
@@ -454,13 +554,19 @@ impl Service {
         if !valid_id(id) {
             return Err("400 run id".into());
         }
-        if !admin {
+        #[cfg(feature = "run-sql")]
+        if parts[3..] == ["sql"] {
+            if !admin { return Err("403 admin required".into()); }
+            return self.run_sql(id, body);
+        }
+        let token_hash = (!admin).then(|| hex::encode(Sha256::digest(token.as_bytes())));
+        if let Some(token_hash) = token_hash.as_ref() {
             if self.readonly {
                 return Err("403 main storage accepts application readers only".into());
             }
             let cached = self.runs.lock().unwrap().get(id).filter(|run|
                 directory_identity(&run.directory)==Some(run.directory_identity))
-                .map(|run|run.source_by_hash.contains_key(&token_hash));
+                .map(|run|run.source_by_hash.contains_key(token_hash));
             let authorized = match cached {
                 Some(value) => value,
                 None => {
@@ -468,16 +574,15 @@ impl Service {
                         &fs::read(self.root.join(id).join("config.json"))
                             .map_err(|_| "403 token outside run scope")?)
                         .map_err(|_| "503 run config")?;
-                    source_index(&config).contains_key(&token_hash)
+                    source_index(&config).contains_key(token_hash)
                 }
             };
             if !authorized { return Err("403 token outside run scope".into()); }
         }
 
-        let sealed_key = if admin && parts[3..] == ["query"] {
-            let v = json()?;
-            Some(serde_json::to_string(&v).unwrap()).filter(|k| k.len() <= 4096 && immutable_reduction(&v))
-        } else {None};
+        let query = (admin && parts[3..] == ["query"]).then(json).transpose()?;
+        let sealed_key = query.as_ref().filter(|v| immutable_reduction(v))
+            .map(Value::to_string).filter(|k| k.len() <= 4096);
         if let Some(key) = &sealed_key {
             let identity = bundle::locate(&self.root.join(id)).and_then(|d| directory_identity(&d));
             if let Some(answer) = identity.and_then(|i| self.sealed_answers.lock().unwrap().get(id, i, key)) {
@@ -485,8 +590,7 @@ impl Service {
             }
         }
         let run = self.load(id)?;
-        if admin && parts[3..]==["query"] {
-            let q=json()?;
+        if let Some(q) = query.as_ref() {
             if metric_charts::spec(q["table"].as_str().unwrap_or("")).is_some() {
                 // Do not queue behind a seal: also check the view while waiting,
                 // covering the race where finalization acquired state first.
@@ -518,6 +622,9 @@ impl Service {
         // Independent application reads share the state; mutations still require
         // exclusive access. The existing 32-connection admission bound still applies.
         if admin && (parts[3..] == ["query"] || parts[3..] == ["verify"]) {
+            if let Some(view) = query.as_ref().and_then(|q| run.dashboard.read(q,wire.as_deref_mut())) {
+                return Ok(view);
+            }
             let verify=parts[3..] == ["verify"];
             let wait=crate::engine::profile::span("query_lock_wait");
             run.readers_waiting.fetch_add(1, Ordering::SeqCst);
@@ -527,7 +634,7 @@ impl Service {
             drop(wait);
             let _read=crate::engine::profile::span("query_read");
             if s.halted { return Err("503 run halted; restart required".into()); }
-            let v = json()?;
+            let v = match query { Some(q) => q, None => json()? };
             let _table=crate::engine::profile::span(match v["table"].as_str().unwrap_or("") {
                 "requests_aggregated_1s"=>"q_requests_aggregated_1s","requests_reduced"=>"q_requests_reduced",
                 "virtual_users"=>"q_virtual_users","virtual_users_totals"=>"q_virtual_users_totals","jvm_chart"=>"q_jvm_chart","hardware_chart"=>"q_hardware_chart","requests_error"=>"q_requests_error","error_groups"=>"q_error_groups",
@@ -537,9 +644,8 @@ impl Service {
             // Immutable-run reductions only, keyed by the complete request.
             // Eight entries of at most 256 KiB (2 MiB serialized maximum); no raw/sampler cache and no
             // stale live results. Replacing the bundle replaces this Run too.
-            let key=serde_json::to_string(&v).unwrap();
-            let cacheable=s.sealed && key.len()<=4096 &&
-                immutable_reduction(&v);
+            let cacheable = s.sealed && sealed_key.is_some();
+            let key = sealed_key.unwrap_or_default();
             if cacheable {
                 let mut cache=run.summary_cache.lock().unwrap();
                 if let Some(index)=cache.iter().position(|(k,_)|k==&key) {
@@ -572,7 +678,7 @@ impl Service {
                     }
                 }
             }
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read(&v)}))
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if verify {Ok(s.verify_full())}else{s.read_into(&v, if cacheable {None} else {wire})}))
                 .unwrap_or_else(|_| Err("503 storage read failed".into()));
             if cacheable {
                 if let Ok(value)=&result {
@@ -664,17 +770,60 @@ impl Service {
         }
         // Decode producer batches before the exclusive lock: queries and other
         // sources proceed meanwhile. The token was checked against this run above.
-        let decoded = (!admin && !self.readonly && parts[3..] == ["ingest", "batch"]).then(|| {
-            let boundary = h.get("content-type").and_then(|c| c.split(';').find_map(|v| v.trim().strip_prefix("boundary=")));
-            boundary.map_or_else(|| Err("400 boundary".into()), |b| super::full::decode_full(id, b, body))
+        let native = typed.is_some() || h.get("content-type").is_some_and(|t|
+            t.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(bt_ingest::CONTENT_TYPE));
+        let producer_batch = !admin && !self.readonly && parts[3..] == ["ingest", "batch"];
+        let permit = (producer_batch && native)
+            .then(|| super::pressure::acquire(Arc::as_ptr(&run) as usize)).transpose()?;
+        let prepared = (producer_batch && native).then(|| super::full::decode_native(id,body,typed));
+        let decoded = (producer_batch && !native).then(|| {
+            let boundary = h.get("content-type").ok_or("400 content-type")?
+                .split(';').find_map(|v| v.trim().strip_prefix("boundary=")).ok_or("400 boundary")?;
+            let digest = super::full::copy_digest(boundary, body)?;
+            Ok::<_, String>((digest, super::full::decode_full(id, boundary, body)))
         });
+        let source = token_hash.as_ref().and_then(|hash| run.source_by_hash.get(hash).copied());
+        // Only a matching receipt with no barrier to advance can bypass the
+        // writer queue. A concurrent writer, stale source or malformed header
+        // takes the normal ordered path, including its precise errors.
+        if producer_batch && let Some(i) = source
+            && let Ok(state) = run.state.try_read()
+            && !state.sealed && !state.halted && state.engine.is_some()
+            && h.get("x-incarnation") == Some(&state.inc)
+            && let Some(seq) = h.get("x-sequence").and_then(|v| v.parse::<u64>().ok())
+            && seq <= state.sources[i].seq && state.sources[i].epoch == 1
+            && !state.sources[i].retired && !state.sources[i].finished
+            && let Some(old) = state.receipts.get(&(i, seq))
+            && h.get("x-watermark-us").is_none_or(|v|v.parse::<i64>().is_ok_and(|t|
+                (0..=MAX_SECONDS*1_000_000).contains(&t) && t <= state.sources[i].watermark))
+        {
+            let identity = match (&prepared, &decoded) {
+                (Some(Ok((digest, batch))), _) | (_, Some(Ok((digest, Ok(batch))))) =>
+                    Some((digest, batch.request_count())),
+                _ => None,
+            };
+            if let Some((digest, samples)) = identity && old["hash"].as_str() == Some(digest.as_str()) {
+                let durable = seq <= state.checkpoint_seq[i];
+                let watermark = state.sources[i].watermark;
+                drop(state);
+                let mut reply = json!({"accepted":seq,"duplicate":true,"durable":durable});
+                if h.contains_key("x-watermark-us") {reply["watermark_us"] = json!(watermark);}
+                if let Some(permit) = &permit {reply["ingest_pressure"] = permit.feedback(Duration::ZERO);}
+                operations::accepted(body.len(), samples, true);
+                return Ok(reply);
+            }
+        }
+        let waiting = permit.as_ref().map(|_| Instant::now());
         let wait=crate::engine::profile::span("write_lock_wait");
         let mut s = run.write();
         drop(wait);
-        let source = if admin {None} else {run.source_by_hash.get(&token_hash).copied()};
+        let lock_wait = waiting.map(|start| start.elapsed());
         if !admin && source.is_none() {
             return Err("403 token outside run scope".into());
         }
+        let published = if producer_batch || (!admin && parts[3..] == ["watermark"]) {
+            run.dashboard.publish(&s)
+        } else {None};
         let op = format!("/{}", parts[3..].join("/"));
         if self.readonly && !["/query", "/verify", "/bundle", "/snapshot"].contains(&op.as_str()) {
             return Err("403 main storage is read-only".into());
@@ -713,7 +862,7 @@ impl Service {
                         s.control("/hello", request)?;
                     }
                     return Ok(
-                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed}),
+                        json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"accepted_sequence":s.sources[i].seq,"checkpoint_sequence":s.checkpoint_seq[i],"sealed":s.sealed,"native_v1":true,"native_v1_plain":true}),
                     );
                 }
                 if op == "/ingest/batch" || op == "/finish" || (op == "/watermark" && !admin) {
@@ -730,8 +879,8 @@ impl Service {
                         .ok_or("400 X-Sequence")?;
                     if op == "/watermark" {
                         let v = json()?;
-                        let request = json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"through":seq,"before_us":v["before_us"],"compact":true});
-                        s.control("/watermark", request)?;
+                        let epoch = s.sources[i].epoch;
+                        s.commit_watermark(i, epoch, seq, num(&v, "before_us")?)?;
                         return Ok(
                             json!({"accepted_sequence":seq,"watermark_us":s.sources[i].watermark}),
                         );
@@ -747,11 +896,6 @@ impl Service {
                         s.checkpoint_soon()?;
                         return Ok(json!({"accepted_sequence":seq,"finished":true}));
                     }
-                    let content = h.get("content-type").ok_or("400 content-type")?;
-                    let boundary = content
-                        .split(';')
-                        .find_map(|v| v.trim().strip_prefix("boundary="))
-                        .ok_or("400 boundary")?;
                     // A batch may carry its safe event-time barrier. Validate before
                     // accepting any bytes; commit after acceptance under the same lock.
                     let watermark=h.get("x-watermark-us").map(|v|v.parse::<i64>().map_err(|_|"400 X-Watermark-Us")).transpose()?;
@@ -761,17 +905,21 @@ impl Service {
                             return Err("409 invalid batch watermark".into());
                         }
                     }
-                    let samples=decoded.as_ref().and_then(|d|d.as_ref().ok()).map_or(0,|d|d.request_count());
-                    let mut result=match decoded {
-                        Some(decoded) => s.accept_decoded(i, 1, seq, boundary, body, Some(decoded)),
-                        None => s.accept_full(i, 1, seq, boundary, body),
+                    let (mut result,samples) = if let Some(native) = prepared {
+                        let (digest,batch)=native?;
+                        let samples=batch.request_count();
+                        (s.accept_identified(i,1,seq,digest,Some(Ok(batch))),samples)
+                    } else {
+                        let (digest, batch) = decoded.ok_or("400 batch")??;
+                        let samples = batch.as_ref().map_or(0, |d| d.request_count());
+                        (s.accept_identified(i, 1, seq, digest, Some(batch)), samples)
                     };
                     if let (Ok(v),Some(t))=(&mut result,watermark) {
                         // An old acknowledged retry cannot roll the barrier back or
                         // claim coverage of later sequences.
                         if seq==s.sources[i].seq && t>s.sources[i].watermark {
-                            let request=json!({"incarnation":s.inc,"source":i,"epoch":s.sources[i].epoch,"through":seq,"before_us":t,"compact":true});
-                            s.control("/watermark",request)?;
+                            let epoch = s.sources[i].epoch;
+                            s.commit_watermark(i, epoch, seq, t as u64)?;
                         }
                         v["watermark_us"]=json!(s.sources[i].watermark);
                     }
@@ -864,8 +1012,15 @@ impl Service {
                 s.control(&op, v)
             },
         ));
+        drop(published);
         match attempted {
-            Ok(Ok(v)) => Ok(v),
+            Ok(Ok(mut v)) => {
+                drop(s);
+                if let (Some(permit), Some(wait)) = (&permit, lock_wait) {
+                    v["ingest_pressure"] = permit.feedback(wait);
+                }
+                Ok(v)
+            },
             Ok(Err(e)) => {
                 if e.starts_with("503") {
                     s.halted = true;
@@ -879,9 +1034,49 @@ impl Service {
         }
     }
 }
+#[cfg(feature="server")]
+fn scoped_token(key:&str,token:&str)->bool{
+    std::env::var(key).is_ok_and(|value|value.len()>=32 && equal(&value,token))
+}
+
+#[cfg(feature="server")]
+fn dataset_reader(path:&str,token:&str)->bool{
+    let Ok(id)=std::env::var("BREAKTEST_DB_INFLUX_BUCKET") else{return false};
+    matches!(path.strip_prefix(&format!("/datasets/{id}/")),Some("status"|"query"|"aggregate"|"sql"|"export"))
+        && scoped_token("BREAKTEST_DB_DATASET_READ_TOKEN",token)
+}
+
+#[cfg(feature = "server")]
+fn accepts_gzip(header: &str) -> bool {
+    header.split(',').any(|entry| {
+        let mut parts = entry.trim().split(';');
+        parts.next().unwrap().trim().eq_ignore_ascii_case("gzip")
+            && parts.all(|parameter| {
+                parameter.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().is_ok_and(|q| q > 0. && q <= 1.)
+                })
+            })
+    })
+}
+
+#[cfg(feature = "server")]
+fn gzip_if_smaller(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 1024 { return None; }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    let encoded = encoder.finish().ok()?;
+    (encoded.len() < bytes.len()).then_some(encoded)
+}
+
 #[cfg(feature = "server")]
 fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -> bool {
     let mut keep_alive=false;
+    let mut dataset_read=false;
+    let mut influx=false;
+    #[cfg(feature="csv")]
+    let mut csv_started=false;
+    let mut gzip=false;
     let _ = r.get_mut().set_read_timeout(Some(Duration::from_secs(10)));
     let _ = r.get_mut().set_write_timeout(Some(Duration::from_secs(30)));
     let result = (|| -> Result<readers::Body> {
@@ -896,7 +1091,8 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
         }
         let path = words[1].to_string();
         let http11=words[2]=="HTTP/1.1";
-        let mut headers = HashMap::new();
+        influx=path.starts_with("/api/v2/write?") || path.starts_with("/write?");
+        let mut headers = HashMap::with_capacity(8);
         let mut size = line.len();
         loop {
             line.clear();
@@ -914,15 +1110,33 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             }
             let (k, v) = line.split_once(':').ok_or("400 header")?;
             let k=k.to_lowercase();
-            if k=="transfer-encoding" || (k=="content-length" && headers.contains_key(&k)) {return Err("400 ambiguous body framing".into());}
+            if k.trim()!=k || (matches!(k.as_str(),"content-length"|"transfer-encoding"|"authorization"|"content-encoding") && headers.contains_key(&k))
+                || (k=="transfer-encoding" && !(influx && http11 && v.trim().eq_ignore_ascii_case("chunked"))) {
+                return Err("400 ambiguous body framing".into());
+            }
             headers.insert(k, v.trim().into());
         }
-        let len = headers
+        let chunked=headers.contains_key("transfer-encoding");
+        if chunked && headers.contains_key("content-length"){return Err("400 ambiguous body framing".into())}
+        let len = if chunked {0} else {headers
             .get("content-length")
             .and_then(|n: &String| n.parse::<usize>().ok())
-            .ok_or("400 content length")?;
+            .ok_or("400 content length")?};
         // Bodies are read before authorization: never size an allocation from
         // an unchecked client header. Producers split work into many batches.
+        #[cfg(feature = "sql")]
+        if (path == "/sql" || path.ends_with("/sql") && path.starts_with("/datasets/")) && len > 65536 {
+            return Err("413 SQL request exceeds 64 KiB".into());
+        }
+        #[cfg(feature="csv")]
+        let export=path.starts_with("/datasets/") && path.ends_with("/export");
+        #[cfg(feature="csv")]
+        if export && len>4096 {return Err("413 export request".into());}
+        #[cfg(feature="sql")]
+        if path.starts_with("/datasets/") && path.ends_with("/import") && len>8<<20 {
+            return Err("413 import batch".into());
+        }
+        if influx && len>8<<20 {return Err("413 write budget".into());}
         if len > full::FULL_WIRE {
             return Err("413 body budget".into());
         }
@@ -931,24 +1145,69 @@ fn connection(r: &mut BufReader<TcpStream>, service: &Service, remaining: u32) -
             let _=std::io::copy(&mut r.by_ref().take(len as u64),&mut std::io::sink());
             return Err(error);
         }
-        let mut body = vec![0; len];
-        r.read_exact(&mut body).map_err(|_| "400 body")?;
+        let body=if chunked{influx_http::chunks(r)?}else{
+            let mut body=vec![0;len];
+            r.read_exact(&mut body).map_err(|_| "400 body")?;
+            body
+        };
         keep_alive=http11 && remaining>1 && !headers.get("connection").is_some_and(|v:&String|v.split(',').any(|x|x.trim().eq_ignore_ascii_case("close")));
+        if influx {
+            if service.readonly {return Err("403 read-only".into())}
+            let bucket=std::env::var("BREAKTEST_DB_INFLUX_BUCKET").map_err(|_|"404 write endpoint disabled")?;
+            let auth=headers.get("authorization").ok_or("401 token required")?;
+            let supplied=auth.strip_prefix("Token ").or_else(||auth.strip_prefix("Bearer ")).ok_or("401 token required")?;
+            if !scoped_token("BREAKTEST_DB_INFLUX_TOKEN",supplied){return Err("403 write token required".into())}
+            let encoding=headers.get("content-encoding").map(String::as_str).unwrap_or("");
+            service.datasets.get_or_init(Default::default).influx_write(&service.root,&path,encoding,&body,&bucket)?;
+            return Ok(readers::Body::Bytes(Vec::new()));
+        }
+        #[cfg(feature="csv")]
+        if export {
+            csv_http::export(service,&path,&headers,&body,r.get_mut(),&mut csv_started)?;
+            return Ok(readers::Body::Bytes(Vec::new()));
+        }
+        dataset_read = path.starts_with("/datasets/") &&
+            (path.ends_with("/query") || path.ends_with("/aggregate"));
+        gzip = dataset_read && headers.get("accept-encoding").is_some_and(|v| accepts_gzip(v));
         service.response_body(&path, &headers, &body)
     })();
-    let (code, bytes) = match result {
-        Ok(v) => (200, v),
+    #[cfg(feature="csv")]
+    if csv_started {
+        operations::response(if result.is_ok() {200} else {503});
+        return false;
+    }
+    let (code, mut bytes) = match result {
+        Ok(v) => (if influx {204} else {200}, v),
         Err(e) => (
             e.get(..3).and_then(|c| c.parse().ok()).unwrap_or(503),
-            readers::Body::Bytes(serde_json::to_vec(&json!({"error":e})).unwrap()),
+            readers::Body::Bytes(serde_json::to_vec(&if influx{
+                json!({"code":if e.starts_with('5'){"internal error"}else{"invalid"},"message":e})
+            }else{json!({"error":e})}).unwrap()),
         ),
     };
     operations::response(code);
     // Protocol errors close the connection; a complete application response can be reused.
+    if code==204{
+        return write!(r.get_mut(),"HTTP/1.1 204 No Content\r\nConnection: {}\r\n\r\n",if keep_alive {"keep-alive"}else{"close"}).is_ok() && keep_alive;
+    }
     keep_alive &= code==200;
+    let mut encoding = "";
+    if code == 200 && gzip
+        && let readers::Body::Bytes(raw) = &bytes
+        && let Some(encoded) = gzip_if_smaller(raw)
+    {
+        bytes = readers::Body::Bytes(encoded);
+        encoding = "Content-Encoding: gzip\r\n";
+    }
+    let vary = if dataset_read { "Vary: Accept-Encoding\r\n" } else { "" };
     let socket=r.get_mut();
-    let sent=write!(socket,"HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"})
-        .and_then(|_|bytes.send(socket));
+    // Format once. Writing each format fragment to TCP separately adds syscalls
+    // and can split a small response across several packets.
+    let header=format!("HTTP/1.1 {code} Result\r\n{vary}{encoding}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",bytes.len(),if keep_alive {"keep-alive"} else {"close"});
+    let sent = match bytes {
+        readers::Body::Bytes(body) => readers::write_response(socket, header.as_bytes(), &body),
+        stream => socket.write_all(header.as_bytes()).and_then(|_| stream.send(socket)),
+    };
     keep_alive && sent.is_ok()
 }
 
@@ -1090,11 +1349,22 @@ fn serve(listener:TcpListener, service:Arc<Service>, timeout:Duration)->Duration
         let accepting=accept_paused_until.is_none() && idle.len()+active.load(Ordering::SeqCst)<connection_slots;
         let mut polls=vec![libc::pollfd{fd:listener.as_raw_fd(),events:if accepting {libc::POLLIN} else {0},revents:0},libc::pollfd{fd:wake_read.as_raw_fd(),events:libc::POLLIN,revents:0}];
         let normal_available=|| normal_active.load(Ordering::SeqCst)<32;
-        let eligible=|r:&BufReader<TcpStream>,local:bool| if local_health_ready(r,local) {health_active.load(Ordering::SeqCst)<1} else {normal_available() || (read_active.load(Ordering::SeqCst)<4 && reserved_read_ready(r,&service.admin))};
+        // With both slots free, classification can wait until dispatch.
+        // Recheck on each iteration as earlier sockets may consume the slots.
+        let eligible = |r: &BufReader<TcpStream>, local: bool| {
+            let health_available = health_active.load(Ordering::SeqCst) < 1;
+            if normal_available() && (!local || health_available) { return true; }
+            if local_health_ready(r, local) { return health_available; }
+            normal_available() || (read_active.load(Ordering::SeqCst) < 4
+                && reserved_read_ready(r, &service.admin))
+        };
         polls.extend(idle.iter().map(|(r,_,_,local)|libc::pollfd{fd:r.get_ref().as_raw_fd(),events:if eligible(r,*local){libc::POLLIN}else{0},revents:0}));
         let timeout=if idle.iter().any(|(r,_,_,local)|!r.buffer().is_empty() && eligible(r,*local)) {0} else {100};
         unsafe {libc::poll(polls.as_mut_ptr(),polls.len() as libc::nfds_t,timeout);}
-        let mut drain=[0u8;128];while wake_read.read(&mut drain).is_ok_and(|n|n>0) {}
+        if polls[1].revents != 0 {
+            let mut drain = [0u8; 128];
+            while wake_read.read(&mut drain).is_ok_and(|n| n == drain.len()) {}
+        }
         // FIFO: freshly returned producer sockets cannot jump ahead of queued
         // monitoring/query requests. The poll indexes describe this exact batch.
         for i in 0..idle.len() {
@@ -1194,6 +1464,71 @@ pub(super) fn main(a: &[String]) {
 #[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
+    #[test]
+    fn dataset_gzip_negotiation_and_roundtrip() {
+        assert!(accepts_gzip("br, GZip; q=0.5"));
+        assert!(!accepts_gzip("gzip;q=0, br"));
+        assert!(!accepts_gzip("xgzip, identity"));
+        assert!(gzip_if_smaller(b"{}").is_none());
+        let payload = vec![b'a'; 8192];
+        let wire = gzip_if_smaller(&payload).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&wire[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn aggregate_wire_matches_embedded_and_profiles_only_on_request() {
+        let root = std::env::temp_dir().join(format!("bt-aggregate-{}", now_inc()));
+        fs::create_dir(&root).unwrap();
+        let admin = "a".repeat(48);
+        let service = Service {
+            datasets: Default::default(), readers: None, root: root.clone(),
+            admin: admin.clone(), readonly: false, runs: Mutex::new(HashMap::new()),
+            open_gates: Default::default(), sealed_answers: Default::default(),
+        };
+        let headers = HashMap::from([("authorization".into(), format!("Bearer {admin}"))]);
+        let call = |op: &str, body: &Value| {
+            let path = format!("/datasets/demo/{op}");
+            let input = serde_json::to_vec(body).unwrap();
+            let readers::Body::Bytes(bytes) = service.response_body(&path, &headers, &input).unwrap()
+                else { panic!("expected JSON") };
+            let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+            (decoded, bytes.len())
+        };
+        call("create", &json!({"version":1,"lifecycle":"continuous",
+            "tables":{"points":[["time","timestamp_s",false],["meter","text",true],["v","float64",true]]},
+            "settings":{"flush_ms":60000,"flush_bytes":65536,"flush_rows":500},
+            "grouped_rollups":{"points":{"dimensions":["meter"],"fields":["v"],"intervals":[10]}}}));
+        call("append", &json!({"table":"points","rows":[[1,"a\"\n",0.0],[3,null,-0.0],[23,"b",null]]}));
+        call("flush", &json!({}));
+        call("append", &json!({"table":"points","rows":[[2,"a\"\n",2.0]]}));
+        let path = "/datasets/demo/aggregate";
+        for grouped in [true,false] {
+            for start in [0,50] {
+                let mut q = json!({"table":"points","start":start,"end":60,"interval":10,
+                    "aggregates":[["avg","v"],["min","v"],["count","*"]],"explain":true});
+                if grouped { q["group_by"] = json!(["meter"]); }
+                let embedded = service.dispatch(path,&headers,&serde_json::to_vec(&q).unwrap()).unwrap();
+                let (plain, size) = call("aggregate", &q);
+                assert_eq!(plain.to_string(),embedded.to_string());
+                assert!(plain.get("profile").is_none());
+                q["profile"] = json!(true);
+                let (mut measured,_) = call("aggregate",&q);
+                let profile = measured.as_object_mut().unwrap().remove("profile").unwrap();
+                assert_eq!(profile["response_bytes"],size);
+                for key in ["prepare_us","read_us","result_us","serialization_us","summary_merge_us"] {
+                    assert!(profile[key].is_u64());
+                }
+                assert_eq!(measured.to_string(),plain.to_string());
+                q["profile"] = json!("true");
+                assert!(service.dispatch(path,&headers,&serde_json::to_vec(&q).unwrap()).is_err());
+            }
+        }
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // Run alone: the production server's shutdown counters are process-global.
     #[test]
 #[cfg(feature = "server")]
@@ -1428,7 +1763,7 @@ mod tests {
         let root=std::env::temp_dir().join(format!("bt-fair-writers-{}",now_inc()));
         fs::create_dir(&root).unwrap();
         let run=Run {directory:root.clone(),directory_identity:(0,0),source_by_hash:HashMap::new(),
-            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),sealing_metrics:Mutex::new(None),
+            state:RwLock::new(State::empty(&root,json!({"epochs":[1]})).unwrap()),writer_gate:Mutex::new(()),sealing_metrics:Mutex::new(None),dashboard:Default::default(),
             readers_waiting:AtomicUsize::new(0),summary_cache:Default::default(),_lock:None};
         let held=run.write();let order=Mutex::new(Vec::new());
         std::thread::scope(|scope| {

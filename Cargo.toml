@@ -1,35 +1,55 @@
 [package]
 name = "breaktest-db"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "Embedded and standalone storage for performance tests and monitoring"
 repository = "https://github.com/Breaking-IT/breaktest-db"
 
 [dependencies]
+subtle = { version = "2.6", optional = true }
+httparse = { version = "1.10", optional = true }
+getrandom = { version = "0.3", optional = true }
+tempfile = { version = "3", optional = true }
+csv = { version = "1.4", optional = true }
+rustyline = { version = "17.0.2", default-features = false, optional = true }
+regex-lite = { version = "0.1.9", optional = true }
+sqlparser = { version = "0.62", default-features = false, features = ["std"], optional = true }
+ureq = { version = "3.5", default-features = false, optional = true }
+bt-ingest = { version = "0.1.0", path = "ingest" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 parquet = { optional = true, version = "60.0.0", default-features = false, features = ["zstd"] }
 num-bigint = "0.5.1"
 num-traits = "0.2.19"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-sha2 = "0.10.9"
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
+sha2 = "0.11.3"
 zstd = "0.13.3"
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2.191"
 bigdecimal = "0.4.11"
 flate2 = { version = "1", optional = true }
 tar = { optional = true, version = "0.4", default-features = false }
+influxdb-line-protocol = { version = "2.0.0", optional = true }
 
 [profile.release]
 opt-level = 3
 
 [features]
-default = ["server"]
-server = ["dep:flate2", "dep:tar"]
+default = ["server", "sql-cli"]
+patterns = ["dep:regex-lite"]
+sql = ["dep:sqlparser", "patterns"]
+csv = ["sql", "dep:csv"]
+pgwire = ["sql-cli", "dep:subtle"]
+parquet-export = ["sql", "dep:parquet"]
+run-sql = ["sql"]
+studio = ["run-sql", "sql-cli", "dep:nix", "dep:httparse", "dep:getrandom", "dep:tempfile"]
+sql-cli = ["server", "csv", "dep:ureq", "dep:rustyline"]
+server = ["dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]
 histogram-bench = []
+influx-native = ["sql"]
 # Historical offline codecs and prototype servers; excluded from release images.
 experiments = ["server", "dep:parquet"]
 
@@ -37,6 +57,9 @@ experiments = ["server", "dep:parquet"]
 name = "breaktest-db"
 path = "src/main.rs"
 required-features = ["server"]
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_Security"] }

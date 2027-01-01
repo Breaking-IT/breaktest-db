@@ -1,5 +1,6 @@
 //! Multi-source ingestion, watermark tracking and live queries.
 mod chart_changes;
+mod pressure;
 use super::*;
 use std::io::{BufRead, BufReader};
 #[cfg(feature = "server")]
@@ -153,6 +154,38 @@ struct Bucket {
     revision: u64,
     file: Option<String>,
 }
+// Chart queries use only scalar aggregates. Avoid reserving two empty
+// histogram structures per cached label per second.
+#[derive(Clone, Copy, Default)]
+struct ChartStats {
+    count: i64,
+    errors: i64,
+    successful: i64,
+    sum: [i64; 5],
+    n: [i64; 5],
+    min: Option<i32>,
+    max: Option<i32>,
+}
+
+impl From<&Stats> for ChartStats {
+    fn from(s: &Stats) -> Self {
+        Self {
+            count: s.count, errors: s.errors, successful: s.successful,
+            sum: s.sum, n: s.n, min: s.min, max: s.max,
+        }
+    }
+}
+
+impl ChartStats {
+    fn stats(self) -> Stats {
+        Stats {
+            count: self.count, errors: self.errors, successful: self.successful,
+            sum: self.sum, n: self.n, min: self.min, max: self.max,
+            ..Default::default()
+        }
+    }
+}
+
 struct State {
     root: PathBuf,
     engine: Option<storage::live::LiveFiles>,
@@ -162,10 +195,11 @@ struct State {
     raw: Vec<Value>,
     receipts: BTreeMap<(usize, u64), Value>,
     open_groups: BTreeMap<i64, BTreeMap<u32, Stats>>,
-    chart_cache: BTreeMap<i64, BTreeMap<u32, Stats>>,
+    chart_cache: BTreeMap<i64, BTreeMap<u32, ChartStats>>,
     chart_cache_floor: i64,
     transaction_index: Option<transaction_summary::LiveIndex>,
     retained_index: Mutex<Option<Arc<Vec<retained::Frame>>>>,
+    windows: window_statistics::hierarchy::Cache,
     request_totals: Mutex<request_totals::Cache>,
     pending: BTreeMap<i64, usize>,
     opened: BTreeMap<i64, Instant>,
@@ -273,6 +307,7 @@ impl State {
             chart_cache_floor: 0,
             transaction_index: Some(Default::default()),
             retained_index: Mutex::new(None),
+            windows: Default::default(),
             request_totals: Mutex::new(Default::default()),
             pending: BTreeMap::new(),
             opened: BTreeMap::new(),
@@ -468,9 +503,10 @@ impl State {
         let groups=if !bucket.groups.is_empty() || bucket.file.is_none() {&bucket.groups} else {
             restored=self.groups(bucket);&restored
         };
-        let values = groups.iter().filter(|(g,_)|self.engine.is_some() || **g<4096).map(|(&g,s)| (g,Stats {
-            count:s.count,errors:s.errors,successful:s.successful,sum:s.sum,n:s.n,min:s.min,max:s.max,..Default::default()
-        })).collect();
+        let values = groups.iter()
+            .filter(|(g, _)| self.engine.is_some() || **g < 4096)
+            .map(|(&g, s)| (g, ChartStats::from(s)))
+            .collect();
         self.chart_cache.insert(second, values);
         // At most 64 seconds and 8192 scalar aggregate groups, independently of histograms.
         while self.chart_cache.len() > 64
@@ -612,7 +648,7 @@ impl State {
     }
     fn accept_prepared_records(
         &mut self, source:usize, epoch:u64, seq:u64, digest:String, rows:Vec<Record>,
-        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>)>,
+        prepared:Option<(Vec<Row>,Vec<u64>,Vec<storage::live::PackedRaw>,BTreeMap<i64,BTreeMap<u32,Stats>>,Option<i64>)>,
     )->Result<Value> {
         if source >= self.sources.len() || epoch != self.sources[source].epoch {
             return Err("409 source epoch".into());
@@ -650,19 +686,36 @@ impl State {
         if seq != self.sources[source].seq + 1 || seq > i64::MAX as u64 {
             return Err("409 sequence gap or retired sequence".into());
         }
-        if let Some(row) = rows.iter().find(|r| r.time < self.sources[source].watermark) {
-            return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={} timestamp_us={} watermark_us={}",row.offset,row.time,self.sources[source].watermark));
-        }
-        // A batch spans a few seconds: do map work per second, not per row.
-        let mut seconds: Vec<(i64, usize)> = vec![];
-        for r in &rows {
-            let sec = r.second();
-            match seconds.iter_mut().rev().find(|(s, _)| *s == sec) {
-                Some((_, n)) => *n += 1,
-                None => seconds.push((sec, 1)),
+        // A full batch already has exact per-second counts. Keep the
+        // legacy row adapter for scalar ingestion only. A packed row scan
+        // under the lock is needed only to diagnose a rejected watermark.
+        let watermark = self.sources[source].watermark;
+        let (n, seconds) = if let Some((_, _, packed, groups, first)) = &prepared {
+            if first.is_some_and(|t| t < watermark) {
+                let (offset, row) = packed.iter().enumerate().find(|(_, r)| r.time < watermark).unwrap();
+                return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={offset} timestamp_us={} watermark_us={watermark}",row.time));
             }
-        }
-        seconds.sort_unstable();
+            let counts = groups.iter().map(|(&sec, g)| {
+                (sec, g.values().map(|st| st.count as usize).sum::<usize>())
+            }).collect::<Vec<_>>();
+            debug_assert_eq!(counts.iter().map(|v| v.1).sum::<usize>(), packed.len());
+            (packed.len(), counts)
+        } else {
+            if let Some(row) = rows.iter().find(|r| r.time < self.sources[source].watermark) {
+                return Err(format!("409 contradicts source watermark: source={source} sequence={seq} offset={} timestamp_us={} watermark_us={}",row.offset,row.time,self.sources[source].watermark));
+            }
+            // A batch spans a few seconds: do map work per second, not per row.
+            let mut seconds: Vec<(i64, usize)> = vec![];
+            for r in &rows {
+                let sec = r.second();
+                match seconds.iter_mut().rev().find(|(s, _)| *s == sec) {
+                    Some((_, n)) => *n += 1,
+                    None => seconds.push((sec, 1)),
+                }
+            }
+            seconds.sort_unstable();
+            (rows.len(), seconds)
+        };
         if seconds.iter().any(|&(sec, _)| {
             sec < self.frontier
                 && !self
@@ -681,13 +734,13 @@ impl State {
             .collect();
         // The shared engine stores additive corrections and budgets their buffers.
         // No historical histogram needs to be reconstructed for a delta write.
-        let charge = rows.len() * self.record_charge();
+        let charge = n * self.record_charge();
         // Retry-history pressure requests a checkpoint; it never rejects valid data.
         let receipt_budget=MAX_RECEIPTS.saturating_add(self.sources.len().saturating_mul(32));
         if self.receipts.len()>=receipt_budget && !self.checkpoint_paused {self.request_checkpoint()?;}
         drop(admission_span);
         if prepared.is_none() {if let Some(t)=rows.iter().map(|r|r.time).max() {self.prepared_charts.reset_through(t);}}
-        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
+        let (prepared_raw,prepared_groups)=match prepared {Some((keys,hashes,packed,groups,_))=>(Some((keys,hashes,packed)),Some(groups)),None=>(None,None)};
         let raw_span=crate::engine::profile::span("apply_raw");
         let file = if let Some(engine) = &mut self.engine {
             if let Some((keys,hashes,packed))=prepared_raw {engine.prepared_raw(keys,&hashes,source,packed);} else {for r in &rows {
@@ -724,9 +777,12 @@ impl State {
                 }
                 b.groups.clear(); // canonical histograms live in the additive engine
                 if let Some(chart)=self.chart_cache.get_mut(&sec) {
-                    for (&id,s) in delta {if self.engine.is_some() || id<4096 {chart.entry(id).or_default().merge(&Stats {
-                        count:s.count,errors:s.errors,successful:s.successful,sum:s.sum,n:s.n,min:s.min,max:s.max,..Default::default()
-                    });}}
+                    for (&id, s) in delta {
+                        let entry = chart.entry(id).or_default();
+                        let mut merged = entry.stats();
+                        merged.merge_scalar(s);
+                        *entry = ChartStats::from(&merged);
+                    }
                 }
                 self.corrections+=1;
                 self.notify(sec,"correction");
@@ -769,7 +825,6 @@ impl State {
         if let Some(t) = rows.iter().map(|r| r.time).max() {
             self.sources[source].last_time = self.sources[source].last_time.max(t);
         }
-        let n = rows.len();
         let provisional_seconds: Vec<_> = seconds
             .iter()
             .map(|&(sec, _)| sec)
@@ -788,7 +843,26 @@ impl State {
                 *self.pending.entry(sec).or_default() += count;
             }
         }
-        if let Some(groups)=prepared_groups {for (sec,groups) in groups {if sec>=self.frontier {let target=self.open_groups.entry(sec).or_default();for (id,stats) in groups {target.entry(id).or_default().merge(&stats);}}}}
+        if let Some(groups) = prepared_groups {
+            use std::collections::btree_map::Entry;
+            // Keep the decoded histograms when opening a second or label.
+            // Only overlapping samples need a histogram merge.
+            for (sec, groups) in groups {
+                if sec < self.frontier { continue; }
+                match self.open_groups.entry(sec) {
+                    Entry::Vacant(slot) => { slot.insert(groups); }
+                    Entry::Occupied(mut slot) => {
+                        let target = slot.get_mut();
+                        for (id, stats) in groups {
+                            match target.entry(id) {
+                                Entry::Vacant(label) => { label.insert(stats); }
+                                Entry::Occupied(mut label) => label.get_mut().merge(&stats),
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.engine.is_none() {
             self.raw.push(json!({
 "file":file,
@@ -1324,7 +1398,7 @@ a[3]])).collect::<Vec<_>>(),
             .into_iter()
             .flat_map(|(sec, b, groups)| {
                 groups.into_iter().map(move |(g, s)| {
-                    json!({
+                    let mut row = json!({
 "second":sec,
 "kind":if self.engine.is_some(){0}else{g/4096},
 "sampler":if self.engine.is_some(){g}else{g%4096},
@@ -1334,15 +1408,18 @@ a[3]])).collect::<Vec<_>>(),
 "n":s.n[0],
 "min":s.min,
 "max":s.max,
-"all_histogram":s.all.to_json(),
-"success_histogram":s.success.to_json(),
-"percentiles":stats::percentiles(&s.success),
 "revision":b.revision,
-"complete":b.missing.is_empty()&&!self.loss(sec)})
+"complete":b.missing.is_empty()&&!self.loss(sec)});
+                    // Move the potentially large histograms into the response.
+                    // json! would serialize each tree again, then copy every row.
+                    row["all_histogram"] = s.all.to_json();
+                    row["success_histogram"] = s.success.to_json();
+                    row["percentiles"] = stats::percentiles(&s.success);
+                    row
                 })
             })
             .collect();
-        json!({
+        let mut snapshot = json!({
 "incarnation":self.inc,
 "cursor":self.event,
 "recovery_contract":if self.uses_receipt_ledger(){
@@ -1376,7 +1453,6 @@ b)|json!({
 "revision":b.revision,
 "missing":b.missing,
 "complete":b.missing.is_empty()&&!self.loss(sec)})).collect::<Vec<_>>(),
-"rows":rows,
 "pending_records":self.pending.values().sum::<usize>(),
 "exposure_bytes":self.exposure,
 "oldest_uncheckpointed_ms":self.oldest.map(|t|t.elapsed().as_millis()),
@@ -1389,7 +1465,9 @@ b)|json!({
 "sealed":self.sealed,
 "run_complete":self.run_complete(),
 "halted":self.halted,
-"recovered":self.recovered})
+"recovered":self.recovered});
+        snapshot["rows"] = Value::Array(rows);
+        snapshot
     }
     fn tick(&mut self) -> Result<()> {
         self.poll_checkpoint();
@@ -1436,6 +1514,38 @@ b)|json!({
         }
         Ok(())
     }
+    // The producer has already authenticated its incarnation and source.
+    // Avoid allocating a JSON control and checkpoint response just to discard it.
+    fn commit_watermark(&mut self, i: usize, epoch: u64, seq: u64, t: u64) -> Result<()> {
+        if i >= self.sources.len()
+            || epoch != self.sources[i].epoch
+            || !self.sources[i].reconciled
+            || self.sources[i].retired
+            || seq != self.sources[i].seq
+            || t > MAX_SECONDS as u64 * 1_000_000
+            || t < self.sources[i].watermark as u64
+        {
+            return Err("409 invalid or unaccepted barrier".into());
+        }
+        self.sources[i].watermark = t as i64;
+        self.advance()?;
+        // A missed opportunistic cut waits for the next physical boundary.
+        // Exposure and age limits still trigger independent checkpoints.
+        if self.config["aligned_checkpoints"] == true && !self.checkpoint_paused
+            && self.pending.is_empty() && self.sources.iter().all(|s| s.reconciled)
+        {
+            if self.checkpoint_cut.is_some() {
+                self.poll_checkpoint();
+            }
+            if self.checkpoint_cut.is_none() && self.frontier > self.checkpoint_frontier
+                && self.engine.as_ref().is_some_and(|e| self.frontier.rem_euclid(e.block_seconds) == 0)
+            {
+                self.request_checkpoint()?;
+            }
+        }
+        Ok(())
+    }
+
     fn control(&mut self, path: &str, v: Value) -> Result<Value> {
         if path == "/snapshot" {
             return Ok(self.requested_snapshot(&v));
@@ -1502,26 +1612,7 @@ b)|json!({
                 let seq = num(&v, "through")?;
                 let t = num(&v, "before_us")?;
                 let epoch = num(&v, "epoch")?;
-                if i >= self.sources.len()
-                    || epoch != self.sources[i].epoch
-                    || !self.sources[i].reconciled
-                    || self.sources[i].retired
-                    || seq != self.sources[i].seq
-                    || t > MAX_SECONDS as u64 * 1_000_000
-                    || t < self.sources[i].watermark as u64
-                {
-                    return Err("409 invalid or unaccepted barrier".into());
-                }
-                self.sources[i].watermark = t as i64;
-                self.advance()?;
-                // A watermark makes 1s results visible immediately. Checkpoint at
-                // a complete physical boundary, without flushing a normal partial
-                // block merely because the exposure counter crossed a small limit.
-                if self.config["aligned_checkpoints"]==true && !self.checkpoint_paused
-                    && self.pending.is_empty() && self.sources.iter().all(|s|s.reconciled)
-                    && self.engine.as_ref().is_some_and(|e|self.frontier.div_euclid(e.block_seconds)>self.checkpoint_frontier.div_euclid(e.block_seconds)) {
-                    self.request_checkpoint()?;
-                }
+                self.commit_watermark(i, epoch, seq, t)?;
             }
             "/reconcile" => {
                 let i = num(&v, "source")? as usize;
@@ -1646,6 +1737,7 @@ mod history_metrics;
 mod full;
 mod persistence;
 mod read;
+mod request_filter;
 mod sealed_summary;
 mod retained;
 mod transaction_summary;

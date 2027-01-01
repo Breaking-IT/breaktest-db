@@ -3,6 +3,9 @@
 use super::super::rollup::{Levels, Partial, Stats};
 use super::*;
 mod grouped;
+#[cfg(feature = "sql")]
+pub(super) use grouped::validate_groups;
+mod parallel;
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -22,13 +25,64 @@ pub(super) struct Report {
     interval: Option<i64>,
     summary_blocks: usize,
     raw_blocks: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    stats_blocks: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    text_skipped_blocks: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    numeric_skipped_blocks: usize,
     replayed_buckets: usize,
     full_raw_fallback: bool,
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl Report {
+    // Replay complete output buckets in raw order, including any overlapping
+    // partial edges exactly once. Bound seeks for fragmented late writes.
+    fn raw_ranges(
+        &mut self,
+        q: &Query<'_>,
+        lo: i64,
+        hi: i64,
+        replay: &BTreeSet<i64>,
+    ) -> Vec<(i64, i64)> {
+        self.replayed_buckets = replay.len();
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let mut add = |a: i64, b: i64| {
+            if a >= b {
+                return;
+            }
+            if let Some((_, last)) = ranges.last_mut()
+                && a <= *last
+            {
+                *last = b.max(*last);
+            } else {
+                ranges.push((a, b));
+            }
+        };
+        add(q.start, lo);
+        for &time in replay {
+            add(
+                time.max(q.start),
+                time.saturating_add(q.interval).min(q.end),
+            );
+        }
+        add(hi, q.end);
+        if ranges.len() > 64 || ranges.as_slice() == [(q.start, q.end)] {
+            self.full_raw_fallback = true;
+            self.interval = None;
+            return vec![(q.start, q.end)];
+        }
+        ranges
+    }
+}
+
 impl Query<'_> {
     fn choose(&self, dimensions: Option<&[usize]>) -> Option<Choice> {
-        if self.metrics.iter().any(|m| matches!(m.op, First | Last)) {
+        if self.projection.raw {
             return None;
         }
         // Combining floating partial sums changes rounding. Only an exact
@@ -153,12 +207,17 @@ impl Query<'_> {
                             Max => s.max,
                             _ => 1.,
                         };
+                        // Each partial keeps its first tied extremum. Only
+                        // opposite zero signs can make their merge ambiguous.
+                        // Raw edges and legacy dimensions lack that evidence.
+                        let conflicting_zero = state.count != 0
+                            && state.float == 0.
+                            && state.float.is_sign_negative() != v.is_sign_negative();
                         if v == 0.
-                            && (matches!(choice.source, Source::Dimension(_))
-                                || (choice.width != self.interval
-                                    && (v.is_sign_negative()
-                                        || time < choice.lo
-                                        || time.saturating_add(self.interval) > choice.hi)))
+                            && (conflicting_zero
+                                || matches!(choice.source, Source::Dimension(_))
+                                || time < choice.lo
+                                || time.saturating_add(self.interval) > choice.hi)
                         {
                             replay.insert(time);
                         }
@@ -391,42 +450,28 @@ impl Query<'_> {
                     }
                 }
             }
-            report.replayed_buckets = replay.len();
-            // Coalesce adjacent retries with one another and the raw edges.
-            let mut add = |a: i64, b: i64| {
-                if a >= b {
-                    return;
-                }
-                if let Some((_, last)) = ranges.last_mut()
-                    && a <= *last
-                {
-                    *last = b.max(*last);
-                } else {
-                    ranges.push((a, b));
-                }
-            };
-            add(start, lo);
-            for time in replay {
-                let slot = self.buckets[&time];
-                for m in &mut self.metrics {
-                    m.states[slot] = State::default();
-                }
-                add(time.max(start), time.saturating_add(self.interval).min(end));
-            }
-            add(hi, end);
-            // Bound seek amplification for heavily fragmented late data.
-            if ranges.len() > 64 || ranges.as_slice() == [(start, end)] {
+            ranges = report.raw_ranges(self, lo, hi, &replay);
+            if report.full_raw_fallback {
                 self.buckets.clear();
                 for m in &mut self.metrics {
                     m.states.clear();
                 }
-                ranges = vec![(start, end)];
-                report.full_raw_fallback = true;
-                report.interval = None;
+            } else {
+                for time in replay {
+                    let slot = self.buckets[&time];
+                    for m in &mut self.metrics {
+                        m.states[slot] = State::default();
+                    }
+                }
             }
         } else {
             ranges.push((start, end));
         }
+        // Moments and median require raw values, but whole-bucket reads
+        // need individual timestamps only for selectors.
+        let rank_time = self.fields[0].iter().any(|&i| matches!(self.metrics[i].op, Percentile { .. }));
+        let ordered = self.metrics.iter().any(|m| matches!(m.op, First | Last | MinTime | MaxTime));
+        let mut stream = project::Decoder::streaming().map_err(storage)?;
         for (a, b) in ranges {
             if a >= b {
                 continue;
@@ -443,9 +488,92 @@ impl Query<'_> {
                 })?;
             }
             if let Some(index) = &snapshot.index {
-                index.blocks(&dataset.root, table, 0, a, b, |data| {
+                if self.reduce_totals(index, &dataset.root, table, &mut report)? {
+                    continue;
+                }
+                if self.mergeable()
+                    && let Some((count, parts)) = parallel::scan(
+                        index,
+                        &dataset.root,
+                        table,
+                        a,
+                        b,
+                        None,
+                        || self.partial(a, b),
+                        |q, decoder, block, frame| {
+                            let bounds = frame.time_bounds.filter(|&(lo, hi)| a <= lo && hi < b);
+                            if let Some((lo, hi)) = bounds
+                                && q.lower(lo)? == q.lower(hi)?
+                            {
+                                q.spans.clear();
+                                q.span(lo, 0, block.row_count()?)?;
+                                q.time_metrics(&[])?;
+                                q.scan_block(decoder, block, q.projection.remaining())?;
+                            } else {
+                                q.block(decoder, block)?;
+                            }
+                            q.check_scratch()
+                        },
+                    )?
+                {
+                    report.raw_blocks += count;
+                    for part in parts {
+                        for (time, from) in part.buckets {
+                            let (_, slot) = self.slot(time)?;
+                            self.combine_integer(slot, &part.metrics, from);
+                        }
+                    }
+                    continue;
+                }
+                index.frames(&dataset.root, table, 0, a, b, |frame| {
                     report.raw_blocks += 1;
-                    self.block(&mut decoder, project::Block::VerifiedContainer(data))
+                    let block = project::Block::VerifiedContainer(frame.verified()?);
+                    // A leaf records the actual first and last timestamp
+                    // extrema. This is safe only for time itself, never a
+                    // nullable measurement or an incomplete bucket fragment.
+                    if rank_time {
+                        memory::admit("/query")?;
+                        return self.block(&mut decoder, block);
+                    }
+                    if ordered && self.projection.remaining() == 0
+                        && let Some((lo, hi)) = frame.match_bounds
+                        && a <= lo && hi < b && self.lower(lo)? == self.lower(hi)?
+                    {
+                        memory::admit("/query")?;
+                        let n = block.row_count()?;
+                        stream.scan(block, self.fields.len(), 0, |_, _, _| Ok(()))?;
+                        let (_, slot) = self.slot(lo)?;
+                        for &id in &self.fields[0] {
+                            let m = &mut self.metrics[id];
+                            let state = &mut m.states[slot];
+                            if m.op == Count {
+                                state.count += n as u64;
+                            } else {
+                                let t = if m.op == First { lo } else { hi };
+                                state.add(m.op, false, t, &json!(t), &mut self.budget)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    if !ordered && let Some((lo,hi)) = frame.match_bounds && a <= lo && hi < b {
+                        memory::admit("/query")?;
+                        self.spans.clear();
+                        if self.lower(lo)? == self.lower(hi)? {
+                            self.span(lo,0,block.row_count()?)?;
+                        } else {
+                            let runs = bucket_runs::read(&frame, block, self.fields.len(), &mut stream,
+                                self.interval, self.origin)?;
+                            let mut start = 0;
+                            for &(time,end) in runs.iter() {
+                                self.span(time,start,end)?;
+                                start = end;
+                            }
+                        }
+                        self.time_metrics(&[])?;
+                        self.scan_block(&mut stream, block, self.projection.remaining())
+                    } else {
+                        self.block(&mut stream, block)
+                    }
                 })?;
             }
         }
@@ -454,7 +582,7 @@ impl Query<'_> {
     }
 }
 
-fn merge<T: Copy + PartialOrd + std::ops::AddAssign>(
+pub(super) fn merge<T: Copy + PartialOrd + std::ops::AddAssign>(
     op: Op,
     count: &mut u64,
     value: &mut T,
@@ -467,16 +595,4 @@ fn merge<T: Copy + PartialOrd + std::ops::AddAssign>(
     };
     State::number(op, *count, value, v);
     *count += s.count;
-}
-
-fn read_segment(mut source: std::io::Take<File>) -> Result<Vec<u8>> {
-    if source.limit() > 128 << 20 {
-        return Err(storage("oversized dataset segment block"));
-    }
-    let mut data = Vec::new();
-    source.read_to_end(&mut data).map_err(storage)?;
-    if source.limit() != 0 {
-        return Err(storage("truncated dataset segment block"));
-    }
-    Ok(data)
 }

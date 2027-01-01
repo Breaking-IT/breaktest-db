@@ -1,7 +1,7 @@
 //! Bounded invalidation journal for live viewers. No persisted format changes.
 use super::*;
 const CAPACITY:usize=128;
-#[derive(Default)]
+#[derive(Default,Clone)]
 pub(super) struct Changes {
     revision:u64,
     retained_after:u64,

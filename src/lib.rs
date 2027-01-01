@@ -178,12 +178,49 @@ mod checkpoint_experiment;
 #[cfg(feature = "experiments")]
 #[path = "experiments/codec_lab.rs"]
 mod codec_experiment;
+#[cfg(feature = "parquet-export")]
+mod parquet_output;
+#[cfg(feature = "csv")]
+mod csv_output;
+#[cfg(feature = "sql-cli")]
+mod sql_cli;
 /// The public command line has no experiment-generation prefix.
 #[cfg(feature = "server")]
 pub fn run_cli() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("--help") | Some("-h") => println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ..."),
+        Some("--help") | Some("-h") => {
+            println!("BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | optimize-copy ...");
+            #[cfg(feature = "sql-cli")]
+            println!("{}", sql_cli::HELP);
+            #[cfg(all(feature = "parquet-export", feature = "sql-cli"))]
+            println!("  breaktest-db export TABLE -d DATABASE --format parquet --file FILE");
+            #[cfg(feature = "studio")]
+            println!("{}", sql_cli::studio::HELP);
+            #[cfg(feature = "pgwire")]
+            println!("{}", sql_cli::pgwire::HELP);
+        }
+        #[cfg(feature = "pgwire")]
+        Some("pgwire") => {
+            if let Err(e) = sql_cli::pgwire::run(&args[2..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "studio")]
+        Some("studio") => {
+            if let Err(e) = sql_cli::studio::run(&args[2..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "sql-cli")]
+        Some("shell" | "query" | "sql" | "import" | "export" | "create" | "databases" | "tables" | "describe") => {
+            if let Err(e) = sql_cli::run(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
         Some("sealed-reader") | Some("serve") | Some("service") => engine::serve(&args[1..]),
         Some("monitor-segment") => {

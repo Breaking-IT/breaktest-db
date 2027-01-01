@@ -25,6 +25,10 @@ fn bounds(b: Option<(i64, i64)>) -> Value {
 }
 
 pub(super) fn calculate(s: &State) -> Result<Value> {
+    calculate_with_bounds(s).map(|(peaks, _)| peaks)
+}
+
+pub(super) fn calculate_with_bounds(s: &State) -> Result<(Value, Option<(i64, i64)>)> {
     if !s.sealed {
         return Err("409 run peaks require a sealed run".into());
     }
@@ -32,12 +36,12 @@ pub(super) fn calculate(s: &State) -> Result<Value> {
     let mut by_label = BTreeMap::<u32, BTreeMap<i64, i64>>::new();
     let mut requests = BTreeMap::<i64, i64>::new();
     let mut request_bounds = None::<(i64, i64)>;
-    engine.scan_projected("aggregate_state", 0, i64::MAX, &[0,1,2,3], |r| {
-        let t = int64(&r[0]);
+    engine.scan_numeric("aggregate_state", 0, i64::MAX, &[0,1,2,3], |r| {
+        let t = r[0].unwrap();
         request_bounds = Some(request_bounds.map_or((t, t), |(a, b)| (a.min(t), b.max(t))));
-        let passed = int64(&r[2]) - int64(&r[3]);
+        let passed = r[2].unwrap() - r[3].unwrap();
         let second = t.div_euclid(1_000_000);
-        *by_label.entry(i32v(r[1].as_ref().unwrap()) as u32).or_default().entry(second).or_default() += passed;
+        *by_label.entry(u32::try_from(r[1].unwrap()).unwrap()).or_default().entry(second).or_default() += passed;
         *requests.entry(second).or_default() += passed;
     });
     let mut transactions = BTreeMap::<i64, i64>::new();
@@ -56,13 +60,13 @@ pub(super) fn calculate(s: &State) -> Result<Value> {
             json!([text(&label[0]), text(&label[1]), peak_minute(seconds)])
         })
         .collect();
-    Ok(json!({
+    Ok((json!({
         "requests": {"columns": ["sampler_name", "transaction_name", "max_rpm"], "rows": items},
         "requests_max_rpm": peak_minute(&requests),
         "transactions_max_rpm": peak_minute(&transactions),
         "requests_bounds": bounds(request_bounds),
         "transactions_bounds": bounds(transaction_bounds),
-    }))
+    }), request_bounds))
 }
 
 #[cfg(test)]

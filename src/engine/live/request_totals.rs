@@ -2,7 +2,7 @@
 use super::*;
 type Groups=BTreeMap<u32,Stats>;
 #[derive(Default)]
-pub(super) struct Cache { built:bool, index:Option<Index> }
+pub(super) struct Cache { built:bool, index:Option<Index>, pub(super) rollup:window_statistics::rollup::Rollup }
 #[derive(Default)]
 struct Index { prefix:Groups, recent:BTreeMap<i64,Groups>, floor:i64 }
 fn scalar(s:&Stats)->Stats {Stats {count:s.count,errors:s.errors,successful:s.successful,sum:s.sum,n:s.n,min:s.min,max:s.max,..Default::default()}}
@@ -23,6 +23,7 @@ impl Index {
 }
 pub(super) fn update(s:&mut State,prepared:Option<&BTreeMap<i64,Groups>>,rows:&[Record]) {
     let cache=s.request_totals.get_mut().unwrap_or_else(|p|p.into_inner());
+    cache.rollup.update(prepared);
     let Some(index)=&mut cache.index else {return;};
     if let Some(groups)=prepared {
         for (&sec,g) in groups {for (&id,stats) in g {index.add(sec,id,stats);if !index.bounded(){cache.index=None;return;}}}

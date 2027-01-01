@@ -1,6 +1,9 @@
 //! Incremental publication of the shared column streams. Payloads are never rewritten.
 //! A checkpoint syncs appended extents and publishes an immutable compressed delta.
 //! A bounded stream/time index avoids re-reading checkpoint metadata per query.
+mod series_index;
+mod scan;
+use crate::engine::selection::{Match as TimeMatch, TimeRange};
 use super::*;
 use std::io::{Seek, SeekFrom};
 
@@ -22,6 +25,9 @@ struct ReadIndex {
     streams: BTreeMap<String, StreamIndex>,
     omitted: std::collections::BTreeSet<String>,
     bytes: usize,
+    raw_series: series_index::SeriesIndex,
+    raw_bounds: Option<(i64,i64)>,
+    raw_ids: std::collections::BTreeSet<u32>,
     overflow: bool,
 }
 impl ReadIndex {
@@ -30,6 +36,17 @@ impl ReadIndex {
     }
 
     fn extend(&mut self, blocks: &[Value]) {
+        // Keep exact raw coverage even after block descriptors are evicted.
+        for b in blocks.iter().filter(|b| b["stream"]=="requests_raw") {
+            if let (Some(lo), Some(hi))=(b["min_time"].as_i64(), b["max_time"].as_i64()) {
+                let (a,b) = self.raw_bounds.get_or_insert((lo,hi));
+                *a = (*a).min(lo);
+                *b = (*b).max(hi);
+            }
+            if let Some(ids) = b["ids"].as_array() {
+                self.raw_ids.extend(ids.iter().map(|id| u32::try_from(id.as_u64().unwrap()).unwrap()));
+            }
+        }
         if self.overflow { return; }
         for block in blocks {
             let name = block["stream"].as_str().unwrap();
@@ -46,6 +63,9 @@ impl ReadIndex {
                 stream.filenames.insert(file.to_owned(), shared.clone());
                 shared
             });
+            if name == "requests_raw" {
+                self.raw_series.push(stream.blocks.len(), block);
+            }
             stream.blocks.push(ReadBlock {
                 file: shared, offset: block["offset"].as_u64().unwrap(),
                 length: block["length"].as_u64().unwrap(),
@@ -54,6 +74,10 @@ impl ReadIndex {
             });
             stream.bytes += charge;
             self.bytes += charge;
+            // Optional pruning must never evict a stream's time index.
+            if self.bytes + self.raw_series.charge() > INDEX_BUDGET {
+                self.raw_series = Default::default();
+            }
             if self.bytes > INDEX_BUDGET {
                 let largest = self.streams.iter().max_by_key(|(_, s)| s.bytes).unwrap().0.clone();
                 self.bytes -= self.streams.remove(&largest).unwrap().bytes;
@@ -74,20 +98,61 @@ impl ReadIndex {
 // Fixed-width canonical request fields: avoid a heap allocation for every cell
 // while a physical block is being assembled. Disk encoding/schema is unchanged.
 #[derive(Clone, Copy)]
-pub(crate) struct PackedRaw { pub(crate) time:i64, pub(crate) series:i32, values:[Option<i32>;5] }
+pub(crate) struct PackedRaw {
+    pub(crate) time: i64,
+    pub(crate) series: i32,
+    // A bit per nullable integer keeps the full i32 range without storing five
+    // separate Option discriminants in every buffered and in-flight request.
+    values: [i32; 5],
+    present: u8,
+}
 impl PackedRaw {
-    pub(super) fn value(&self,col:usize)->Option<i64> {match col {0=>Some(self.time),1=>Some(self.series as i64),_=>self.values[col-2].map(i64::from)}}
-    pub(crate) fn stats_values(&self) -> [Option<i32>; 5] {
-        let [sent, received, connect, latency, response] = self.values;
-        [response, latency, connect, received, sent]
+    pub(crate) fn new(time: i64, series: i32, cells: [Option<i32>; 5]) -> Self {
+        let mut present = 0;
+        let values = std::array::from_fn(|i| {
+            present |= (cells[i].is_some() as u8) << i;
+            cells[i].unwrap_or_default()
+        });
+        Self { time, series, values, present }
     }
-    pub(crate) fn response(&self)->Option<i32> {self.values[4]}
-    pub(crate) fn from_borrowed(r:&[Option<&[u8]>],series:i32)->Self {Self {time:i64::from_be_bytes(r[0].unwrap().try_into().unwrap()),series,values:[6,7,9,10,11].map(|i|r[i].map(i32v))}}
-    pub(crate) fn from_full(r:&Row,series:i32)->Self {Self {time:int64(&r[0]),series,values:[6,7,9,10,11].map(|i|r[i].as_ref().map(|v|i32v(v)))}}
-    pub(crate) fn from_row(r:&Row)->Self {Self {time:int64(&r[0]),series:i32v(r[1].as_ref().unwrap()),values:std::array::from_fn(|i|r[i+2].as_ref().map(|v|i32v(v)))}}
-    fn row(&self,selected:Option<&[usize]>)->Row {
-        let len=selected.map_or(7,|v|v.last().unwrap()+1);let mut r=vec![None;len];
-        for i in 0..len {if selected.is_none_or(|v|v.contains(&i)) {r[i]=match i {0=>i64cell(self.time),1=>i32cell(self.series),_=>self.values[i-2].and_then(i32cell)};}}r
+    fn cell(&self, i: usize) -> Option<i32> {
+        (self.present & (1 << i) != 0).then_some(self.values[i])
+    }
+    pub(in crate::engine) fn value(&self, col: usize) -> Option<i64> {
+        match col {
+            0 => Some(self.time),
+            1 => Some(self.series as i64),
+            _ => self.cell(col - 2).map(i64::from),
+        }
+    }
+    pub(crate) fn stats_values(&self) -> [Option<i32>; 5] {
+        std::array::from_fn(|i| self.cell(4 - i))
+    }
+    pub(crate) fn response(&self) -> Option<i32> { self.cell(4) }
+    pub(crate) fn from_borrowed(r: &[Option<&[u8]>], series: i32) -> Self {
+        Self::new(i64::from_be_bytes(r[0].unwrap().try_into().unwrap()), series,
+                  [6,7,9,10,11].map(|i| r[i].map(i32v)))
+    }
+    pub(crate) fn from_full(r: &Row, series: i32) -> Self {
+        Self::new(int64(&r[0]), series, [6,7,9,10,11].map(|i| r[i].as_deref().map(i32v)))
+    }
+    pub(crate) fn from_row(r: &Row) -> Self {
+        Self::new(int64(&r[0]), i32v(r[1].as_ref().unwrap()),
+                  std::array::from_fn(|i| r[i+2].as_deref().map(i32v)))
+    }
+    fn row(&self, selected: Option<&[usize]>) -> Row {
+        let len = selected.map_or(7, |v| v.last().unwrap() + 1);
+        let mut r = vec![None; len];
+        for (i, dst) in r.iter_mut().enumerate() {
+            if selected.is_none_or(|v| v.contains(&i)) {
+                *dst = match i {
+                    0 => i64cell(self.time),
+                    1 => i32cell(self.series),
+                    _ => self.cell(i - 2).and_then(i32cell),
+                };
+            }
+        }
+        r
     }
 }
 // Doubled for Vec capacity growth; an accounting budget, not total process RSS.
@@ -181,42 +246,78 @@ impl PackedJob {
 // Checkpoint publication is urgent: while it is pending, finished encodes cannot
 // be appended, so it must not queue behind encode work submitted after its cut.
 type Task=Box<dyn FnOnce()+Send>;
-struct Pool {queue:std::sync::Mutex<(std::collections::VecDeque<Task>,std::collections::VecDeque<Task>)>,ready:std::sync::Condvar}
+struct PoolQueue {
+    urgent: std::collections::VecDeque<Task>,
+    normal: std::collections::VecDeque<Task>,
+    idle: usize,
+    spawned: usize,
+    max_threads: usize,
+}
+struct Pool {
+    queue: std::sync::Mutex<PoolQueue>,
+    ready: std::sync::Condvar,
+}
 impl Pool {
-    fn start(threads:usize)->std::sync::Arc<Self> {
-        let pool=std::sync::Arc::new(Pool {queue:Default::default(),ready:Default::default()});
-        for _ in 0..threads.max(1) {
-            let pool=pool.clone();
-            std::thread::spawn(move || loop {
-                let task={
-                    let mut q=pool.queue.lock().unwrap();
-                    loop {
-                        if let Some(t)=q.0.pop_front().or_else(||q.1.pop_front()) {break t;}
-                        q=pool.ready.wait(q).unwrap();
-                    }
-                };
-                task();
-            });
-        }
-        pool
+    fn start(threads: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Pool {
+            queue: std::sync::Mutex::new(PoolQueue {
+                urgent: Default::default(),
+                normal: Default::default(),
+                idle: 0,
+                spawned: 0,
+                max_threads: threads.max(1),
+            }),
+            ready: Default::default(),
+        })
     }
-    fn submit(&self,urgent:bool,task:Task) {
-        let mut q=self.queue.lock().unwrap();
-        if urgent {q.0.push_back(task)} else {q.1.push_back(task)}
-        drop(q);self.ready.notify_one();
+    fn spawn_worker(pool: std::sync::Arc<Self>) {
+        std::thread::spawn(move || loop {
+            let task = {
+                let mut q = pool.queue.lock().unwrap();
+                loop {
+                    if let Some(t) = q.urgent.pop_front().or_else(|| q.normal.pop_front()) {
+                        break t;
+                    }
+                    q.idle += 1;
+                    q = pool.ready.wait(q).unwrap();
+                    q.idle -= 1;
+                }
+            };
+            task();
+        });
+    }
+    fn submit(self: &std::sync::Arc<Self>, urgent: bool, task: Task) {
+        let spawn = {
+            let mut q = self.queue.lock().unwrap();
+            if urgent { q.urgent.push_back(task); } else { q.normal.push_back(task); }
+            let pending = q.urgent.len() + q.normal.len();
+            if q.idle < pending && q.spawned < q.max_threads {
+                q.spawned += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn {
+            Self::spawn_worker(self.clone());
+        } else {
+            self.ready.notify_one();
+        }
     }
 }
-fn pool()->&'static Pool {
-    static POOL:std::sync::OnceLock<std::sync::Arc<Pool>>=std::sync::OnceLock::new();
+fn pool() -> &'static std::sync::Arc<Pool> {
+    static POOL: std::sync::OnceLock<std::sync::Arc<Pool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        // No fixed cap: compression throughput scales with the cores available.
-        let threads=std::env::var("BREAKTEST_DB_ENCODE_THREADS").ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|*n>0)
-            .unwrap_or_else(||std::thread::available_parallelism().map_or(2,usize::from));
+        let threads = std::env::var("BREAKTEST_DB_ENCODE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, usize::from).min(8));
         Pool::start(threads)
     })
 }
 fn encode_later(task:impl FnOnce()+Send+'static) {pool().submit(false,Box::new(task));}
-fn publish_later(task:impl FnOnce()+Send+'static) {pool().submit(true,Box::new(task));}
+pub(in crate::engine) fn publish_later(task:impl FnOnce()+Send+'static) {pool().submit(true,Box::new(task));}
 struct Publication {
     files:Files, hashes:BTreeMap<String,Sha256>, blocks:Vec<Value>, next_delta:u64,
     series_end:usize, labels:std::collections::BTreeSet<u32>,
@@ -254,6 +355,7 @@ pub(crate) struct LiveFiles {
     pub buffered_bytes: usize,
     pub peak_buffered_bytes: usize,
     pub buffer_cap: usize,
+    target: crate::engine::ingest_buffer::Target,
     inflight: Vec<std::sync::Arc<PackedJob>>,
     inflight_bytes: usize,
     pub asynchronous:bool,
@@ -262,11 +364,10 @@ pub(crate) struct LiveFiles {
 // Byte arrays represented as JSON numbers cost one Value allocation per byte.
 // Keep checkpoint dictionaries compact in memory as well as on compressed disk.
 fn encoded_row(row: &Row) -> Value {
-    json!(
-        row.iter()
-            .map(|cell| cell.as_ref().map(hex::encode))
-            .collect::<Vec<_>>()
-    )
+    Value::Array(row.iter().map(|cell| match cell {
+        Some(bytes) => Value::String(hex::encode(bytes)),
+        None => Value::Null,
+    }).collect())
 }
 fn decoded_row(row: &Value, encoding: &Value) -> Row {
     if encoding == "hex-v1" {
@@ -314,23 +415,92 @@ fn writer(root: &Path) -> Files {
 pub(crate) fn delta_path(root: &Path, n: u64) -> PathBuf {
     root.join(format!("delta-{n:012}.json.zstd"))
 }
-pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
-        let _profile=crate::engine::profile::span("delta_decode");
-    let bytes = if root.join(super::checkpoints::NAME).exists(){super::checkpoints::read(root,n)}else{fs::read(delta_path(root, n)).unwrap()};
-    let mut raw = vec![];
-    zstd::stream::read::Decoder::new(bytes.as_slice())
-        .unwrap()
+pub(in crate::engine) fn encode_delta(payload: Value) -> Vec<u8> {
+    encode_checkpoint(payload, None)
+}
 
-        .read_to_end(&mut raw)
-        .unwrap();
+// The publication worker owns the inventory until the checkpoint is durable.
+// Borrow its allocation for canonical serialization, then return it to the
+// live reader without cloning the descriptors or their series ID arrays.
+fn encode_checkpoint(mut payload: Value, mut blocks: Option<&mut Vec<Value>>) -> Vec<u8> {
+    if let Some(entries) = blocks.as_deref_mut() {
+        payload["blocks"] = Value::Array(std::mem::take(entries));
+    }
+    payload.sort_all_objects();
+    // Serialize the canonical payload once, directly into its envelope.
+    // Release the JSON tree before allocating compression scratch space.
+    let mut wrapped = br#"{"payload":"#.to_vec();
+    let start = wrapped.len();
+    serde_json::to_writer(&mut wrapped, &payload).unwrap();
+    if let Some(entries) = blocks {
+        let Value::Array(saved) = payload["blocks"].take() else { unreachable!() };
+        *entries = saved;
+    }
+    drop(payload);
+    let digest = hex::encode(Sha256::digest(&wrapped[start..]));
+    wrapped.extend_from_slice(br#","sha256":""#);
+    wrapped.extend_from_slice(digest.as_bytes());
+    wrapped.extend_from_slice(br#""}"#);
+    crate::engine::codec::compress_metadata(&wrapped).unwrap()
+}
+
+pub(crate) fn read_delta(root: &Path, n: u64) -> Value {
+    load_delta(root, n, true)
+}
+
+pub(crate) fn read_inventory(root: &Path, n: u64) -> Value {
+    load_delta(root, n, false)
+}
+
+fn load_delta(root: &Path, n: u64, include_state: bool) -> Value {
+    let _profile = crate::engine::profile::span("delta_decode");
+    let bytes = if root.join(super::checkpoints::NAME).exists() {
+        super::checkpoints::read(root, n)
+    } else {
+        fs::read(delta_path(root, n)).unwrap()
+    };
+    let raw = zstd::stream::decode_all(bytes.as_slice()).unwrap();
     crate::engine::memory::allocation(raw.len().saturating_mul(8));
-    let w: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(
-        w["sha256"],
-        hex::encode(Sha256::digest(serde_json::to_vec(&w["payload"]).unwrap()))
-    );
-    assert_eq!(w["payload"]["generation"], n);
-    w["payload"].clone()
+    decode_delta(&raw, n, include_state)
+}
+
+pub(super) fn decode_delta(raw: &[u8], n: u64, include_state: bool) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        payload: &'a serde_json::value::RawValue,
+        sha256: String,
+    }
+
+    // State is a cumulative snapshot. Only the last one is needed on restore,
+    // but every generation contributes blocks, dictionaries and file extents.
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        #[serde(rename = "state", default)]
+        _state: serde::de::IgnoredAny,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    }
+
+    let envelope: Envelope = serde_json::from_slice(raw).unwrap();
+    let payload = envelope.payload.get();
+    // The writer embeds the canonical payload verbatim. Check the entire
+    // snapshot even when the caller only needs its inventory.
+    let delta = if hex::encode(Sha256::digest(payload.as_bytes())) != envelope.sha256 {
+        // Older or reformatted envelopes may require canonical serialization.
+        let mut full: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(serde_json::to_vec(&full).unwrap())), envelope.sha256);
+        if !include_state {
+            full.as_object_mut().unwrap().remove("state");
+        }
+        full
+    } else if include_state {
+        serde_json::from_str(payload).unwrap()
+    } else {
+        Value::Object(serde_json::from_str::<Inventory>(payload).unwrap().fields)
+    };
+    assert_eq!(delta["generation"], n);
+    delta
 }
 pub(crate) fn delta_count(root: &Path) -> u64 {
     super::checkpoints::validate_bundle_version(root);
@@ -375,6 +545,7 @@ impl LiveFiles {
             buffered_bytes: 0,
             peak_buffered_bytes: 0,
             buffer_cap: cap,
+            target: Default::default(),
             inflight: vec![],
             inflight_bytes: 0,
             asynchronous:false, pending_checkpoint:None,
@@ -441,7 +612,8 @@ impl LiveFiles {
     }
     fn pressure(&mut self) {
         self.publish_encoded(false);
-        while self.buffered_bytes>=self.buffer_cap {
+        let target = self.target.update(self.buffer_cap, self.buffered_bytes, self.inflight_bytes);
+        while self.buffered_bytes >= target {
             // Never wait for compression while owning the run lock. Retained
             // inputs remain charged; process memory admission supplies backpressure.
             if self.asynchronous && self.inflight.len()>=MAX_INFLIGHT {break;}
@@ -487,6 +659,9 @@ impl LiveFiles {
         self.pressure();
     }
     pub fn flush(&mut self, frontier: i64) {self.flush_selected(frontier,None);}
+    pub(crate) fn raw_inventory(&self) -> (Option<(i64,i64)>, impl Iterator<Item = u32> + '_) {
+        (self.read_index.raw_bounds, self.read_index.raw_ids.iter().copied())
+    }
     /// Raw rows still in memory or being encoded, not yet in the block index.
     pub(crate) fn raw_buffered(&self) -> bool {
         !self.inflight.is_empty() || self.packed.values().any(|rows| !rows.is_empty())
@@ -501,6 +676,7 @@ impl LiveFiles {
                     let job=self.inflight.remove(i);
                     for block in blocks {self.files.append_columns(&job.stream,block,job.columns.clone());}
                     self.inflight_bytes-=job.charge;
+                    self.target.reconcile(self.buffered_bytes, self.inflight_bytes);
                 }
                 None=>i+=1,
             }
@@ -605,6 +781,7 @@ impl LiveFiles {
                 .values()
                 .map(|s| 256 + 48 * (s.all.len() + s.success.len()))
                 .sum::<usize>();
+        self.target.reconcile(self.buffered_bytes, self.inflight_bytes);
     }
     fn queue_aux(&mut self,stream:String,rows:Vec<Row>,columns:Vec<(String,String)>) {
         let charge=rows.iter().map(|r|24+r.len()*24+r.iter().flatten().map(Vec::len).sum::<usize>()).sum();
@@ -637,11 +814,18 @@ impl LiveFiles {
     pub fn begin_checkpoint(&mut self,state:Value)->bool {
         if self.pending_checkpoint.is_some() {return false;}
         self.initialize();
+        let mut label_ids = Vec::new();
+        let mut labels = Vec::new();
+        for (&id, row) in &self.labels {
+            if !self.published_labels.contains(&id) {
+                label_ids.push(id);
+                labels.push(Value::Array(vec![Value::from(id), encoded_row(row)]));
+            }
+        }
         self.pending_checkpoint=Some(PendingCheckpoint {
             publishing:None,jobs:self.inflight.len(),state,
-            labels:json!(self.labels.iter().filter(|(id,_)|!self.published_labels.contains(id)).map(|(id,row)|json!([id,encoded_row(row)])).collect::<Vec<_>>()),
-            label_ids:self.labels.keys().copied().collect(),
-            series:json!(self.series.rows[self.published_series..].iter().map(encoded_row).collect::<Vec<_>>()),series_end:self.series.rows.len(),
+            labels:Value::Array(labels), label_ids,
+            series:Value::Array(self.series.rows[self.published_series..].iter().map(encoded_row).collect()),series_end:self.series.rows.len(),
         });
         self.flush(i64::MAX);
         self.pending_checkpoint.as_mut().unwrap().jobs=self.inflight.len();
@@ -670,8 +854,8 @@ impl LiveFiles {
                 let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _span=crate::engine::profile::span("checkpoint_background_publish");
                     for (stream,columns,blocks) in batches {for block in blocks {frozen.files.append_columns(&stream,block,columns.clone());}}
-                    let blocks=frozen.files.blocks.clone();
                     frozen.publish_checkpoint(cut);
+                    let blocks=std::mem::take(&mut frozen.files.blocks);
                     Publication {files:frozen.files,hashes:frozen.segment_hashes,blocks,next_delta:frozen.next_delta,
                         series_end:frozen.published_series,labels:frozen.published_labels}
                 }));
@@ -690,6 +874,7 @@ impl LiveFiles {
         self.read_index.extend(&result.blocks);
         let retired:Vec<_>=self.inflight.drain(..jobs).collect();
         self.inflight_bytes-=retired.iter().map(|j|j.charge).sum::<usize>();
+        self.target.reconcile(self.buffered_bytes, self.inflight_bytes);
         // Releasing millions of cells is also work: do it outside the run lock.
         encode_later(move || drop(retired));
         self.pending_checkpoint=None;true
@@ -731,14 +916,13 @@ impl LiveFiles {
         }).collect();
         drop(sync_span);
         let _encode_span=crate::engine::profile::span("checkpoint_encode_publish");
-        let mut payload = json!({"generation":self.next_delta,"blocks":self.files.blocks,"files":deps,"schemas":self.files.schemas,"labels":p.labels,"series_base":self.published_series,"dictionary_encoding":"hex-v1","series":p.series,"state":p.state});
-        payload.sort_all_objects();
-        let encoded = serde_json::to_vec(&payload).unwrap();
-        let wrapped = serde_json::to_vec(
-            &json!({"sha256":hex::encode(Sha256::digest(&encoded)),"payload":payload}),
-        )
-        .unwrap();
-        let compressed = zstd::encode_all(wrapped.as_slice(), 3).unwrap();
+        let mut payload = json!({"generation":self.next_delta,
+            "schemas":self.files.schemas,"series_base":self.published_series,"dictionary_encoding":"hex-v1"});
+        payload["files"] = Value::Array(deps);
+        payload["labels"] = p.labels;
+        payload["series"] = p.series;
+        payload["state"] = p.state;
+        let compressed = encode_checkpoint(payload, Some(&mut self.files.blocks));
         let dest = delta_path(&self.files.out, self.next_delta);
         let tmp = dest.with_extension("tmp");
         let mut f = File::options()
@@ -755,13 +939,8 @@ impl LiveFiles {
         self.next_delta += 1;
         self.published_series = p.series_end;
         self.published_labels.extend(p.label_ids);
-        self.label_ids = self
-            .labels
-            .iter()
-            .map(|(&id, row)| (row.clone(), id))
-            .collect();
-        self.read_index.extend(&self.files.blocks);
-        self.files.blocks.clear();
+        // Only finish_checkpoint updates the resident index. This temporary
+        // publisher has no readers and is dropped after handing off the files.
         self.files.entries.clear();
         let active=self.files.segment.as_ref().and_then(|p|p.file_name()).and_then(|p|p.to_str());
         self.segment_hashes.retain(|name,_|self.files.open.contains_key("segment") && Some(name.as_str())==active);
@@ -778,7 +957,7 @@ impl LiveFiles {
         self.read_index = ReadIndex::default();
         // Validate once on open, then retain bounded metadata for reads.
         for n in 0..self.next_delta {
-            let d = read_delta(&self.files.out, n);
+            let d = load_delta(&self.files.out, n, n + 1 == self.next_delta);
             self.read_index.extend(d["blocks"].as_array().unwrap());
             assert_eq!(
                 d["series_base"].as_u64().unwrap() as usize,
@@ -890,7 +1069,7 @@ impl LiveFiles {
         let fallback = self.read_index.overflow || self.read_index.omitted.iter().any(|s| relevant(s));
         if fallback {
             for n in 0..self.next_delta {
-                scan(read_delta(&self.files.out, n)["blocks"].as_array().unwrap());
+                scan(read_inventory(&self.files.out, n)["blocks"].as_array().unwrap());
             }
         }
         scan(&self.files.blocks);
@@ -923,7 +1102,7 @@ pub(crate) fn reader_manifest(root: &Path, mut manifest: Value) -> (Value, Vec<R
     let mut files = vec![];
     let mut labels = groups();
     for n in 0..delta_count(root) {
-        let d = read_delta(root, n);
+        let d = read_inventory(root, n);
         blocks.extend(d["blocks"].as_array().unwrap().iter().cloned());
         files.extend(d["files"].as_array().unwrap().iter().cloned());
         manifest["schemas"] = d["schemas"].clone();
@@ -950,7 +1129,7 @@ pub(crate) fn inspect(root: &Path) -> Value {
     let mut series = Vec::<Row>::new();
     let mut fingerprint = Finger::default();
     for n in 0..delta_count(root) {
-        let d = read_delta(root, n);
+        let d = read_inventory(root, n);
         let added: Vec<Row> = decoded_series(&d);
         series.extend(added);
         for b in d["blocks"].as_array().unwrap() {
@@ -993,7 +1172,7 @@ impl LiveFiles {
         let label_ids: HashMap<(&Option<Vec<u8>>, &Option<Vec<u8>>), u32> =
             self.labels.iter().map(|(&id, g)| ((&g[0], &g[1]), id)).collect();
         for n in 0..self.next_delta {
-            let d = read_delta(&self.files.out, n);
+            let d = read_inventory(&self.files.out, n);
             for b in d["blocks"].as_array().unwrap() {
                 let kind = match b["stream"].as_str().unwrap() {
                     "requests_raw" => 0,
@@ -1089,6 +1268,22 @@ impl LiveFiles {
                 let id=self.series.intern(key);bucket.push(id);id
             }) as i32);
         }
+        // Most producer batches fit a single block. Remap in place and
+        // transfer the vector without allocating a 4096-row staging buffer.
+        let width = self.block_seconds * 1_000_000;
+        if rows.len() <= 4096 && let Some(first) = rows.first() {
+            let bucket = first.time.div_euclid(width);
+            if rows.iter().all(|r| r.time.div_euclid(width) == bucket) {
+                let mut rows = rows;
+                for row in &mut rows { row.series = ids[row.series as usize]; }
+                self.buffered_bytes += rows.len() * PACKED_CHARGE;
+                self.peak_buffered_bytes = self.peak_buffered_bytes.max(self.buffered_bytes);
+                let target = self.packed.entry((bucket, "requests_raw".into())).or_default();
+                if target.is_empty() { *target = rows; } else { target.append(&mut rows); }
+                self.pressure();
+                return;
+            }
+        }
         let mut batch=Vec::with_capacity(4096);let mut bucket=None;
         for mut row in rows {
             row.series=ids[row.series as usize];let next=row.time.div_euclid(self.block_seconds*1_000_000);
@@ -1110,10 +1305,7 @@ impl LiveFiles {
             Some(source.to_string().into_bytes()),
             r[1].clone(),
         ]);
-        self.packed_push("requests_raw",PackedRaw {
-            time:int64(&r[0]),series:id as i32,
-            values:[6,7,9,10,11].map(|i|r[i].as_ref().map(|v|i32v(v))),
-        });
+        self.packed_push("requests_raw", PackedRaw::from_full(r, id as i32));
     }
 
     pub fn auxiliary(&mut self, name: &str, rows: Vec<Row>, columns: Vec<(String, String)>) {
@@ -1154,91 +1346,117 @@ impl LiveFiles {
     /// after the lock is released. Disk ranges are published append-only bytes;
     /// buffered rows are copied, projected to the selected columns.
     pub fn plan_projected(&self,name:&str,start:i64,end:i64,selected:&[usize])->ScanPlan {
-        assert_eq!(selected.first(),Some(&0));
-        assert!(selected.windows(2).all(|w|w[0]<w[1]));
-        let mut disk=vec![];
-        let mut add=|blocks:&[Value]| {
-            for b in blocks {
-                let (min,max)=(b["min_time"].as_i64().unwrap_or(i64::MIN),b["max_time"].as_i64().unwrap_or(i64::MAX));
-                if b["stream"]!=name || max<start || min>=end {continue;}
-                disk.push((std::sync::Arc::<str>::from(b["file"].as_str().unwrap()),b["offset"].as_u64().unwrap(),b["length"].as_u64().unwrap(),min,max));
+        self.snapshot_projected::<false>(name, start, end, selected, None, usize::MAX).unwrap()
+    }
+
+    /// Bound retained live SQL data while building the snapshot. The existing
+    /// chart readers compile out the budget accounting.
+    pub(in crate::engine) fn snapshot_projected<const LIMITED: bool>(
+        &self, name: &str, start: i64, end: i64, selected: &[usize],
+        series: Option<&dyn Fn(usize) -> bool>, mut budget: usize,
+    ) -> Option<ScanPlan> {
+        assert_eq!(selected.first(), Some(&0));
+        assert!(selected.windows(2).all(|w| w[0] < w[1]));
+        let mut disk = vec![];
+        self.visit_disk(name, start, end, series, |block| {
+            if LIMITED {
+                budget = budget.saturating_sub(96);
+                if budget == 0 { return false; }
             }
-        };
-        if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {add(read_delta(&self.files.out,n)["blocks"].as_array().unwrap());}
-            add(&self.files.blocks);
+            disk.push((block.file.retain(), block.offset, block.length, block.min, block.max));
+            true
+        });
+        if LIMITED && budget == 0 { return None; }
+        let mut packed = Vec::new();
+        #[cfg(feature = "run-sql")]
+        let mut shared = Vec::new();
+        if LIMITED {
+            // Reserve once for mutable tails. Detached encoder jobs already
+            // own immutable rows so a live query only needs an Arc to each.
+            let matches = |row: &PackedRaw| row.time >= start && row.time < end
+                && series.is_none_or(|accept| accept(row.series as usize));
+            for ((_, stream), rows) in &self.packed {
+                if stream != name { continue; }
+                let count = rows.iter().filter(|r| matches(r)).count();
+                budget = budget.checked_sub(count * size_of::<PackedRaw>())?;
+                packed.reserve_exact(count);
+                packed.extend(rows.iter().filter(|r| matches(r)).copied());
+            }
+            #[cfg(feature = "run-sql")]
+            for job in &self.inflight {
+                if job.stream == name && job.rows.iter().any(matches) {
+                    budget = budget.checked_sub(job.rows.capacity() * size_of::<PackedRaw>())?;
+                    shared.push(job.clone());
+                }
+            }
         } else {
-            add(&self.files.blocks);
-            if let Some(blocks)=self.read_index.streams.get(name) {
-                for b in blocks.blocks.iter().filter(|b|b.max>=start && b.min<end) {disk.push((b.file.clone(),b.offset,b.length,b.min,b.max));}
-            }
+            self.scan_packed(name,start,end,|row| packed.push(*row));
         }
-        let mut memory=vec![];
-        // Preserve the packed tail while holding the read lock. Expanding one
-        // heap allocation per cell for every concurrent chart stalls writers.
-        let mut packed=Vec::new();
-        self.scan_packed(name,start,end,|row|packed.push(*row));
-        self.scan_aux(name,start,end,Some(selected),|r|memory.push(r));
-        ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,packed,memory}
+        let mut memory = vec![];
+        self.scan_aux(name, start, end, Some(selected), |r| {
+            if LIMITED {
+                let bytes = 48 + r.len() * 40 + r.iter().flatten().map(Vec::len).sum::<usize>();
+                budget = budget.saturating_sub(bytes);
+                if budget == 0 { return; }
+            }
+            memory.push(r);
+        });
+        if LIMITED && budget == 0 { return None; }
+        Some(ScanPlan {out:self.files.out.clone(),selected:selected.to_vec(),start,end,disk,packed,memory,
+            #[cfg(feature = "run-sql")]
+            shared,
+        })
     }
     /// Numeric projection without per-row or per-cell heap allocations on disk.
     pub fn scan_numeric(&self,name:&str,start:i64,end:i64,selected:&[usize],mut consume:impl FnMut(&[Option<i64>])) {
+        self.scan_numeric_while(name, start, end, selected, None, |row| { consume(row); true });
+    }
+    pub(in crate::engine) fn scan_numeric_while(&self, name: &str, start: i64, end: i64,
+        selected: &[usize], series: Option<&dyn Fn(usize) -> bool>, mut consume: impl FnMut(&[Option<i64>]) -> bool) {
+        debug_assert!(series.is_none() || name == "requests_raw");
         assert_eq!(selected.first(),Some(&0));
-        let mut disk=|file:&str,offset:u64,length:u64| {
+        let range = TimeRange::new(start, end);
+        let mut more = self.visit_disk(name, start, end, series, |block| {
             crate::engine::memory::allocation(4*1024*1024);
-            codec::read_numeric_range(&self.files.out.join(file),offset,offset+length,selected,|values| {
-                let t=values[0].unwrap();if t>=start && t<end {consume(values);}
-            });
-        };
-        let mut scan = |blocks: &[Value]| {
-            for b in blocks {
-                if b["stream"] != name
-                    || b["max_time"].as_i64().is_some_and(|t| t < start)
-                    || b["min_time"].as_i64().is_some_and(|t| t >= end)
-                {
-                    continue;
-                }
-                disk(b["file"].as_str().unwrap(),b["offset"].as_u64().unwrap(),b["length"].as_u64().unwrap());
-            }
-        };
-        if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {
-                let d = read_delta(&self.files.out, n);
-                scan(d["blocks"].as_array().unwrap());
-            }
-            scan(&self.files.blocks);
-        } else {
-            scan(&self.files.blocks);
-            if let Some(blocks)=self.read_index.streams.get(name) {
-                for b in blocks.blocks.iter().filter(|b| b.max>=start && b.min<end) {
-                    disk(&b.file,b.offset,b.length);
-                }
-            }
-        }
+            let mut more = true;
+            codec::read_numeric_while(&self.files.out.join(&*block.file), block.offset,
+                block.offset + block.length, selected, |values| {
+                    let t = values[0].unwrap();
+                    if range.contains(t) { more = consume(values); }
+                    more
+                });
+            more
+        });
+        if !more { return; }
+
         // Preserve the same disk, packed, auxiliary order as scan_selected.
         // Packed requests are already numeric. Avoid materializing byte cells.
         let mut values = Vec::with_capacity(selected.len());
         self.scan_packed(name, start, end, |row| {
+            if !more { return; }
             values.clear();
             values.extend(selected.iter().map(|&i| row.value(i)));
-            consume(&values);
+            more = consume(&values);
         });
         self.scan_aux(name, start, end, Some(selected), |row| {
+            if !more { return; }
             values.clear();
             values.extend(selected.iter().map(|&i| row[i].as_ref().map(|b| {
                 if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
             })));
-            consume(&values);
+            more = consume(&values);
         });
     }
     fn scan_selected(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
-        let mut disk=|file:&str,offset:u64,length:u64| {
+        let range = TimeRange::new(start, end);
+        self.visit_disk(name, start, end, None, |block| {
+            let (file, offset, length) = (&*block.file, block.offset, block.length);
             crate::engine::memory::allocation(4*1024*1024);
             let path=self.files.out.join(file);
             if let Some(indices)=selected {
                 codec::read_projected_range(&path,offset,offset+length,indices,|r| {
                     let t=int64(&r[0]);
-                    if t>=start && t<end {
+                    if range.contains(t) {
                         let mut full=vec![None;indices.last().unwrap()+1];
                         for (&i,value) in indices.iter().zip(r) {full[i]=value;}
                         consume(full);
@@ -1246,34 +1464,10 @@ impl LiveFiles {
                 });
             } else {
                 let mut f=File::open(path).unwrap();f.seek(SeekFrom::Start(offset)).unwrap();
-                codec::read_stream(f.take(length),|r| {let t=int64(&r[0]);if t>=start && t<end {consume(r);}});
+                codec::read_stream(f.take(length),|r| {let t=int64(&r[0]);if range.contains(t) {consume(r);}});
             }
-        };
-        let mut scan = |blocks: &[Value]| {
-            for b in blocks {
-                if b["stream"] != name
-                    || b["max_time"].as_i64().is_some_and(|t| t < start)
-                    || b["min_time"].as_i64().is_some_and(|t| t >= end)
-                {
-                    continue;
-                }
-                disk(b["file"].as_str().unwrap(),b["offset"].as_u64().unwrap(),b["length"].as_u64().unwrap());
-            }
-        };
-        if self.read_index.needs_manifest(name) {
-            for n in 0..self.next_delta {
-                let d = read_delta(&self.files.out, n);
-                scan(d["blocks"].as_array().unwrap());
-            }
-            scan(&self.files.blocks);
-        } else {
-            scan(&self.files.blocks);
-            if let Some(blocks)=self.read_index.streams.get(name) {
-                for b in blocks.blocks.iter().filter(|b| b.max>=start && b.min<end) {
-                    disk(&b.file,b.offset,b.length);
-                }
-            }
-        }
+            true
+        });
         self.scan_memory(name,start,end,selected,consume);
     }
     fn scan_memory(&self,name:&str,start:i64,end:i64,selected:Option<&[usize]>,mut consume:impl FnMut(Row)) {
@@ -1333,31 +1527,55 @@ pub struct ScanPlan {
     end: i64,
     disk: Vec<(std::sync::Arc<str>, u64, u64, i64, i64)>,
     packed: Vec<PackedRaw>,
+    #[cfg(feature = "run-sql")]
+    shared: Vec<std::sync::Arc<PackedJob>>,
     memory: Vec<Row>,
 }
 impl ScanPlan {
+    /// Sealing has already flushed all tails. Never silently omit buffered data.
+    pub(crate) fn sealed_ranges(&self) -> impl ExactSizeIterator<Item=(PathBuf, u64, u64)> + '_ {
+        #[cfg(feature = "run-sql")]
+        assert!(self.shared.is_empty());
+        assert!(self.memory.is_empty() && self.packed.is_empty());
+        self.disk.iter().map(|(file, offset, length, _, _)| {
+            (self.out.join(&**file), *offset, offset + length)
+        })
+    }
+
+
     /// Numeric counterpart of scan(). Disk blocks stay compressed until the
     /// reader has released the run lock. Memory rows use physical column IDs.
     pub(crate) fn scan_numeric(&self, mut consume: impl FnMut(&[Option<i64>])) {
-        for (file, offset, length, _, _) in &self.disk {
+        self.scan_numeric_while(|row| {consume(row); true});
+    }
+    pub(in crate::engine) fn scan_numeric_while(&self, mut consume: impl FnMut(&[Option<i64>]) -> bool) {
+        let range = TimeRange::new(self.start, self.end);
+        for (file, offset, length, min, max) in &self.disk {
+            let full = range.classify(*min, *max) == TimeMatch::All;
             crate::engine::memory::allocation(4*1024*1024);
-            codec::read_numeric_range(&self.out.join(&**file), *offset, offset+length, &self.selected, |values| {
+            let mut more = true;
+            codec::read_numeric_while(&self.out.join(&**file), *offset, offset+length, &self.selected, |values| {
                 let t = values[0].unwrap();
-                if t >= self.start && t < self.end { consume(values); }
+                if full || range.contains(t) { more = consume(values); }
+                more
             });
+            if !more {return;}
         }
         let mut values = Vec::with_capacity(self.selected.len());
-        for row in &self.packed {
+        let rows = self.packed.iter();
+        #[cfg(feature = "run-sql")]
+        let rows = rows.chain(self.shared.iter().flat_map(|job| &job.rows).filter(|r| range.contains(r.time)));
+        for row in rows {
             values.clear();
             values.extend(self.selected.iter().map(|&i| row.value(i)));
-            consume(&values);
+            if !consume(&values) {return;}
         }
         for row in &self.memory {
             values.clear();
             values.extend(self.selected.iter().map(|&i| row[i].as_ref().map(|b| {
                 if b.len() == 4 { i64::from(i32v(b)) } else { i64v(b) }
             })));
-            consume(&values);
+            if !consume(&values) {return;}
         }
     }
 
@@ -1392,6 +1610,8 @@ impl ScanPlan {
                 }
             });
         }
+        #[cfg(feature = "run-sql")]
+        assert!(self.shared.is_empty(), "shared requests use numeric projection");
         for row in &self.packed {
             if row.time>=left && row.time<right {consume(row.row(Some(&self.selected)));}
         }
@@ -1416,6 +1636,35 @@ pub(crate) fn sealed_config(root: &Path) -> Value {
 #[cfg(test)]
 mod read_index_tests {
     use super::*;
+    #[test]
+    fn inventory_checks_skipped_state_and_accepts_reformatted_checkpoints() {
+        let payload = json!({
+            "generation": 7, "files": [], "blocks": [{"offset": 42}],
+            "labels": [[1, ["ab", null]]], "series_base": 3,
+            "state": {"receipts": [{"seq": 123, "source": 2}]}
+        });
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&payload).unwrap()));
+        let mut envelope = json!({"payload": payload, "sha256": digest});
+        let encoded = encode_delta(payload.clone());
+        let mut checkpoint = payload.clone();
+        let Value::Array(mut blocks) = checkpoint["blocks"].take() else { unreachable!() };
+        let original = blocks.as_ptr();
+        assert_eq!(encode_checkpoint(checkpoint, Some(&mut blocks)), encoded);
+        assert_eq!(blocks.as_ptr(), original);
+        assert_eq!(payload["blocks"], json!(blocks));
+        assert_eq!(zstd::decode_all(encoded.as_slice()).unwrap(), serde_json::to_vec(&envelope).unwrap());
+        let mut expected = payload.clone();
+        expected.as_object_mut().unwrap().remove("state");
+        for raw in [serde_json::to_vec(&envelope).unwrap(), serde_json::to_vec_pretty(&envelope).unwrap()] {
+            assert_eq!(decode_delta(&raw, 7, true), payload);
+            assert_eq!(decode_delta(&raw, 7, false), expected);
+            assert!(std::panic::catch_unwind(|| decode_delta(&raw, 8, false)).is_err());
+        }
+        envelope["payload"]["state"]["receipts"][0]["seq"] = json!(124);
+        let corrupt = serde_json::to_vec(&envelope).unwrap();
+        assert!(std::panic::catch_unwind(|| decode_delta(&corrupt, 7, false)).is_err());
+    }
+
     #[test]
     fn correction_groups_index_matches_streaming_and_block_histograms_sum_exactly() {
         let root=std::env::temp_dir().join(format!("bt-group-index-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -1455,6 +1704,40 @@ mod read_index_tests {
         }
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn raw_series_prunes_before_decoding_and_preserves_pending_rows() {
+        let root = std::env::temp_dir().join(format!("bt-series-index-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut files = LiveFiles::new(&root, 1, 1024 * 1024);
+        for id in 0..3 {
+            files.raw(id * 1_000_000, id as u32, 0, Some(7), Some(true));
+            files.checkpoint(json!({}));
+        }
+        // Count every sample reaching the consumer, without a row predicate.
+        let scan = |files: &LiveFiles| {
+            let mut ids = vec![];
+            files.scan_numeric_while("requests_raw", 0, 5_000_000, &[0,1], Some(&|id| id == 1), |row| {
+                ids.push(row[1].unwrap());
+                true
+            });
+            ids
+        };
+        assert_eq!(scan(&files), [1]);
+        files.raw(3_000_000, 0, 0, Some(7), Some(true));
+        assert_eq!(scan(&files), [1,0]);
+        files.checkpoint(json!({}));
+        drop(files);
+        let mut restored = LiveFiles::new(&root, 1, 1024 * 1024);
+        restored.restore_checked(false);
+        assert_eq!(scan(&restored), [1]);
+        restored.read_index.raw_series = Default::default();
+        assert_eq!(scan(&restored), [0,1,2,0]);
+        restored.read_index.overflow = true;
+        assert_eq!(scan(&restored), [1]);
+        drop(restored);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn indexed_pending_checkpoint_restore_and_budget_fallback_match() {
         let root=std::env::temp_dir().join(format!("bt-read-index-{}",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -1516,6 +1799,22 @@ mod read_index_tests {
             let packed = PackedRaw::from_borrowed(&cells, 0);
             let expected = [11, 10, 9, 7, 6].map(|i| cells[i].map(i32v));
             assert_eq!(packed.stats_values(), expected);
+        }
+    }
+    #[test]
+    fn packed_null_masks_round_trip_all_request_fields() {
+        assert!(std::mem::size_of::<PackedRaw>() <= 40);
+        for mask in 0u8..32 {
+            let cells = std::array::from_fn(|i| {
+                (mask & (1 << i) != 0).then_some([i32::MIN, 0, -1, 42, i32::MAX][i])
+            });
+            let packed = PackedRaw::new(123, 7, cells);
+            let restored = PackedRaw::from_row(&packed.row(None));
+            assert_eq!(restored.response(), cells[4]);
+            for i in 0..5 {
+                assert_eq!(restored.value(i + 2), cells[i].map(i64::from));
+                assert_eq!(restored.stats_values()[4 - i], cells[i]);
+            }
         }
     }
     #[test] fn packed_cells_and_projection_preserve_null_zero_and_extremes() {
@@ -1645,8 +1944,25 @@ mod segment_tests {
         f.raw(1_000_100,1,1,Some(9),Some(false));
         let scan=|f:&LiveFiles|{let mut rows=vec![];f.scan_range("requests_raw",0,2_000_000,|r|rows.push(r));rows.sort();rows};
         assert_eq!(scan(&f).len(),2);assert_eq!(f.groups(0)[&0].count,1);
+        #[cfg(feature = "run-sql")]
+        let snapshot = {
+            let build = |bytes| f.snapshot_projected::<true>("requests_raw",0,2_000_000,&[0,1,6],None,bytes);
+            assert!(build(1).is_none());
+            let plan = build(8 << 20).unwrap();
+            assert_eq!(plan.shared.len(), 1);
+            assert_eq!(plan.packed.len(), 1);
+            plan
+        };
         *job.blocks.lock().unwrap()=Some(Ok(held));job.done.notify_all();
         f.finish_checkpoint(true);
+        #[cfg(feature = "run-sql")]
+        {
+            // The snapshot must not re-read the newly published block.
+            let mut rows = vec![];
+            snapshot.scan_numeric(|r| rows.push((r[0].unwrap(), r[2].unwrap())));
+            rows.sort();
+            assert_eq!(rows, [(100, 7), (1_000_100, 9)]);
+        }
         assert_eq!(scan(&f).len(),2);assert_eq!(f.groups(0)[&0].count,1);
         // Read-only reopening sees precisely the cut, not the newer accepted row.
         let mut old=LiveFiles::new(&root,10,usize::MAX);

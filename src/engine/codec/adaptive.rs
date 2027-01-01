@@ -1,6 +1,7 @@
 //! Generic datasets only. Compare complete zstd frames, including dictionary
 //! overhead and run counts. BTC4 keeps BTC3's per-column length and checksum.
 use super::*;
+mod dense;
 mod numbers;
 pub(in crate::engine) mod project;
 mod timestamps;
@@ -186,6 +187,7 @@ pub(in crate::engine) fn write_block(
 ) {
     write_projected(f, rows.len(), columns, level, container, |i, cells| {
         cells.extend(rows.iter().map(|row| row[i].as_deref()));
+        None
     });
 }
 
@@ -197,18 +199,36 @@ pub(in crate::engine) fn write_projected<'a>(
     columns: &[(String, String)],
     level: i32,
     container: bool,
-    mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>),
+    mut project: impl FnMut(usize, &mut Vec<Option<&'a [u8]>>) -> Option<&'a [[u8; 8]]>,
 ) {
     assert!((1..=8192).contains(&count));
     f.write_all(b"BTC4").unwrap();
     f.write_all(&u32b(count)).unwrap();
     f.write_all(&u32b(columns.len())).unwrap();
+    // Amortize the zstd context over all dense columns in this block.
+    let mut compressor = None;
     let mut cells = Vec::with_capacity(count);
     for (i, (_, kind)) in columns.iter().enumerate() {
         cells.clear();
-        project(i, &mut cells);
-        assert_eq!(cells.len(), count);
-        let (b, z) = choose(&cells, i, kind, level, container);
+        let dense = if let Some(words) = project(i, &mut cells) {
+            assert_eq!(words.len(), count);
+            assert_eq!(kind, "bigint");
+            let packed = dense::bigint(words.iter().copied().map(i64::from_be_bytes));
+            if packed.is_none() {
+                cells.extend(words.iter().map(|word| Some(word.as_slice())));
+            }
+            packed
+        } else {
+            assert_eq!(cells.len(), count);
+            dense::encode(&cells, kind, container)
+        };
+        let (b, z) = if let Some(b) = dense {
+            let codec = compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(1).unwrap());
+            let frame = codec.compress(&b).unwrap();
+            (b, frame)
+        } else {
+            choose(&cells, i, kind, level, container)
+        };
         f.write_all(&u32b(b.len())).unwrap();
         f.write_all(&u32b(z.len())).unwrap();
         f.write_all(&Sha256::digest(&b)).unwrap();
@@ -302,6 +322,15 @@ impl Cursor {
             }
         }
     }
+    fn skip(&mut self) {
+        match self {
+            Self::Original(c) => c.skip(),
+            Self::Ticks(t) => { t.next().unwrap(); }
+            Self::Bytes { remaining, .. } if *remaining > 0 => *remaining -= 1,
+            // At a run boundary retain the decoded value for future hits.
+            _ => { self.next(); }
+        }
+    }
     fn finished(&self) {
         match self {
             Self::Numbers(nums) => assert_eq!(nums.len(), 0),
@@ -319,7 +348,7 @@ impl Cursor {
         }
     }
 }
-pub(super) fn read(f: &mut impl Read, consume: &mut impl FnMut(Row)) {
+pub(super) fn read(f: &mut impl Read, keep: &mut impl FnMut() -> bool, consume: &mut impl FnMut(Row)) {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
     let n = u32::from_be_bytes(h) as usize;
@@ -329,7 +358,11 @@ pub(super) fn read(f: &mut impl Read, consume: &mut impl FnMut(Row)) {
     let mut columns: Vec<_> = (0..width).map(|_| Cursor::new(read_column(f), n)).collect();
     for _ in 0..n {
         crate::engine::memory::row();
-        consume(columns.iter_mut().map(Cursor::next).collect());
+        if keep() {
+            consume(columns.iter_mut().map(Cursor::next).collect());
+        } else {
+            columns.iter_mut().for_each(Cursor::skip);
+        }
     }
     for c in columns {
         c.finished();
@@ -396,6 +429,15 @@ mod tests {
                 assert!(candidates.contains(&data));
                 for bytes in candidates {
                     assert!(frame.len() <= zstd::encode_all(bytes.as_slice(), 3).unwrap().len());
+                    let mut sparse = Cursor::new(bytes.clone(), rows.len());
+                    for (i, row) in rows.iter().enumerate() {
+                        if i % 7 == 3 {
+                            assert_eq!(sparse.next(), row[col]);
+                        } else {
+                            sparse.skip();
+                        }
+                    }
+                    sparse.finished();
                     let mut cursor = Cursor::new(bytes, rows.len());
                     for row in &rows {
                         assert_eq!(cursor.next(), row[col]);
