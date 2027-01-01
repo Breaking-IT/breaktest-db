@@ -1,0 +1,4 @@
+{"event": "torn", "at": 1798817850.7667034, "path": "status", "status": 503, "error": "503 dataset: WAL checksum mismatch"}
+{"event": "torn", "at": 1798817850.7818592, "path": "sql", "status": 503, "error": "503 dataset: WAL checksum mismatch"}
+{"event": "torn", "at": 1798817850.800152, "path": "append", "status": 503, "error": "503 dataset: WAL checksum mismatch"}
+{"event": "restored", "at": 1798817851.2175767, "rows": 30000}
