@@ -11,7 +11,10 @@ pub(super) enum Expr {
     Measure(String, String),
     ScaledSum(String, f64),
     Percentile(String, f64),
+    Selector(String, String, usize),
+    Forecast(String, usize, usize),
     Number(f64),
+    Call(math::Function, Box<Expr>, Option<Box<Expr>>),
     Math(char, Box<Expr>, Box<Expr>),
     Window(String, String, Option<String>, usize, Option<String>),
     Slot(usize),
@@ -20,6 +23,7 @@ impl Expr {
     pub fn aggregate(&self) -> bool {
         match self {
             Self::Measure(..) | Self::ScaledSum(..) | Self::Percentile(..) => true,
+            Self::Call(_, a, b) => a.aggregate() || b.as_deref().is_some_and(Self::aggregate),
             Self::Math(_, a, b) => a.aggregate() || b.aggregate(),
             _ => false,
         }
@@ -41,7 +45,9 @@ impl Expr {
             Self::Percentile(c, p) => {
                 format!("p{}_{}", (p * 100.).to_string().replace('.', "_"), c)
             }
-            Self::Window(op, ..) => op.to_owned(),
+            Self::Call(f, ..) => f.name().to_owned(),
+            Self::Selector(op, ..) | Self::Window(op, ..) => op.to_owned(),
+            Self::Forecast(..) => "holt_winters".into(),
             _ => "expr".into(),
         }
     }
@@ -49,6 +55,10 @@ impl Expr {
         match self {
             Self::Slot(i) => Ok(row[*i].clone()),
             Self::Number(n) => Ok(json!(n)),
+            Self::Call(f, a, b) => f.apply(
+                a.evaluate(row)?,
+                b.as_ref().map(|arg| arg.evaluate(row)).transpose()?,
+            ),
             Self::Math(op, a, b) => {
                 let (x, y) = (a.evaluate(row)?, b.evaluate(row)?);
                 if x.is_null() || y.is_null() {
@@ -104,7 +114,19 @@ impl Parser {
         } else {
             let field = self.reference()?;
             if self.eat("(") {
-                self.function(field)?
+                if let Some(f) = math::Function::parse(&field) {
+                    let x = self.expression(0, depth + 1, nodes)?;
+                    let y = if self.eat(",") {
+                        Some(Box::new(self.expression(0, depth + 1, nodes)?))
+                    } else {
+                        None
+                    };
+                    f.check(y.is_some())?;
+                    self.expect(")")?;
+                    Expr::Call(f, Box::new(x), y)
+                } else {
+                    self.function(field)?
+                }
             } else {
                 Expr::Column(field)
             }
@@ -165,9 +187,18 @@ impl Parser {
             return Ok(Expr::Percentile(col, p));
         }
         if op == "count" && self.eat("distinct") {
+            let nested = self.eat("(");
             let col = self.reference()?;
+            if nested {
+                self.expect(")")?;
+            }
             self.expect(")")?;
             return Ok(Expr::Measure("count_distinct".into(), col));
+        }
+        if op == "histogram" {
+            return Err(
+                "400 HISTOGRAM is not an InfluxQL function. Use GROUP BY for counts.".into(),
+            );
         }
         let col = if op == "row_number" {
             String::new()
@@ -190,13 +221,39 @@ impl Parser {
             self.expect(")")?;
             return Ok(Expr::Percentile(col, p));
         }
+        if matches!(op.as_str(), "top" | "bottom" | "sample" | "holt_winters") {
+            self.expect(",")?;
+            let n = self.frame_size()?;
+            if !(1..=10000).contains(&n) {
+                return Err("400 expected size 1..10000".into());
+            }
+            if op == "holt_winters" {
+                self.expect(",")?;
+                let period = self.frame_size()?;
+                self.expect(")")?;
+                return Ok(Expr::Forecast(col, n, period));
+            }
+            self.expect(")")?;
+            return Ok(Expr::Selector(op, col, n));
+        }
+        if op == "integral" && self.eat(",") {
+            let unit = self.string()?;
+            self.expect(")")?;
+            let ns = select::duration(&unit, 1_000_000_000)?;
+            return Ok(Expr::Math(
+                '*',
+                Box::new(Expr::Measure(op, col)),
+                Box::new(Expr::Number(1e9 / ns as f64)),
+            ));
+        }
+        let technical = indicator::Indicator::parse(&op).is_some();
         let transform = transform::Kind::parse(&op);
         let unit = if transform.is_some_and(|kind| kind.time_unit()) && self.eat(",") {
             Some(self.string()?)
         } else {
             None
         };
-        let offset = if transform.is_some_and(|kind| kind.period()) {
+        let offset = if technical || transform.is_some_and(|kind| kind.period()) {
             self.expect(",")?;
             self.frame_size()?
         } else if matches!(op.as_str(), "lag" | "lead") && self.eat(",") {
@@ -212,13 +269,16 @@ impl Parser {
             ));
         }
         if !self.eat("over") {
-            if transform.is_some() {
+            if technical || transform.is_some() {
                 return Ok(Expr::Window(op, col, None, offset, unit));
             }
             return Ok(Expr::Measure(op, col));
         }
         let rolling = matches!(op.as_str(), "avg" | "sum");
-        if transform.is_none() && !rolling && !matches!(op.as_str(), "lag" | "lead" | "row_number")
+        if !technical
+            && transform.is_none()
+            && !rolling
+            && !matches!(op.as_str(), "lag" | "lead" | "row_number")
         {
             return Err("400 unsupported window function".into());
         }
@@ -369,32 +429,27 @@ impl Projection {
                     return Err("400 windows require raw samples".into());
                 }
                 let i = if op == "row_number" { 0 } else { r.index(col)? };
-                let transform = transform::Kind::parse(op)
-                    .map(|k| {
-                        transform::Transform::bind(
-                            k,
-                            r.plan.time.0,
-                            unit.as_deref(),
-                            k.period().then_some(*offset),
-                        )
-                    })
-                    .transpose()?;
-                if (math || transform.is_some() || op == "sum" || op == "avg")
-                    && !numeric(r.kind(i))
-                {
-                    return Err("400 numeric window required".into());
-                }
                 let key = partition.as_deref().map(|name| r.index(name)).transpose()?;
-                self.windows.push(Window {
-                    op: op.clone(),
-                    col: i,
+                self.windows.push(Window::new(
+                    op,
+                    i,
                     key,
-                    offset: *offset,
-                    transform,
-                });
+                    *offset,
+                    unit.as_deref(),
+                    r.plan.time.0,
+                    math,
+                    r.kind(i),
+                )?);
                 self.width + self.windows.len() - 1
             }
             Expr::Number(_) => return Ok(()),
+            Expr::Call(_, a, b) => {
+                self.bind(a, r, true)?;
+                if let Some(y) = b {
+                    self.bind(y, r, true)?;
+                }
+                return Ok(());
+            }
             Expr::Math(_, a, b) => {
                 self.bind(a, r, true)?;
                 return self.bind(b, r, true);
@@ -411,20 +466,62 @@ pub(super) struct Window {
     key: Option<usize>,
     offset: usize,
     transform: Option<transform::Transform>,
+    indicator: Option<indicator::Indicator>,
 }
 impl Window {
+    pub fn new(
+        op: &str,
+        col: usize,
+        key: Option<usize>,
+        offset: usize,
+        unit: Option<&str>,
+        ticks: i64,
+        math: bool,
+        kind: &str,
+    ) -> Result<Self> {
+        let transform = transform::Kind::parse(op)
+            .map(|k| transform::Transform::bind(k, ticks, unit, k.period().then_some(offset)))
+            .transpose()?;
+        let indicator = indicator::Indicator::parse(op);
+        if indicator.is_some() && offset == 0 {
+            return Err("400 expected positive indicator period".into());
+        }
+        if (math || indicator.is_some() || transform.is_some() || op == "sum" || op == "avg")
+            && !numeric(kind)
+        {
+            return Err("400 numeric window required".into());
+        }
+        Ok(Self {
+            op: op.into(),
+            col,
+            key,
+            offset,
+            transform,
+            indicator,
+        })
+    }
+    pub fn remap(&mut self, remap: impl Fn(usize) -> usize) {
+        self.col = remap(self.col);
+        self.key = self.key.map(remap);
+    }
     pub fn lag_history(&self) -> Option<usize> {
         (self.op == "lag" && self.key.is_none()).then_some(self.offset)
     }
     pub fn looks_ahead(&self) -> bool {
         self.op == "lead"
     }
-    pub fn apply(&self, rows: &mut [Value], r: &Relation<'_>, retained: &mut usize) -> Result<()> {
+    pub fn apply(
+        &self,
+        rows: &mut [Value],
+        r: &impl filters::PredicateSchema,
+        projection: &[usize],
+        retained: &mut usize,
+    ) -> Result<()> {
         let mut partitions = BTreeMap::new();
         let mut bytes = 0;
         for (i, row) in rows.iter().enumerate() {
             let key = if let Some(k) = self.key {
-                segments::cell(&row[k], r.kind(k))?
+                segments::cell(&row[k], r.kind(projection.get(k).copied().unwrap_or(k)))?
             } else {
                 None
             };
@@ -436,9 +533,12 @@ impl Window {
         }
         for ids in partitions.values() {
             let mut state = transform::State::default();
+            let mut technical = indicator::State::default();
             let (mut sum, mut count) = (0., 0usize);
             for (j, &i) in ids.iter().enumerate() {
-                let v = if let Some(spec) = self.transform {
+                let v = if let Some(kind) = self.indicator {
+                    technical.step(kind, self.offset, &rows[i][self.col])?
+                } else if let Some(spec) = self.transform {
                     state.step(spec, rows[i][0].as_i64().unwrap(), &rows[i][self.col])?
                 } else {
                     match self.op.as_str() {

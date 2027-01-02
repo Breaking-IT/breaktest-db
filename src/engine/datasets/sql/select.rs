@@ -6,10 +6,11 @@ use super::{
 
 #[cfg(feature = "run-sql")]
 mod run;
+mod series;
 #[cfg(feature = "run-sql")]
-pub(crate) use run::{run_sql, RunInput};
+pub(crate) use run::{RunInput, run_sql};
 
-fn duration(s: &str, ticks: i64) -> Result<i64> {
+pub(super) fn duration(s: &str, ticks: i64) -> Result<i64> {
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
     duration_parts(&s[..n], s[n..].trim(), ticks)
 }
@@ -111,6 +112,33 @@ impl Parser {
         let plan = rel.plan;
         let (mut q, filters) = self.conditions(&rel)?;
         let mut clauses = self.clauses(&items)?;
+        if series::needed(&items, false) {
+            if rel.join.is_some() {
+                return Err("400 ordered series require one table".into());
+            }
+            let series = series::Plan::new(items, &rel, &clauses, distinct, 100_000)?;
+            if explain {
+                return Ok(
+                    json!({"operation":"sql_series","request":q,"projection":series.columns}),
+                );
+            }
+            let rank = series.rank();
+            let mut raw = rel.raw(
+                &q,
+                &filters,
+                rank.map(|(_, n, _)| n),
+                rank.is_some_and(|(_, _, desc)| desc),
+                false,
+                false,
+                rank.map(|(i, _, _)| i),
+                &series.columns,
+            )?;
+            return series.finish(
+                std::mem::take(raw["rows"].as_array_mut().unwrap()),
+                &rel,
+                &clauses,
+            );
+        }
         // DISTINCT shares the bounded native tuple map and its exact NULL
         // key. COUNT(DISTINCT x) excludes that key before computing the count.
         let count_distinct =
@@ -398,7 +426,7 @@ impl Parser {
         }
         let mut retained = 0;
         for window in &proj.windows {
-            window.apply(rows, &rel, &mut retained)?;
+            window.apply(rows, &rel, &[], &mut retained)?;
         }
         if let Some((i, op, rhs)) = &having {
             project(rows, &items, simple)?;
@@ -578,8 +606,10 @@ fn tagged_range(plan: &Plan, filters: &[Filter], measures: &Value) -> bool {
     measures.as_array().is_some_and(|metrics| {
         metrics.iter().all(|m| {
             (m[0] == "count" && m[1] == "*")
-                || (matches!(m[0].as_str(), Some("count" | "avg" | "sum" | "min" | "max" | "median" | "percentile"))
-                    && m[1].as_str() == Some(name.as_str()))
+                || (matches!(
+                    m[0].as_str(),
+                    Some("count" | "avg" | "sum" | "min" | "max" | "median" | "percentile")
+                ) && m[1].as_str() == Some(name.as_str()))
         })
     })
 }
@@ -833,6 +863,36 @@ fn project(rows: &mut [Value], items: &[Item], simple: bool) -> Result<()> {
                     .collect::<Result<_>>()?
             };
         }
+    }
+    Ok(())
+}
+
+// Only leaves reach the scanner. Repeated measures share a slot even across expressions.
+fn bind(
+    e: &mut Expr,
+    math: bool,
+    resolve: &mut impl FnMut(Expr, bool) -> Result<usize>,
+) -> Result<()> {
+    match e {
+        Expr::Number(_) => (),
+        Expr::Call(_, a, b) => {
+            bind(a, true, resolve)?;
+            if let Some(b) = b {
+                bind(b, true, resolve)?;
+            }
+        }
+        Expr::Math(_, a, b) => {
+            bind(a, true, resolve)?;
+            bind(b, true, resolve)?;
+        }
+        Expr::ScaledSum(name, n) => {
+            let i = resolve(Expr::Measure("sum".into(), std::mem::take(name)), true)?;
+            *e = Expr::Math('*', Box::new(Expr::Slot(i)), Box::new(Expr::Number(*n)));
+        }
+        Expr::Measure(op, col) if op == "median" => {
+            *e = Expr::Slot(resolve(Expr::Percentile(std::mem::take(col), 0.5), true)?);
+        }
+        _ => *e = Expr::Slot(resolve(std::mem::replace(e, Expr::Star), math)?),
     }
     Ok(())
 }

@@ -1741,13 +1741,30 @@ async function openBuilder() {
   source.append(icon('table'), el('strong', table), el('span', null, 'spacer'), el('span', db.value))
   const measure = select('Show', choices(numbers.length ? measures : measures.slice(0, 2)), saved?.measure)
   const field = select('Column', [])
-  const interval = select('Interval', choices(buckets), saved?.bucket || '1d')
+  const interval = select('Time buckets', [['', 'No time buckets'], ...choices(buckets)], saved?.bucket ?? '')
+  const dimension = select('Group by', [['', 'All rows'], ...choices(names.filter(n => n !== 'time' && !['json','binary'].includes(fieldTypes.get(n))))], saved?.groupBy || '')
+  const decimals = select('Decimals', [['', 'Full precision'], ...choices(['0','1','2','3','4','5','6'])], saved?.decimals ?? '')
+  const sortBy = select('Sort by', [])
+  const metrics = el('div', null, 'builder-measures')
+  const additional = new Map()
+  for (const name of measures.slice(1)) {
+    const chip = button(name, () => {
+      if (additional.has(name)) additional.delete(name)
+      else additional.set(name, true)
+      refreshMetrics()
+      update()
+    })
+    chip.dataset.metric = name
+    metrics.append(chip)
+  }
+  for (const name of saved?.extra || []) additional.set(name, true)
+  let original = saved?.original
   const order = select(
-    'Time order',
+    'Direction',
     [
       ...(saved?.order === '' ? [['', 'Default order']] : []),
-      ['DESC', 'Newest first'],
-      ['ASC', 'Oldest first'],
+      ['DESC', 'Descending'],
+      ['ASC', 'Ascending'],
     ],
     saved?.order,
   )
@@ -1760,23 +1777,71 @@ async function openBuilder() {
   limit.placeholder = limit.required ? '1–10,000' : 'No limit'
   const setup = el('div', null, 'builder-line')
   const columnLabel = labeled('Column', field)
-  const intervalLabel = labeled('Interval', interval)
-  setup.append(labeled('Show', measure), columnLabel, intervalLabel)
+  setup.append(labeled('Show', measure), columnLabel)
+  const breakdown = el('div', null, 'builder-line')
+  breakdown.append(labeled('Group by', dimension), labeled('Time buckets', interval), labeled('Decimals', decimals))
+  const sort = el('div', null, 'builder-line')
+  const sortLabel = labeled('Sort by', sortBy)
+  const direction = labeled('Direction', order)
+  sort.append(sortLabel, direction, labeled('Limit', limit))
+  const more = el('div', 'Include measures', 'builder-heading')
+  const controls = el('div', null, 'builder-aggregates')
+  controls.append(more, metrics, breakdown)
+  function refreshMetrics(preferredSort = sortBy.value) {
+    const raw = measure.value === 'Rows'
+    controls.hidden = raw
+    additional.delete(measure.value)
+    for (const chip of metrics.children) {
+      const name = chip.dataset.metric
+      chip.disabled = name === measure.value || (name !== 'Count' && !numbers.length)
+      chip.setAttribute('aria-pressed', String(name === measure.value || additional.has(name)))
+    }
+    columnLabel.hidden = !raw && measure.value === 'Count' && !additional.size
+    const keys = [...(interval.value ? [['bucket', 'Time bucket']] : []),
+      ...choices([measure.value, ...additional.keys()]), ...(dimension.value ? [['group', dimension.value]] : [])]
+    options(sortBy, keys, keys.some(([k]) => k === preferredSort) ? preferredSort : keys[0][0])
+    sortLabel.hidden = raw || (!dimension.value && !interval.value)
+    direction.hidden = !!original || (!raw && sortLabel.hidden)
+  }
   function showFields(preferred) {
     const raw = measure.value === 'Rows'
-    columnLabel.hidden = measure.value === 'Count'
-    intervalLabel.hidden = raw
     const list = raw ? [['', 'All columns'], ...choices(names)] : choices(numbers)
-    options(field, list, list.some(([v]) => v === preferred) ? preferred : list[0]?.[0])
+    const fallback = !raw && numbers.includes('response_time') ? 'response_time' : list[0]?.[0]
+    options(field, list, list.some(([v]) => v === preferred) ? preferred : fallback)
+    refreshMetrics()
   }
   showFields(saved?.field)
+  refreshMetrics(saved?.sortBy)
   measure.onchange = () => {
     showFields(field.value)
+    refreshMetrics(interval.value ? 'bucket' : measure.value)
     update()
   }
-  const sort = el('div', null, 'builder-line')
-  if (!saved?.original) sort.append(labeled('Time order', order))
-  sort.append(labeled('Limit', limit))
+  interval.onchange = () => { refreshMetrics(interval.value ? 'bucket' : measure.value); update() }
+  dimension.onchange = () => { refreshMetrics(); update() }
+  const presets = el('div', null, 'builder-heading')
+  const preset = (label, key) => button(label, () => {
+    original = undefined
+    presets.hidden = false
+    setup.hidden = false
+    keep.hidden = true
+    measure.value = numbers.length ? 'Average' : 'Count'
+    additional.clear()
+    if (numbers.length) { additional.set('Count', true); additional.set('P95', true) }
+    dimension.value = key
+    interval.value = ''
+    decimals.value = '2'
+    order.value = 'DESC'
+    showFields(numbers.includes('response_time') ? 'response_time' : field.value)
+    refreshMetrics(numbers.length ? 'P95' : 'Count')
+    update()
+  })
+  const suggested = ['sampler_name', 'transaction_name', 'measurement', 'host', 'name'].filter(n => names.includes(n))
+  for (const key of suggested.slice(0, 3)) presets.append(preset('By ' + key.replace('_name',''), key))
+  const keep = el('div', null, 'builder-heading')
+  keep.append(el('span', 'Keeping your SELECT, grouping and order.'), preset('Replace with aggregation', suggested[0] || ''))
+  setup.hidden = presets.hidden = !!original
+  keep.hidden = !original
   const picker = datePicker(saved?.range, update)
   const group = el('div', null, 'builder-filters')
   const heading = el('div', null, 'builder-heading')
@@ -1807,7 +1872,11 @@ async function openBuilder() {
   const predicates = []
   const recipe = () => ({
     table,
-    original: saved?.original,
+    original,
+    groupBy: dimension.value,
+    decimals: decimals.value,
+    extra: [...additional.keys()],
+    sortBy: sortBy.value,
     fixed: saved?.fixed,
     measure: measure.value,
     field: field.value,
@@ -1990,8 +2059,7 @@ async function openBuilder() {
   panel.append(source)
   if (!canEdit)
     panel.append(el('span', 'This SQL cannot be edited in the builder. A new tab keeps your current query intact.'))
-  if (saved?.original) panel.append(el('span', 'Keeping the current SELECT and any grouping and ordering. Edit these in SQL.'))
-  else panel.append(setup)
+  panel.append(keep, presets, setup, controls)
   panel.append(picker.box, heading)
   if (saved?.fixed?.length)
     panel.append(el('span', 'Conditions kept from SQL'), el('pre', saved.fixed.join('\nAND '), 'builder-preview'))

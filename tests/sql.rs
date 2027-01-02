@@ -386,6 +386,14 @@ fn limit_across_out_of_order_batches_above_raw_cap() {
         sql(&db, "select v from t order by time desc limit 2")["rows"],
         json!([[100001], [100000]])
     );
+    assert_eq!(
+        sql(&db, "SELECT TOP(v,2) FROM t")["rows"],
+        json!([[100001],[100000]])
+    );
+    assert_eq!(
+        sql(&db, "SELECT BOTTOM(v,2) FROM t WHERE v>=0")["rows"],
+        json!([[0],[1]])
+    );
     // Extended reads must filter before LIMIT and accumulate across more
     // than the raw response cap, even when generations arrive out of order.
     assert_eq!(
@@ -1560,4 +1568,164 @@ fn descending_last_preserves_sparse_groups_and_physical_ties() {
     let result = db.admin(path, &scalar).unwrap();
     assert_eq!(result["rows"], json!([[0, "latest", 5]]));
     assert_eq!(result["plan"]["raw_blocks"], 1);
+}
+
+#[test]
+fn shared_scalar_expressions() {
+    let dir = Temp::new("shared-math");
+    let db = dir.open(false);
+    metrics(&db);
+    assert_eq!(
+        sql(
+            &db,
+            "SELECT host, ROUND(AVG(v),2) AS mean, ROUND(P95(v),2) AS p FROM samples GROUP BY host ORDER BY p DESC"
+        )["rows"],
+        json!([["api", 25.0, 38.5], ["db", 25.0, 29.5]])
+    );
+    assert_eq!(
+        sql(
+            &db,
+            "SELECT ROUND(v / 3, 2), TRUNC(ratio,0), ABS(v - 20) FROM samples ORDER BY time LIMIT 2"
+        )["rows"],
+        json!([[3.33, 1.0, 10.0], [null, null, null]])
+    );
+    for (f, n) in [
+        ("ABS(-2)", 2.),
+        ("ACOS(1)", 0.),
+        ("ASIN(0)", 0.),
+        ("ATAN(0)", 0.),
+        ("ATAN2(0,1)", 0.),
+        ("CEIL(2.1)", 3.),
+        ("COS(0)", 1.),
+        ("EXP(0)", 1.),
+        ("FLOOR(-1.1)", -2.),
+        ("LN(1)", 0.),
+        ("LOG(9,3)", 2.),
+        ("LOG2(8)", 3.),
+        ("LOG10(100)", 2.),
+        ("POW(2,3)", 8.),
+        ("ROUND(-2.5)", -3.),
+        ("SIN(0)", 0.),
+        ("SQRT(9)", 3.),
+        ("TAN(0)", 0.),
+        ("TRUNC(-15,-1)", -10.),
+    ] {
+        assert_eq!(
+            sql(&db, &format!("SELECT {f} FROM samples LIMIT 1"))["rows"],
+            json!([[n]]),
+            "{f}"
+        );
+    }
+    for f in [
+        "ROUND(host,2)",
+        "ROUND(v,1.2)",
+        "LOG(v)",
+        "SQRT(-1)",
+        "ROUND(v,16)",
+        "SIN(v,1)",
+        "EXP(1000)",
+        "AVG(AVG(v))",
+    ] {
+        invalid(&db, &format!("SELECT {f} FROM samples"));
+    }
+}
+
+#[test]
+fn ordered_series_catalog() {
+    let dir = Temp::new("ordered-series");
+    let db = dir.open(false);
+    metrics(&db);
+    sql(&db, "CREATE TABLE curve (time TIMESTAMP_MS, v INT, k TEXT)");
+    sql(
+        &db,
+        "INSERT INTO curve VALUES (1000,2,'a'),(0,1,'a'),(2000,3,'b'),(3000,4,'b')",
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            sql(&db, "SELECT k,TOP(v,2) FROM curve WHERE v>1")["rows"],
+            json!([["b", 4], ["b", 3]])
+        );
+        assert_eq!(
+            sql(
+                &db,
+                "SELECT k,MODE(v) AS m,ROUND(AVG(v),2) AS a FROM curve WHERE v>0 GROUP BY k ORDER BY k"
+            )["rows"],
+            json!([["a", 1, 1.5], ["b", 3, 3.5]])
+        );
+        assert_eq!(
+            sql(&db, "SELECT time, TOP(v,2), k FROM curve")["rows"],
+            json!([[3000, 4, "b"], [2000, 3, "b"]])
+        );
+        assert_eq!(
+            sql(&db, "SELECT k, BOTTOM(v,1) FROM curve GROUP BY k")["rows"],
+            json!([["a", 1], ["b", 3]])
+        );
+        assert_eq!(
+            sql(&db, "SELECT SAMPLE(v,2) FROM curve")["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            sql(
+                &db,
+                "SELECT MODE(k), INTEGRAL(v), ROUND(INTEGRAL(v,'1ms'),0), COUNT(*) FROM curve"
+            )["rows"],
+            json!([["a", 7.5, 7500.0, 4]])
+        );
+        assert_eq!(
+            sql(
+                &db,
+                "SELECT time_bucket('2s',time) AS t, INTEGRAL(v) AS area, MODE(k) FROM curve GROUP BY t ORDER BY t"
+            )["rows"],
+            json!([[0, 1.5, "a"], [2000, 3.5, "b"]])
+        );
+        assert_eq!(
+            sql(
+                &db,
+                "SELECT time, ROUND(HOLT_WINTERS(v,2,0),3) AS forecast FROM curve"
+            )["rows"],
+            json!([[4000, 5.0], [5000, 6.0]])
+        );
+        assert_eq!(
+            sql(
+                &db,
+                "SELECT ROUND(RELATIVE_STRENGTH_INDEX(v,2),2) AS r, KAUFMANS_EFFICIENCY_RATIO(v,2), CHANDE_MOMENTUM_OSCILLATOR(v,2) FROM curve ORDER BY time DESC LIMIT 1"
+            )["rows"],
+            json!([[100.0, 1.0, 100.0]])
+        );
+        for f in [
+            "double_exponential_moving_average",
+            "triple_exponential_moving_average",
+            "triple_exponential_derivative",
+            "kaufmans_adaptive_moving_average",
+        ] {
+            let r = sql(
+                &db,
+                &format!("SELECT {f}(v,2) OVER(PARTITION BY k ORDER BY time) FROM curve"),
+            );
+            assert_eq!(r["rows"].as_array().unwrap().len(), 4);
+        }
+        invalid(&db, "SELECT HOLT_WINTERS(v,3,4) FROM curve");
+        invalid(&db, "SELECT TOP(v,0) FROM curve");
+        invalid(&db, "SELECT TOP(v,2),COUNT(*) FROM curve");
+        invalid(&db, "SELECT MODE(v),k FROM curve");
+        invalid(&db, "SELECT RELATIVE_STRENGTH_INDEX(v,0) FROM curve");
+        db.admin("/datasets/demo/tables/curve/flush", &json!({}))
+            .unwrap();
+    }
+}
+
+#[path = "support/sql_functions.rs"]
+mod sql_functions;
+
+#[test]
+fn shared_function_catalog() {
+    let dir = Temp::new("function-catalog");
+    let db = dir.open(false);
+    sql(&db, "CREATE DATABASE demo");
+    sql(&db, "CREATE TABLE readings(time TIMESTAMP_US, v INT)");
+    sql(&db, "INSERT INTO readings VALUES(2,900),(1,12)");
+    sql_functions::catalog("readings", "v", |q| sql(&db, q)["rows"].take());
 }

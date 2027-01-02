@@ -185,6 +185,14 @@ ORDER BY time DESC
 LIMIT 1000;
 ```
 
+### Group and compare
+
+In the development build, select **requests_raw** and choose **Build query → By sampler**. Studio selects request count, average and P95 for response time, grouped by sampler and ranked by P95 with two decimal places. Choose **By transaction** for a transaction breakdown. On datasets, shortcuts appear for common fields such as host or measurement.
+
+Choose a primary measure under **Show** and toggle additional measures on the same numeric column. Count includes all matching rows. Use **Group by** for a dimension and **Time buckets** for a trend. Either can be omitted. Omitting both gives a single summary. Set **Sort by**, **Direction** and **Limit** to rank groups. Select **Full precision** to leave values unrounded. Inspect the preview before applying. For a custom SELECT, **Replace with aggregation** keeps compatible filters and replaces the projection, grouping and sort in the preview.
+
+See the [shared function reference](sql-function-audit.md) for formulas, supported syntax and bounds. A remote server must support the generated SQL.
+
 Reopening the builder restores its previous choices if the SQL is unchanged. After manual edits Studio reads the current SQL again. For subsecond boundaries, use a `time` filter with an ISO timestamp or integer ticks in the column's unit.
 
 ## Profile a SELECT
@@ -196,7 +204,7 @@ For aggregates with native access, Studio sends the explained request with profi
 When a native aggregate excludes blocks using a text condition, the profile
 shows **Skipped by text filter** alongside **Raw blocks**. For example, run
 `SELECT AVG(value) FROM readings WHERE name = 'PV-Sum'`, then profile it.
-The first run can build [block dictionaries](datasets.md#text-block-skipping)
+The first run can build [block dictionaries](datasets.md#block-encoding)
 that later reads reuse.
 
 ## Resource use

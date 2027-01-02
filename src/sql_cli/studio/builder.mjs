@@ -44,7 +44,7 @@ export function valueLookup(run) {
   }
 }
 export const numeric = (type) => /^(?:u?int(?:16|32|64)|float(?:32|64))$/.test(type)
-export const buckets = ['1s', '1m', '5m', '15m', '1h', '1d']
+export const buckets = ['1s', '5s', '10s', '30s', '1m', '5m', '15m', '1h', '1d']
 export const measures = ['Rows', 'Count', 'Average', 'Minimum', 'Maximum', 'Sum', 'P50', 'P90', 'P95', 'P99']
 export function sampleValues(rows, column, limit = 32) {
   const items = new Set()
@@ -235,29 +235,46 @@ export function valueSQL(type, text) {
   throw Error('Enter a valid ' + type + ' value.')
 }
 
-export function buildQuery(table, schema, { measure, field, bucket, filters, order, limit, range, original, fixed = [] }) {
+export function buildQuery(table, schema, { measure, field, bucket, filters, order, limit, range, original, fixed = [], groupBy = '', extra = [], sortBy = '', decimals = '' }) {
   const types = new Map(schema.map(([name, type]) => [name, type]))
   if (limit !== '' && (!/^[1-9]\d*$/.test(limit) || Number(limit) > 10000)) throw Error('Choose a limit from 1 to 10,000.')
   if (!['', 'ASC', 'DESC'].includes(order) || !measures.includes(measure))
     throw Error('Choose a query type and time order.')
   const grouped = measure !== 'Rows'
   let select = '*'
+  const groups = []
+  let sort = 'time'
   if (grouped) {
-    if (!buckets.includes(bucket)) throw Error('Choose a time interval.')
-    const percentile = measure.startsWith('P')
-    const fn = percentile ? 'PERCENTILE' : { Count: 'COUNT', Average: 'AVG', Minimum: 'MIN', Maximum: 'MAX', Sum: 'SUM' }[measure]
-    if (fn !== 'COUNT' && !numeric(types.get(field))) throw Error('Choose a numeric column.')
-    select =
-      'time_bucket(' +
-      literal(bucket) +
-      ', time) AS bucket,\n       ' +
-      fn +
-      '(' +
-      (fn === 'COUNT' ? '*' : identifier(field)) +
-      (percentile ? ', 0.' + measure.slice(1) : '') +
-      ') AS ' +
-      measure.toLowerCase() +
-      '_value'
+    const columns = []
+    const aliases = new Map()
+    if (bucket !== '') {
+      if (!buckets.includes(bucket)) throw Error('Choose a time interval.')
+      columns.push("time_bucket(" + literal(bucket) + ", time) AS bucket")
+      groups.push('bucket')
+    }
+    if (groupBy) {
+      if (!types.has(groupBy) || groupBy === 'time' || groupBy === 'bucket' && bucket)
+        throw Error('Choose a valid grouping column.')
+      columns.push(identifier(groupBy))
+      groups.push(identifier(groupBy))
+    }
+    if (decimals !== '' && !/^[0-9]$/.test(decimals)) throw Error('Choose a valid precision.')
+    for (const metric of [measure, ...extra]) {
+      if (!measures.includes(metric) || metric === 'Rows' || aliases.has(metric)) throw Error('Choose distinct measures.')
+      const percentile = metric.startsWith('P')
+      const fn = percentile ? 'PERCENTILE' : { Count: 'COUNT', Average: 'AVG', Minimum: 'MIN', Maximum: 'MAX', Sum: 'SUM' }[metric]
+      if (fn !== 'COUNT' && !numeric(types.get(field))) throw Error('Choose a numeric column.')
+      const col = fn === 'COUNT' ? '*' : identifier(field)
+      let expr = fn + '(' + col + (percentile ? ', 0.' + metric.slice(1) : '') + ')'
+      if (decimals !== '' && metric !== 'Count') expr = 'ROUND(' + expr + ', ' + decimals + ')'
+      const alias = metric.toLowerCase() + '_value'
+      if (groupBy === alias) throw Error('Choose another grouping column to avoid a duplicate alias.')
+      aliases.set(metric, alias)
+      columns.push(expr + ' AS ' + alias)
+    }
+    select = columns.join(',\n       ')
+    sort = !groups.length ? '' : sortBy === 'group' && groupBy ? identifier(groupBy)
+      : aliases.get(sortBy) || (bucket ? 'bucket' : groupBy ? aliases.get(measure) : '')
   } else if (field) {
     if (!types.has(field)) throw Error('Choose a column.')
     select = field === 'time' ? 'time' : 'time, ' + identifier(field)
@@ -273,8 +290,8 @@ export function buildQuery(table, schema, { measure, field, bucket, filters, ord
   const lines = ['SELECT ' + (original?.select ?? select), 'FROM ' + identifier(table)]
   if (tests.length) lines.push('WHERE ' + tests.join('\n  AND '))
   if (original?.tail) lines.push(original.tail)
-  if (grouped) lines.push('GROUP BY bucket')
-  if (order) lines.push('ORDER BY ' + (grouped ? 'bucket' : 'time') + ' ' + order)
+  if (groups.length) lines.push('GROUP BY ' + groups.join(', '))
+  if (order && sort) lines.push('ORDER BY ' + sort + ' ' + order)
   if (limit) lines.push('LIMIT ' + limit)
   const query = lines.join('\n') + ';'
   if (new TextEncoder().encode(query).length > 16384)

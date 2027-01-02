@@ -7,6 +7,8 @@ use sqlparser::{
     tokenizer::{Token, Tokenizer},
 };
 mod expr;
+mod math;
+mod indicator;
 mod filters;
 #[cfg(feature = "influx-native")]
 mod influx;

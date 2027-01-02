@@ -230,3 +230,19 @@ test('rolling time windows compose with cell filters and preserve SQL precedence
   assert.ok(filtered.includes("INTERVAL '24 hours'"))
   assert.ok(filtered.includes(`AND "measurement" = 'Temperature' ORDER BY time LIMIT 20;`))
 })
+
+test('combine grouped aggregates with rounding and ranking independently of time', () => {
+  const shape = { measure:'Average', field:'value', extra:['Count','P95'], groupBy:'measurement', bucket:'', sortBy:'P95', decimals:'2' }
+  assert.equal(make([],shape), `SELECT "measurement",
+       ROUND(AVG("value"), 2) AS average_value,
+       COUNT(*) AS count_value,
+       ROUND(PERCENTILE("value", 0.95), 2) AS p95_value
+FROM "readings"
+GROUP BY "measurement"
+ORDER BY p95_value DESC
+LIMIT 1000;`)
+  assert.ok(make([], {...shape,bucket:'5s',sortBy:'bucket'}).includes('GROUP BY bucket, "measurement"\nORDER BY bucket DESC'))
+  assert.ok(!make([], {...shape, groupBy:''}).match(/GROUP BY|ORDER BY/))
+  for (const bad of [{groupBy:'x'}, {decimals:'2)'},{extra:['Average']},{extra:['Bad']}])
+    assert.throws(() => make([], {...shape,...bad}))
+})

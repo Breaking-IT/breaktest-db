@@ -1,5 +1,7 @@
 # SQL and the database shell
 
+[Native SQL functions and InfluxDB 1.8 differences](sql-function-audit.md) (development branch)
+
 [Find an interface, route or function](query-reference.md) · [Migrate InfluxDB 1.8](influx-18-migration.md)
 
 Use SQL for generic time series. A database can be an existing JSON dataset or a new collection of tables. The same engine handles SQL, JSON and embedded reads. Performance runs, host metrics and synthetic monitoring retain their [dedicated routes](queries.md).

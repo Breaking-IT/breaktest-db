@@ -192,8 +192,64 @@ fn populated_run_survives_embedded_reopen() {
 }
 
 #[cfg(feature = "run-sql")]
+#[path = "support/sql_functions.rs"]
+mod sql_functions;
+
+#[cfg(feature = "run-sql")]
 fn check_run_sql(db: &Embedded) {
     let sql = |q: &str| db.admin("/runs/example/sql", &json!({"sql":q})).unwrap()["rows"].clone();
+    let all = db.admin("/runs/example/sql", &json!({"sql":"SELECT * FROM requests_raw ORDER BY time DESC LIMIT 1"})).unwrap();
+    let names = all["columns"].as_array().unwrap();
+    assert_eq!(names.len(), all["rows"][0].as_array().unwrap().len());
+    for (name, value) in [("response_time", json!(900)), ("sampler_name", json!("GET")), ("time", json!(946684800000002_i64))] {
+        assert_eq!(all["rows"][0][names.iter().position(|c| c==name).unwrap()], value);
+    }
+    sql_functions::catalog("requests_raw", "response_time", sql);
+    assert_eq!(
+        sql(
+            "SELECT first(response_time),last(response_time),mode(sampler_name),round(stddev(response_time),2) as sd, round(integral(response_time,'1us'),2) AS area FROM requests_raw"
+        ),
+        json!([[12, 900, "GET", 627.91, 456.0]])
+    );
+    assert_eq!(
+        sql("SELECT DISTINCT sampler_name FROM requests_raw"),
+        json!([["GET"]])
+    );
+    assert_eq!(
+        sql("SELECT top(response_time,1) FROM requests_raw"),
+        json!([[900]])
+    );
+    assert_eq!(
+        sql(
+            "SELECT difference(response_time), moving_average(response_time,2),relative_strength_index(response_time,1) FROM requests_raw"
+        ),
+        json!([[null, null, null], [888.0, 456.0, 100.0]])
+    );
+    assert_eq!(
+        sql("SELECT ROUND(HOLT_WINTERS(response_time,1,0),0) FROM requests_raw"),
+        json!([[1788.0]])
+    );
+    assert_eq!(
+        sql("SELECT count(distinct(sampler_name)) FROM requests_raw"),
+        json!([[1]])
+    );
+    assert_eq!(
+        sql("SELECT difference(response_time) FROM requests_raw ORDER BY time DESC LIMIT 1"),
+        json!([[888.0]])
+    );
+    let wrapped = db.admin("/runs/example/sql", &json!({"sql":"SELECT ROUND(AVG(response_time)/1000,2) AS seconds, SPREAD(response_time) FROM requests_raw"})).unwrap();
+    assert_eq!(wrapped["plan"]["source"], "aggregate_state");
+    assert_eq!(wrapped["rows"], json!([[0.46, 888]]));
+    assert_eq!(
+        sql(
+            "SELECT transaction_name, COUNT(*) AS requests, ROUND(AVG(response_time),2) AS avg_ms, ROUND(P95(response_time),2) AS p95_ms FROM requests_raw GROUP BY transaction_name ORDER BY p95_ms DESC"
+        ),
+        json!([["visit", 2, 456.0, 855.6]])
+    );
+    assert_eq!(
+        sql("SELECT ROUND(AVG(response_time),2) FROM requests_raw WHERE sampler_name='absent'"),
+        json!([[null]])
+    );
     let query = "SELECT time_bucket('1s', time) AS t, count(*), count(response_time), sum(response_time), avg(response_time), min(response_time), max(response_time) FROM requests_raw";
     let result = db
         .admin(

@@ -1,5 +1,7 @@
 # Query reference for 0.7.0
 
+[Native SQL functions and InfluxDB 1.8 differences](sql-function-audit.md) (development branch)
+
 ## Choose an interface
 
 | Task | Entry point | Details |

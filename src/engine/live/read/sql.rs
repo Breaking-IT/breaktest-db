@@ -300,7 +300,12 @@ impl State {
                             return true;
                         };
                         for (&(i, _), value) in labels.iter().zip(series) {
-                            row[i].clone_from(value);
+                            // The row is scratch space. Reuse label capacity across
+                            // samples instead of allocating every dictionary value.
+                            match (&mut row[i], value) {
+                                (Value::String(dst), Value::String(src)) => dst.clone_from(src),
+                                (dst, src) => dst.clone_from(src),
+                            }
                         }
                     }
                     for &(i, j) in &numeric {

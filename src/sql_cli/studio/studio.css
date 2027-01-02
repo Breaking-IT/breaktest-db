@@ -1598,3 +1598,26 @@ dialog:has(.builder) {
   border: 2px solid transparent;
   background-clip: content-box;
 }
+.builder-aggregates {
+  display: grid;
+  gap: 12px;
+}
+.builder-measures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.builder-measures button {
+  font-size: 12px;
+  padding: 4px 8px;
+  height: 28px;
+}
+.builder-measures button[aria-pressed=true] {
+  border-color: var(--accent);
+  color: var(--accent);
+  opacity: 1;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.builder-heading:empty {
+  display: none;
+}

@@ -459,16 +459,18 @@ fn projection(items: Vec<expr::Item>, resolve: impl Fn(&str) -> Result<u32>) -> 
         let ty = match item.expr {
             Expr::Column(c) => resolve(&c)?,
             Expr::Bucket(..) => INT8,
+            Expr::Selector(_, c, _) => resolve(&c)?,
+            Expr::Forecast(..) => FLOAT8,
             Expr::Measure(op, c) => match op.as_str() {
                 "count" | "count_distinct" | "min_time" | "max_time" | "first_time" | "last_time" => INT8,
-                "avg" | "rate" | "median" | "variance" | "var_samp" | "var_pop"
+                "integral" | "avg" | "rate" | "median" | "variance" | "var_samp" | "var_pop"
                 | "stddev" | "stddev_samp" | "stddev_pop" => FLOAT8,
                 "sum" | "delta" => match resolve(&c)? {
                     FLOAT8 | FLOAT4 => FLOAT8,
                     TEXT => TEXT,
                     _ => INT8,
                 },
-                "first" | "last" | "min" | "max" => resolve(&c)?,
+                "mode" | "first" | "last" | "min" | "max" => resolve(&c)?,
                 _ => return Err("unsupported measure".into()),
             },
             Expr::Window(op, c, ..) => match op.as_str() {
@@ -476,7 +478,7 @@ fn projection(items: Vec<expr::Item>, resolve: impl Fn(&str) -> Result<u32>) -> 
                 "lag" | "lead" => resolve(&c)?,
                 _ => FLOAT8,
             },
-            Expr::Math(..) | Expr::Number(_) | Expr::ScaledSum(..) | Expr::Percentile(..) => FLOAT8,
+            Expr::Call(..) | Expr::Math(..) | Expr::Number(_) | Expr::ScaledSum(..) | Expr::Percentile(..) => FLOAT8,
             _ => return Err("invalid projection".into()),
         };
         columns.push((item.label, ty));

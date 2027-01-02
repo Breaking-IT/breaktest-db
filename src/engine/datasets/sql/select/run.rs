@@ -54,6 +54,7 @@ struct Group {
     histograms: Vec<Hist>,
 }
 
+#[derive(PartialEq)]
 enum Output {
     Bucket,
     Percentile(usize, f64),
@@ -122,6 +123,7 @@ pub(crate) fn run_sql(
     }
     let explain = p.eat("explain");
     p.expect("select")?;
+    let distinct = p.eat("distinct");
     let mut items = p.list(Parser::item)?;
     p.expect("from")?;
     let s = schema(&p.name()?)?;
@@ -145,6 +147,74 @@ pub(crate) fn run_sql(
                 label: col.name.clone(),
             })
             .collect();
+    }
+    if distinct || series::needed(&items, true) {
+        let plan = series::Plan::new(items, &s, &c, distinct, 10_000)?;
+        let mut needed = vec![false; cols.len()];
+        for &i in &plan.columns {
+            needed[i] = true;
+        }
+        for f in &predicates {
+            dependencies(f, &mut needed);
+        }
+        let columns: Vec<_> = cols
+            .iter()
+            .zip(needed)
+            .filter(|(_, yes)| *yes)
+            .map(|(c, _)| &c.name)
+            .collect();
+        let start = (bounds["start"].as_i64().unwrap() - EPOCH).max(0);
+        let end = (bounds["end"].as_i64().unwrap() - EPOCH).max(0);
+        let q = json!({"table":s.table(),"start_us":start,"end_us":end,"columns":columns});
+        if explain {
+            return Ok(json!({"operation":"run_series","request":q}));
+        }
+        let mut ranked = plan
+            .rank()
+            .map(|(i, n, desc)| relation::RawRows::bounded(n, Some(i), desc));
+        let mut matched = 0usize;
+        let mut rows = vec![];
+        let mut bytes = 0;
+        let mut scanned = 0;
+        if start < end {
+            scan(&q, &mut |input| {
+                let RunInput::Row(row) = input else {
+                    return Err("409 expected raw series".into());
+                };
+                scanned += 1;
+                if scanned % 4096 == 0 {
+                    memory::admit("/query")?;
+                }
+                row[0] = Value::from(row[0].as_i64().ok_or("409 invalid run time")? + EPOCH);
+                if predicates.iter().all(|f| f.matches(row)) {
+                    matched += 1;
+                    if let Some(heap) = &mut ranked {
+                        let projected = plan.columns.iter().map(|&i| row[i].clone()).collect();
+                        heap.accept(Cow::Owned(projected), 0, &[])?;
+                        return Ok(true);
+                    }
+                    bytes += plan
+                        .columns
+                        .iter()
+                        .map(|&i| size_of::<Value>() + relation::payload(&row[i]))
+                        .sum::<usize>();
+                    if rows.len() >= 100_000 || bytes > 8 << 20 {
+                        return Err("413 narrow run series time range".into());
+                    }
+                    rows.push(Value::Array(
+                        plan.columns.iter().map(|&i| row[i].clone()).collect(),
+                    ));
+                }
+                Ok(true)
+            })?;
+        }
+        if let Some(heap) = ranked {
+            rows = heap.into_rows().into_iter().map(Value::Array).collect()
+        }
+        let mut result = plan.finish(rows, &s, &c)?;
+        result["plan"] =
+            json!({"scanned_rows":scanned,"matched_rows":matched,"source":"ordered_series"});
+        return Ok(result);
     }
     let mut groups = c.groups.clone();
     let mut bucket = None;
@@ -186,54 +256,81 @@ pub(crate) fn run_sql(
     }
     let mut output = vec![];
     let mut labels = vec![];
-    for item in items {
+    for item in &mut items {
         if labels.contains(&item.label) {
             return Err("400 use unique column aliases".into());
         }
-        labels.push(item.label);
-        output.push(match item.expr {
-            Expr::Bucket(..) => Output::Bucket,
-            Expr::Percentile(name, fraction) => {
-                let i = s.index(&name)?;
-                if s.kind(i) != "integer" {
-                    return Err("400 run percentiles require an integer column".into());
-                }
-                needed[i] = true;
-                let slot = hist_columns
-                    .iter()
-                    .position(|&n| n == i)
-                    .unwrap_or_else(|| {
-                        hist_columns.push(i);
-                        hist_columns.len() - 1
-                    });
-                Output::Percentile(slot, fraction)
-            }
-            Expr::Column(name) => {
-                let i = s.index(&name)?;
-                if aggregate && grouped != Some(i) {
-                    return Err("400 expected grouped column".into());
-                }
-                needed[i] = true;
-                Output::Key(i)
-            }
-            Expr::Measure(op, name)
-                if matches!(op.as_str(), "count" | "sum" | "avg" | "min" | "max") =>
-            {
-                let index = if op == "count" && name == "*" {
-                    None
-                } else {
+        labels.push(std::mem::take(&mut item.label));
+        bind(&mut item.expr, false, &mut |leaf, math| {
+            let out = match leaf {
+                Expr::Bucket(..) => Output::Bucket,
+                Expr::Percentile(name, fraction) => {
                     let i = s.index(&name)?;
-                    if op != "count" && s.kind(i) != "integer" {
-                        return Err("400 expected integer measure".into());
+                    if s.kind(i) != "integer" {
+                        return Err("400 run percentiles require an integer column".into());
                     }
                     needed[i] = true;
-                    Some(i)
-                };
-                Output::Measure(op, index)
+                    let slot = hist_columns
+                        .iter()
+                        .position(|&n| n == i)
+                        .unwrap_or_else(|| {
+                            hist_columns.push(i);
+                            hist_columns.len() - 1
+                        });
+                    Output::Percentile(slot, fraction)
+                }
+                Expr::Column(name) => {
+                    let i = s.index(&name)?;
+                    if aggregate && grouped != Some(i) {
+                        return Err("400 expected grouped column".into());
+                    }
+                    if math && !expr::numeric(s.kind(i)) {
+                        return Err("400 arithmetic requires numbers".into());
+                    }
+                    needed[i] = true;
+                    Output::Key(i)
+                }
+                Expr::Measure(op, name)
+                    if matches!(
+                        op.as_str(),
+                        "count" | "sum" | "avg" | "min" | "max" | "delta"
+                    ) =>
+                {
+                    let index = if op == "count" && name == "*" {
+                        None
+                    } else {
+                        let i = s.index(&name)?;
+                        if op != "count" && s.kind(i) != "integer" {
+                            return Err("400 expected integer measure".into());
+                        }
+                        needed[i] = true;
+                        Some(i)
+                    };
+                    Output::Measure(op, index)
+                }
+                Expr::Measure(op, _) => return Err(format!("400 unsupported run function {op}")),
+                _ => return Err("400 unsupported run expression".into()),
+            };
+            if !aggregate && let Output::Key(i) = out {
+                return Ok(i);
             }
-            _ => return Err("400 run SQL supports columns, COUNT, SUM, AVG, MIN and MAX".into()),
-        });
+            if let Some(i) = output.iter().position(|o| o == &out) {
+                return Ok(i);
+            }
+            if output.len() >= 64 {
+                return Err("400 too many run measures".into());
+            }
+            output.push(out);
+            Ok(output.len() - 1)
+        })?;
     }
+    // Complete raw previews already have the final column order. Keep the
+    // retained row rather than cloning every value into a second allocation.
+    let identity = (aggregate || items.len() == cols.len())
+        && items
+            .iter()
+            .enumerate()
+            .all(|(i, item)| matches!(item.expr,Expr::Slot(j) if j==i));
     let order = c
         .order
         .as_ref()
@@ -243,9 +340,10 @@ pub(crate) fn run_sql(
                 return selected
                     .ok_or_else(|| "400 order by a selected column or alias".to_string());
             }
-            let i = match selected.map(|i| &output[i]) {
-                Some(Output::Key(i)) => *i,
-                _ => s.index(key)?,
+            let i = match selected.map(|i| &items[i].expr) {
+                Some(Expr::Slot(i)) => *i,
+                Some(_) => return Err("400 order raw rows by a column".into()),
+                None => s.index(key)?,
             };
             needed[i] = true;
             Ok(i)
@@ -310,6 +408,9 @@ pub(crate) fn run_sql(
 
     let mut raw = relation::RawRows::bounded(limit, order, c.desc);
     let mut groups = std::collections::HashMap::<(i64, Value), usize>::new();
+    // An unbucketed sampler/transaction can probe the map with a
+    // borrowed str. Only a new group has to own its label.
+    let mut labels_by_name = std::collections::HashMap::<String, usize>::new();
     let mut states = Vec::new();
     // Adjacent observations usually share a bucket. Keep a slot, not a
     // reference, so late blocks can revisit any earlier group.
@@ -375,19 +476,36 @@ pub(crate) fn run_sql(
                 } else {
                     0
                 };
-                let key = (tick, key.cloned().unwrap_or(Value::Null));
-                let slot = match groups.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        bytes += size_of::<u64>()
-                            + relation::payload(&e.key().1)
-                            + output.len() * size_of::<Summary<i128>>()
-                            + hist_columns.len() * size_of::<Hist>();
-                        if states.len() >= 10_000 || bytes > 8 << 20 {
-                            return Err("413 narrow run grouping".into());
+                let mut allocate = |payload: usize| -> Result<usize> {
+                    bytes += size_of::<u64>()
+                        + payload
+                        + output.len() * size_of::<Summary<i128>>()
+                        + hist_columns.len() * size_of::<Hist>();
+                    if states.len() >= 10_000 || bytes > 8 << 20 {
+                        return Err("413 narrow run grouping".into());
+                    }
+                    states.push(empty());
+                    Ok(states.len() - 1)
+                };
+                let slot = if bucket.is_none()
+                    && grouped.is_some()
+                    && let Some(label) = key.and_then(Value::as_str)
+                {
+                    if let Some(&slot) = labels_by_name.get(label) {
+                        slot
+                    } else {
+                        let slot = allocate(label.len())?;
+                        labels_by_name.insert(label.to_owned(), slot);
+                        slot
+                    }
+                } else {
+                    let key = (tick, key.cloned().unwrap_or(Value::Null));
+                    match groups.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let slot = allocate(relation::payload(&e.key().1))?;
+                            *e.insert(slot)
                         }
-                        states.push(empty());
-                        *e.insert(states.len() - 1)
                     }
                 };
                 if grouped.is_none() {
@@ -461,9 +579,14 @@ pub(crate) fn run_sql(
     let mut rows = if aggregate {
         groups
             .into_iter()
+            .chain(
+                labels_by_name
+                    .into_iter()
+                    .map(|(name, slot)| ((0, Value::String(name)), slot)),
+            )
             .map(|((tick, key), slot)| {
                 let group = &states[slot];
-                output
+                let values = output
                     .iter()
                     .zip(&group.stats)
                     .map(|(out, stat)| {
@@ -490,14 +613,23 @@ pub(crate) fn run_sql(
                                 _ if stat.count == 0 => Value::Null,
                                 "avg" => json!(average(stat.sum as f64, stat.count)),
                                 "sum" => json!(stat.sum),
+                                "delta" => json!(stat.max - stat.min),
                                 "max" => json!(stat.max),
                                 _ => json!(stat.min),
                             },
                         }
                     })
-                    .collect::<Row>()
+                    .collect::<Row>();
+                if identity {
+                    Ok(values)
+                } else {
+                    items
+                        .iter()
+                        .map(|item| item.expr.evaluate(&values))
+                        .collect()
+                }
             })
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>>>()?
     } else {
         raw.into_rows()
     };
@@ -511,15 +643,12 @@ pub(crate) fn run_sql(
         });
     }
     rows.truncate(limit);
-    if !aggregate {
+    if !aggregate && !identity {
         for row in &mut rows {
-            *row = output
+            *row = items
                 .iter()
-                .map(|out| match out {
-                    Output::Key(i) => row[*i].clone(),
-                    _ => unreachable!(),
-                })
-                .collect();
+                .map(|item| item.expr.evaluate(row))
+                .collect::<Result<Row>>()?;
         }
     }
     let mut result = query_result(json!(labels), rows, false);
