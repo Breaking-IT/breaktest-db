@@ -1,6 +1,12 @@
 """Regression tests for the CI comparison itself."""
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from embedded_memory_bench import snapshot
+from sustained_run_bench import linux_memory
 from product_comparison import mixed_report
 from check_run_performance import METRICS, report
 
@@ -18,6 +24,25 @@ def series():
 
 
 class RunPerformance(unittest.TestCase):
+    def test_linux_rss_breakdown(self):
+        with tempfile.TemporaryDirectory() as root:
+            proc = Path(root)
+            (proc / "status").write_text(
+                "VmRSS: 5120 kB\nVmHWM: 8192 kB\nRssFile: 2048 kB\nRssAnon: 3072 kB\n"
+            )
+            (proc / "smaps").write_text(
+                "1000-2000 r-xp 0 00:01 1 /tmp/app\nRss: 512 kB\nAnonymous: 0 kB\n"
+                "2000-3000 rw-p 0 00:01 1 /tmp/app\nRss: 256 kB\nAnonymous: 128 kB\n"
+                "3000-4000 r-xp 0 00:01 2 /tmp/other\nRss: 256 kB\nAnonymous: 0 kB\n"
+            )
+            with patch("embedded_memory_bench.Path", return_value=proc):
+                self.assertEqual(snapshot(".", "/tmp/app"), dict(
+                    rss=5120, anonymous=3072, file=2048, executable=640
+                ))
+            with patch("sustained_run_bench.Path", return_value=proc / "status"), patch("sys.platform", "linux"):
+                self.assertEqual(linux_memory(1), dict(VmHWM=8, RssAnon=3, RssFile=2))
+
+
     def test_embedded_peak_margin_is_inclusive_and_specific(self):
         samples = series()
         for mode in ("embedded", "server"):

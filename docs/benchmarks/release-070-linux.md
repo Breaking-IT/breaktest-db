@@ -4,7 +4,9 @@ Compared candidate `52ec8d7` with v0.6.1 (`6b50c48`) on dockerserver using Rust 
 
 [Paired samples and result digests](release-070-linux.csv) include both binary revisions. Each table reports medians per build. Paired change is the median of the individual percentage changes, so it can differ from the ratio of the two medians. Higher throughput is better. Lower times, bytes and memory are better.
 
-## Release decision
+See the [sustained workload follow-up](release-070-memory.md) for executable memory, longer replays and corrected server peak measurements. The original concurrent server peaks below can include launcher memory.
+
+## Original release decision
 
 Both product configurations passed the existing performance gate. The default database workspace benchmark still flagged embedded peak RSS, including a narrower miss without default features. Keep the candidate untagged while investigating those results. No performance threshold changed.
 

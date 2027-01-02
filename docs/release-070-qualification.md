@@ -1,6 +1,6 @@
 # 0.7.0 release qualification
 
-**Status — hold the tag.** The [Linux x86-64 qualification](benchmarks/release-070-linux.md) passed for the two product configurations. The database workspace builds exceeded the embedded peak RSS gate. See the [upgrade and rollback notes](release-notes/0.7.0.md).
+**Status — hold the tag.** The [Linux x86-64 qualification](benchmarks/release-070-linux.md) passed for the two product configurations. The database workspace builds exceeded the embedded peak RSS gate. The [longer workloads and memory analysis](benchmarks/release-070-memory.md) isolate most of the short default-build increase to executable pages. See the [upgrade and rollback notes](release-notes/0.7.0.md).
 
 ## Scope of review
 
@@ -109,6 +109,6 @@ The native package now ships separate `btdb` and `btdb-cli` executables alongsid
 ## Before tagging
 
 1. Complete cross-platform CI, including previous storage readers and full release-mode tests. Physical power loss remains untested.
-2. Resolve the Linux workspace peak RSS regression. Repeat longer sustained ingestion with concurrent queries and watch Platform live memory. Keep the existing thresholds.
+2. Review the measured workspace peak RSS exception before tagging. Keep the existing thresholds. The sustained Platform and embedded results are in the memory follow-up.
 3. Complete the remaining architecture and Cargo publish rehearsals. Validate upgrades on restored copies with representative downstream JSON requests and dashboards.
 4. Review the remaining engine changes and resolve any regression before tagging. Update installation examples when the artifacts become available.
