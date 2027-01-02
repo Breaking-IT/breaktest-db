@@ -29,7 +29,7 @@ impl Drop for Store {
 impl Store {
     fn start(root: &Path, limit: Option<u64>) -> Store {
         let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_breaktest-db"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_btdb"));
         command
             .args(["serve", root.to_str().unwrap(), &address])
             .env("BREAKTEST_DB_ADMIN_TOKEN", ADMIN)
@@ -47,18 +47,17 @@ impl Store {
         }
         store
     }
-    /// Resident memory, or the cgroup's non-reclaimable memory where larger,
-    /// as the store's admission control measures itself.
+    // Use the same cgroup accounting as admission. Subtracting only
+    // inactive_file overstates idle usage after the warm-up scan.
     fn working(&self) -> u64 {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", self.child.id())).unwrap();
-        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-        let resident = line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() * 1024;
-        let number = |text: &str| text.trim().parse::<u64>().ok();
-        let current = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok().and_then(|t| number(&t));
-        let inactive = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok().and_then(|stat| {
-            stat.lines().find_map(|l| l.strip_prefix("inactive_file ").and_then(number))
-        });
-        resident.max(current.unwrap_or(0).saturating_sub(inactive.unwrap_or(0)))
+        // Let the server's 50 ms telemetry cache expire after opening the store.
+        std::thread::sleep(Duration::from_millis(60));
+        let (status, body) = self.post("/status", ADMIN, "application/json", b"{}");
+        assert_eq!(status, 200);
+        let memory = &body["memory"];
+        let working = memory["working_bytes"].as_u64().unwrap();
+        assert!(working > 0);
+        working.max(memory["rss_bytes"].as_u64().unwrap())
     }
     fn post(&self, path: &str, token: &str, content_type: &str, body: &[u8]) -> (u16, Value) {
         let mut stream = TcpStream::connect(&self.address).unwrap();
@@ -183,7 +182,8 @@ fn reads_and_ingestion_recover_after_a_large_read_at_the_memory_budget() {
     // The read is admitted, then ends with a retryable failure once what it
     // decodes brings the process to its budget, instead of growing past it.
     let (status, refusal) = until_admitted_with_status("large query", || store.locations());
-    assert_eq!(status, 503, "{refusal}");
+    assert_eq!(status, 503, "expected refusal with idle working set {idle} bytes, response type: {}",
+        if refusal.is_array() { "rows" } else { "other" });
     // Keep a small concurrent allocation in the same cgroup. The rejected
     // read must release its scratch space before the next request can fit.
     let concurrent = vec![42u8; 12 * MIB as usize];

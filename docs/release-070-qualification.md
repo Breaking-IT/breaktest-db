@@ -1,6 +1,6 @@
 # 0.7.0 release qualification
 
-**Status — local candidate only.** See the [upgrade and rollback notes](release-notes/0.7.0.md). The default build passed the local performance gate. Keep Studio opt-in. Repeat on the deployment hardware before shipping.
+**Status — hold the tag.** The [Linux x86-64 qualification](benchmarks/release-070-linux.md) passed for the two product configurations. The database workspace builds exceeded the embedded peak RSS gate. See the [upgrade and rollback notes](release-notes/0.7.0.md).
 
 ## Scope of review
 
@@ -8,7 +8,7 @@ The integration at `d030927` merges v0.6.1 (`6b50c48`) into `36ee870`. Compared 
 
 | Area | Finding and follow-up |
 | --- | --- |
-| Monitoring | The v0.6.1 monitoring stores and memory regression test are unchanged. Shared admission now clears additional caches and changes cgroup file accounting. Exercise the Linux memory-pressure test before release. |
+| Monitoring | The monitoring stores retain the v0.6.1 changes. The Linux stress test now uses current admission telemetry for baseline sizing. Both the debug and packaged servers passed rejection and recovery. |
 | Durable writes | WAL and grouped replay support keyed retries. Old readers cannot replay pending keyed records. Verify the [128-write window](dataset-wal.md) and flush before rollback. |
 | Queries | Shared predicates, projections, aggregate execution and run summaries affect existing reads. Compare result hashes alongside timings. New SQL and CSV code ships with default builds. |
 | Packaging | The release workflow reuses Linux binaries in containers. Keep the default feature set for both. Exercise optional Studio separately and check actual SQL on every extracted package. |
@@ -108,7 +108,7 @@ The native package now ships separate `btdb` and `btdb-cli` executables alongsid
 
 ## Before tagging
 
-1. Run Linux and Windows CI, including memory limits, previous storage readers and the full release-mode tests. Exercise interrupted keyed writes and recovery on disposable storage.
-2. Repeat performance tests with actual Platform and embedded profiles on Linux x86-64. Watch live RSS, ingestion CPU and sustained throughput under concurrent SQL. Keep the existing thresholds.
-3. Rehearse native packages on all supported architectures, container smoke tests and Cargo dry runs. Validate upgrades on restored copies with representative downstream JSON requests and dashboards.
+1. Complete cross-platform CI, including previous storage readers and full release-mode tests. Physical power loss remains untested.
+2. Resolve the Linux workspace peak RSS regression. Repeat longer sustained ingestion with concurrent queries and watch Platform live memory. Keep the existing thresholds.
+3. Complete the remaining architecture and Cargo publish rehearsals. Validate upgrades on restored copies with representative downstream JSON requests and dashboards.
 4. Review the remaining engine changes and resolve any regression before tagging. Update installation examples when the artifacts become available.

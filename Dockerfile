@@ -45,7 +45,7 @@ COPY --chmod=755 tools/release/breaktest-db /tmp/breaktest-db
 # own (--target migration), so the storage image below ships no interpreter.
 FROM python:3.13-slim-trixie AS migration
 RUN pip install --no-cache-dir psycopg2-binary==2.9.11 pymongo==4.16.0 zstandard==0.25.0
-COPY --from=build /tmp/btdb /tmp/btdb-cli /tmp/breaktest-db /usr/local/bin/
+COPY --from=build --chmod=755 /tmp/btdb /tmp/btdb-cli /tmp/breaktest-db /usr/local/bin/
 ENTRYPOINT ["python3", "-u", "/migration/auto.py"]
 
 FROM debian:trixie-slim AS runtime
@@ -61,8 +61,8 @@ CMD ["--data-dir", "/data", "--listen", "0.0.0.0:8099"]
 FROM runtime AS packaged
 ARG TARGETARCH
 ARG VERSION
-COPY ${TARGETARCH}/btdb ${TARGETARCH}/btdb-cli ${TARGETARCH}/breaktest-db /usr/local/bin/
+COPY --chmod=755 ${TARGETARCH}/btdb ${TARGETARCH}/btdb-cli ${TARGETARCH}/breaktest-db /usr/local/bin/
 RUN test "$(btdb --version)" = "BreakTest DB $VERSION" && btdb --help | grep -q 'Usage: btdb'
 
 FROM runtime AS server
-COPY --from=build /tmp/btdb /tmp/btdb-cli /tmp/breaktest-db /usr/local/bin/
+COPY --from=build --chmod=755 /tmp/btdb /tmp/btdb-cli /tmp/breaktest-db /usr/local/bin/

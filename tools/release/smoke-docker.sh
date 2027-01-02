@@ -6,6 +6,17 @@ export BT_DB_IMAGE=${1:?expected a local image tag}
 arch=${2:?expected amd64 or arm64}
 export DOCKER_DEFAULT_PLATFORM="linux/$arch"
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$BT_DB_IMAGE")" = "$DOCKER_DEFAULT_PLATFORM"
+# Check the installed executables as the Compose user, without a host mount.
+docker run --rm --network none --read-only --user 1000:1000 --tmpfs /tmp:rw,size=64m \
+  --entrypoint /bin/sh "$BT_DB_IMAGE" -ec '
+    test "$(btdb --version)" = "$(btdb-cli --version)"
+    test -z "$(command -v btdb-studio)"
+    btdb-cli sql --local /tmp/db "CREATE DATABASE lab"
+    btdb-cli sql --local /tmp/db -d lab "CREATE TABLE cpu (time TIMESTAMP_MS, usage FLOAT)"
+    btdb-cli sql --local /tmp/db -d lab "INSERT INTO cpu VALUES (0,45),(500,67)"
+    result=$(btdb-cli sql --local /tmp/db -d lab "SELECT AVG(usage) FROM cpu")
+    test "$(printf "%s\n" "$result" | tail -n 1)" = "56.0"
+  '
 export BT_DB_PORT=0
 BREAKTEST_DB_ADMIN_TOKEN=$(openssl rand -hex 32)
 METRICS_WRITER_TOKEN=$(openssl rand -hex 32)
