@@ -1,18 +1,22 @@
 # BreakTest DB releases
 
+Preparing an upgrade from 0.6.1? Read the [0.7.0 release notes and rollback requirements](release-notes/0.7.0.md) before enabling keyed writes.
+
 Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest-db/releases). Use `amd64` for Intel and AMD x86-64 machines or `arm64` for Apple Silicon and ARM64 Linux. Run `uname -m` to check your machine.
 
 | Platform | Download | Installed commands |
 | --- | --- | --- |
-| Debian or Ubuntu | `.deb` | `/usr/bin/btdb` and `/usr/bin/breaktest-db` |
-| Fedora or compatible RPM distribution | `.rpm` | `/usr/bin/btdb` and `/usr/bin/breaktest-db` |
-| macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/breaktest-db` |
-| Linux or macOS | `.tar.gz` | `./btdb` and `./breaktest-db` |
+| Debian or Ubuntu | `.deb` | `/usr/bin/btdb` and `/usr/bin/btdb-cli` |
+| Fedora or compatible RPM distribution | `.rpm` | `/usr/bin/btdb` and `/usr/bin/btdb-cli` |
+| macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/btdb-cli` |
+| Linux or macOS | `.tar.gz` | `./btdb` and `./btdb-cli` |
 
-Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.6.1, run the following.
+[DB Studio](studio.md) ships separately in 0.7.0 as `btdb-studio-<version>-<os>-<arch>.tar.gz`. The database archives start with `breaktest-db-`.
+
+Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.7.0, run the following.
 
 ```sh
-file=breaktest-db-0.6.1-linux-arm64.tar.gz
+file=breaktest-db-0.7.0-linux-arm64.tar.gz
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c -
 tar -xzf "$file"
 ./btdb --version
@@ -20,7 +24,7 @@ tar -xzf "$file"
 
 Linux archives use glibc and libgcc from the host. The release builds use Ubuntu 22.04. Install a local package with `sudo apt install ./<filename>.deb`, `sudo dnf install ./<filename>.rpm`, or the macOS Installer. Packages are unsigned and the macOS installer is not notarized. If local policy blocks installation, use the archive or [build from source](install.md). Checksums detect corruption and do not authenticate the publisher.
 
-The installers and archives include a relative `btdb` link beside `breaktest-db`. Keep both files together when moving them. They leave service startup, credentials and data directories to the operator. Follow [Run btdb locally](install.md#run-btdb-locally) to start the daemon and load the token. If you already run a service, keep using its existing data directory, credentials and configuration. Bare `btdb start` defaults to a new location under your home directory.
+In 0.7.0 the server and CLI are separate executables. Keep the `breaktest-db` compatibility launcher beside both executables when moving them. They leave service startup, credentials and data directories to the operator. Follow [Run btdb locally](install.md#run-btdb-locally) to start the daemon and load the token. If you already run a service, keep using its existing data directory, credentials and configuration. Bare `btdb start` defaults to a new location under your home directory.
 
 ## Grafana datasource
 
@@ -35,10 +39,14 @@ The **Grafana datasource** workflow also builds a standalone artifact without pu
 Use the [direct Docker Hub instructions](docker.md#run-directly-from-docker-hub) for Linux AMD64 or ARM64. For repeatable deployments, pin a published version. Both of these tags are intended for the 0.6.1 release.
 
 ```sh
-docker pull breakingit/breaktest-db-standalone:0.6.1
+docker pull breakingit/breaktest-db-standalone:0.7.0
 # Alternative registry
-docker pull ghcr.io/breaking-it/breaktest-db:0.6.1
+docker pull ghcr.io/breaking-it/breaktest-db:0.7.0
 ```
+
+## Changes in 0.7.0
+
+See the [upgrade and rollback instructions](release-notes/0.7.0.md), [command guide](install.md#commands-in-070) and [measurements](benchmarks/release-070-results.md). Use the examples after publication. For a prerelease checkout, [build locally](install.md#build-with-cargo).
 
 ## Upgrade from 0.4
 
@@ -98,7 +106,7 @@ Read the [full release notes](release-notes/0.5.0.md) for measurements against 0
 1. Set the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock`, and commit both with the release changes. Confirm CI passes on the intended commit.
 2. Pushes to branches matching `codex/release-*` automatically rehearse the release. To rehearse manually after the workflow reaches the default branch, run **Actions → Release → Run workflow** on the branch. This tests the packages and both Docker architectures without publishing. Package artifacts remain available for seven days.
 3. Verify the [crate publishing prerequisites](#publishing-the-rust-crates), including availability of the matching `bt-ingest` on crates.io.
-4. From the reviewed commit, push a matching stable tag. For version 0.6.1, use `git tag -a v0.6.1 -m "BreakTest DB 0.6.1"` and `git push origin v0.6.1`. Keep historical tags unchanged.
+4. From the reviewed commit, push a matching stable tag. For version 0.7.0, use `git tag -a v0.7.0 -m "BreakTest DB 0.7.0"` and `git push origin v0.7.0`. Keep historical tags unchanged.
 5. Verify the [workflow](../.github/workflows/release.yml), release assets and image pulls. The workflow publishes both the version and `latest` to GHCR before creating the GitHub Release. Each successful image push moves `latest`, so publish versions in ascending order. If only release creation fails, rerun the failed job.
 
 Publishing uses the repository's built-in GitHub token. The organization must allow package creation and the workflow must have write access to the package. On the first release, check the GHCR package visibility and enable public access for anonymous pulls.
@@ -115,6 +123,6 @@ The [Compose quick start](docker.md) uses `docker.io/breakingit/breaktest-db-sta
 
 Rehearse both crates with `cargo publish --workspace --locked --dry-run --registry crates-io`. Cargo builds the packaged database against the packaged ingest crate. A successful rehearsal can precede the first upload of `bt-ingest`.
 
-For 0.6.1, use the existing `bt-ingest` 0.2.0 on crates.io. When releasing a new ingest version, inspect `cargo package -p bt-ingest --list` first. Use a verified crates.io account with permission to update the crate. After approval, use `cargo login` locally and run `cargo publish -p bt-ingest --locked --registry crates-io`. Keep published versions immutable.
+For 0.7.0, use the existing `bt-ingest` 0.2.0 on crates.io. When releasing a new ingest version, inspect `cargo package -p bt-ingest --list` first. Use a verified crates.io account with permission to update the crate. After approval, use `cargo login` locally and run `cargo publish -p bt-ingest --locked --registry crates-io`. Keep published versions immutable.
 
 Before tagging the database, run `cargo publish -p breaktest-db --locked --dry-run --registry crates-io`. This checks that the database builds with the dependency from crates.io. The tag workflow repeats this check before pushing images and publishes only `breaktest-db` after the GitHub Release. It uses [Trusted Publishing](https://crates.io/docs/trusted-publishing) for owner `Breaking-IT`, repository `breaktest-db`, workflow `release.yml` and no environment.

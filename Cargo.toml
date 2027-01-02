@@ -1,7 +1,7 @@
 [package]
 name = "breaktest-db"
-default-run = "breaktest-db"
-version = "0.6.1"
+default-run = "btdb"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 readme = "README.md"
@@ -12,6 +12,14 @@ description = "Embedded and standalone time-series database with an optional Bre
 repository = "https://github.com/Breaking-IT/breaktest-db"
 
 [dependencies]
+subtle = { version = "2.6", optional = true }
+httparse = { version = "1.10", optional = true }
+getrandom = { version = "0.3", optional = true }
+tempfile = { version = "3", optional = true }
+csv = { version = "1.4", optional = true }
+rustyline = { version = "17.0.2", default-features = false, optional = true }
+sqlparser = { version = "0.62", default-features = false, features = ["std"], optional = true }
+ureq = { version = "3.5", default-features = false, optional = true }
 bt-ingest = { version = "0.2.0", path = "ingest" }
 toml = { version = "1", optional = true, default-features = false, features = ["parse", "serde"] }
 base64 = "0.22"
@@ -40,9 +48,18 @@ lto = "thin"
 
 [features]
 # Featureless builds remain compatible with existing embedded clients.
-default = ["server", "breaktest", "influx-query"]
+default = ["server", "sql-cli", "breaktest", "influx-query", "run-sql"]
 # Dedicated dataset readers can opt in to multi-key raw scans.
 multi-key-scan = []
+patterns = []
+sql = ["dep:sqlparser", "patterns"]
+csv = ["sql", "dep:csv"]
+pgwire = ["sql-cli", "dep:subtle"]
+parquet-export = ["sql", "dep:parquet"]
+run-sql = ["sql", "breaktest"]
+studio = ["run-sql", "sql-cli", "dep:nix", "dep:httparse", "dep:getrandom", "dep:tempfile"]
+sql-cli = ["server", "csv", "dep:ureq", "dep:rustyline"]
+influx-native = ["sql"]
 generic = []
 breaktest = []
 server = ["dep:toml", "dep:flate2", "dep:tar", "dep:influxdb-line-protocol"]
@@ -50,6 +67,16 @@ influx-query = ["server"]
 histogram-bench = ["breaktest"]
 # Historical offline codecs and prototype servers; excluded from release images.
 experiments = ["server", "breaktest", "dep:parquet"]
+
+[[bin]]
+name = "btdb-cli"
+path = "src/bin/btdb-cli.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "btdb-studio"
+path = "src/bin/btdb-studio.rs"
+required-features = ["studio"]
 
 [[bin]]
 name = "btdb"
@@ -81,3 +108,15 @@ required-features = ["server"]
 
 [workspace]
 members = ["ingest"]
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal"], optional = true }
+
+
+[[test]]
+name = "embedded_sql"
+required-features = ["run-sql"]
+
+[[example]]
+name = "embedded_bench"
+required-features = ["breaktest"]

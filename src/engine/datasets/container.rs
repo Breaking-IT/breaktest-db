@@ -93,6 +93,9 @@ struct Part {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Index {
+    // Shared by snapshots. Only partially deleted leaves need re-encoding.
+    #[serde(skip)]
+    analytic_schemas: Arc<BTreeMap<String,Arc<segments::Schema>>>,
     #[serde(skip)]
     link: Option<delta::Link>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1819,3 +1822,7 @@ impl Index {
         Ok(rows)
     }
 }
+
+include!("container/analytical.rs");
+
+pub(super) mod late;

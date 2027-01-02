@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::codec::adaptive::project::filter_bytes;
 pub(super) enum Test {
     Eq(String),
     Ne(String),
@@ -216,5 +217,65 @@ impl Numeric {
                 .ok()?
                 .partial_cmp(x),
         }
+    }
+}
+
+// Query-local postings for repeating series layouts. The decoder verifies the
+// current frame before lookup. Index the predicate in isolation, never the
+// time window, deletion mask or other predicates from a particular block.
+#[derive(Default)]
+pub(super) struct SeriesIndex {
+    positions: std::collections::HashMap<(usize, usize, [u8; 32]), Box<[u16]>>,
+    scratch: Vec<bool>,
+    attempts: usize,
+}
+
+impl SeriesIndex {
+    pub fn positions(&self, col: usize, n: usize, digest: &[u8]) -> Option<&[u16]> {
+        self.positions
+            .get(&(col, n, digest.try_into().unwrap()))
+            .map(Box::as_ref)
+    }
+    pub fn filter(
+        &mut self,
+        col: usize,
+        data: &[u8],
+        digest: &[u8],
+        keep: &mut [bool],
+        test: &Test,
+    ) -> Result<()> {
+        let n = keep.len();
+        if n < 256 || !matches!(test, Test::Eq(_) | Test::List(_, true)) {
+            return filter_bytes(data, keep, |v| test.matches(v));
+        }
+        let key = (col, n, digest.try_into().unwrap());
+        if let Some(rows) = self.positions.get(&key) {
+            let mut start = 0;
+            for &row in rows.iter() {
+                let i = row as usize;
+                keep[start..i].fill(false);
+                start = i + 1;
+            }
+            keep[start..].fill(false);
+            return Ok(());
+        }
+        if self.attempts >= 64 {
+            return filter_bytes(data, keep, |v| test.matches(v));
+        }
+        self.attempts += 1;
+        self.scratch.clear();
+        self.scratch.resize(n, true);
+        filter_bytes(data, &mut self.scratch, |v| test.matches(v))?;
+        let mut rows = Vec::new();
+        for (i, (ok, &hit)) in keep.iter_mut().zip(&self.scratch).enumerate() {
+            *ok &= hit;
+            if hit && rows.len() <= 256 {
+                rows.push(i as u16);
+            }
+        }
+        if rows.len() <= 256 {
+            self.positions.insert(key, rows.into_boxed_slice());
+        }
+        Ok(())
     }
 }

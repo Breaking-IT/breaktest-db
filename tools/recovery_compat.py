@@ -341,6 +341,141 @@ def generation_dataset(previous, candidate, *, legacy=False):
         )
 
 
+def wal_dataset(writer, reader, mode):
+    """Kill a durable writer before flush. Verify all cells in the other build."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    prefix = "/datasets/fixture/"
+    profile = dict(
+        version=1,
+        lifecycle="continuous",
+        settings=dict(flush_ms=600000, flush_rows=1000000, flush_bytes=64 << 20,
+                      durable_writes=True, partition="year"),
+        tables=dict(meter=[["time", "timestamp_us", False], ["tag", "text", False],
+                           ["watts", "int64", False]]),
+    )
+    senders, batches, size = 6, 8, 512
+    # Uneven but strictly increasing gaps exercise both timestamp codecs
+    # when each build flushes the other's recovered WAL.
+    expected = [[i * 1000 + (i * 107) % 991, f"meter{i%37}", i * 31 - 17]
+                for i in range(senders * batches * size)]
+    query = dict(table="meter", start_us=0, end_us=expected[-1][0] + 1)
+    with tempfile.TemporaryDirectory() as work, patch.dict(os.environ):
+        root = Path(work)
+        os.environ["BREAKTEST_DB_DIRECT_COMMIT"] = "0"
+        if mode is None:
+            os.environ.pop("BREAKTEST_DB_WAL_GROUP", None)
+        else:
+            os.environ["BREAKTEST_DB_WAL_GROUP"] = mode
+        with serve(writer, root, crash=True) as post:
+            post(prefix + "create", profile)
+            barrier = Barrier(senders, timeout=30)
+
+            def write(producer):
+                for batch in range(batches):
+                    start = (batch * senders + producer) * size
+                    data = dict(table="meter", rows=expected[start : start + size])
+                    barrier.wait()
+                    result = post(prefix + "append", data)
+                    assert result["durable"] and result["accepted"] == size
+
+            with ThreadPoolExecutor(senders) as pool:
+                list(pool.map(write, range(senders)))
+            assert post(prefix + "status")["pending_rows"] == len(expected)
+        logs = list(root.rglob("write-*.wal"))
+        groups = sum(path.read_bytes()[32:36] == b"BTG\x01" for path in logs)
+        assert logs and (mode != "0" or not groups)
+        os.environ["BREAKTEST_DB_WAL_GROUP"] = "0"
+        with serve(reader, root) as post:
+            assert post(prefix + "status")["pending_rows"] == len(expected)
+            assert sorted(post(prefix + "query", query)["rows"]) == expected
+            post(prefix + "flush")
+        assert not list(root.rglob("write-*.wal"))
+        with serve(writer, root) as post:
+            assert sorted(post(prefix + "query", query)["rows"]) == expected
+        print(f"{writer} -> {reader} passed crash replay and reverse reopen "
+              f"({len(logs)} files, {groups} grouped, {len(expected)} rows)")
+
+
+def wal_in_flight(writer, reader):
+    """Crash during publication. Each admitted request is all or nothing."""
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import IncompleteRead
+    from threading import Barrier, Condition
+    from unittest.mock import patch
+
+    path = "/datasets/pressure/"
+    senders, batches, size = 6, 30, 512
+    start = Barrier(senders, timeout=30)
+    progress = Condition()
+    acknowledged = set()
+    attempted = set()
+    crashing = False
+
+    def row(t):
+        return [t, f"s{t % 23}", 1000 - t]
+
+    def write(producer):
+        start.wait()
+        for batch in range(producer, senders * batches, senders):
+            with progress:
+                if crashing:
+                    return
+                attempted.add(batch)
+            rows = [row(t) for t in range(batch * size, (batch + 1) * size)]
+            try:
+                result = post(path + "append", dict(table="m", rows=rows))
+            except (ConnectionError, IncompleteRead):
+                if not crashing:
+                    raise
+                return
+            assert result["durable"] and result["accepted"] == size
+            with progress:
+                acknowledged.add(batch)
+                progress.notify_all()
+
+    with tempfile.TemporaryDirectory() as work, patch.dict(os.environ):
+        os.environ.pop("BREAKTEST_DB_WAL_GROUP", None)
+        os.environ["BREAKTEST_DB_DIRECT_COMMIT"] = "0"
+        root = Path(work)
+        # Exit the crash context while the worker pool can still have
+        # requests waiting for publication or a response on the socket.
+        with ThreadPoolExecutor(senders) as pool:
+            with serve(writer, root, crash=True) as post:
+                post(path + "create", dict(
+                    version=1, lifecycle="continuous",
+                    settings=dict(flush_ms=600000, flush_rows=1000000,
+                                  flush_bytes=64 << 20, durable_writes=True),
+                    tables=dict(m=[["time", "timestamp_us", False], ["tag", "text", False],
+                                   ["v", "int32", False]])))
+                workers = [pool.submit(write, i) for i in range(senders)]
+                with progress:
+                    assert progress.wait_for(lambda: len(acknowledged) >= 12, 30)
+                post(path + "flush")
+                with progress:
+                    threshold = len(acknowledged) + 10
+                    assert progress.wait_for(lambda: len(acknowledged) >= threshold, 30)
+                    crashing = True
+            for worker in workers:
+                worker.result()
+        query = dict(table="m", start_us=0, end_us=senders * batches * size)
+        with serve(reader, root) as post:
+            recovered = sorted(post(path + "query", query)["rows"])
+            counts = Counter(t // size for t, _, _ in recovered)
+            assert acknowledged <= counts.keys() <= attempted
+            assert all(count == size for count in counts.values())
+            expected = [row(t) for i in sorted(counts) for t in range(i * size, (i + 1) * size)]
+            assert recovered == expected
+            post(path + "flush")
+        with serve(writer, root) as post:
+            assert sorted(post(path + "query", query)["rows"]) == expected
+        print(f"In-flight WAL crash passed: {len(acknowledged)} acknowledged, "
+              f"{len(counts)} complete batches recovered, no duplicates")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -359,6 +494,8 @@ if __name__ == "__main__":
         default=[],
         help="trusted historical sealed v1 bundle.json with raw requests (repeatable)",
     )
+    parser.add_argument("--dataset-wal", action="store_true",
+                        help="also test mixed durable WAL replay with a group-aware pin (v0.6.0+)")
     args = parser.parse_args()
     if not __debug__ or os.name != "posix":
         parser.error("requires POSIX and enabled assertions")
@@ -376,5 +513,10 @@ if __name__ == "__main__":
     if pin != args.binary:
         interrupted(args.binary, pin, profile, rollback=True)
     generation_dataset(pin, args.binary)
+    if args.dataset_wal:
+        wal_dataset(pin, args.binary, "1")
+        wal_dataset(args.binary, pin, None)
+        wal_dataset(args.binary, pin, "0")
+        wal_in_flight(args.binary, pin)
     if args.legacy:
         generation_dataset(args.legacy, args.binary, legacy=True)

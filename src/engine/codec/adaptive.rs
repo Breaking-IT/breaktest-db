@@ -242,6 +242,7 @@ fn encode_projected_block<'a>(
     f.write_all(&u32b(columns.len())).unwrap();
     // Amortize the zstd context over all dense columns in this block.
     let mut compressor = None;
+    let mut tags = None;
     let mut cells = Vec::with_capacity(count);
     for (i, (_, kind)) in columns.iter().enumerate() {
         cells.clear();
@@ -269,8 +270,14 @@ fn encode_projected_block<'a>(
             }
         };
         let (b, z) = if let Some(b) = dense {
-            let codec =
-                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap());
+            // For short dictionaries the hot input is a byte per ID.
+            // Level 1 both packs these streams more tightly and avoids
+            // expensive match searches. Leave other column settings alone.
+            let codec = if level == 3 && kind == "text" && b[0] == 0 && b[1] < 128 {
+                tags.get_or_insert_with(|| zstd::bulk::Compressor::new(1).unwrap())
+            } else {
+                compressor.get_or_insert_with(|| zstd::bulk::Compressor::new(level).unwrap())
+            };
             let frame = codec.compress(&b).unwrap();
             (b, frame)
         } else if container && count < 512 {
@@ -376,6 +383,15 @@ impl Cursor {
             }
         }
     }
+    fn skip(&mut self) {
+        match self {
+            Self::Original(c) => c.skip_cell(),
+            Self::Ticks(t) => { t.next().unwrap(); }
+            Self::Bytes { remaining, .. } if *remaining > 0 => *remaining -= 1,
+            // At a run boundary retain the decoded value for future hits.
+            _ => { self.next(); }
+        }
+    }
     fn finished(&self) {
         match self {
             Self::Numbers(nums) => assert_eq!(nums.len(), 0),
@@ -394,6 +410,9 @@ impl Cursor {
     }
 }
 pub(super) fn read(f: &mut impl Read, decoder: &mut FrameDecoder, consume: &mut impl FnMut(Row)) {
+    read_selected(f, decoder, &mut ||true, consume)
+}
+pub(super) fn read_selected(f:&mut impl Read, decoder:&mut FrameDecoder, keep:&mut impl FnMut()->bool, consume:&mut impl FnMut(Row)) {
     let mut h = [0; 4];
     f.read_exact(&mut h).unwrap();
     let n = u32::from_be_bytes(h) as usize;
@@ -405,7 +424,11 @@ pub(super) fn read(f: &mut impl Read, decoder: &mut FrameDecoder, consume: &mut 
         .collect();
     for _ in 0..n {
         crate::engine::memory::row();
-        consume(columns.iter_mut().map(Cursor::next).collect());
+        if keep() {
+            consume(columns.iter_mut().map(Cursor::next).collect());
+        } else {
+            columns.iter_mut().for_each(Cursor::skip);
+        }
     }
     for c in columns {
         c.finished();

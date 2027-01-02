@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"net/url"
 	"slices"
@@ -64,6 +65,10 @@ func rawSQL(sql string) []row {
 		indexes := make([]int, 0, len(s.Columns))
 		for _, c := range cpuColumns() {
 			idx := slices.Index(s.Columns, c)
+			if idx < 0 && c == "hostname" && s.Tags[c] != "" {
+				indexes = append(indexes, -1)
+				continue
+			}
 			if idx < 0 {
 				panic("missing InfluxQL column " + c)
 			}
@@ -72,7 +77,11 @@ func rawSQL(sql string) []row {
 		for _, v := range s.Values {
 			r := make(row, len(indexes))
 			for j, k := range indexes {
-				r[j] = v[k]
+				if k < 0 {
+					r[j] = s.Tags["hostname"]
+				} else {
+					r[j] = v[k]
+				}
 			}
 			out = append(out, r)
 		}
@@ -88,9 +97,38 @@ func where(lo, hi int64, host string) string {
 	return clause
 }
 
+var hostPages = flag.Bool("host-pages", false, "split wide InfluxDB 1.8 host groups by final hostname digit")
+
 func influxQuery(r request) []row {
+	// Match native JSON's output budgets. Never split a time bucket or
+	// merge partial means. timed() verifies the complete logical response.
+	if *paged && *peer == "" && len(r.Group) > 0 && r.Interval > 0 {
+		buckets := min(100000 / *scale, 500000/(*scale*(len(r.Aggregates)+1)))
+		var rows []row
+		end := r.End
+		for r.Start < end {
+			r.End = min(end, (r.Start/r.Interval+int64(buckets))*r.Interval)
+			rows = append(rows, influxPage(r, "")...)
+			r.Start = r.End
+		}
+		return rows
+	}
+	// Every simulated host_N belongs to exactly one suffix. Never split
+	// an aggregate group, and time all calls before checking the full result.
+	allRaw := r.Interval == 0 && len(r.Filters) == 1 && r.Filters[0][0] == "usage_user"
+	if *hostPages && *peer == "influx1" && (allRaw || len(r.Latest) > 0 || (len(r.Group) > 0 && len(r.Aggregates) >= 5)) {
+		var rows []row
+		for digit := 0; digit < 10; digit++ {
+			rows = append(rows, influxPage(r, fmt.Sprintf(" AND hostname =~ /%d$/", digit))...)
+		}
+		return rows
+	}
+	return influxPage(r, "")
+}
+
+func influxPage(r request, suffix string) []row {
 	if len(r.Latest) > 0 {
-		return rawSQL("SELECT *" + where(r.Start, r.End, "") + " GROUP BY hostname ORDER BY time DESC LIMIT 1")
+		return rawSQL("SELECT *" + where(r.Start, r.End, "") + suffix + " GROUP BY hostname ORDER BY time DESC LIMIT 1")
 	}
 	if r.Interval == 0 {
 		host := ""
@@ -100,17 +138,20 @@ func influxQuery(r request) []row {
 			}
 		}
 		width := r.End - r.Start
-		if host == "" {
+		if host == "" && *peer != "influx1" {
 			width = int64(20000 / *scale) * int64(step)
 		}
 		var out []row
 		for lo := r.Start; lo < r.End; lo += width {
-			sql := "SELECT *" + where(lo, min(r.End, lo+width), host) + " AND usage_user > 90"
+			sql := "SELECT *" + where(lo, min(r.End, lo+width), host) + suffix + " AND usage_user > 90"
 			out = append(out, rawSQL(sql)...)
 		}
 		return out
 	}
 	sql := aggregateSQL(r)
+	if suffix != "" {
+		sql = strings.Replace(sql, " GROUP BY ", suffix+" GROUP BY ", 1)
+	}
 	var out []row
 	for _, s := range selectSQL(sql) {
 		for _, v := range s.Values {

@@ -11,3 +11,5 @@
 !ingest/Cargo.toml
 !ingest/src/
 !ingest/src/**
+
+!tools/release/breaktest-db

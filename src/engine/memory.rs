@@ -88,6 +88,11 @@ pub(crate) fn admit(path:&str)->Result<(),String> {
     let path = admission_path(path);
     if admits(path,working(),limit()) && host_admits(path,host_memory()) {return Ok(());}
     crate::engine::codec::cache::clear();
+    crate::engine::datasets::text_skip::clear();
+    crate::engine::datasets::latest_skip::clear();
+    crate::engine::datasets::bucket_runs::clear();
+    crate::engine::datasets::scan_stats::clear();
+
     REJECTED.fetch_add(1,Ordering::Relaxed);
     Err("429 process memory pressure; retry after pressure subsides".into())
 }
@@ -221,8 +226,39 @@ static WORKING:AtomicU64=AtomicU64::new(0);
 fn read_working()->u64 {rss()}
 #[cfg(all(unix, not(target_os="macos")))]
 fn read_working()->u64 {
-    let reclaimable=fs::read_to_string("/sys/fs/cgroup/memory.stat").ok().and_then(|s|s.lines().find(|l|l.starts_with("inactive_file ")).and_then(|l|l.split_whitespace().nth(1)).and_then(|n|n.parse::<u64>().ok())).unwrap_or(0);
+    let reclaimable = fs::read_to_string("/sys/fs/cgroup/memory.stat")
+        .map_or(0, |stat| reclaimable_file(&stat));
     rss().max(number("/sys/fs/cgroup/memory.current").unwrap_or(0).saturating_sub(reclaimable))
+}
+
+// Repeated scans promote clean pages to active_file. Linux can reclaim them
+// too. Keep charging shared, mapped, dirty and in-flight pages, and retain
+// the RSS floor above. Fall back to inactive_file on incomplete telemetry.
+#[cfg(any(test, all(unix, not(target_os="macos"))))]
+fn reclaimable_file(stat: &str) -> u64 {
+    let mut inactive = 0;
+    let mut active = 0;
+    let mut file = None;
+    let mut reserved = 0u64;
+    let mut fields = 0;
+    for line in stat.lines() {
+        let Some((key, raw)) = line.split_once(' ') else { continue };
+        let Ok(value) = raw.parse::<u64>() else { continue };
+        match key {
+            "inactive_file" => inactive = value,
+            "active_file" => active = value,
+            "file" => file = Some(value),
+            "shmem" | "file_mapped" | "file_dirty" | "file_writeback" => {
+                reserved = reserved.saturating_add(value);
+                fields += 1;
+            }
+            _ => {}
+        }
+    }
+    match file {
+        Some(total) if fields == 4 => inactive.saturating_add(active).min(total.saturating_sub(reserved)),
+        _ => inactive,
+    }
 }
 
 // Reservations cover cold opens that passed request admission but have not
@@ -297,6 +333,18 @@ pub(crate) fn status()->serde_json::Value {serde_json::json!({"working_bytes":wo
 pub(crate) fn encode(value:&serde_json::Value)->Result<Vec<u8>,String> {serde_json::to_vec(value).map_err(|_|"500 response encoding".into())}
 #[cfg(test)] mod tests {
  use super::*;
+ #[test]
+ fn clean_active_cache_does_not_starve_scans() {
+     let stat = "file 495\ninactive_file 46\nactive_file 449\nshmem 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0";
+     assert_eq!(reclaimable_file(stat), 495);
+     assert!(admits("/query", 510 - reclaimable_file(stat), 486));
+     let busy = "file 500\ninactive_file 10\nactive_file 460\nshmem 200\nfile_mapped 100\nfile_dirty 150\nfile_writeback 10";
+     assert_eq!(reclaimable_file(busy), 40);
+     assert!(!admits("/query", 510 - reclaimable_file(busy), 486));
+     assert_eq!(reclaimable_file("inactive_file 5\nactive_file 450"), 5);
+     assert_eq!(reclaimable_file(""), 0);
+ }
+
  #[test]
  fn synchronized_requests_share_one_sample_until_expiry() {
      let refresh = Refresh::new();

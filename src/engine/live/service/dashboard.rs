@@ -81,7 +81,7 @@ struct View {
     sources: Vec<(i64, bool)>,
     ranges: [Range<i64>; 2],
     rows: Vec<(i64, u32, ChartStats)>,
-    labels: BTreeMap<u32, Row>,
+    labels: Option<Arc<BTreeMap<u32, Row>>>,
     unknown: bool,
     window: (i64, i64, String, chart_changes::Changes),
 }
@@ -130,7 +130,7 @@ impl Dashboard {
             .map_or(s.frontier, |(&t, _)| t);
         let mut ranges = self.charts.lock().unwrap().ranges(s.frontier, cache_start);
         let mut rows = Vec::new();
-        let mut labels = BTreeMap::new();
+        let mut labels = None;
         if ranges.iter().any(|r| !r.is_empty()) && engine.labels.len() <= 256 {
             let bytes = engine
                 .labels
@@ -157,7 +157,7 @@ impl Dashboard {
                     }
                 }
                 if ranges.iter().any(|r| !r.is_empty()) {
-                    labels = engine.labels.clone();
+                    labels = Some(Arc::clone(&engine.labels));
                 }
             } else {
                 ranges = [0..0, 0..0];
@@ -211,7 +211,7 @@ impl Dashboard {
         let coverage = json!({"frontier_us":v.frontier,"sealed":false,"gaps":[],"unknown":v.unknown,
             "sources":v.sources.iter().map(|(watermark,finished)|json!({"watermark_us":watermark,"finished":finished})).collect::<Vec<_>>()});
         State::render_chart(
-            &v.labels,
+            v.labels.as_deref()?,
             coverage,
             v.rows.iter().copied().filter(|(t, _, _)| *t >= a && *t < b),
             wire,
@@ -256,6 +256,15 @@ fn dashboard_isolation_during_late_correction() {
     let lock = RwLock::new(s);
     let mut s = lock.write().unwrap();
     let published = d.publish(&s).unwrap();
+    {
+        let view = d.current.lock().unwrap().clone().unwrap();
+        let labels = view.labels.as_ref().unwrap();
+        let engine = s.engine.as_mut().unwrap();
+        assert!(Arc::ptr_eq(labels, &engine.labels));
+        let id = engine.label(vec![Some(b"late sampler".to_vec()), None]).unwrap();
+        assert!(engine.labels.contains_key(&id));
+        assert!(!labels.contains_key(&id));
+    }
     s.accept_full(1, 1, 1, "test-boundary", &full_batch("chart", 12))
         .unwrap();
     s.commit_watermark(1, 1, 1, 2_000_000).unwrap();

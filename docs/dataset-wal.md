@@ -4,6 +4,20 @@ The [dataset WAL](../src/engine/datasets/wal.rs) is the default protection for a
 
 See the [ingestion-time accumulation results](accumulation.md), [incremental publication results](incremental-direct.md), [small-batch comparison](small-direct.md) and [bulk ingestion benchmarks](durable-performance.md) for measured trade-offs on native macOS and Linux Docker, including tagged UniFi data.
 
+## Retrying JSON appends
+
+Include an optional `request_id` in the JSON body of `POST /datasets/{id}/append` when durable writes are enabled. Generate one ID per batch, persist it with the original payload on the producer and reuse both after an uncertain response.
+
+```json
+{"request_id":"collector-7:8fb4cda2-62e2-4595-b38d-5e8c1fd7f5a1","table":"samples","rows":[[1735689600000000,42]]}
+```
+
+- IDs are case-sensitive strings of 1–128 printable ASCII characters without spaces. A malformed ID returns 400. A keyed append to a buffered dataset returns 409. Omitting the field preserves the ordinary append behavior, including repeated identical batches.
+- The first successful write returns `{"accepted":1,"durable":true}`. An identical retry also returns `"duplicate":true`. The accepted count describes the original batch. No extra rows are inserted. A different valid table or different typed rows under that ID return 409. JSON field order and whitespace may change. Row order is significant.
+- **The window is the most recent 128 distinct keyed writes per dataset**, shared with timestamped Influx retries. A duplicate does not refresh its position. Unkeyed JSON appends do not consume slots. After eviction a reused ID can append again. At 100 keyed writes/s this is about 1.28 seconds of history. Stop or bound later keyed writes while resolving an uncertain batch, including writes from other producers. Reconcile older unknown outcomes before retrying them.
+- In WAL mode, the checksummed `BTR1` envelope stores the ID and typed payload fingerprints together with the original record. The current reader also accepts legacy records. Flush and direct publication checkpoint the fingerprints with the data. Before downgrading, stop producers, successfully flush using the new reader and shut it down cleanly. Older releases cannot replay pending keyed records or enforce request IDs.
+- This field applies to JSON dataset appends. Binary column frames, native performance runs and Influx line protocol keep their own contracts.
+
 ## Direct durable commits
 
 Set `BREAKTEST_DB_DIRECT_COMMIT=1` on the writer process before opening a **continuous** dataset with `settings.durable_writes=true` or an effective `durability="sync"` override. The process reads the flag once per dataset open. The setting affects all eligible writes in that process, including Influx-compatible writes. It leaves buffered datasets and native performance runs unchanged. Unset the variable and restart the writer to return to WAL mode.
@@ -82,17 +96,27 @@ The server synchronizes the file before publication and the directory before ack
 
 Run `cargo test --test influx_wal` for crash recovery, mixed replay, corruption and retry checks.
 
-### Optional grouped WAL
+### Concurrent WAL publication
 
-Set `BREAKTEST_DB_WAL_GROUP=1` before opening durable datasets to combine overlapping appends to each dataset. This setting applies to WAL writers only. Direct commits take precedence when enabled for that dataset. Buffered operation is unchanged. Disable the option and reopen with this version to resume ordinary WAL publication. Reading grouped WAL files is independent of the setting.
+By default, one producer publishes immediately. Writes that are already waiting for that publisher can share the next file and sync. A single entry always uses the ordinary record format. There is no gather timer by default. Reading either format is independent of the writer setting.
 
-One producer publishes at a time. Up to eight more prepared requests can wait. A full queue returns HTTP 429 before assigning a sequence or retry key. For an isolated producer the writer skips the gather timer and uses the ordinary file format. With another producer in flight it may wait up to 250 microseconds for companions. Each group admits up to eight entries, 64 MiB of normalized input and 18 MiB on disk, subject to the existing backlog checks for each entry. A single accepted entry keeps the original format. Timestamped duplicates inside a group share its durability result.
+Set `BREAKTEST_DB_WAL_GROUP` before opening the dataset. This setting applies only to WAL writers. Direct commits take precedence. Buffered datasets and native performance runs are unaffected.
 
-The publisher writes and syncs a private file, then rechecks admission and the preceding sequence. It renames the file, stages all admitted rows as one checkpoint prefix under the state lock and syncs the directory before responding. An I/O error can leave the outcome unknown. A panic with the state locked can require a restart. No caller receives a successful durable response on a failed barrier.
+| Setting | Publication | When eight prepared requests are queued |
+|---|---|---|
+| Unset | Combine requests already waiting | Wait for space |
+| `0` | Publish each request in its own file | Serialize at the writer |
+| `1` | With overlapping producers, allow up to 250 µs to gather a group | Return HTTP 429 before assigning a sequence or retry key |
+
+Each group admits up to eight entries, 64 MiB of normalized input and 18 MiB on disk. Existing backlog checks apply to every entry. Timestamped duplicates in a group share its durability result.
+
+The publisher writes and syncs a private file, then rechecks admission and the preceding sequence under the state lock. After the rename it releases that lock while syncing the directory. Readers and concurrent flushes can still see the previous prefix. A flush cannot retire the new file until all its rows are staged together under the lock. A durable success requires both syncs and staging.
+
+A directory sync error after rename leaves the outcome uncertain. The writer reserves the entire renamed prefix before returning the error so that a later append cannot reuse its sequence. A retry of a known key must complete the directory barrier before success. A panic with the state locked can require a restart.
 
 A group uses the filename of its **last** sequence. It contains a 32-byte manifest digest, the magic bytes `42 54 47 01`, the entry count as a byte, little-endian 32-bit entry lengths, then the ordinary checksummed records in sequence order. The digest covers the ordered inner checksums followed by the magic, count and lengths. Recovery checks the manifest, each record and the contiguous sequence ending at the filename. A flush checkpoints all members together before retiring the file.
 
-**Before rolling back to a build without grouped WAL support**, stop producers, recover and flush all affected datasets using a group-aware build, and confirm no pending writes remain before shutdown. Disabling the flag alone does not convert an uncheckpointed file. The stored blocks and catalog retain their existing formats.
+**Before rolling back to a build without grouped WAL support**, stop producers, recover and flush all affected datasets using a group-aware build, and confirm no pending writes remain before shutdown. v0.6.0 can replay both formats. Setting `BREAKTEST_DB_WAL_GROUP=0` only changes future publications. It does not convert an uncheckpointed file. The stored blocks and catalog retain their existing formats.
 
 ## Optional columnar HTTP append
 

@@ -20,7 +20,7 @@ const CONTROL: &str = "control.sock";
 const LOG: &str = "btdb.log";
 const TOKEN: &str = "admin.token";
 const HELP: &str = "BreakTest DB
-Usage: btdb [start|stop|restart|status|logs|version|influx] [options]
+Usage: btdb [start|stop|restart|status|logs|version|serve|healthcheck] [options]
 
   btdb          Run in the foreground
   start         Start a background server
@@ -28,14 +28,15 @@ Usage: btdb [start|stop|restart|status|logs|version|influx] [options]
   restart       Restart on the current address unless overridden
   status        Show readiness, PID, uptime, memory and free disk
   logs          Print the daemon log
-  influx        Inspect or import a line protocol file (btdb influx --help)
+  serve         Serve ROOT ADDRESS or --config FILE
+  healthcheck   Probe server readiness
 
   --data-dir PATH       Data directory (BTDB_DATA_DIR or ~/.local/share/btdb)
   --listen IP[:PORT]    Bind address (default 127.0.0.1:8099)
   --port PORT           Override the port when --listen has no port
 
 Set BREAKTEST_DB_ADMIN_TOKEN or use the generated .btdb/admin.token.
-The existing breaktest-db commands, including serve --config FILE, also work.";
+Use btdb-cli for SQL and data management, or btdb-studio for the browser UI.";
 
 #[derive(Default)]
 struct Options {

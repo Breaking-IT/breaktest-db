@@ -540,6 +540,53 @@ fn unified_multi_hour_metadata_stays_bounded() {
 }
 
 #[test]
+fn recent_snapshots_merge_corrections_and_evict_whole_seconds_across_recovery() {
+    let root = std::env::temp_dir().join(format!("bt-recent-{}", now_inc()));
+    fs::create_dir(&root).unwrap();
+    let config = json!({"epochs":[1,1],"block_seconds":300,"grace_ms":0});
+    let mut s = State::empty(&root, config.clone()).unwrap();
+    // Both limits fall inside a block. Empty seconds still belong to the
+    // window. The final bucket initially has a resident copy as well.
+    let rows = (0..60).filter(|&sec| sec != 57).flat_map(|sec| {
+        (0..160).map(move |id| (0, sec * 1_000_000, id, Some(id as i32), Some(true)))
+    }).collect::<Vec<_>>();
+    for (i, batch) in rows.chunks(1600).enumerate() {
+        s.accept(0, 1, i as u64 + 1, &wire(batch)).unwrap();
+    }
+    mark(&mut s, 0, 60_000_000).unwrap();
+    s.checkpoint().unwrap();
+    let resident = s.snapshot();
+    assert_eq!(resident["rows"].as_array().unwrap().last().unwrap()["count"], 1);
+    s.accept(1, 1, 1, &wire(&[(0, 58_000_001, 8, Some(99), Some(false))])).unwrap();
+    mark(&mut s, 1, 60_000_000).unwrap();
+    s.evict();
+    let live = s.snapshot();
+    let corrected = |q: &Value| q["rows"].as_array().unwrap().iter()
+        .find(|r| r["second"] == 58 && r["sampler"] == 8).unwrap().clone();
+    assert_eq!(corrected(&live)["count"], 2);
+    assert_eq!(corrected(&live)["sum"], 107);
+    assert_eq!(corrected(&live)["errors"], 1);
+    s.checkpoint().unwrap();
+    let snapshot = s.snapshot();
+    // 25 nonempty seconds fit into 4096 slots, plus the empty second.
+    assert_eq!(snapshot["window_start"], 34);
+    assert_eq!(snapshot["rows"].as_array().unwrap().len(), 4000);
+    assert_eq!(snapshot["buckets"].as_array().unwrap().len(), 26);
+    assert_eq!(corrected(&snapshot)["count"], 2);
+    let chart = json!({"table":"requests_aggregated_1s","start_us":9_000_000,"end_us":60_000_000});
+    let expected = s.read(&chart).unwrap();
+    drop(s);
+    let restored = State::restore(&root, config).unwrap();
+    assert_eq!(restored.chart_cache.values().map(BTreeMap::len).sum::<usize>(), 8160);
+    assert!(restored.chart_cache[&57].is_empty());
+    assert_eq!(restored.chart_cache[&58][&8].count, 2);
+    assert_eq!(restored.read(&chart).unwrap()["rows"], expected["rows"]);
+    assert_eq!(restored.snapshot()["rows"], snapshot["rows"]);
+    drop(restored);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn unified_late_correction_is_additive_and_copied_reader_matches() {
     let p = std::env::temp_dir().join(format!("bt-correction-{}", now_inc()));
     fs::create_dir(&p).unwrap();
@@ -1011,7 +1058,7 @@ fn aligned_checkpoint_keeps_each_second_visible_and_restores_whole_batches() {
 fn clearing_streams_keeps_every_other_stream_and_all_statistics() {
     let p=std::env::temp_dir().join(format!("bt-clear-{}",now_inc()));fs::create_dir(&p).unwrap();
     let origin=800_000_000_000_000i64;
-    let cfg=json!({"epochs":[1],"run_id":"clear-test","origin_us":origin,"block_seconds":1});
+    let cfg=json!({"epochs":[1],"run_id":"clear-test","origin_us":origin,"block_seconds":1,"error_aggregates_v1":true});
     let mut s=State::empty(&p,cfg.clone()).unwrap();
     let unsealed=p.with_extension("unsealed");
     assert!(optimize::clear(&p,&unsealed,"clear-test",&["requests_raw".into()]).unwrap_err().starts_with("409"));
@@ -1027,11 +1074,20 @@ fn clearing_streams_keeps_every_other_stream_and_all_statistics() {
     assert!(optimize::clear(&p,&p.with_extension("bad"),"clear-test",&["transactions".into()]).unwrap_err().starts_with("400"));
     // The staged copy must fit with headroom, or nothing is written.
     let errors=vec!["requests_error".to_string()];
-    let needed=optimize::retained_bytes(&p,"clear-test",&errors)+optimize::CLEAR_HEADROOM_BYTES;
+    let needed=optimize::retained_bytes(&p,"clear-test",&optimize::with_dependents(&errors))+optimize::CLEAR_HEADROOM_BYTES;
     assert!(optimize::retained_bytes(&p,"clear-test",&errors)>optimize::retained_bytes(&p,"clear-test",&["requests_raw".into(),"requests_error".into()]));
     let full=p.with_extension("full-disk");
     assert!(optimize::clear_with_space(&p,&full,"clear-test",&errors,needed-1).unwrap_err().starts_with("507"));
     assert!(!full.exists(),"a refused clear writes nothing");
+    let groups=json!({"table":"error_groups","group_by":"type","bucket_us":1_000_000,
+        "start_us":origin,"end_us":origin+3_000_000});
+    assert!(!s.read(&groups).unwrap()["rows"].as_array().unwrap().is_empty());
+    // Reproduce a legacy clear that left the derived block in the bundle.
+    let old=p.with_extension("legacy-clear");
+    let (legacy,_)=optimize::rewrite(&p,&old,"compressed-copy",3,&|name|name!="requests_error");
+    assert_eq!(legacy.read(&groups).unwrap()["rows"],json!([]));
+    drop(legacy);
+    fs::remove_dir_all(old).unwrap();
     for cleared in [vec!["requests_error"],vec!["requests_raw","requests_error"]] {
         let dest=p.with_extension(format!("cleared-{}",cleared.len()));
         let streams:Vec<String>=cleared.iter().map(|x|x.to_string()).collect();
@@ -1047,7 +1103,9 @@ fn clearing_streams_keeps_every_other_stream_and_all_statistics() {
             }
             hashes
         };
+        assert_eq!(after.read(&groups).unwrap()["rows"],json!([]));
         let mut expected_encoded=compressed_hashes(&p);
+        assert!(expected_encoded.remove(error_groups::STREAM).is_some());
         for stream in &cleared {expected_encoded.remove(*stream);}
         assert_eq!(compressed_hashes(&dest),expected_encoded,"clearing must preserve encoded blocks byte for byte");
         for (name,fingerprint) in before.0.as_object().unwrap() {

@@ -314,3 +314,32 @@ mod connect_null_tests {
         assert_eq!(stats.count,4);assert_eq!(stats.sum[2],5);assert_eq!(stats.n[2],2);
     }
 }
+
+pub(super) fn sorted_quantiles<const N: usize>(h: &impl Pairs, n: u64, fractions: [f64;N]) -> [f64;N] {
+    // Quantiles are sorted. When adjacent quantiles share a floor,
+    // the cursor may already be at its ceiling, so retain that floor.
+    let mut bins = h.pairs();
+    let mut total = 0;
+    let mut value = 0;
+    let mut rank = |index: u64| {
+        while total <= index {
+            let (x, count) = bins.next().expect("hist rank");
+            total += count;
+            value = x;
+        }
+        value as f64
+    };
+    let mut last_floor = None;
+    fractions.map(|p| {
+        let x = p * (n - 1) as f64;
+        let floor = x.floor() as u64;
+        let lo = match last_floor {
+            Some((index, previous)) if index == floor => previous,
+            _ => rank(floor),
+        };
+        last_floor = Some((floor, lo));
+        // Match the PostgreSQL benchmark build's single-rounding float8 lerp.
+        // Separate multiplication/addition differs by one ULP on real NLO tails.
+        (rank(x.ceil() as u64) - lo).mul_add(x - x.floor(), lo)
+    })
+}

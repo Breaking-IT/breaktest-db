@@ -1,0 +1,10 @@
+{
+  "name": "breaktest-db",
+  "version": "0.2.0",
+  "description": "Dependency-free BreakTest DB HTTP client",
+  "type": "module",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "files": ["index.js", "index.d.ts"],
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test" }
+}

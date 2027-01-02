@@ -271,6 +271,7 @@ impl Grouped<'_> {
             .iter()
             .fold(0, |m, (p, _)| m | (1 << self.project[*p]));
         let mut keep = Vec::new();
+        let mut series = filters::SeriesIndex::default();
         let mut slots = Vec::new();
         let mut selected = Vec::new();
         let mut cache = Vec::new();
@@ -286,6 +287,19 @@ impl Grouped<'_> {
         let mut first_ids = Vec::new();
         let mut first_keys = crate::Row::new();
         let mut pair_slots = Vec::new();
+        // One fully covered bucket per worker. Slot ids are local to this
+        // reduction and remain stable as new grouping keys are inserted.
+        let mut bucket = None;
+        let mut layouts = std::collections::HashMap::<([u8; 32], usize), Box<[u32]>>::new();
+        let sparse_integer = dynamic.is_empty()
+            && self.filters.len() == 1
+            && self
+                .query
+                .fields
+                .iter()
+                .enumerate()
+                .skip(1)
+                .all(|(c, ids)| ids.is_empty() || self.query.integer_measures(c));
         let visit = |block: project::Block<'_>,
                      deleted: container::Deleted<'_>,
                      lo: i64,
@@ -293,10 +307,20 @@ impl Grouped<'_> {
             self.query.admit()?;
             report.raw_blocks += 1;
             keep.clear();
+            selected.clear();
             if mask != 0 {
-                decoder.scan(block, width, mask, |c, n, data| {
+                decoder.scan_frames(block, width, mask, |c, n, data, digest, _| {
                     keep.resize(n, true);
                     if !keep.contains(&true) {
+                        return Ok(());
+                    }
+                    if let [(_, test)] = self.filters.as_ref()
+                        && self.query.plan.columns[c].1 == "text"
+                    {
+                        series.filter(c, data, digest, &mut keep, test)?;
+                        if sparse_integer && let Some(rows) = series.positions(c, n, digest) {
+                            selected.extend(rows.iter().map(|&i| i as usize));
+                        }
                         return Ok(());
                     }
                     project::filter_bytes(data, &mut keep, |cell| {
@@ -331,11 +355,36 @@ impl Grouped<'_> {
             // verified, fully covered block has one known output slot.
             if covered && dynamic.is_empty() {
                 let (_, slot) = self.slot(lo, template.clone())?;
+                // A fixed bucket and sparse series postings need no
+                // per-row slot array. Still validate nullable or wide
+                // encodings through the normal integer visitor.
+                if !selected.is_empty() {
+                    let q = &mut self.query;
+                    if !q.fields[0].is_empty() {
+                        q.row_count(slot, selected.len() as u64);
+                    }
+                    return decoder.scan(block, width, q.mask & !1, |c, n, data| {
+                        let kind = &q.plan.columns[c].1;
+                        if project::gather_i32(data, n, kind, &selected, &mut q.integers) {
+                            for j in 0..selected.len() {
+                                q.integer(c, slot, i128::from(q.integers[j]));
+                            }
+                            return Ok(());
+                        }
+                        project::visit_integers(data, n, kind, |i, x| {
+                            if keep[i]
+                                && let Some(v) = x
+                            {
+                                q.integer(c, slot, v);
+                            }
+                        })
+                    });
+                }
                 slots.extend(keep.iter().map(|&hit| if hit { slot } else { usize::MAX }));
             }
             tuples.clear();
             first_ids.clear();
-            decoder.scan(block, width, keys, |c, n, data| {
+            decoder.scan_frames(block, width, keys, |c, n, data, digest, _| {
                 if c == 0 {
                     times = project::times(data, n);
                     deleted.hide(&mut times);
@@ -370,6 +419,23 @@ impl Grouped<'_> {
                         }
                     }
                     return Ok(());
+                }
+                let reuse = covered
+                    && self.dims.len() == 1
+                    && mask == 0
+                    && n >= 256
+                    && self.query.plan.columns[c].1 == "text";
+                if reuse {
+                    let time = self.query.lower(lo)?;
+                    if bucket != Some(time) {
+                        layouts.clear();
+                        bucket = Some(time);
+                    }
+                    if let Some(ids) = layouts.get(&(digest.try_into().unwrap(), n)) {
+                        slots.extend(ids.iter().map(|&id| id as usize));
+                        keep.resize(n, true);
+                        return Ok(());
+                    }
                 }
                 if covered {
                     if self.dims.len() == 1
@@ -450,7 +516,8 @@ impl Grouped<'_> {
                 }
                 if dynamic.len() > 1 {
                     if tuples.is_empty() {
-                        tuples.extend(keep.iter().filter(|&&hit| hit).map(|_| template.clone()));
+                        tuples
+                            .extend(keep.iter().filter(|&&hit| hit).map(|_| template.clone()));
                     }
                     let mut rows = tuples.iter_mut();
                     project::visit_bytes(data, n, |i, key| {
@@ -483,7 +550,16 @@ impl Grouped<'_> {
                         slots[i] = cache[code].1;
                     }
                     Ok(())
-                })
+                })?;
+                // At most eight 8K-row layouts (256 KiB). Never cache
+                // filtered rows, partial buckets or deletion masks.
+                if reuse && layouts.len() < 8 {
+                    layouts.insert(
+                        (digest.try_into().unwrap(), n),
+                        slots.iter().map(|&s| s as u32).collect(),
+                    );
+                }
+                Ok(())
             })?;
             if codes.ids.is_empty() && !keep.contains(&true) {
                 report.pruned_blocks += 1;

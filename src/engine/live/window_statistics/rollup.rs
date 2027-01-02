@@ -3,6 +3,10 @@
 //! Neither a checkpoint nor a raw block depends on this accelerator.
 use super::*;
 
+// Preserve the positional summary format without a Value tree per histogram bin.
+pub(in crate::engine::live) type SummaryRow =
+    (Option<String>, Option<String>, i64, i64, Vec<(usize, u64)>);
+
 const BUDGET: usize = 16 << 20;
 const MAX_BINS: usize = 131_072;
 
@@ -87,7 +91,7 @@ impl Rollup {
         &self,
         stats: &Value,
         labels: impl Fn(u32) -> Option<(Option<String>, Option<String>)>,
-    ) -> Option<Value> {
+    ) -> Option<Vec<SummaryRow>> {
         if self.disabled || self.groups.is_empty() {
             return None;
         }
@@ -116,16 +120,17 @@ impl Rollup {
                 .iter()
                 .enumerate()
                 .filter(|(_, n)| **n != 0)
-                .map(|(ms, n)| json!([ms, n]))
+                .map(|(ms, n)| (ms, *n))
                 .collect::<Vec<_>>();
-            let value = json!([key.0, key.1, g.count, g.failed, bins]);
-            out.insert(key, value);
+            out.insert(key, (g.count, g.failed, bins));
         }
-        Some(Value::Array(out.into_values().collect()))
+        Some(out.into_iter().map(|((name, parent), (count, failed, bins))| {
+            (name, parent, count, failed, bins)
+        }).collect())
     }
 }
 
-pub(in crate::engine::live) fn snapshot(s: &State, stats: &Value) -> Option<Value> {
+pub(in crate::engine::live) fn snapshot(s: &State, stats: &Value) -> Option<Vec<SummaryRow>> {
     if s.root.join(retained::NAME).exists() {
         return None;
     }
@@ -155,7 +160,7 @@ fn merge_includes_errors_and_omits_null_durations_and_partial_caches() {
     assert_eq!(r.rows(&expected, labels), None);
     r.update(Some(&deltas));
     assert_eq!(
-        r.rows(&expected, labels),
+        r.rows(&expected, labels).map(|rows| json!(rows)),
         Some(json!([[null, "post", 6, 2, [[17, 2], [31, 2]]]]))
     );
     let mut long = Stats::default();

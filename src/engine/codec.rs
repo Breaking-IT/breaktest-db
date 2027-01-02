@@ -554,7 +554,10 @@ fn read_column(f: &mut impl Read, decoder: &mut FrameDecoder) -> Vec<u8> {
     assert_eq!(Sha256::digest(&b).as_slice(), hash);
     b
 }
-pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
+pub fn read_stream(f: impl Read, consume: impl FnMut(Row)) {
+    read_selected(f, ||true, consume)
+}
+pub(super) fn read_selected(mut f:impl Read, mut keep:impl FnMut()->bool, mut consume:impl FnMut(Row)) {
     let mut decoder = None;
     loop {
         let mut h = [0; 4];
@@ -564,11 +567,11 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             _ => panic!("short header"),
         };
         if &h == b"BTC4" {
-            adaptive::read(&mut f, &mut decoder, &mut consume);
+            adaptive::read_selected(&mut f, &mut decoder, &mut keep, &mut consume);
             continue;
         }
         if &h == jvm::MAGIC {
-            jvm::expand(&jvm::read(&mut f), &[0,1,2,3,4,5,6,7,8], &mut consume);
+            jvm::expand(&jvm::read(&mut f), &[0,1,2,3,4,5,6,7,8], |row| if keep(){consume(row)});
             continue;
         }
         assert_eq!(&h, b"BTC3");
@@ -583,7 +586,14 @@ pub fn read_stream(mut f: impl Read, mut consume: impl FnMut(Row)) {
             let b = read_column(&mut f, &mut decoder);
             columns.push(ColumnCursor::new(b,n));
         }
-        for _ in 0..n {crate::engine::memory::row();consume(columns.iter_mut().map(ColumnCursor::next).collect());}
+        for _ in 0..n {
+            crate::engine::memory::row();
+            if keep() {
+                consume(columns.iter_mut().map(ColumnCursor::next).collect());
+            } else {
+                columns.iter_mut().for_each(ColumnCursor::skip_cell);
+            }
+        }
         for c in &columns {c.finished();}
     }
 }
@@ -703,8 +713,9 @@ pub(super) fn read_numeric_ranges(
     enum Rows { Decoded(Vec<Option<i64>>, usize), Lazy(Projected) }
     const DECODE_VALUES: usize = 1 << 16;
     let mut more = true;
-    let max_lanes = usize::MAX;
-    let _ = bounded_limit;
+    // LIMIT queries generally need only a prefix. Avoid predecoding
+    // extra blocks and retain the series/time checks in the consumer.
+    let max_lanes = if bounded_limit {0} else {usize::MAX};
     let decode = |block: Projected| -> Rows {
         match &block {
             Projected::Columns(columns, count) if !columns.is_empty()
@@ -751,7 +762,13 @@ pub(super) fn read_numeric_ranges(
                 if !more { break; }
                 more = consume(row);
             },
-            Rows::Lazy(block) => numeric_rows(block, &mut |values| if more { more = consume(values); }),
+            Rows::Lazy(block) => {
+                if bounded_limit && let Projected::Columns(columns, count) = &block
+                    && requests::scan_while(columns, *count, &mut |row| {more=consume(row);more}) {
+                    return more;
+                }
+                numeric_rows(block, &mut |values| if more {more=consume(values);});
+            }
         }
         more
     });
@@ -2158,3 +2175,5 @@ pub(super) fn arrow_columns(
     }
     Ok((n, columns))
 }
+
+mod projection;

@@ -1,0 +1,13 @@
+{"event": "mutation", "at": 1798817838.590468, "step": 0, "deleted": 4025, "rows": 500071, "checked": 38, "stats": {"anon": 33996800, "cache": 4509696, "peak": 49393664, "oom": 0, "cpu": 0.44538, "read": 0}}
+{"event": "mutation", "at": 1798817839.4956973, "step": 1, "deleted": 3131, "rows": 501036, "checked": 72, "stats": {"anon": 27455488, "cache": 0, "peak": 31174656, "oom": 0, "cpu": 0.164171, "read": 0}}
+{"event": "mutation", "at": 1798817840.250759, "step": 2, "deleted": 2894, "rows": 502238, "checked": 106, "stats": {"anon": 65044480, "cache": 98304, "peak": 69943296, "oom": 0, "cpu": 1.023969, "read": 0}}
+{"event": "mutation", "at": 1798817841.2461526, "step": 3, "deleted": 4193, "rows": 502141, "checked": 140, "stats": {"anon": 27353088, "cache": 0, "peak": 31739904, "oom": 0, "cpu": 0.176512, "read": 0}}
+{"event": "mutation", "at": 1798817841.8774428, "step": 4, "deleted": 4484, "rows": 501753, "checked": 174, "stats": {"anon": 65613824, "cache": 106496, "peak": 69013504, "oom": 0, "cpu": 0.971154, "read": 0}}
+{"event": "mutation", "at": 1798817843.1181562, "step": 5, "deleted": 6903, "rows": 498946, "checked": 208, "stats": {"anon": 35209216, "cache": 0, "peak": 39362560, "oom": 0, "cpu": 0.305328, "read": 0}}
+{"event": "mutation", "at": 1798817843.7949042, "step": 6, "deleted": 5080, "rows": 497962, "checked": 242, "stats": {"anon": 67067904, "cache": 122880, "peak": 70754304, "oom": 0, "cpu": 1.275497, "read": 0}}
+{"event": "mutation", "at": 1798817845.017706, "step": 7, "deleted": 3118, "rows": 498940, "checked": 276, "stats": {"anon": 34881536, "cache": 0, "peak": 38432768, "oom": 0, "cpu": 0.317731, "read": 0}}
+{"event": "mutation", "at": 1798817845.7255616, "step": 8, "deleted": 3668, "rows": 499368, "checked": 310, "stats": {"anon": 58773504, "cache": 122880, "peak": 62996480, "oom": 0, "cpu": 1.38518, "read": 0}}
+{"event": "mutation", "at": 1798817846.997651, "step": 9, "deleted": 3422, "rows": 500042, "checked": 344, "stats": {"anon": 34709504, "cache": 0, "peak": 38621184, "oom": 0, "cpu": 0.315081, "read": 0}}
+{"event": "mutation", "at": 1798817848.0350163, "step": 10, "deleted": 5163, "rows": 498975, "checked": 378, "stats": {"anon": 72015872, "cache": 131072, "peak": 76091392, "oom": 0, "cpu": 2.013321, "read": 0}}
+{"event": "mutation", "at": 1798817849.2277663, "step": 11, "deleted": 3089, "rows": 499982, "checked": 412, "stats": {"anon": 34750464, "cache": 0, "peak": 38780928, "oom": 0, "cpu": 0.353517, "read": 0}}
+{"event": "mutations_verified", "at": 1798817849.7086818, "steps": 12, "checked": 416}

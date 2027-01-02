@@ -157,10 +157,14 @@ pub(super) fn rewrite(source:&Path,dest:&Path,mode:&str,level:i32,keep:&dyn Fn(&
 /// Streams a sealed run may drop. Summaries, charts, statistics and trends are
 /// served from aggregates, histograms and the sealed summary, which stay.
 pub(super) const CLEARABLE:[&str;3]=["requests_raw","requests_error","browser_screenshots"];
-/// Browser screenshots belong to error rows: clearing errors clears them too.
+/// Screenshots and grouped error messages belong to the cleared detail rows.
 pub(super) fn with_dependents(streams:&[String])->Vec<String> {
     let mut all=streams.to_vec();
-    if all.iter().any(|s|s=="requests_error") && !all.iter().any(|s|s=="browser_screenshots") {all.push("browser_screenshots".into());}
+    if all.iter().any(|s|s=="requests_error") {
+        for dependent in ["browser_screenshots", error_groups::STREAM] {
+            if !all.iter().any(|s|s==dependent) {all.push(dependent.into());}
+        }
+    }
     all
 }
 

@@ -62,7 +62,24 @@ fn main() {
         }
         return;
     }
-    let batches: Vec<_> = (0..BATCHES).map(batch).collect();
+    // Keep the original in-memory fixture for the short CI gate. Long runs
+    // read one exported batch at a time outside the timed dispatch call.
+    let stream = std::env::var_os("BT_BENCH_STREAM_DIR").map(std::path::PathBuf::from);
+    let count = if stream.is_some() {
+        let n: usize = std::env::var("BT_FIXTURE_SECONDS")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((BATCHES..=i32::MAX as usize / ROWS).contains(&n));
+        n
+    } else {
+        BATCHES
+    };
+    let batches: Vec<_> = if stream.is_none() {
+        (0..count).map(batch).collect()
+    } else {
+        Vec::new()
+    };
     let dir = std::env::temp_dir().join(format!("bt-schema-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let admin = "local-admin".repeat(4);
@@ -94,7 +111,14 @@ fn main() {
     let mut durations = vec![];
     let mut live = vec![];
     let mut live_hash = Sha256::new();
-    for (i, body) in batches.iter().enumerate() {
+    for i in 0..count {
+        let buffer;
+        let body = if let Some(path) = &stream {
+            buffer = fs::read(path.join(i.to_string())).unwrap();
+            &buffer
+        } else {
+            &batches[i]
+        };
         headers.insert("x-sequence".into(), (i + 1).to_string());
         headers.insert("x-watermark-us".into(), ((i + 1) * 1_000_000).to_string());
         let start = Instant::now();
@@ -120,7 +144,7 @@ fn main() {
         let scopes = store.admin("/profile", &json!({})).unwrap();
         for name in ["full_decode", "full_ingest"] {
             let scope = &scopes["scopes"][name];
-            assert_eq!(scope["calls"], BATCHES);
+            assert_eq!(scope["calls"], count);
             ingest_cpu_ms += 1000. * scope["thread_cpu_seconds"].as_f64().unwrap();
         }
     }
@@ -141,11 +165,18 @@ fn main() {
     let db = Embedded::open(&dir, admin, true).unwrap();
     let query = |q| db.admin("/runs/example/query", &q).unwrap();
     let totals = query(json!({"table":"summary_bounds"}));
-    assert_eq!(totals["total_requests"], BATCHES * ROWS);
-    assert_eq!(totals["total_errors"], (BATCHES * ROWS).div_ceil(17));
+    assert_eq!(totals["total_requests"], count * ROWS);
+    assert_eq!(totals["total_errors"], (count * ROWS).div_ceil(17));
     let mut times = Vec::new();
     let mut results = Sha256::new();
-    for i in 0..40 {
+    for index in 0..40_u64 {
+        // Preserve the short benchmark windows. Sample the full time span
+        // (including the last second) when using a long fixture.
+        let i = if stream.is_some() {
+            index * (count as u64 - 1) / 39
+        } else {
+            index
+        };
         let q = json!({"table":"requests_raw","start_us":i*1_000_000,"end_us":(i+1)*1_000_000,"limit":500});
         let start = Instant::now();
         let reply = query(q);
@@ -173,11 +204,23 @@ fn main() {
     for hash in payload {
         digest.update(hash);
     }
-    println!(
-        "{}",
-        json!({"live_rss_mib":rss as f64/1048576.0,"ingest_cpu_ms":ingest_cpu_ms,"peak_rows_s":peak,"live_p95_us":live[23]/1000,"live_sha256":hex::encode(live_hash.finalize()),"rows_per_s":(BATCHES*ROWS) as f64/ingest,"seal_ms":seal*1000.,
-        "query_p50_us":times[19]/1000,"query_p95_us":times[37]/1000,"bundle_bytes":bytes,
-        "payload_sha256":hex::encode(digest.finalize()),"results_sha256":hex::encode(results.finalize())})
-    );
+    let mut report = json!({
+        "live_rss_mib": rss as f64 / 1048576.0,
+        "ingest_cpu_ms": ingest_cpu_ms,
+        "peak_rows_s": peak,
+        "live_p95_us": live[(live.len() * 95).div_ceil(100) - 1] / 1000,
+        "live_sha256": hex::encode(live_hash.finalize()),
+        "rows_per_s": (count * ROWS) as f64 / ingest,
+        "seal_ms": seal * 1000.,
+        "query_p50_us": times[19] / 1000,
+        "query_p95_us": times[37] / 1000,
+        "bundle_bytes": bytes,
+        "payload_sha256": hex::encode(digest.finalize()),
+        "results_sha256": hex::encode(results.finalize())
+    });
+    if stream.is_some() {
+        report["streamed_seconds"] = json!(count);
+    }
+    println!("{report}");
     fs::remove_dir_all(dir).unwrap();
 }

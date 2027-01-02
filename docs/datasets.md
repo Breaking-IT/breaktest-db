@@ -88,6 +88,8 @@ Calendar datasets also accept [binary columns](dataset-wal.md#optional-columnar-
 in schema order, either uncompressed or in one Zstandard frame.
 JSON clients can keep sending their existing payloads.
 
+For retry protection on durable JSON appends, see [request IDs and the 128-key window](dataset-wal.md#retrying-json-appends).
+
 **By default, an accepted append is in memory.** Calendar datasets can opt into a [durable write-ahead log or direct publication](dataset-wal.md) with `settings.durable_writes`. The worker schedules a flush when the oldest row reaches the configured age or a row or byte threshold is crossed. These are triggers, not hard memory or persistence bounds. A crash can lose pending data, especially if storage stalls. Backlog or write failure can return HTTP 429. Inspect status and retry the flush after correcting the cause. A bounded dataset also supports `post_dataset seal '{}'` to flush and close it to further appends.
 
 Queries include pending rows. Use `start` inclusive and `end` exclusive for bounds in the declared table ticks, with `interval` for a configured rollup. The aliases `start_us`, `end_us` and `interval_us` always mean microseconds. Conversion must be exact and fit the target unit. Use one pair of bounds. Omit the interval for raw rows. Returned times are always in table ticks. For nanoseconds and other large integers use a lossless JSON client. Each table may summarize one numeric field per required text dimension at up to eight intervals. Each larger interval must be a multiple of the previous one. Buckets align to zero. The query combines count, sum, min and max across flushes, including late arrivals, and computes the average from sum and count. Sums use double precision. Partial buckets read raw data.
@@ -130,6 +132,14 @@ post_dataset aggregate '{
 - Each request can select 1–64 measures and return up to 100,000 occupied buckets and 500,000 measure values. The selected variable-length first/last values have a 32 MiB JSON budget. Exceeding these bounds returns HTTP 400. Increase the interval or narrow the request. The raw read limit does not cap the number of input rows.
 
 By default, aggregation combines all rows of the selected table into one series. Add [group_by](#multidimensional-rollups) for a separate result per dimension tuple. It reads a snapshot including pending rows, skips unrelated blocks by time, and only decompresses time and selected fields. Calendar containers validate the full compressed block against the index. Generation segments validate each selected column. Regular ascending timestamps allow direct calculation of row offsets. Neither operation creates a cache or writes additional data. For a recurring dimension breakdown at a configured resolution, use `query` with the rollup declared in the profile. It can read precomputed summaries and avoid scanning raw samples.
+
+### Integer scan statistics
+
+The SQL and native aggregate readers can reuse exact integer counts and sums from complete spans of immutable blocks. For example, a chart grouped by a text column can serve later equality, membership and prefix filters on that column. A frequency table can serve new numeric ranges. A combined filter can reuse counts for the same text conditions when the numeric threshold changes. A different bucket width can reuse subtotals only if it preserves each stored interval intact.
+
+Pending rows and clipped edge blocks are evaluated separately. A deletion mask, schema change or file modification changes the span identity. Index pages are read and checked against their digest on every traversal, including when a parsed page is available. The process shares a disposable cache for these pages and statistics. Its accounting limit is the smaller of 12 MiB and 1/256 of the process memory limit. It is populated by reads, cleared on memory pressure and never persisted. This budget excludes active reader scratch and results. The first request may need to read every relevant block.
+
+For a single bucket over one int32 or int64 measure, compatible plans can use exact bins for persisted values between 0 and 65,535 inclusive. The same bins serve count, sum, min, max, average and interpolated percentiles. Nulls only contribute to `COUNT(*)`. Pending outliers use the sample budget. Wider or negative persisted values, multiple measures and unsupported filter shapes can require the general reader. Use a floating-point fraction such as `["percentile","duration_ms",0.95]` for interpolation. The existing integer-percentage request `["percentile","duration_ms",95]` retains its [nearest-rank semantics](queries.md#percentiles-and-reset-aware-counters).
 
 ### Automatic rollup selection
 
@@ -353,3 +363,16 @@ For day boundaries in an IANA zone send the following aggregate request on a sec
 The two fields replace the fixed interval, origin and point budget. Rates use the actual length of each civil day, including 23- and 25-hour days. The result labels each occupied day by its local midnight in epoch ticks. Clipped days include only requested samples. Existing weighted aggregates keep their within-bucket sampling rules. Compatible aligned summaries can serve complete intervals. Calendar mode supports groups, filters and panels. Omit fill, calculations, comparisons and distribution. A range can cover at most 100,000 days. Repeated midnights use the earliest occurrence. A nonexistent midnight returns an error.
 
 `counter_delta` subtracts the first non-null numeric sample from the last by timestamp. An empty field returns null and a single value returns zero. Decreases remain negative. Integer subtraction precedes conversion to JSON and out-of-range results are rejected. Existing `delta` computes maximum minus minimum. Use `increase` for reset-aware counters.
+
+## Ordered transforms and interpolated aggregates
+
+On a table with numeric `usage` and text `host`, send the following body to the table's `query` route. The response includes `difference_usage`. The first observation for each host has no predecessor and returns null.
+
+```json
+{"table":"cpu","start":0,"end":2000,
+ "transforms":[{"field":"usage","op":"difference","partition_by":"host"}]}
+```
+
+Use `difference`, `non_negative_difference`, `derivative`, `non_negative_derivative`, `elapsed`, `increase`, `running_integral`, `cumulative_sum`, `moving_average` or `exponential_moving_average`. Set `period` for a moving average and `unit` for a time-based operation. See the [SQL equivalents](sql.md#ordered-functions).
+
+For an interpolated percentile use a floating-point fraction such as `["percentile","usage",0.95]` on the analytical aggregate route. Write `0.0` or `1.0` for the endpoints. Existing dataset requests with integer percentages such as `["percentile","usage",95]` retain nearest-rank behavior. The [query reference](query-reference.md) distinguishes SQL-created tables from existing JSON datasets.

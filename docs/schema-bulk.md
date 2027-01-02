@@ -42,12 +42,12 @@ gzip -c batch.json | curl --fail-with-body -sS \
 
 ## Publish one period offline
 
-Use `breaktest-db bulk-import ROOT DATASET PERIOD` on a pre-created calendar dataset. Release the dataset writer lock first. Supply a single UTC month (`YYYYMM`) or year (`YYYY00`) matching the partition scheme. The importer appends to existing data and builds configured rollups. It streams into unpublished shard suffixes with bounded batches and publishes one catalog commit for the entire input. File rotation still respects the dataset's shard settings.
+Use `btdb-cli bulk-import ROOT DATASET PERIOD` on a pre-created calendar dataset. Release the dataset writer lock first. Supply a single UTC month (`YYYYMM`) or year (`YYYY00`) matching the partition scheme. The importer appends to existing data and builds configured rollups. It streams into unpublished shard suffixes with bounded batches and publishes one catalog commit for the entire input. File rotation still respects the dataset's shard settings.
 
 Each stdin record is a little-endian unsigned 32-bit byte length followed by a JSON append object or BTC frame. Each frame has the online append limits. Finish with four zero bytes and EOF. Use one process per period. For a file with one JSON append object per line, run the following command.
 
 ```sh
-python3 - <<'PY' | breaktest-db bulk-import /srv/db homeassistant 202611
+python3 - <<'PY' | btdb-cli bulk-import /srv/db homeassistant 202611
 import struct
 import sys
 

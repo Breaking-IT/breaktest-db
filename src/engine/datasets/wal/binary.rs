@@ -175,3 +175,102 @@ fn logical_bytes_match_compact_json() {
         serde_json::to_vec(&rows).unwrap().len()
     );
 }
+
+#[test]
+fn dense_json_matches_the_validated_wal_and_replays() {
+    let dir = std::env::temp_dir().join(format!("dense-json-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let profile = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":500,"flush_bytes":65536,
+                    "partition":"month","durable_writes":true},
+        "tables":{"a":[["time","timestamp_ms",false],["tag","text",true],
+                       ["n","int32",false],["v","int64",true]]}});
+    Store::default()
+        .dispatch(
+            &dir,
+            "/datasets/test/create",
+            &serde_json::to_vec(&profile).unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+    let root = dir.join(".datasets/dataset-test");
+    let d = Dataset::open_with_direct(root.clone(), false, false).unwrap();
+    let mut rows: Vec<Row> = (0..256)
+        .map(|i| {
+            let t = if i % 2 == 0 { 0i64 } else { 2_678_400_000 };
+            let v = [i64::MAX, i64::MIN, 0, -1][i % 4];
+            vec![
+                json!(t),
+                json!(if i % 3 == 0 { "東京" } else { "" }),
+                json!(i32::MIN + i as i32),
+                json!(v),
+            ]
+        })
+        .collect();
+    let input = format!(
+        r#" {{ "table":"a", "rows": {} }} "#,
+        serde_json::to_string(&rows).unwrap()
+    );
+    d.validate("a", &mut rows).unwrap();
+    let batch = Batch::from([("a".to_owned(), rows.clone())]);
+    let size = json_size(&batch).unwrap();
+    let prepared = buffer::prepare(&d.plans["a"], rows, true).unwrap();
+    let mut expected = Vec::new();
+    let payload = Payload::Compressed(
+        MAGIC,
+        encode(&d.plans, &[("a".into(), prepared)], size).unwrap(),
+    );
+    write_entry(&mut expected, 1, None, &payload).unwrap();
+    // Reject unsupported forms before mutation. The normal decoder remains
+    // authoritative for escaped strings, nulls and error messages.
+    for bad in [
+        r#"[-1,"",1,2]"#,
+        r#"[1,"",1,-0]"#,
+        r#"[1,"",1,2.0]"#,
+        r#"[1,"",1,2e0]"#,
+        r#"[1,"",1,9223372036854775808]"#,
+        r#"[1,"",2147483648,2]"#,
+        r#"[1,"",1]"#,
+        r#"[1,"",1,2,3]"#,
+        r#"[1,"",1,2,]"#,
+        r#"[1,"a\nb",1,2]"#,
+        r#"[1,null,1,2]"#,
+    ] {
+        let invalid = format!(r#"{{"table":"a","rows":[[0,"",0,1],{bad}]}}"#);
+        assert!(
+            buffer::dense_json(&d.plans, invalid.as_bytes(), true).is_none(),
+            "{bad}"
+        );
+    }
+    for body in [
+        format!("{input}true"),
+        input.trim_end().trim_end_matches('}').to_owned(),
+        input.replace("\"table\"", "\"table\":\"a\",\"table\""),
+        input.replacen("東京", &"x".repeat(65537), 1),
+    ] {
+        assert!(d.append_dense_json(body.as_bytes()).is_none());
+    }
+    assert_eq!(d.state.lock().unwrap().active.count, 0);
+    assert_eq!(
+        d.append_dense_json(input.as_bytes()).unwrap().unwrap()["durable"],
+        true
+    );
+    assert_eq!(fs::read(path(&root, 1)).unwrap(), expected);
+    let periods = |db: &Dataset| {
+        let state = db.state.lock().unwrap();
+        assert_eq!(state.active.bytes, size);
+        assert_eq!(state.active.count, 256);
+        state.active.chunks["a"]
+            .iter()
+            .map(|c| c.period)
+            .collect::<Vec<_>>()
+    };
+    let original = periods(&d);
+    assert_eq!(&original[..2], &[197001, 197002]);
+    drop(d);
+    let replayed = Dataset::open_with_direct(root, false, false).unwrap();
+    assert_eq!(periods(&replayed), original);
+    drop(replayed);
+    fs::remove_dir_all(dir).unwrap();
+}

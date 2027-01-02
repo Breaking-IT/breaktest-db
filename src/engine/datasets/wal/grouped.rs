@@ -1,4 +1,4 @@
-//! Optional group commit for immutable WAL records. One caller owns publication
+//! Single and grouped publication for immutable WAL records. One caller owns publication
 //! while others prepare and queue their columns. Neither queue admission nor
 //! the file sync exposes rows or acknowledges the write.
 use super::*;
@@ -24,16 +24,34 @@ struct Job {
     payload: Payload,
     // None means a retry already included in the durability barrier.
     decision: Result<Option<u64>>,
-    reply: mpsc::SyncSender<Result<Value>>,
+    reply: Option<mpsc::SyncSender<Result<Value>>>,
 }
 
 impl Job {
+    fn answer(self, barrier: Result<()>) -> Result<Value> {
+        let seq = self.decision?;
+        barrier?;
+        Ok(if seq.is_some() {
+            json!({"accepted":self.count,"durable":true})
+        } else if self.key.as_deref().is_some_and(|k| k.starts_with('r')) {
+            json!({"accepted":self.count,"duplicate":true,"durable":true})
+        } else {
+            json!({"accepted":self.count,"duplicate":true})
+        })
+    }
+
     fn bound(&self) -> usize {
         let bytes = match &self.payload {
             Payload::Json(data) | Payload::Compressed(_, data) => data.len(),
         };
         // Include group manifest, SHA-256, sequence, and JSON wrapper.
-        bytes + 160
+        bytes
+            + 160
+            + if self.key.is_some() {
+                REQUEST.len() + KEY_LEN
+            } else {
+                0
+            }
     }
 }
 
@@ -43,8 +61,20 @@ struct Pending {
     queue: VecDeque<Job>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Mode {
+    Single,
+    // Share an existing barrier opportunity, without adding a timer or
+    // rejecting writers just because eight others are already waiting.
+    Opportunistic,
+    Gather,
+}
+
 pub(in crate::engine::datasets) struct Queue {
-    pub(super) enabled: bool,
+    mode: Mode,
+    // In ordinary mode the writer owns the temporary file independently
+    // of the state mutex. Grouped mode already has a single publisher.
+    writer: Mutex<()>,
     producers: AtomicUsize,
     pending: Mutex<Pending>,
     changed: Condvar,
@@ -53,7 +83,12 @@ pub(in crate::engine::datasets) struct Queue {
 impl Default for Queue {
     fn default() -> Self {
         Self {
-            enabled: std::env::var_os("BREAKTEST_DB_WAL_GROUP").as_deref() == Some("1".as_ref()),
+            mode: match std::env::var_os("BREAKTEST_DB_WAL_GROUP") {
+                None => Mode::Opportunistic,
+                Some(v) if v == "1" => Mode::Gather,
+                Some(_) => Mode::Single,
+            },
+            writer: Mutex::new(()),
             producers: AtomicUsize::new(0),
             pending: Mutex::default(),
             changed: Condvar::new(),
@@ -70,7 +105,7 @@ impl Drop for Producer<'_> {
 
 impl Queue {
     pub(super) fn producer(&self, wal: bool) -> Option<Producer<'_>> {
-        (wal && self.enabled).then(|| {
+        (wal && self.mode == Mode::Gather).then(|| {
             self.producers.fetch_add(1, Ordering::Relaxed);
             Producer(self)
         })
@@ -85,20 +120,30 @@ impl Queue {
         key: Option<String>,
         payload: Payload,
     ) -> Result<Value> {
-        let (reply, result) = mpsc::sync_channel(1);
-        let mut pending = self.pending.lock().unwrap();
-        if pending.queue.len() >= MAX_GROUP {
-            return Err("429 dataset flush backlog".into());
-        }
-        pending.queue.push_back(Job {
+        let mut job = Job {
             prepared,
             count,
             logical,
             key,
             payload,
             decision: Ok(None),
-            reply,
-        });
+            reply: None,
+        };
+        if self.mode == Mode::Single {
+            let _writer = self.writer.lock().unwrap();
+            let barrier = dataset.publish_group(std::slice::from_mut(&mut job), sync_directory);
+            return job.answer(barrier);
+        }
+        let (reply, result) = mpsc::sync_channel(1);
+        let mut pending = self.pending.lock().unwrap();
+        while pending.queue.len() >= MAX_GROUP {
+            if self.mode == Mode::Gather {
+                return Err("429 dataset flush backlog".into());
+            }
+            pending = self.changed.wait(pending).unwrap();
+        }
+        job.reply = Some(reply);
+        pending.queue.push_back(job);
         self.changed.notify_all();
         loop {
             if let Ok(answer) = result.try_recv() {
@@ -111,7 +156,10 @@ impl Queue {
             pending.busy = true;
             // Do not wait on a lone producer. Give overlapping encoders
             // one bounded opportunity to join a newly started group.
-            if pending.queue.len() == 1 && self.producers.load(Ordering::Relaxed) > 1 {
+            if self.mode == Mode::Gather
+                && pending.queue.len() == 1
+                && self.producers.load(Ordering::Relaxed) > 1
+            {
                 pending = self
                     .changed
                     .wait_timeout_while(pending, GATHER, |p| {
@@ -132,20 +180,13 @@ impl Queue {
             }
             drop(pending);
             let barrier = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dataset.publish_group(&mut jobs)
+                dataset.publish_group(&mut jobs, sync_directory)
             }))
             .unwrap_or_else(|_| Err(storage("WAL publication failed")));
             pending = self.pending.lock().unwrap();
-            for job in jobs {
-                let answer = job.decision.and_then(|seq| {
-                    barrier.clone()?;
-                    Ok(if seq.is_some() {
-                        json!({"accepted":job.count,"durable":true})
-                    } else {
-                        json!({"accepted":job.count,"duplicate":true})
-                    })
-                });
-                let _ = job.reply.send(answer);
+            for mut job in jobs {
+                let reply = job.reply.take().unwrap();
+                let _ = reply.send(job.answer(barrier.clone()));
             }
             pending.busy = false;
             self.changed.notify_all();
@@ -154,14 +195,25 @@ impl Queue {
 }
 
 impl Dataset {
-    fn publish_group(&self, jobs: &mut [Job]) -> Result<()> {
+    fn publish_group(
+        &self,
+        jobs: &mut [Job],
+        sync: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<()> {
         let state = self.state.lock().unwrap();
         let mut mark = Self::watermark(&state);
         let previous = mark.seq;
         let (mut count, mut bytes) = (0, 0);
         for job in jobs.iter_mut() {
-            if job.key.as_ref().is_some_and(|k| mark.recent.contains(k)) {
-                continue;
+            if let Some(key) = &job.key {
+                match duplicate(&mark, key) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        job.decision = Err(error);
+                        continue;
+                    }
+                }
             }
             if let Err(error) = self.check_append_after(&state, count, bytes) {
                 job.decision = Err(error);
@@ -185,7 +237,7 @@ impl Dataset {
         drop(state);
         if count == 0 {
             if jobs.iter().any(|job| job.decision.is_ok()) {
-                sync_directory(&self.root).map_err(storage)?;
+                sync(&self.root).map_err(storage)?;
             }
             return Ok(());
         }
@@ -202,14 +254,22 @@ impl Dataset {
             .and_then(|_| f.sync_all())
             .map_err(storage)?;
         drop(f);
-        let mut state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
         self.check_append(&state)?;
         if Self::watermark(&state).seq != previous {
             return Err(storage("WAL watermark changed during publication"));
         }
         publish(tmp, path(&self.root, mark.seq)).map_err(storage)?;
-        // A flush cannot split this prefix. Advance even on a directory
-        // barrier error, so a retry never overwrites a possibly durable file.
+        // Only this publisher can advance the watermark. Until the barrier
+        // completes, concurrent snapshots and flushes see the previous prefix
+        // and cannot retire the new file. Durable datasets cannot be sealed.
+        drop(state);
+        let barrier = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync(&self.root)))
+            .map_err(|_| storage("WAL directory sync failed"))
+            .and_then(|result| result.map_err(storage));
+        // Even a failed barrier may have reached disk. Advance atomically
+        // before reporting it, so a retry never overwrites the renamed file.
+        let mut state = self.state.lock().unwrap();
         let active = &mut state.active;
         active.since.get_or_insert_with(Instant::now);
         active.bytes += bytes;
@@ -226,7 +286,7 @@ impl Dataset {
                 }
             }
         }
-        sync_directory(&self.root).map_err(storage)
+        barrier
     }
 }
 
@@ -241,7 +301,7 @@ fn write_group(out: &mut impl Write, jobs: &[Job]) -> std::io::Result<()> {
         })
         .collect();
     if let &[(seq, job)] = entries.as_slice() {
-        return write_entry(out, seq, job.key.is_some(), &job.payload);
+        return write_entry(out, seq, job.key.as_deref(), &job.payload);
     }
     let mut bytes = Vec::with_capacity(entries.iter().map(|(_, job)| job.bound()).sum());
     bytes.resize(32, 0);
@@ -253,7 +313,7 @@ fn write_group(out: &mut impl Write, jobs: &[Job]) -> std::io::Result<()> {
     let mut digest = Sha256::new();
     for (i, (seq, job)) in entries.into_iter().enumerate() {
         let start = bytes.len();
-        write_entry(&mut bytes, seq, job.key.is_some(), &job.payload)?;
+        write_entry(&mut bytes, seq, job.key.as_deref(), &job.payload)?;
         let len = (bytes.len() - start) as u32;
         bytes[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&len.to_le_bytes());
         digest.update(&bytes[start..start + 32]);

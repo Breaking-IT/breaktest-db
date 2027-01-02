@@ -58,6 +58,9 @@ impl Index {
         let Some(widths) = self.widths.get(key) else {
             return Ok(None);
         };
+        Self::extend_widths(widths, data)
+    }
+    pub(super) fn extend_widths(widths: &[u32], data: &[u8]) -> Result<Option<Vec<u8>>> {
         let width = u32::from_be_bytes(
             data.get(8..12)
                 .ok_or("503 short block")?
@@ -109,6 +112,7 @@ impl Dataset {
                 .or_insert_with(|| vec![self.profile.tables[name].len() as u32])
                 .push(profile.tables[name].len() as u32);
         }
+        next.bind_analytic_schemas(&plans);
         next.changes.push(change);
         next.commits = next
             .commits

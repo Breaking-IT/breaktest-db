@@ -9,8 +9,9 @@ import (
 )
 
 type reference struct {
-	tags   [][]any
-	values [][10]byte
+	fingerprint string
+	tags        [][]any
+	values      [][10]byte
 }
 
 func (ref *reference) add(p *data.Point) {
@@ -56,7 +57,14 @@ func (ref *reference) verify(name string, r request, rows []row) {
 		}
 	}
 	want := map[key]*stats{}
-	for i, v := range ref.values {
+	// Skip points outside this page without walking the entire fixture.
+	first := max(int64(0), (r.Start-start.UnixNano())/int64(step)) * int64(hosts)
+	stop := min(int64(len(ref.values)), ((r.End-start.UnixNano()+int64(step)-1)/int64(step))*int64(hosts))
+	if latest {
+		first = int64(len(ref.values) - hosts)
+	}
+	for j, v := range ref.values[first:stop] {
+		i := int(first) + j
 		h := i % hosts
 		t := start.UnixNano() + int64(i/hosts)*int64(step)
 		if !selected[h] || t < r.Start || t >= r.End {

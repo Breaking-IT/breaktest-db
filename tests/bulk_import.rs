@@ -28,7 +28,7 @@ fn single_publication_mixed_frames_with_rollback_and_rollups() {
     )
     .unwrap();
     let run = |data: &[u8]| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
             .arg("bulk-import")
             .arg(&dir)
             .args(["demo", "197001"])

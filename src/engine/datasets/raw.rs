@@ -192,6 +192,7 @@ impl Dataset {
         }
         let mut decoder = project::Decoder::new().map_err(storage)?;
         let mut lanes = Vec::new();
+        let mut series = filters::SeriesIndex::default();
         let mut block = |source: project::Block<'_>, deleted: container::Deleted| {
             memory::admit("/query")?;
             let mut keep = vec![];
@@ -201,7 +202,7 @@ impl Dataset {
             let predicates = tests
                 .iter()
                 .fold(1u64, |m, (p, _)| m | (1 << projection[*p]));
-            decoder.scan(source, width, predicates, |c, n, data| {
+            decoder.scan_frames(source, width, predicates, |c, n, data, digest, _| {
                 if c == 0 {
                     times = project::times(data, n);
                     keep = times
@@ -219,6 +220,11 @@ impl Dataset {
                             *ok &= if ord.is_eq() { *eq } else { ord.is_gt() == *gt };
                         }
                         return Ok(());
+                    }
+                    if let [test] = by_col[c].as_slice()
+                        && plan.columns[c].1 == "text"
+                    {
+                        return series.filter(c, data, digest, &mut keep, test);
                     }
                     project::filter_bytes(data, &mut keep, |v| {
                         by_col[c].iter().all(|test| test.matches(v))
@@ -261,6 +267,19 @@ impl Dataset {
             decoder.scan(source, width, mask & !1, |c, n, data| {
                 let pos = cols.iter().position(|&x| x == c).unwrap();
                 let kind = &plan.columns[c].1;
+                // Equality already established the exact non-null bytes.
+                if let [filters::Test::Eq(value)] = by_col[c].as_slice() {
+                    if let Some(out) = compact.as_deref_mut() {
+                        for _ in &selected {
+                            out.fields[pos].push(Value::String(value.clone()));
+                        }
+                    } else {
+                        for row in &mut rows {
+                            row[pos] = Value::String(value.clone());
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some((dict, ids)) = project::byte_dictionary(data, n) {
                     if let Some(out) = compact.as_deref_mut() {
                         return out.fields[pos].gather(&dict, ids, &selected, kind);

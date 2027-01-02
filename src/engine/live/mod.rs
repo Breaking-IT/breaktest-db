@@ -1,5 +1,7 @@
 //! Optional BreakTest workload. Multi-source ingestion, watermark tracking and live queries.
 pub(super) mod catalog;
+#[cfg(feature="run-sql")]
+pub(super) mod sql_views;
 mod chart_changes;
 mod pressure;
 mod replay;
@@ -29,6 +31,7 @@ const LIVE_FORMAT: u32 = 2;
 const RECORD_CHARGE: usize = 512;
 const EVENT_LIMIT: usize = 64;
 const MAX_GROUPS: usize = 4096;
+const MAX_CHART_GROUPS: usize = 8192;
 const MAX_RECEIPTS: usize = 8192;
 const MAX_SECONDS: i64 = i64::MAX / 1_000_000 - 1;
 #[derive(Clone)]
@@ -586,7 +589,7 @@ impl State {
         self.chart_cache.insert(second, values);
         // At most 64 seconds and 8192 scalar aggregate groups, independently of histograms.
         while self.chart_cache.len() > 64
-            || self.chart_cache.values().map(BTreeMap::len).sum::<usize>() > 8192
+            || self.chart_cache.values().map(BTreeMap::len).sum::<usize>() > MAX_CHART_GROUPS
         {
             if let Some((second, _)) = self.chart_cache.pop_first() {
                 self.chart_cache_floor = self.chart_cache_floor.max(second + 1);
@@ -1472,30 +1475,58 @@ a[3]])).collect::<Vec<_>>(),
         self.snapshot()
     }
     fn snapshot(&self) -> Value {
+        use std::borrow::Cow;
+        let _snapshot = crate::engine::profile::span("run_snapshot");
         let requested_start = (self.frontier - 64).max(0);
         let mut window_start = requested_start;
-        let mut selected = vec![];
+        let mut selected = BTreeMap::new();
         let mut charge = 0;
         for (&sec, b) in self.closed.range(requested_start..).rev() {
-            let groups = self.groups(b);
-            let cost = groups.len()
-                + groups
-                    .values()
-                    .map(|s| s.all.len() + s.success.len())
-                    .sum::<usize>();
+            let groups = if !b.groups.is_empty() || b.file.is_none() {
+                Cow::Borrowed(&b.groups)
+            } else if self.engine.is_some() {
+                // Reload evicted seconds together below. Never merge a cached
+                // second with its own persisted copy.
+                Cow::Owned(BTreeMap::new())
+            } else {
+                Cow::Owned(self.groups(b))
+            };
+            let cost = groups.len() + groups.values()
+                .map(|s| s.all.len() + s.success.len()).sum::<usize>();
             if charge + cost > MAX_GROUPS {
                 window_start = sec + 1;
                 break;
             }
             charge += cost;
-            selected.push((sec, b, groups));
+            selected.insert(sec, (b, groups, cost));
         }
-        selected.reverse();
-        let rows: Vec<_> = selected
-            .into_iter()
-            .flat_map(|(sec, b, groups)| {
-                groups.into_iter().map(move |(g, s)| {
-                    json!({
+        if let Some(engine) = &self.engine {
+            // Contributions can arrive in any order. Costs only grow, so once
+            // over budget the oldest whole second can never fit in the suffix.
+            if let Some((&first, _)) = selected.iter().find(|(_, (_, g, _))| matches!(g, Cow::Owned(_))) {
+                engine.visit_groups(first..self.frontier, |sec, id, delta| {
+                    let Some((_, Cow::Owned(groups), cost)) = selected.get_mut(&sec) else { return };
+                    let before = groups.len();
+                    let s = groups.entry(id).or_default();
+                    let old_bins = s.all.len() + s.success.len();
+                    s.merge(delta);
+                    let bins = s.all.len() + s.success.len() - old_bins;
+                    let added = groups.len() - before + bins;
+                    charge += added;
+                    *cost += added;
+                    while charge > MAX_GROUPS {
+                        let (oldest, (_, _, removed)) = selected.pop_first().unwrap();
+                        window_start = oldest + 1;
+                        charge -= removed;
+                    }
+                });
+            }
+        }
+        let mut rows = Vec::with_capacity(selected.values().map(|(_, g, _)| g.len()).sum());
+        for (sec, (b, groups, _)) in selected {
+            let complete = b.missing.is_empty() && !self.loss(sec);
+            for (&g, s) in groups.iter() {
+                let mut row = json!({
 "second":sec,
 "kind":if self.engine.is_some(){0}else{g/4096},
 "sampler":if self.engine.is_some(){g}else{g%4096},
@@ -1505,15 +1536,17 @@ a[3]])).collect::<Vec<_>>(),
 "n":s.n[0],
 "min":s.min,
 "max":s.max,
-"all_histogram":s.all.to_json(),
-"success_histogram":s.success.to_json(),
-"percentiles":stats::percentiles(&s.success),
 "revision":b.revision,
-"complete":b.missing.is_empty()&&!self.loss(sec)})
-                })
-            })
-            .collect();
-        json!({
+"complete":complete});
+                // Move the histogram trees and rows directly. Embedding them
+                // in json! would recursively copy them at each nesting level.
+                row["all_histogram"] = s.all.to_json();
+                row["success_histogram"] = s.success.to_json();
+                row["percentiles"] = stats::percentiles(&s.success);
+                rows.push(row);
+            }
+        }
+        let mut snapshot = json!({
 "incarnation":self.inc,
 "cursor":self.event,
 "recovery_contract":if self.uses_receipt_ledger(){
@@ -1548,7 +1581,6 @@ b)|json!({
 "revision":b.revision,
 "missing":b.missing,
 "complete":b.missing.is_empty()&&!self.loss(sec)})).collect::<Vec<_>>(),
-"rows":rows,
 "pending_records":self.pending.values().sum::<usize>(),
 "exposure_bytes":self.exposure,
 "oldest_uncheckpointed_ms":self.oldest.map(|t|t.elapsed().as_millis()),
@@ -1561,7 +1593,9 @@ b)|json!({
 "sealed":self.sealed,
 "run_complete":self.run_complete(),
 "halted":self.halted,
-"recovered":self.recovered})
+"recovered":self.recovered});
+        snapshot["rows"] = Value::Array(rows);
+        snapshot
     }
     fn periodic_checkpoint_due(&self) -> bool {
         self.coalesced_checkpoint_due()

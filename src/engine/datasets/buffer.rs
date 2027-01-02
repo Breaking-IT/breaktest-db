@@ -1,6 +1,8 @@
 //! Dense timestamp and cell buffers. Snapshots share sealed chunks with the writer.
 use super::{Plan, Result, Row, segments};
 use std::sync::{Arc, OnceLock};
+mod json;
+pub(super) use json::dense_json;
 type Cells = crate::Row;
 const NULL: u32 = 1 << 31;
 
@@ -191,13 +193,22 @@ impl Chunk {
         plan: &Plan,
         start: i64,
         end: i64,
+        visit: impl FnMut(&Row) -> Result<()>,
+    ) -> Result<()> {
+        self.visit_until(plan, start, Some(end), visit)
+    }
+    pub fn visit_until(
+        &self,
+        plan: &Plan,
+        start: i64,
+        end: Option<i64>,
         mut visit: impl FnMut(&Row) -> Result<()>,
     ) -> Result<()> {
-        if self.max < start || self.min >= end {
+        if self.max < start || end.is_some_and(|e| self.min >= e) {
             return Ok(());
         }
         for (i, &t) in self.times.iter().enumerate() {
-            if t >= start && t < end {
+            if t >= start && end.is_none_or(|e| t < e) {
                 let row = self
                     .cells(i)
                     .into_iter()

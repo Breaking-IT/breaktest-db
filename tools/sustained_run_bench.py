@@ -26,6 +26,18 @@ RUN = "/runs/example"
 ROWS = 1500
 
 
+def linux_memory(pid):
+    """Sample the running server's current executable, excluding the launcher."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    with Path(f"/proc/{pid}/status").open() as status:
+        return {
+            line.split(":")[0]: int(line.split()[1]) / 1024
+            for line in status
+            if line.startswith(("VmHWM:", "RssAnon:", "RssFile:"))
+        }
+
+
 def p95(samples):
     return sorted(samples)[math.ceil(0.95 * len(samples)) - 1]
 
@@ -84,6 +96,7 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0,
 
             initial_cpu = post(RUN + "/snapshot")["usage"]["cpu_seconds"]
             live, memory, windows = [], [], {}
+            linux_samples = []
             start = clock() + 0.05
 
             def produce(token):
@@ -136,6 +149,9 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0,
                         assert count == 2 * rows_per_second, second
                         assert windows.setdefault(second, result) == result
                     memory.append(post("/status")["memory"]["rss_bytes"] / 2**20)
+                    sample = linux_memory(post.pid)
+                    if sample:
+                        linux_samples.append(sample)
                     if second % 60 == 0:
                         print(
                             "Elapsed seconds",
@@ -153,6 +169,7 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0,
             end = max(t for t, _, _ in results)
             status = post("/status")
             snapshot = post(RUN + "/snapshot")
+            live_memory = linux_memory(post.pid)
             usage = snapshot["usage"]
             assert snapshot["frontier"] == seconds and not snapshot["gaps"]
             assert not snapshot["pending_records"]
@@ -172,7 +189,19 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0,
             sealed = post(RUN + "/finalize")
             seal_ms = (clock() - then) * 1000
             assert sealed["sealed"] and sealed["run_complete"] and not sealed["gaps"]
+            # Linux ru_maxrss may retain the fixture-heavy parent RSS across
+            # exec. VmHWM belongs to the new address space of this server.
             peak_rss = sealed["usage"]["peak_rss_bytes"] / 2**20
+            if linux_samples:
+                extra["launcher_inclusive_peak_mib"] = peak_rss
+                extra["anonymous_mib"] = statistics.median(s["RssAnon"] for s in linux_samples)
+                extra["file_mib"] = statistics.median(s["RssFile"] for s in linux_samples)
+                # Linux counters are approximate. Keep raw readings and
+                # never report a peak below RSS observed in this run.
+                extra["seal_hwm_mib"] = linux_memory(post.pid)["VmHWM"]
+                extra["live_hwm_mib"] = live_memory["VmHWM"]
+                live_memory["VmHWM"] = max(live_memory["VmHWM"], max(memory))
+                peak_rss = max(extra["seal_hwm_mib"], live_memory["VmHWM"])
             cpu_to_seal = sealed["usage"]["cpu_seconds"] - initial_cpu
 
         # Use a fresh process for all saved queries. Verify even the last second.
@@ -237,7 +266,7 @@ def measure(binary, profile, batches, workers, batch_ms, *, probe_every=0,
             cpu_to_seal_ms=cpu_to_seal * 1000,
             peak_mib=peak_rss,
             live_rss_mib=statistics.median(memory),
-            peak_live_mib=usage["peak_rss_bytes"] / 2**20,
+            peak_live_mib=live_memory.get("VmHWM", usage["peak_rss_bytes"] / 2**20),
             bundle_bytes=size,
             chart_sha256=digest.hexdigest(),
         )

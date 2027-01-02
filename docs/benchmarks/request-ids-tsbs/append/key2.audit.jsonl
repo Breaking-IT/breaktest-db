@@ -1,0 +1,27 @@
+{"event": "timing", "at": 1798819507.7377784, "label": "combined", "path": "sql", "ms": 17.766088247299194, "cpu": 0.06399200000000001, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 25772032, "oom": 0, "cpu": 0.139577, "read": 0}, "n": 1}
+{"event": "timing", "at": 1798819507.7394052, "label": "combined", "path": "aggregate", "ms": 1.1616060510277748, "cpu": 0.0018380000000000063, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26030080, "oom": 0, "cpu": 0.141415, "read": 0}, "n": 1}
+{"event": "timing", "at": 1798819507.7407467, "label": "total", "path": "aggregate", "ms": 0.9658578783273697, "cpu": 0.001578999999999997, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26288128, "oom": 0, "cpu": 0.142994, "read": 0}, "n": 1}
+{"event": "timing", "at": 1798819507.7422013, "label": "total", "path": "sql", "ms": 0.9432756341993809, "cpu": 0.0014029999999999876, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26288128, "oom": 0, "cpu": 0.144397, "read": 0}, "n": 1}
+{"event": "timing", "at": 1798819507.7589982, "label": "forced_total", "path": "aggregate", "ms": 16.19289256632328, "cpu": 0.045702999999999994, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26288128, "oom": 0, "cpu": 0.1901, "read": 0}, "n": 1}
+{"event": "totals_verified", "at": 1798819507.7591257, "rows": 10000000, "totals": [123402, 1104912960, 252481428232, 61621, 21206328]}
+{"event": "timing", "at": 1798819507.7690618, "label": "buckets", "path": "aggregate", "ms": 9.560092817991972, "cpu": 0.009243000000000001, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26288128, "oom": 0, "cpu": 0.199343, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.7691414, "start": 200, "stop": 300}
+{"event": "timing", "at": 1798819507.779423, "label": "buckets", "path": "sql", "ms": 9.914867114275694, "cpu": 0.009637000000000007, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26288128, "oom": 0, "cpu": 0.20898, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.779499, "start": 0, "stop": 100}
+{"event": "timing", "at": 1798819507.7895288, "label": "buckets", "path": "aggregate", "ms": 9.76424477994442, "cpu": 0.009488999999999997, "read": 0, "stats": {"anon": 20688896, "cache": 733184, "peak": 26288128, "oom": 0, "cpu": 0.218469, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.7896192, "start": 400, "stop": 500}
+{"event": "timing", "at": 1798819507.7945657, "label": "buckets", "path": "sql", "ms": 4.6359701082110405, "cpu": 0.009930999999999995, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 26796032, "oom": 0, "cpu": 0.2284, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.7946663, "start": 800, "stop": 900}
+{"event": "timing", "at": 1798819507.799023, "label": "buckets", "path": "aggregate", "ms": 3.949427045881748, "cpu": 0.01139900000000002, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 27049984, "oom": 0, "cpu": 0.239799, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.7991312, "start": 900, "stop": 1000}
+{"event": "timing", "at": 1798819507.809202, "label": "buckets", "path": "sql", "ms": 9.695766028016806, "cpu": 0.009355999999999975, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 27049984, "oom": 0, "cpu": 0.249155, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.8092914, "start": 700, "stop": 800}
+{"event": "timing", "at": 1798819507.819029, "label": "buckets", "path": "aggregate", "ms": 9.389822836965322, "cpu": 0.009152999999999994, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 27049984, "oom": 0, "cpu": 0.258308, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.8191245, "start": 100, "stop": 200}
+{"event": "timing", "at": 1798819507.8286455, "label": "buckets", "path": "sql", "ms": 9.261694271117449, "cpu": 0.009014999999999995, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 27049984, "oom": 0, "cpu": 0.267323, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.8287218, "start": 300, "stop": 400}
+{"event": "timing", "at": 1798819507.838287, "label": "buckets", "path": "aggregate", "ms": 9.33116301894188, "cpu": 0.009064000000000016, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 27049984, "oom": 0, "cpu": 0.276387, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.8383663, "start": 600, "stop": 700}
+{"event": "timing", "at": 1798819507.8494456, "label": "buckets", "path": "sql", "ms": 10.70125913247466, "cpu": 0.010346999999999995, "read": 0, "stats": {"anon": 22450176, "cache": 733184, "peak": 27049984, "oom": 0, "cpu": 0.286734, "read": 0}, "n": 100}
+{"event": "checked", "at": 1798819507.8495812, "start": 500, "stop": 600}
+{"event": "verified", "at": 1798819507.8495958, "rows": 10000000, "batches": 1000}

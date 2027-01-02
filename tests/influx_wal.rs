@@ -917,3 +917,102 @@ fn generic_server_skips_run_maintenance_and_exposes_only_datasets() {
 
 #[path = "influx_wal/evolution.rs"]
 mod evolution;
+
+#[test]
+fn json_request_ids_validate_conflict_and_survive_restart() {
+    let path = "/datasets/demo/append";
+    let keyed = br#"{"table":"net","rows":[[1,42]],"request_id":"producer-a:1"}"#;
+    dataset(false).post(path, "a", false, keyed, 409);
+    let mut s = dataset(true);
+    for id in [
+        json!(""),
+        json!("bad id"),
+        json!(null),
+        json!(1),
+        json!("x".repeat(129)),
+    ] {
+        let data = json!({"table":"net","rows":[[1,42]],"request_id":id});
+        s.post(path, "a", false, data.to_string().as_bytes(), 400);
+    }
+    assert_eq!(
+        s.post(path, "a", false, keyed, 200),
+        json!({"accepted":1,"durable":true})
+    );
+    s.reboot();
+    let retry = br#"{"request_id":"producer-a:1", "rows":[[1, 42]], "table":"net"}"#;
+    assert_eq!(
+        s.post(path, "a", false, retry, 200),
+        json!({"accepted":1,"durable":true,"duplicate":true})
+    );
+    s.post(
+        path,
+        "a",
+        false,
+        br#"{"request_id":"producer-a:1","table":"net","rows":[[1,43]]}"#,
+        409,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            s.post(path, "a", false, br#"{"table":"net","rows":[[1,42]]}"#, 200),
+            json!({"accepted":1,"durable":true})
+        );
+    }
+    s.post("/datasets/demo/flush", "a", false, b"{}", 200);
+    s.reboot();
+    assert_eq!(s.post(path, "a", false, keyed, 200)["duplicate"], true);
+    let totals =
+        br#"{"table":"net","start":0,"end":10,"interval":10,"aggregates":[["count","*"]]}"#;
+    assert_eq!(
+        s.post("/datasets/demo/aggregate", "a", false, totals, 200)["rows"],
+        json!([[0, 3]])
+    );
+}
+
+#[test]
+fn dense_request_ids_match_generic_and_expire_in_order() {
+    let mut s = server();
+    let spec = json!({"version":1,"lifecycle":"continuous",
+        "settings":{"flush_ms":60000,"flush_rows":5000,"flush_bytes":1048576,"durable_writes":true},
+        "tables":{"a":[["time","timestamp_us",false],["label","text",false],["value","int64",false]]}});
+    s.post(
+        "/datasets/demo/create",
+        "a",
+        false,
+        spec.to_string().as_bytes(),
+        200,
+    );
+    let path = "/datasets/demo/append";
+    let rows: Vec<_> = (0..1000).map(|i| json!([i, "a", i])).collect();
+    let dense = format!(
+        r#"{{"table":"a","request_id":"dense","rows":{}}}"#,
+        json!(rows)
+    );
+    assert_eq!(
+        s.post(path, "a", false, dense.as_bytes(), 200)["accepted"],
+        1000
+    );
+    s.reboot();
+    let generic = format!(
+        r#"{{"rows":{},"request_id":"dense","table":"a"}}"#,
+        json!(rows)
+    );
+    assert_eq!(
+        s.post(path, "a", false, generic.as_bytes(), 200)["duplicate"],
+        true
+    );
+    for id in 0..128 {
+        if id == 127 {
+            assert_eq!(
+                s.post(path, "a", false, dense.as_bytes(), 200)["duplicate"],
+                true
+            );
+        }
+        let b = json!({"request_id":format!("small{id}"),"table":"a","rows":[[1000,"a",1]]});
+        s.post(path, "a", false, b.to_string().as_bytes(), 200);
+    }
+    assert!(
+        s.post(path, "a", false, dense.as_bytes(), 200)
+            .get("duplicate")
+            .is_none()
+    );
+}

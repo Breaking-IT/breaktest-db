@@ -11,6 +11,14 @@ mod codec;
 #[cfg(feature = "server")]
 pub(crate) mod host_metrics;
 mod datasets;
+mod selection;
+mod scan;
+mod aggregate;
+#[cfg(feature = "pgwire")]
+pub(crate) use datasets::postgres;
+#[cfg(feature = "studio")]
+pub(crate) use datasets::studio_projection;
+
 #[cfg(feature="server")]
 pub(crate) use datasets::bulk_import;
 mod database;

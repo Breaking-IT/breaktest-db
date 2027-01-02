@@ -100,7 +100,7 @@ fn lifecycle_preserves_address_credentials_and_pending_rows() {
         r#"{"table":"queue","start":0,"end":2000}"#,
     );
     assert!(query.contains("[1000,7]"), "{query}");
-    let archive = Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+    let archive = Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
         .arg("backup")
         .arg(&store.0)
         .output()

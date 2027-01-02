@@ -21,6 +21,8 @@ pub(super) struct Checkpoint {
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
+    #[serde(skip)]
+    request: Option<String>,
     seq: u64,
     retry: bool,
     rows: Batch,
@@ -39,12 +41,72 @@ enum Payload {
     Compressed(&'static [u8; 4], Vec<u8>),
 }
 
+// Only keyed records use the BTR envelope. The outer digest binds the
+// request key and the ordinary WAL body in the same durability barrier.
+const REQUEST: &[u8; 4] = b"BTR\x01";
+const KEY_LEN: usize = 129;
+
+pub(super) fn request_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn request_key(id: &str, table: &str, data: &buffer::Prepared, plan: &Plan) -> Result<String> {
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("400 invalid request_id".into());
+    }
+    // Hash typed cells, including null markers and boundaries. The dense
+    // and generic decoders agree even when object order or escaping changes.
+    let mut hash = Sha256::new();
+    hash.update((table.len() as u64).to_le_bytes());
+    hash.update(table.as_bytes());
+    hash.update((data.ticks().len() as u64).to_le_bytes());
+    for tick in data.ticks() {
+        hash.update(tick.to_le_bytes());
+    }
+    for i in 1..plan.columns.len() {
+        let mut lengths = [0u8; 1024];
+        let mut used = 0;
+        for size in data.lengths(i) {
+            lengths[used..used + 4].copy_from_slice(&size.unwrap_or(u32::MAX).to_le_bytes());
+            used += 4;
+            if used == lengths.len() {
+                hash.update(&lengths[..]);
+                used = 0;
+            }
+        }
+        hash.update(&lengths[..used]);
+        hash.update(data.column_bytes(i));
+    }
+    Ok(format!(
+        "r{}{}",
+        hex::encode(Sha256::digest(id.as_bytes())),
+        hex::encode(hash.finalize())
+    ))
+}
+
+fn duplicate(mark: &Checkpoint, key: &str) -> Result<bool> {
+    if key.starts_with('r') {
+        if let Some(old) = mark.recent.iter().find(|old| old.starts_with(&key[..65])) {
+            if old != key {
+                return Err("409 request_id already used for different data".into());
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(mark.recent.iter().any(|old| old == key))
+}
+
 fn write_entry(
     out: &mut impl Write,
     seq: u64,
-    retry: bool,
+    key: Option<&str>,
     payload: &Payload,
 ) -> std::io::Result<()> {
+    let retry = key.is_some();
+    let request = key.filter(|k| k.starts_with('r'));
     let mut header = [0; HEADER_BYTES];
     let prefix;
     let (before, payload, after): (&[u8], &[u8], &[u8]) = match payload {
@@ -59,12 +121,21 @@ fn write_entry(
             (prefix.as_bytes(), rows, b"}")
         }
     };
-    let digest = Sha256::new()
+    let mut digest = Sha256::new();
+    if let Some(id) = request {
+        digest.update(REQUEST);
+        digest.update(id.as_bytes());
+    }
+    let digest = digest
         .chain_update(before)
         .chain_update(payload)
         .chain_update(after)
         .finalize();
     out.write_all(&digest)?;
+    if let Some(id) = request {
+        out.write_all(REQUEST)?;
+        out.write_all(id.as_bytes())?;
+    }
     out.write_all(before)?;
     out.write_all(payload)?;
     out.write_all(after)
@@ -74,9 +145,23 @@ fn read_entry(plans: &BTreeMap<String, Plan>, bytes: &[u8]) -> Result<Entry> {
     if bytes.len() < 32 || Sha256::digest(&bytes[32..]).as_slice() != &bytes[..32] {
         return Err(storage("WAL checksum mismatch"));
     }
-    let body = &bytes[32..];
+    let mut body = &bytes[32..];
+    let request = if let Some(rest) = body.strip_prefix(REQUEST) {
+        let (key, payload) = rest
+            .split_at_checked(KEY_LEN)
+            .ok_or_else(|| storage("short request key"))?;
+        if key[0] != b'r' || !key[1..].iter().all(u8::is_ascii_hexdigit) {
+            return Err(storage("invalid request key"));
+        }
+        body = payload;
+        Some(String::from_utf8(key.to_vec()).map_err(storage)?)
+    } else {
+        None
+    };
     if !body.starts_with(MAGIC) && !body.starts_with(binary::MAGIC) {
-        return serde_json::from_slice(body).map_err(storage);
+        let mut entry: Entry = serde_json::from_slice(body).map_err(storage)?;
+        entry.request = request;
+        return Ok(entry);
     }
     if body.len() <= HEADER_BYTES || body[12] > 1 {
         return Err(storage("invalid WAL header"));
@@ -84,6 +169,7 @@ fn read_entry(plans: &BTreeMap<String, Plan>, bytes: &[u8]) -> Result<Entry> {
     let seq = u64::from_le_bytes(body[4..12].try_into().unwrap());
     let data = zstd::bulk::decompress(&body[HEADER_BYTES..], MAX_ROWS_BYTES).map_err(storage)?;
     Ok(Entry {
+        request,
         seq,
         retry: body[12] == 1,
         rows: if body.starts_with(MAGIC) {
@@ -112,9 +198,24 @@ impl Dataset {
 
     pub(super) fn durable_batch(
         &self,
+        rows: Batch,
+        retry: bool,
+        recovery: Option<u64>,
+    ) -> Result<Value> {
+        self.batch_with_id(rows, retry, recovery, None, None)
+    }
+
+    pub(super) fn request_batch(&self, rows: Batch, id: &str) -> Result<Value> {
+        self.batch_with_id(rows, false, None, Some(id), None)
+    }
+
+    fn batch_with_id(
+        &self,
         mut rows: Batch,
         retry: bool,
         recovery: Option<u64>,
+        id: Option<&str>,
+        replay_key: Option<String>,
     ) -> Result<Value> {
         if recovery.is_none() && !self.effective.durable_writes {
             return Err("409 durable_writes required".into());
@@ -162,6 +263,12 @@ impl Dataset {
                 buffer::prepare(&self.plans[&table], batch, monthly)?,
             ));
         }
+        let key = if let Some(id) = id {
+            let (name, batch) = &prepared[0];
+            Some(request_key(id, name, batch, &self.plans[name])?)
+        } else {
+            replay_key.or(key)
+        };
         // Compression runs concurrently across producers before the sequence lock.
         let payload = if !log {
             None
@@ -184,6 +291,38 @@ impl Dataset {
             }
         };
         self.commit_batch(prepared, count, logical, key, recovery, payload)
+    }
+
+    // The fallback is only for decoding. A failed WAL write must never
+    // cause a second append, even if the directory barrier failed.
+    pub(super) fn append_dense_json(&self, bytes: &[u8]) -> Option<Result<Value>> {
+        if !self.effective.durable_writes || !(4096..=2 * BINARY_LIMIT).contains(&bytes.len()) {
+            return None;
+        }
+        let _producer = self.wal_queue.producer(!self.direct_commit);
+        let monthly = self.profile.settings.partition.as_deref() == Some("month");
+        let (table, data, logical, id) = buffer::dense_json(&self.plans, bytes, monthly)?;
+        if !(4096..=BINARY_LIMIT).contains(&logical) {
+            return None;
+        }
+        let key = match id
+            .map(|id| request_key(&id, &table, &data, &self.plans[&table]))
+            .transpose()
+        {
+            Ok(key) => key,
+            Err(error) => return Some(Err(error)),
+        };
+        let count = data.ticks().len();
+        let prepared = vec![(table, data)];
+        let payload = if self.direct_commit {
+            None
+        } else {
+            match binary::encode(&self.plans, &prepared, logical) {
+                Ok(bytes) => Some(Payload::Compressed(binary::MAGIC, bytes)),
+                Err(error) => return Some(Err(error)),
+            }
+        };
+        Some(self.commit_batch(prepared, count, logical, key, None, payload))
     }
 
     pub(super) fn parse_columns(
@@ -247,26 +386,25 @@ impl Dataset {
         recovery: Option<u64>,
         payload: Option<Payload>,
     ) -> Result<Value> {
-        if self.wal_queue.enabled
-            && let Some(payload) = payload
-        {
+        if recovery.is_none() && !self.direct_commit {
+            let payload = payload.ok_or_else(|| storage("missing WAL payload"))?;
             return self
                 .wal_queue
                 .submit(self, prepared, count, logical, key, payload);
         }
+        // Only direct publication and replay reach this point.
         let retry = key.is_some();
         let mut state = self.state.lock().unwrap();
         // Large direct appends build immutable blocks on the caller's thread.
         // No sequence or retry key is reserved until all encoding succeeds.
         // Admission must still recheck the watermark and backlog after relocking.
         let mut ready = Vec::new();
-        let admit_direct = self.direct_commit && recovery.is_none() && !retry;
+        let admit_direct = recovery.is_none() && !retry;
         if admit_direct {
             // Waiting can release the lock, so count preparers only afterwards.
             state = self.admit_append(state)?;
         }
-        if self.direct_commit
-            && recovery.is_none()
+        if recovery.is_none()
             && count >= 8192
             && self.profile.settings.max_block_rows >= 512
             && prepared.len() <= 8
@@ -297,19 +435,19 @@ impl Dataset {
         }
         let mut mark = Self::watermark(&state);
         if let Some(key) = key {
-            if mark.recent.contains(&key) {
+            if duplicate(&mark, &key)? {
                 if recovery.is_some() {
                     return Err(storage("duplicate WAL record"));
                 }
-                if self.direct_commit {
-                    // A concurrent retry can find the original key in a
-                    // frozen or active batch before publication.
-                    drop(state);
-                    self.group_commit(mark.seq)?;
+                // A concurrent retry can find the original key in a
+                // frozen or active batch before publication.
+                drop(state);
+                self.group_commit(mark.seq)?;
+                return Ok(if key.starts_with('r') {
+                    json!({"accepted":count,"duplicate":true,"durable":true})
                 } else {
-                    sync_directory(&self.root).map_err(storage)?;
-                }
-                return Ok(json!({"accepted":count,"duplicate":true}));
+                    json!({"accepted":count,"duplicate":true})
+                });
             }
             if mark.recent.len() >= 128 {
                 mark.recent.remove(0);
@@ -321,28 +459,9 @@ impl Dataset {
             if seq != mark.seq {
                 return Err(storage("missing WAL record"));
             }
-        } else if !self.direct_commit || retry {
+        } else if retry {
             self.check_append(&state)?;
         }
-        if recovery.is_none() && !self.direct_commit {
-            let payload = payload
-                .as_ref()
-                .ok_or_else(|| storage("missing WAL payload"))?;
-            let tmp = self.root.join(".write.pending");
-            let mut f = crate::platform::private_options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .map_err(storage)?;
-            write_entry(&mut f, mark.seq, retry, payload)
-                .and_then(|_| f.sync_all())
-                .map_err(storage)?;
-            drop(f);
-            publish(tmp, path(&self.root, mark.seq)).map_err(storage)?;
-        }
-        // Advance in-memory sequence even if the directory barrier fails.
-        // Never overwrite a record that may have reached disk.
         let a = &mut state.active;
         a.since.get_or_insert_with(Instant::now);
         a.bytes += logical;
@@ -361,12 +480,10 @@ impl Dataset {
         }
         // Recovery stages the previous writer's WAL prefix before admitting
         // new appends. Its records already protect that prefix until flush.
-        if self.direct_commit && recovery.is_none() {
+        if recovery.is_none() {
             self.direct_arrival(&mut state, seq, count);
             drop(state);
             self.group_commit(seq)?;
-        } else if recovery.is_none() {
-            sync_directory(&self.root).map_err(storage)?;
         }
         Ok(json!({"accepted":count,"durable":true}))
     }
@@ -412,7 +529,13 @@ impl Dataset {
                 if entry.seq != first + i as u64 {
                     return Err(storage("WAL sequence mismatch"));
                 }
-                self.durable_batch(entry.rows, entry.retry, Some(entry.seq))?;
+                self.batch_with_id(
+                    entry.rows,
+                    entry.retry && entry.request.is_none(),
+                    Some(entry.seq),
+                    None,
+                    entry.request,
+                )?;
             }
         }
         Ok(last)

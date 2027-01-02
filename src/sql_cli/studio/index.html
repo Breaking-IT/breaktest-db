@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BreakTest DB Studio</title>
+    <link rel="icon" href="/breaktest.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/studio.css" />
+    <script type="module" src="/studio.js"></script>
+  </head>
+  <body>
+    <header>
+      <button id="menu" title="Toggle explorer" data-icon="panel"></button>
+      <img class="logo" src="/breaktest.svg" alt="" />
+      <strong>BreakTest DB</strong><span class="brand">Studio</span> <span class="spacer"></span
+      ><span class="source"><i></i><span id="source">Connecting</span></span>
+      <span class="readonly" data-icon="lock">Read only</span>
+      <button id="theme" title="Switch theme" data-icon="sun"></button>
+      <button id="help" title="Help & shortcuts" data-icon="help"></button>
+    </header>
+    <div id="workspace">
+      <aside>
+        <div class="section">
+          <h2>Explorer</h2>
+          <button id="browseRuns" title="List live and sealed performance runs" hidden>Runs</button>
+          <button id="refresh" title="Refresh catalog" data-icon="refresh"></button>
+        </div>
+        <button id="openDatabase" class="outline" data-icon="folder" hidden>Open database</button>
+        <label class="picker db" data-icon="database"
+          ><select id="database" aria-label="Database"></select
+        ></label>
+        <div id="runInfo" hidden></div>
+        <div id="actions" hidden>
+          <button id="createDb" data-icon="plus" aria-label="New database">Database</button>
+          <button id="createTable" data-icon="plus" aria-label="New table">Table</button>
+          <button id="importCsv" data-icon="upload">Import CSV</button>
+          <button id="exportCsv" data-icon="download" title="Export the entire selected table">Export CSV</button>
+        </div>
+        <div role="status" id="notice" hidden></div>
+        <label class="search" data-icon="search"
+          ><input
+            id="filter"
+            type="search"
+            autocomplete="off"
+            placeholder="Filter tables"
+            aria-label="Filter tables"
+          /><kbd>/</kbd></label
+        >
+        <div class="subtitle">Tables <span id="number"></span></div>
+        <div id="tree"></div>
+        <div id="storage"></div>
+      </aside>
+      <main>
+        <div id="commands">
+          <div id="tabs"></div>
+          <button id="new" title="New query" data-icon="plus"></button>
+          <span class="spacer"></span>
+          <button id="history" data-icon="history" title="Query history"></button>
+          <button id="calendar" data-icon="calendar" title="Set time range" aria-label="Set time range"></button>
+          <button id="build" class="outline" data-icon="sliders" title="Build query" aria-label="Build query" disabled><span>Build query</span></button>
+          <button
+            id="profile"
+            class="outline"
+            data-icon="pulse"
+            title="Run a separate profile of this SELECT"
+          >
+            Profile
+          </button>
+          <button id="run" data-icon="play">Run query <kbd id="shortcut">⌘ ↵</kbd></button>
+        </div>
+        <section id="editor">
+          <pre id="lines" aria-hidden="true"></pre>
+          <div class="code">
+            <pre id="colors" aria-hidden="true"></pre>
+            <textarea
+              id="sql"
+              aria-label="SQL editor"
+              spellcheck="false"
+              autocorrect="off"
+              autocapitalize="off"
+              autocomplete="off"
+              wrap="off"
+              placeholder="Write a SELECT query or choose a table to preview"
+            ></textarea>
+          </div>
+        </section>
+        <div
+          id="split"
+          role="separator"
+          aria-label="Resize editor"
+          aria-orientation="horizontal"
+          tabindex="0"
+        ></div>
+        <div id="resultsBar">
+          <button data-view="chart" data-icon="chart">Chart</button>
+          <button data-view="table" data-icon="table">Table</button>
+          <button data-view="profile" data-icon="pulse">Profile</button>
+          <span class="spacer"></span><span id="stats" role="status"></span>
+          <button id="save" title="Download displayed rows as CSV" data-icon="download"></button>
+          <button id="expand" title="Toggle full results" data-icon="expand"></button>
+        </div>
+        <div id="warning" role="alert" hidden></div>
+        <div id="result">
+          <section id="empty">Loading catalog…</section>
+          <section id="chart" hidden>
+            <div id="controls">
+              <label class="picker" data-icon="chart"
+                ><select id="type" aria-label="Chart type">
+                  <option value="line">Line chart</option>
+                  <option value="bars">Bar chart</option>
+                </select></label
+              >
+              <label class="picker">X axis<select id="x" aria-label="X axis"></select></label>
+              <label class="picker">Y axis<select id="y" aria-label="Y axis"></select></label>
+              <label class="picker">Group<select id="group" aria-label="Group by"></select></label>
+              <span id="zoomHint" hidden>Drag to zoom</span>
+              <button id="queryZoom" data-icon="calendar" hidden>Query range</button>
+              <button id="zoomOut" data-icon="zoomOut" title="Return to the previous zoom level" hidden>Zoom out</button>
+              <button id="resetZoom" hidden>Reset zoom</button>
+            </div>
+            <div id="plot">
+              <canvas aria-label="Query result chart" role="img"></canvas>
+              <div id="selection" hidden></div>
+              <div id="tooltip" hidden></div>
+            </div>
+            <div id="chartFooter">
+              <div id="legend"></div>
+              <button id="showAll" title="Show all groups at the current zoom">Show all</button>
+            </div>
+          </section>
+          <section id="table" hidden>
+            <div id="grid"></div>
+            <div id="tableFooter">
+              <div id="timeFormat" role="group" aria-label="Timestamp display" hidden>
+                <button data-time="local" data-icon="clock">Local</button>
+                <button data-time="utc" title="Show UTC dates and times">UTC</button>
+                <button data-time="raw" title="Show original timestamp ticks">Raw</button>
+              </div>
+              <div id="pager"></div>
+            </div>
+          </section>
+          <section id="report" hidden></section>
+        </div>
+      </main>
+    </div>
+    <div id="cellMenu" hidden role="menu" aria-label="Filter results"></div>
+    <dialog id="dialog" aria-labelledby="title">
+      <div class="section">
+        <h2 id="title"></h2>
+        <button id="close" title="Close" data-icon="close"></button>
+      </div>
+      <div id="content"></div>
+    </dialog>
+  </body>
+</html>

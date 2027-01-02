@@ -185,22 +185,86 @@ mod checkpoint_experiment;
 #[cfg(feature = "experiments")]
 #[path = "experiments/codec_lab.rs"]
 mod codec_experiment;
-/// The public command line has no experiment-generation prefix.
+#[cfg(feature = "parquet-export")]
+mod parquet_output;
+#[cfg(feature = "csv")]
+mod csv_output;
+#[cfg(feature = "sql-cli")]
+mod sql_cli;
+
+#[cfg(feature = "studio")]
+#[doc(hidden)]
+pub use sql_cli::studio::run as run_studio;
+
+/// Compatibility entry point for the original breaktest-db command.
 #[cfg(feature = "server")]
 pub fn run_cli() {
-    let usage = if cfg!(any(feature = "breaktest", not(feature = "generic"))) {
-        "BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS [--generic] | serve --config FILE [--generic] | healthcheck | backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | compact ROOT RUN_ID | optimize-copy ..."
-    } else {
-        "BreakTest DB\nUsage: breaktest-db serve ROOT ADDRESS | serve --config FILE | healthcheck"
-    };
+    match std::env::args().nth(1).as_deref() {
+        Some("serve" | "service" | "sealed-reader" | "healthcheck" | "service-probe") => run_server(),
+        Some("--help" | "-h") => {
+            println!("BreakTest DB\nUsage: btdb serve ROOT ADDRESS | serve --config FILE | healthcheck");
+            run_client();
+        }
+        _ => run_client(),
+    }
+}
+
+/// Foreground service, daemon lifecycle and health probes.
+#[cfg(feature = "server")]
+pub fn run_server() {
     let args: Vec<String> = std::env::args().collect();
-    if Path::new(&args[0]).file_stem().is_some_and(|n| n == "btdb")
-        && engine::btdb(&args[1..])
-    {
+    if engine::btdb(&args[1..]) {
         return;
     }
     match args.get(1).map(String::as_str) {
-        Some("--help") | Some("-h") => println!("{usage}\n       breaktest-db influx inspect|import FILE [options]\n       breaktest-db bulk-import ROOT DATASET PERIOD < batches"),
+        #[cfg(all(feature = "generic", not(feature = "breaktest")))]
+        Some("serve") | Some("service") if args.len() == 4 => engine::serve_generic(&args[1..]),
+        Some("serve") if args.len() == 5 && args[4] == "--generic" => {
+            engine::serve_generic(&args[1..4])
+        }
+        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
+        Some("sealed-reader") | Some("serve") | Some("service") => engine::serve(&args[1..]),
+        Some("healthcheck") | Some("service-probe") => engine::probe(),
+        _ => {
+            eprintln!("Unknown server command. Try btdb --help or btdb-cli --help for client commands.");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Interactive shell, data transfer and offline administration.
+#[cfg(feature = "server")]
+pub fn run_client() {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "Usage: btdb-cli COMMAND [options]\n  btdb-cli influx inspect|import FILE [options]\n  btdb-cli bulk-import ROOT DATASET PERIOD < batches";
+    match args.get(1).map(String::as_str) {
+        Some("--version" | "-V" | "version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
+        Some("--help" | "-h" | "help") => {
+            println!("{usage}");
+            #[cfg(any(feature = "breaktest", not(feature = "generic")))]
+            println!("  btdb-cli backup ROOT [--offline-include-host-metrics] | inspect RUN_DIRECTORY | compact ROOT RUN_ID | optimize-copy ...");
+            #[cfg(feature = "sql-cli")]
+            println!("{}", sql_cli::HELP);
+            #[cfg(all(feature = "parquet-export", feature = "sql-cli"))]
+            println!("  btdb-cli export TABLE -d DATABASE --format parquet --file FILE");
+            #[cfg(feature = "pgwire")]
+            println!("{}", sql_cli::pgwire::HELP);
+        }
+        #[cfg(feature = "pgwire")]
+        Some("pgwire") => {
+            if let Err(e) = sql_cli::pgwire::run(&args[2..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "sql-cli")]
+        Some("shell" | "query" | "sql" | "import" | "export" | "create" | "databases" | "tables" | "describe") => {
+            if let Err(e) = sql_cli::run(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+
         Some("bulk-import") => {
             match engine::bulk_import(&args[2..], std::io::stdin().lock()) {
                 Ok(result) => println!("{result}"),
@@ -216,14 +280,6 @@ pub fn run_cli() {
                 std::process::exit(2);
             }
         }
-        Some("--version") => println!("BreakTest DB {}", env!("CARGO_PKG_VERSION")),
-        #[cfg(all(feature = "generic", not(feature = "breaktest")))]
-        Some("serve") | Some("service") if args.len() == 4 => engine::serve_generic(&args[1..]),
-        Some("serve") if args.len() == 5 && args[4] == "--generic" => {
-            engine::serve_generic(&args[1..4])
-        }
-        #[cfg(any(feature = "breaktest", not(feature = "generic")))]
-        Some("sealed-reader") | Some("serve") | Some("service") => engine::serve(&args[1..]),
         #[cfg(any(feature = "breaktest", not(feature = "generic")))]
         Some("monitor-segment") => {
             if let Err(e) = engine::monitor_segments::run(&args[2..]) {
@@ -238,7 +294,6 @@ pub fn run_cli() {
                 std::process::exit(1);
             }
         }
-        Some("healthcheck") | Some("service-probe") => engine::probe(),
         #[cfg(feature = "histogram-bench")]
         Some("histogram-replay") => engine::histogram_replay(&args[2..]),
         #[cfg(feature = "histogram-bench")]
@@ -246,8 +301,7 @@ pub fn run_cli() {
         #[cfg(feature = "histogram-bench")]
         Some("histogram-cardinality") => engine::histogram_cardinality(&args[2..]),
         #[cfg(any(feature = "breaktest", not(feature = "generic")))]
-        Some("inspect") => {
-            assert_eq!(args.len(), 3);
+        Some("inspect") if args.len() == 3 => {
             println!("{}", engine::inspect(Path::new(&args[2])));
         }
         #[cfg(any(feature = "breaktest", not(feature = "generic")))]

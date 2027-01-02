@@ -130,41 +130,79 @@ pub(super) fn scan(
         assert!(inputs.iter().all(|input| input.is_empty()));
         return true;
     }
+    scan_while(columns, count, &mut |row| {
+        consume(row);
+        true
+    })
+}
+
+fn short_column(column: &ColumnCursor, count: usize) -> bool {
+    super::projection::short_i32(&column.data[column.pos..], column.base, count)
+}
+
+pub(super) fn scan_while(
+    columns: &[ColumnCursor],
+    count: usize,
+    consume: &mut impl FnMut(&[Option<i64>]) -> bool,
+) -> bool {
     if !matches!(columns.len(), 3 | 4 | 5 | 7)
         || columns[0].tag != 8
         || columns[1..].iter().any(|c| c.tag != 4)
     {
         return false;
     }
-    fn reduce<const N: usize>(
+    // One loop for both layouts. The short-column mask is constant in
+    // each specialization, so no codec dispatch remains in the row loop.
+    fn reduce<const N: usize, const SHORT: u8>(
         columns: &[ColumnCursor; N],
         count: usize,
-        consume: &mut impl FnMut(&[Option<i64>]),
+        consume: &mut impl FnMut(&[Option<i64>]) -> bool,
     ) {
         let mut inputs: [_; N] = std::array::from_fn(|i| &columns[i].data[columns[i].pos..]);
         let mut row = [None; N];
         let mut previous = columns[0].previous;
-        for _ in 0..count {
+        for i in 0..count {
             crate::engine::memory::row();
             row[0] = number(&mut inputs[0], 8, 0, &mut previous);
-            // Integer columns are frame-of-reference, independent of previous rows.
-            for i in 1..N {
-                row[i] = number(&mut inputs[i], 4, columns[i].base, &mut 0);
+            for j in 1..N {
+                row[j] = if SHORT & (1 << j) != 0 {
+                    Some(columns[j].base + i64::from(inputs[j][2 * i + 1]))
+                } else {
+                    number(&mut inputs[j], 4, columns[j].base, &mut 0)
+                };
             }
-            consume(&row);
+            if !consume(&row) && i + 1 < count {
+                return;
+            }
         }
-        assert!(inputs.iter().all(|input| input.is_empty()));
+        for (i, input) in inputs.iter().enumerate() {
+            if SHORT & (1 << i) == 0 {
+                assert!(input.is_empty());
+            }
+        }
     }
-    if columns.len() == 3 {
-        reduce::<3>(columns.try_into().unwrap(), count, consume);
-    } else if columns.len() == 5 {
-        // Embedded raw timings project time, series, sent, received and elapsed.
-        reduce::<5>(columns.try_into().unwrap(), count, consume);
-    } else if columns.len() == 7 {
-        // Full request rows project time, series ID and five nullable integers.
-        reduce::<7>(columns.try_into().unwrap(), count, consume);
-    } else {
-        reduce::<4>(columns.try_into().unwrap(), count, consume);
+
+    fn dispatch<const N: usize, const SHORT: u8>(
+        columns: &[ColumnCursor; N],
+        count: usize,
+        consume: &mut impl FnMut(&[Option<i64>]) -> bool,
+    ) {
+        if count >= 128 && (1..N).all(|j| SHORT & (1 << j) == 0 || short_column(&columns[j], count))
+        {
+            reduce::<N, SHORT>(columns, count, consume);
+        } else {
+            reduce::<N, 0>(columns, count, consume);
+        }
+    }
+
+    match columns.len() {
+        3 => dispatch::<3, 0b010>(columns.try_into().unwrap(), count, consume),
+        4 => dispatch::<4, 0b0110>(columns.try_into().unwrap(), count, consume),
+        5 => dispatch::<5, 0b00110>(columns.try_into().unwrap(), count, consume),
+        // Series, sent bytes, connect time and latency often fit in
+        // short deltas. Received bytes and elapsed stay variable width.
+        7 => dispatch::<7, 0b0110110>(columns.try_into().unwrap(), count, consume),
+        _ => unreachable!(),
     }
     true
 }

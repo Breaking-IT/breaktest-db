@@ -8,6 +8,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Command, Stdio};
 
 const IDLE: Duration = Duration::from_secs(60);
+#[cfg(feature = "run-sql")]
+pub(super) const OPS: [&str; 5] = ["query", "verify", "snapshot", "bundle", "sql"];
+#[cfg(not(feature = "run-sql"))]
 pub(super) const OPS: [&str; 4] = ["query", "verify", "snapshot", "bundle"];
 
 struct SocketDirectory(PathBuf);
@@ -65,6 +68,7 @@ pub(super) struct Reader {
     directory: SocketDirectory,
     child: Mutex<Child>,
     last_used: Mutex<Instant>,
+    io_timeout: Option<Duration>,
 }
 
 pub(super) use crate::engine::http::Body;
@@ -89,19 +93,35 @@ impl Reader {
             directory,
             child: Mutex::new(child),
             last_used: Mutex::new(Instant::now()),
+            // Long analytical queries historically have no deadline. Operators
+            // can choose an IPC inactivity bound below their HTTP client timeout.
+            io_timeout: std::env::var("BT_SEALED_READER_TIMEOUT_SECONDS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+                .map(|n| Duration::from_secs(u64::from(n))),
         })
     }
 
     fn request(self: &Arc<Self>, op: &str, body: &[u8]) -> io::Result<Result<Body>> {
         let mut socket = UnixStream::connect(self.directory.socket())?;
+        if let Some(timeout) = self.io_timeout {
+            socket.set_write_timeout(Some(timeout))?;
+            socket.set_read_timeout(Some(timeout))?;
+        }
         widen(&socket, libc::SO_RCVBUF);
         let opcode = OPS
             .iter()
             .position(|name| *name == op)
             .expect("reader operation") as u8;
-        socket.write_all(&[opcode])?;
-        socket.write_all(body)?;
-        socket.shutdown(std::net::Shutdown::Write)?;
+        // The child must not wait for EOF while we wait for its response.
+        // Both endpoints are spawned from this executable.
+        if body.len() > full::FULL_WIRE {
+            return Ok(Err("413 body budget".into()));
+        }
+        let mut frame = [opcode; 5];
+        frame[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        crate::engine::http::write_response(&mut socket, &frame, body)?;
         let mut header = [0; 9];
         socket.read_exact(&mut header)?;
         let length = u64::from_be_bytes(header[1..].try_into().unwrap());
@@ -178,6 +198,23 @@ impl Pool {
         drop(retired);
         let result = reader.request(op, body);
         *reader.last_used.lock().unwrap() = Instant::now();
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        }) {
+            // Unpublish only this reader. Other active queries retain their
+            // Arc until they finish. Never reap a replacement or wait for
+            // child exit while holding the pool lock.
+            let mut readers = self.0.lock().unwrap();
+            if readers.get(id).is_some_and(|r| Arc::ptr_eq(r, &reader)) {
+                readers.remove(id);
+            }
+            drop(readers);
+            eprintln!("sealed_reader_timeout run={id} operation={op}");
+            return Err("503 sealed reader timed out".into());
+        }
         result.map_err(unavailable)?
     }
 
@@ -262,22 +299,37 @@ pub(super) fn serve(args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-fn respond(mut socket: UnixStream, service: &Service, id: &str) -> io::Result<()> {
-    let mut opcode = [0];
-    socket.read_exact(&mut opcode)?;
-    let op = OPS
-        .get(opcode[0] as usize)
+fn read_request(socket: &mut impl Read) -> io::Result<(&'static str, Vec<u8>)> {
+    let mut frame = [0; 5];
+    socket.read_exact(&mut frame)?;
+    let op = *OPS
+        .get(frame[0] as usize)
         .ok_or_else(|| io::Error::other("reader opcode"))?;
-    let mut body = Vec::new();
-    (&mut socket)
-        .take(full::FULL_WIRE as u64 + 1)
-        .read_to_end(&mut body)?;
+    let length = u32::from_be_bytes(frame[1..].try_into().unwrap()) as usize;
+    if length > full::FULL_WIRE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reader body budget",
+        ));
+    }
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body)?;
+    Ok((op, body))
+}
+
+fn respond(mut socket: UnixStream, service: &Service, id: &str) -> io::Result<()> {
+    let (op, body) = read_request(&mut socket)?;
     let mut wire = Vec::new();
     let result = if body.len() > full::FULL_WIRE {
         Err("413 body budget".into())
     } else {
         let headers = HashMap::from([("authorization".into(), "Bearer internal".into())]);
-        service.dispatch_into(&format!("/runs/{id}/{op}"), &headers, &body, Some(&mut wire))
+        service.dispatch_into(
+            &format!("/runs/{id}/{op}"),
+            &headers,
+            &body,
+            Some(&mut wire),
+        )
     };
     let (flag, bytes) = match result {
         Ok(_) if !wire.is_empty() => (0, wire),
@@ -288,4 +340,25 @@ fn respond(mut socket: UnixStream, service: &Service, id: &str) -> io::Result<()
     header[1..].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
     socket.write_all(&header)?;
     socket.write_all(&bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn request_finishes_without_peer_shutdown() {
+    let (mut client, mut reader) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    // Keep the write side open and leave the following frame untouched.
+    client
+        .write_all(&[0, 0, 0, 0, 2, b'{', b'}', 1, 0, 0, 0, 0])
+        .unwrap();
+    assert_eq!(
+        read_request(&mut reader).unwrap(),
+        ("query", b"{}".to_vec())
+    );
+    assert_eq!(read_request(&mut reader).unwrap(), ("verify", vec![]));
+    for bad in [[255, 0, 0, 0, 0], [0, 255, 255, 255, 255], [0, 0, 0, 0, 1]] {
+        assert!(read_request(&mut bad.as_slice()).is_err());
+    }
 }

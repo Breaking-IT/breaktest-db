@@ -1,6 +1,26 @@
 //! Application-defined datasets. Independent of native run locks, timers and retention.
 //! Publication is atomic across all tables and levels of a flush.
 mod aggregate;
+mod analytics;
+pub(super) mod bucket_runs;
+mod gaps;
+pub(super) mod latest_skip;
+mod numeric;
+mod predicate;
+mod projected;
+mod raw_selection;
+pub(super) mod scan_stats;
+#[cfg(feature = "sql")]
+mod sql;
+pub(super) mod text_skip;
+mod transform;
+#[cfg(feature = "pgwire")]
+pub(crate) use sql::postgres;
+#[cfg(feature = "studio")]
+pub(crate) use sql::studio_projection;
+#[cfg(feature = "run-sql")]
+pub(crate) use sql::{RunInput, run_sql};
+
 mod buffer;
 #[cfg(feature = "server")]
 mod config;
@@ -593,6 +613,9 @@ impl Dataset {
             index.apply_schema(&mut profile)?;
         }
         let plans = profile.compile().map_err(storage)?;
+        if let Some(index) = &mut state.index {
+            Arc::make_mut(index).bind_analytic_schemas(&plans);
+        }
         profile.legacy_stamp = None;
         let marker = root.join("sealed.json");
         if marker.try_exists().map_err(storage)? {
@@ -1053,6 +1076,121 @@ impl Dataset {
         }
     }
 
+    fn analytical_query(&self, table: &str, q: &Value) -> Result<Value> {
+        let plan = self.plans.get(table).ok_or("400 unknown table")?;
+        let (start, end, interval) = plan.time.bounds(q)?;
+        let transpose = columnar(q)?;
+        let rollup = if let Some(width) = interval {
+            let (dim, val, levels) = plan.rollup.as_ref().ok_or("400 no rollups")?;
+            if !levels.contains(&width) {
+                return Err("400 unknown interval".into());
+            }
+            Some((*dim, *val, width))
+        } else {
+            None
+        };
+        let transforms = transform::compile(plan, q, interval.is_some())?;
+        let mut selection = raw_selection::Selection::new(plan, q, interval.is_some())?;
+        let mut rows = vec![];
+        let mut groups = Groups::new();
+        let mut snapshot = self.snapshot(table);
+        // Keep legacy generations ahead of the indexed stream for timestamp ties.
+        if snapshot.paths.is_empty()
+            && selection.needs_projection()
+            && let Some(index) = snapshot.index.take()
+        {
+            selection.indexed(&index, &self.root, table, plan, start..end, &mut rows)?;
+        }
+        let mut visits = 0usize;
+        let mut accept = |row: &Row, aggregate: bool| -> Result<()> {
+            let t = row[0].as_i64().ok_or("503 invalid timestamp")?;
+            if t < start || t >= end {
+                return Ok(());
+            }
+            if let Some((dim, val, width)) = rollup {
+                if aggregate {
+                    let key = row[1].as_str().ok_or("503 invalid dimension")?;
+                    let sum = row[2].as_f64().ok_or("503 invalid sum")?;
+                    let n = row[3].as_i64().ok_or("503 invalid count")?;
+                    groups.entry((t, key.into())).or_default().merge(
+                        sum,
+                        n,
+                        row[4].as_f64(),
+                        row[5].as_f64(),
+                    );
+                } else {
+                    add(&mut groups, row, dim, val, width);
+                }
+            } else {
+                selection.accept(row, t, &mut rows)?;
+            }
+            let n = groups.len() + rows.len();
+            if n > 100_000 {
+                return Err("400 narrow dataset query".into());
+            }
+            visits += 1;
+            if visits % 1024 == 0 {
+                super::memory::admit("/query")?;
+            }
+            Ok(())
+        };
+        self.scan_rows(
+            snapshot,
+            table,
+            plan,
+            start,
+            Some(end),
+            interval,
+            &mut accept,
+        )?;
+        if let Some((dim, _, _)) = rollup {
+            let rows: Vec<_> = groups
+                .into_iter()
+                .map(|((t, key), a)| {
+                    vec![
+                        json!(t),
+                        Value::String(key),
+                        json!(a.count),
+                        json!(a.sum),
+                        json!(a.min),
+                        json!(a.max),
+                        json!((a.count > 0).then(|| a.sum / a.count as f64)),
+                    ]
+                })
+                .collect();
+            Ok(query_result(
+                json!([
+                    "time",
+                    plan.columns[dim].0,
+                    "count",
+                    "sum",
+                    "min",
+                    "max",
+                    "avg"
+                ]),
+                rows,
+                transpose,
+            ))
+        } else {
+            // Transforms consume chronological rows. latest_by returns null first, then key order.
+            if selection.latest_column().is_none() || !transforms.is_empty() {
+                rows.sort_by_key(|r| r[0].as_i64());
+            }
+            if rows.len() * transforms.len() > 500_000 {
+                return Err("400 narrow transform query".into());
+            }
+            let mut columns: Vec<_> = plan.columns.iter().map(|c| &c.0).collect();
+            for transform in &transforms {
+                transform.apply(&mut rows, plan)?;
+                columns.push(&transform.label);
+            }
+            if let Some(i) = selection.latest_column() {
+                rows.sort_unstable_by(|a, b| a[i].as_str().cmp(&b[i].as_str()));
+            }
+            Ok(query_result(json!(columns), rows, transpose))
+        }
+    }
+
     fn query(&self, table: &str, q: &Value) -> Result<Value> {
         let plan = self.plans.get(table).ok_or("400 unknown table")?;
         let (start, end, interval) = plan.time.bounds(q)?;
@@ -1244,6 +1382,8 @@ struct Catalog {
 
 #[derive(Default)]
 pub(crate) struct Store {
+    #[cfg(feature = "influx-native")]
+    immutable: bool,
     #[cfg(feature = "server")]
     runtime: Option<config::Runtime>,
     catalog: Arc<Catalog>,
@@ -1352,6 +1492,43 @@ impl Store {
         Ok(())
     }
 
+    fn acquire(
+        &self,
+        mut catalog: std::sync::MutexGuard<'_, BTreeMap<String, Arc<Dataset>>>,
+        dir: PathBuf,
+        key: &str,
+        readonly: bool,
+    ) -> Result<Arc<Dataset>> {
+        // Only the explicit immutable snapshot gateway can reuse open readers.
+        // Ordinary read-only SQL must see newly published generations.
+        #[cfg(feature = "influx-native")]
+        if readonly && self.immutable {
+            if let Some(dataset) = catalog.get(key) {
+                return Ok(dataset.clone());
+            }
+            let dataset = Arc::new(Dataset::open(dir, true, self.policy(key))?);
+            if catalog.len() >= 8 {
+                catalog.pop_first();
+            }
+            catalog.insert(key.into(), dataset.clone());
+            return Ok(dataset);
+        }
+        let dataset = if readonly {
+            Arc::new(Dataset::open(dir, readonly, self.policy(key))?)
+        } else if let Some(d) = catalog.get(key) {
+            d.clone()
+        } else {
+            let d = Arc::new(Dataset::open(dir, readonly, self.policy(key))?);
+            catalog.insert(key.into(), d.clone());
+            d
+        };
+        drop(catalog);
+        if !readonly && dataset.effective.durable_writes {
+            self.wake();
+        }
+        Ok(dataset)
+    }
+
     pub(crate) fn dispatch(
         &self,
         root: &Path,
@@ -1361,14 +1538,53 @@ impl Store {
         wire: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
         let mut parts = path.trim_start_matches('/').split('/');
-        let (_, Some(id), Some(op), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let (_, Some(id), Some(op)) = (parts.next(), parts.next(), parts.next()) else {
             return Err("404 dataset route".into());
         };
         if !valid(id) {
             return Err("400 dataset id".into());
         }
+        if let Some(_table) = parts.next() {
+            #[cfg(feature = "sql")]
+            if op == "tables"
+                && valid(_table)
+                && let (
+                    Some(action @ ("query" | "aggregate" | "append" | "status" | "flush")),
+                    None,
+                ) = (parts.next(), parts.next())
+            {
+                let db = sql::namespace(root, id)?;
+                return self.operation(
+                    &db,
+                    _table,
+                    &format!("{id}/{_table}"),
+                    action,
+                    bytes,
+                    readonly,
+                    wire,
+                );
+            }
+            return Err("404 dataset route".into());
+        }
+        #[cfg(feature = "sql")]
+        if op == "import" {
+            return self.import_rows(root, id, bytes, readonly);
+        }
+        self.operation(root, id, id, op, bytes, readonly, wire)
+    }
+
+    // SQL namespaces use a separate cache key per table. Legacy datasets
+    // retain their original key, writer lock and on-disk profile.
+    fn operation(
+        &self,
+        root: &Path,
+        id: &str,
+        key: &str,
+        op: &str,
+        bytes: &[u8],
+        readonly: bool,
+        wire: Option<&mut Vec<u8>>,
+    ) -> Result<Value> {
         if readonly && !matches!(op, "query" | "aggregate" | "status" | "tags") {
             return Err("403 read-only".into());
         }
@@ -1456,16 +1672,7 @@ impl Store {
             sync_directory(&dir).map_err(storage)?;
             return Ok(json!({"upgraded":true}));
         }
-        let dataset = if readonly {
-            Arc::new(Dataset::open(dir, readonly, self.policy(id))?)
-        } else if let Some(d) = catalog.get(id) {
-            d.clone()
-        } else {
-            let d = Arc::new(Dataset::open(dir, readonly, self.policy(id))?);
-            catalog.insert(id.into(), d.clone());
-            d
-        };
-        drop(catalog);
+        let dataset = self.acquire(catalog, dir, key, readonly)?;
         #[cfg(feature = "server")]
         if dataset.windows.is_some() {
             self.wake();
@@ -1482,6 +1689,8 @@ impl Store {
                 drop(dataset.admit_append(dataset.state.lock().unwrap())?);
                 #[derive(Deserialize)]
                 struct Append {
+                    #[serde(default, deserialize_with = "wal::request_id")]
+                    request_id: Option<String>,
                     table: String,
                     rows: Vec<Row>,
                 }
@@ -1496,9 +1705,18 @@ impl Store {
                 if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
                     return Err("400 expected object".into());
                 }
+                if let Some(result) = dataset.append_dense_json(bytes) {
+                    let answer = result?;
+                    self.wake();
+                    return Ok(answer);
+                }
                 let batch: Append =
                     serde_json::from_slice(bytes).map_err(|_| "400 invalid append")?;
-                let answer = dataset.append(&batch.table, batch.rows, bytes.len())?;
+                let answer = if let Some(id) = batch.request_id {
+                    dataset.request_batch(BTreeMap::from([(batch.table, batch.rows)]), &id)?
+                } else {
+                    dataset.append(&batch.table, batch.rows, bytes.len())?
+                };
                 self.wake();
                 return Ok(answer);
             })();
@@ -1520,6 +1738,12 @@ impl Store {
         }
         match op {
             "tags" => dataset.discover_tags(body),
+            "aggregate" if analytical_options(&dataset, &body, false, key != id) => {
+                dataset.analytics(&body, wire)
+            }
+            "query" if analytical_options(&dataset, &body, true, key != id) => {
+                dataset.analytical_query(body["table"].as_str().ok_or("400 table")?, &body)
+            }
             "aggregate" => dataset.aggregate(&body, wire),
             "query" => dataset.query(body["table"].as_str().ok_or("400 table")?, &body),
             "flush" | "seal" => {
@@ -1614,4 +1838,358 @@ fn slow_append_uses_configured_backlog_while_flush_is_frozen() {
     drop(state);
     drop(dataset);
     fs::remove_dir_all(root).unwrap();
+}
+
+impl Dataset {
+    // One snapshot covers committed, frozen and pending rows. Streaming
+    // consumers do not need to retain, sort or page through the full result.
+    fn scan_snapshot(
+        &self,
+        table: &str,
+        plan: &Plan,
+        start: i64,
+        end: Option<i64>,
+        interval: Option<i64>,
+        accept: impl FnMut(&Row, bool) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_rows(
+            self.snapshot(table),
+            table,
+            plan,
+            start,
+            end,
+            interval,
+            accept,
+        )
+    }
+
+    fn scan_rows(
+        &self,
+        snapshot: Snapshot,
+        table: &str,
+        plan: &Plan,
+        start: i64,
+        end: Option<i64>,
+        interval: Option<i64>,
+        mut accept: impl FnMut(&Row, bool) -> Result<()>,
+    ) -> Result<()> {
+        let Snapshot {
+            paths,
+            frozen,
+            active,
+            index,
+            chunks,
+        } = snapshot;
+        for path in paths {
+            let Some(raw) = raw_segment(&path, table)? else {
+                continue;
+            };
+            if let (Some(width), Some(end)) = (interval, end)
+                && start % width == 0
+                && end % width == 0
+            {
+                segments::range_rows(
+                    &path.join(format!("agg-{table}-{width}")),
+                    Some(start),
+                    Some(end - 1),
+                    |r| accept(&r, true),
+                )?;
+            } else {
+                segments::range_rows(&raw, Some(start), end.map(|t| t - 1), |r| accept(&r, false))?;
+            }
+        }
+        if let Some(index) = index {
+            // Only incomplete edge buckets need raw data. Never double count a
+            // block straddling a boundary: the reader also filters individual rows.
+            let mut scan = |width, lo, hi| {
+                if lo >= hi {
+                    return Ok(());
+                }
+                index.analytical_scan(&self.root, table, width, plan, lo, Some(hi), |r| {
+                    accept(r, width != 0)
+                })
+            };
+            if let (Some(width), Some(end)) = (interval, end) {
+                let lo = start.saturating_add((width - start % width) % width);
+                let hi = end - end % width;
+                if lo < hi {
+                    scan(0, start, lo)?;
+                    scan(width, lo, hi)?;
+                    scan(0, hi, end)?;
+                } else {
+                    scan(0, start, end)?;
+                }
+            } else {
+                index.analytical_scan(&self.root, table, 0, plan, start, end, |r| {
+                    accept(r, false)
+                })?;
+            }
+        }
+        for chunk in frozen
+            .iter()
+            .filter_map(|b| b.chunks.get(table))
+            .flatten()
+            .chain(&chunks)
+        {
+            chunk.visit_until(plan, start, end, |r| accept(r, false))?;
+        }
+        if let Some(b) = frozen
+            && let Some(data) = b.rows.get(table)
+        {
+            for row in data {
+                accept(row, false)?;
+            }
+        }
+        for row in &active {
+            accept(row, false)?;
+        }
+        Ok(())
+    }
+}
+
+/// Both planners have the same integer output schema here. Use the same
+/// bounded, projected reduction as SQL for ordinary raw integer charts,
+/// including integer-key frequency tables and text-prefix filters.
+fn shared_integer_scan(plan: &Plan, q: &Value) -> bool {
+    if plan.rollup.is_some() || plan.summaries.is_some() || plan.grouped.is_some()
+        || q.get("explain").is_some() || q.get("profile").is_some()
+        || q.get("fill").is_some() || q["use_block_stats"] == false
+    {
+        return false;
+    }
+    let kind = |name: &Value| plan.columns.iter()
+        .find(|(column, _)| name == column).map(|(_, ty)| ty.as_str());
+    let integer = |name: &Value| matches!(kind(name), Some("integer" | "bigint" | "smallint"));
+    let Some(specs) = q["aggregates"].as_array() else { return false };
+    if specs.is_empty() || !specs.iter().all(|spec| {
+        spec.as_array().is_some_and(|pair| pair.len() == 2 && match pair[0].as_str() {
+            Some("count") => pair[1] == "*" || integer(&pair[1]),
+            Some("sum" | "avg") => integer(&pair[1]),
+            _ => false,
+        })
+    }) {
+        return false;
+    }
+    if let Some(keys) = q.get("group_by")
+        && !keys.as_array().is_some_and(|keys| keys.len() == 1
+            && (integer(&keys[0]) || kind(&keys[0]) == Some("text")))
+    {
+        return false;
+    }
+    q.get("filters").is_none_or(|filters| filters.as_array().is_some_and(|items| {
+        !items.is_empty() && items.iter().all(|f| f.as_array().is_some_and(|p| {
+            p.len() == 3 && kind(&p[0]) == Some("text") &&
+                matches!(p[1].as_str(), Some("starts_with" | "not_starts_with")) && p[2].is_string()
+        }))
+    }))
+}
+
+// Use the same series postings and bucket-local slots as InfluxQL for
+// equivalent raw integer queries. Keep analytical extensions, diagnostics,
+// filter limits and rollup selection on their existing paths.
+fn series_scan(plan: &Plan, q: &Value) -> bool {
+    if plan.rollup.is_some() || plan.summaries.is_some() || plan.grouped.is_some()
+        || !q.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(),
+            "table" | "start" | "end" | "interval" | "origin" | "aggregates" | "group_by" | "filters")))
+    {
+        return false;
+    }
+    let kind = |key: &Value| plan.columns.iter()
+        .find(|(name, _)| key == name).map(|(_, ty)| ty.as_str());
+    match (q.get("filters"), q.get("group_by")) {
+        (Some(filters), None) => {
+            let Some([term]) = filters.as_array().map(Vec::as_slice) else { return false };
+            if kind(&term[0]) != Some("text") || !match term[1].as_str() {
+                Some("eq") => term[2].is_string(),
+                Some("in") => term[2].as_array().is_some_and(|values|
+                    (1..=1024).contains(&values.len()) && values.iter().all(|v|
+                        v.as_str().is_some_and(|s| s.len() <= 65536))),
+                _ => false,
+            } {
+                return false;
+            }
+        }
+        (None, Some(keys)) if matches!(keys.as_array().map(Vec::as_slice),
+            Some([key]) if kind(key) == Some("text")) => {}
+        _ => return false,
+    }
+    q["aggregates"].as_array().is_some_and(|specs| !specs.is_empty() && specs.iter().all(|spec| {
+        spec.as_array().is_some_and(|pair| pair.len() == 2 &&
+            matches!(pair[0].as_str(), Some("min" | "max" | "sum" | "avg" | "count")) &&
+            (matches!(kind(&pair[1]), Some("integer" | "bigint" | "smallint"))
+             || pair[0] == "count" && pair[1] == "*"))
+    }))
+}
+
+// Preserve the release planner for calendar, lifecycle and advanced aggregate
+// requests. Only use the optimized analytical reader for its own vocabulary.
+fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bool {
+    if namespace {
+        return true;
+    }
+    let Some(table) = q["table"].as_str() else {
+        return false;
+    };
+    let Some(plan) = db.plans.get(table) else {
+        return false;
+    };
+    if q["explain"] == "plan" || q["format"] == "dictionary" {
+        return false;
+    }
+    if !q.as_object().is_some_and(|obj| {
+        obj.keys().all(|key| match key.as_str() {
+            "table" | "start" | "start_us" | "end" | "end_us" | "interval" | "interval_us"
+            | "filters" | "format" => true,
+            "transforms" | "latest_by" => raw,
+            "origin" | "origin_us" | "aggregates" | "group_by" | "order" | "limit" | "explain"
+            | "profile" | "use_block_stats" | "use_rollups" | "fill" => !raw,
+            _ => false,
+        })
+    }) {
+        return false;
+    }
+    if q["filters"].as_array().is_some_and(|filters| {
+        filters.iter().any(|f| {
+            match f[1].as_str() {
+                // The analytical raw reader only accepts text lists. The
+                // grouped reader also supports integer lists. Both cap them at
+                // 1024, while the original JSON reader accepts up to 65536.
+                Some("in" | "not_in") => {
+                    let kind = plan.columns.iter().find(|(name, _)| f[0] == *name)
+                        .map(|(_, ty)| ty.as_str());
+                    f[2].as_array().is_some_and(|xs| xs.len() > 1024)
+                        || match kind {
+                            Some("text") => false,
+                            Some("smallint" | "integer" | "bigint" | "uint32" | "uint64") => raw,
+                            _ => true,
+                        }
+                }
+                Some("is_null" | "is_not_null") => raw,
+                Some("eq" | "ne" | "gt" | "lt") => plan.columns.iter().any(|(name, ty)| {
+                    f[0] == *name && !matches!(ty.as_str(),
+                        "text" | "smallint" | "integer" | "bigint" | "uint32" | "uint64"
+                        | "double precision" | "real")
+                }),
+                // Fractional percentiles require the interpolating reader.
+                // Ordinary inclusive bounds still use the release planner.
+                Some("gte" | "lte") => raw || !q["aggregates"].as_array().is_some_and(|specs| {
+                    specs.iter().any(|s| s[0] == "percentile" && s[2].is_f64())
+                }),
+                Some("regex" | "ends_with" | "not_ends_with") => true,
+                _ => false,
+            }
+        })
+    }) {
+        return false;
+    }
+    if raw {
+        return q.get("latest_by").is_some()
+            || q.get("transforms").is_some()
+            || q["filters"].as_array().is_some_and(|filters| {
+                filters.iter().any(|f| {
+                    matches!(
+                        f[1].as_str(),
+                        Some(
+                            "between"
+                                | "not_between"
+                                | "ge"
+                                | "le"
+                                | "like"
+                                | "not_like"
+                                | "regexp"
+                                | "not_regexp"
+                                | "ilike"
+                                | "not_ilike"
+                                | "in"
+                                | "not_in"
+                        )
+                    )
+                })
+            });
+    }
+    let mut extended = false;
+    let mut legacy_stat = false;
+    for spec in q["aggregates"].as_array().into_iter().flatten() {
+        match spec[0].as_str() {
+            Some(
+                "count" | "sum" | "min" | "max" | "avg" | "first" | "last" | "delta" | "rate"
+                ,
+            ) if spec.as_array().is_some_and(|v| v.len() == 2) => (),
+            Some("median" | "variance" | "stddev") => legacy_stat = true,
+            Some("percentile") if spec[2].is_f64() => extended = true,
+            Some(
+                "first_time" | "last_time" | "min_time" | "max_time" | "var_samp"
+                | "var_pop" | "stddev_samp" | "stddev_pop",
+            ) => extended = true,
+            _ => return false,
+        }
+    }
+    if extended || q.get("order").is_some() || q.get("limit").is_some() {
+        return true;
+    }
+    // Existing dataset JSON uses nearest-rank median and population moments.
+    // A faster numeric or dictionary filter must not switch those semantics.
+    // SQL-only filter operators still need the extended reader.
+    if legacy_stat {
+        return q["filters"].as_array().is_some_and(|filters| {
+            filters.iter().any(|f| matches!(
+                f[1].as_str(),
+                Some("between" | "not_between" | "ge" | "le" | "like" | "not_like"
+                    | "regexp" | "not_regexp" | "ilike" | "not_ilike")
+            ))
+        });
+    }
+    if series_scan(plan, q) {
+        return false;
+    }
+    if shared_integer_scan(plan, q) {
+        return true;
+    }
+
+    if q["filters"].as_array().is_some_and(|filters| {
+        filters.iter().any(|f| {
+            let kind = plan
+                .columns
+                .iter()
+                .find(|(name, _)| f[0] == *name)
+                .map(|(_, ty)| ty.as_str());
+            matches!(
+                f[1].as_str(),
+                Some(
+                    "between"
+                        | "not_between"
+                        | "ge"
+                        | "le"
+                        | "like"
+                        | "not_like"
+                        | "regexp"
+                        | "not_regexp"
+                        | "ilike"
+                        | "not_ilike"
+                )
+            ) || matches!(f[1].as_str(), Some("gt" | "lt" | "in" | "not_in"))
+                && matches!(
+                    kind,
+                    Some(
+                        "integer"
+                            | "bigint"
+                            | "smallint"
+                            | "uint32"
+                            | "uint64"
+                            | "real"
+                            | "double precision"
+                    )
+                )
+                && plan.summaries.is_none()
+                && plan.grouped.is_none()
+                || plan.summaries.is_none()
+                    && plan.grouped.is_none()
+                    && kind == Some("text")
+                    && matches!(f[1].as_str(), Some("eq" | "ne" | "in" | "not_in"))
+                    && q.get("group_by").is_none()
+        })
+    }) {
+        return true;
+    }
+    false
 }

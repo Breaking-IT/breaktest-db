@@ -28,7 +28,12 @@ pub(super) fn dataset_reader(store: &datasets::Store, path: &str, token: &str) -
     else {
         return false;
     };
-    if !datasets::valid(id) || !matches!(op, "status" | "query" | "aggregate" | "tags") {
+    if !datasets::valid(id)
+        || !matches!(
+            op,
+            "status" | "query" | "aggregate" | "tags" | "sql" | "export"
+        )
+    {
         return false;
     }
     store
@@ -150,6 +155,25 @@ impl Database {
         wire: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
         let (token, admin) = self.authorize(h)?;
+        #[cfg(feature = "sql")]
+        if path == "/sql" || (path.starts_with("/datasets/") && path.ends_with("/sql")) {
+            let scope = path
+                .strip_prefix("/datasets/")
+                .and_then(|p| p.strip_suffix("/sql"));
+            if !admin {
+                #[cfg(feature = "server")]
+                if scope.is_none()
+                    || !crate::engine::database::dataset_reader(&self.store(), path, token)
+                {
+                    return Err("403 admin required".into());
+                }
+                #[cfg(not(feature = "server"))]
+                return Err("403 admin required".into());
+            }
+            return self
+                .store()
+                .sql(&self.root, scope, body, self.readonly, admin, wire);
+        }
         if path.starts_with("/datasets/") {
             return self.dataset(path, body, wire, token, admin);
         }

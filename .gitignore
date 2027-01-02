@@ -9,3 +9,6 @@ __pycache__/
 
 # Private local server credentials and daemon state
 .btdb/
+
+# Nested local benchmark worktrees
+/.worktrees/

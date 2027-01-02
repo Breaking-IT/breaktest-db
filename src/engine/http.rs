@@ -8,6 +8,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
+#[cfg(feature = "csv")]
+mod csv_http;
 mod influx_http;
 #[cfg(feature = "influx-query")]
 mod influx_query;
@@ -24,7 +26,7 @@ pub(super) enum Body {
 
 // A TCP_NODELAY socket otherwise sends even small acknowledgements in
 // separate header and body writes. Keep streamed results out of this path.
-fn write_response(out: &mut impl Write, header: &[u8], body: &[u8]) -> io::Result<()> {
+pub(super) fn write_response(out: &mut impl Write, header: &[u8], body: &[u8]) -> io::Result<()> {
     let mut parts = &mut [io::IoSlice::new(header), io::IoSlice::new(body)][..];
     while !parts.is_empty() {
         match out.write_vectored(parts) {
@@ -147,6 +149,8 @@ pub(super) fn connection<B: Backend>(
     service: &B,
     remaining: u32,
 ) -> bool {
+    #[cfg(feature = "csv")]
+    let mut csv_started = false;
     let mut keep_alive = false;
     let mut dataset_read = false;
     let mut influx = false;
@@ -163,7 +167,10 @@ pub(super) fn connection<B: Backend>(
             .map_err(|_| "400 request")?;
         let words: Vec<_> = line.split_whitespace().collect();
         let health = words.len() == 3 && words[0] == "GET" && words[1] == "/health";
-        let ping = health || (words.len() == 3 && matches!(words[0], "GET" | "HEAD") && influx_http::ping(words[1]));
+        let ping = health
+            || (words.len() == 3
+                && matches!(words[0], "GET" | "HEAD")
+                && influx_http::ping(words[1]));
         #[cfg(feature = "influx-query")]
         let query = words.len() == 3 && influx_query::route(words[0], words[1]);
         #[cfg(not(feature = "influx-query"))]
@@ -270,6 +277,10 @@ pub(super) fn connection<B: Backend>(
         if query && len > 65536 {
             return Err("413 query budget".into());
         }
+        #[cfg(feature = "sql")]
+        if (path == "/sql" || path.ends_with("/sql")) && len > 65536 {
+            return Err("413 SQL query budget".into());
+        }
         if len > MAX_REQUEST_BYTES {
             return Err("413 body budget".into());
         }
@@ -355,8 +366,25 @@ pub(super) fn connection<B: Backend>(
         } else {
             body
         };
+        #[cfg(feature = "csv")]
+        if path.starts_with("/datasets/") && path.ends_with("/export") {
+            csv_http::export(
+                service.database(),
+                &path,
+                &headers,
+                &body,
+                r.get_mut(),
+                &mut csv_started,
+            )?;
+            return Ok(Body::Bytes(Vec::new()));
+        }
         service.response_body(&path, &headers, &body)
     })();
+    #[cfg(feature = "csv")]
+    if csv_started {
+        operations::response(if result.is_ok() { 200 } else { 503 });
+        return false;
+    }
     let (code, mut bytes) = match result {
         Ok(v) => (if influx {204} else {200}, v),
         Err(e) => (

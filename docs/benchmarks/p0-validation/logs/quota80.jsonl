@@ -1,0 +1,3 @@
+{"event": "no_space", "at": 1798817835.8893685, "operation": "append", "status": 503, "body": {"error": "503 dataset: No space left on device (os error 28)"}}
+{"event": "no_space", "at": 1798817835.8907459, "operation": "flush", "status": 503, "body": {"error": "503 dataset: No space left on device (os error 28)"}}
+{"event": "space_verified", "at": 1798817835.9712036, "rows": 70000, "stats": {"anon": 12271616, "cache": 126976, "peak": 101281792, "oom": 0, "cpu": 0.108279, "read": 253952}}
