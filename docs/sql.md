@@ -24,14 +24,25 @@ SHOW VIEWS;
 DESCRIBE requests_error;
 
 SELECT sampler_name, COUNT(*) AS requests,
+       ROUND(AVG(response_time), 2) AS avg_ms
+FROM requests_raw
+GROUP BY sampler_name
+ORDER BY avg_ms DESC;
+```
+
+For a sealed run, use `final_statistics` for saved totals and percentiles. To calculate an exact P95 over raw samples, choose an interval within the recording. Replace these UTC bounds with your own. Smaller windows help keep per-group histograms within the [memory budget](studio.md#live-snapshots-and-percentiles).
+
+```sql
+SELECT sampler_name, COUNT(*) AS requests,
        ROUND(AVG(response_time), 2) AS avg_ms,
        ROUND(P95(response_time), 2) AS p95_ms
 FROM requests_raw
+WHERE time >= '2026-11-25T16:20:00Z' AND time < '2026-11-25T16:21:00Z'
 GROUP BY sampler_name
 ORDER BY p95_ms DESC;
 ```
 
-For a sealed run, use `final_statistics` for saved totals and percentiles. Use `requests_raw` to recompute them for a custom interval. The [run catalog](studio.md#run-catalog-and-error-details) explains which views use one-second buckets and which describe the whole run. [Shared SQL functions](sql-function-audit.md) include selectors, ordered calculations and math on aggregate results.
+The [run catalog](studio.md#run-catalog-and-error-details) explains which views use one-second buckets and which describe the whole run. [Shared SQL functions](sql-function-audit.md) include selectors, ordered calculations and math on aggregate results.
 
 ## Try it locally
 

@@ -97,8 +97,10 @@ ORDER BY failures DESC;
 
 SELECT sampler_name, total_count, total_errors, ROUND(p95, 2) AS p95_ms
 FROM final_statistics
-ORDER BY p95_ms DESC;
+ORDER BY p95 DESC;
 ```
+
+The last query sorts by the stored P95 before rounding it for display. In a raw projection, order by a source column. For a grouped aggregate you can also order by its selected alias.
 
 A failed sample may have no corresponding error record. Count failures in `requests_raw` or use `total_errors` from `final_statistics`. The `requests_error` and `error_groups` counts cover only recorded error details. The writer may store the request body after a blank line in `request_headers`. Response headers and body are `response_headers` and `response_data`. Missing or cleared content cannot be reconstructed.
 
@@ -157,7 +159,7 @@ SQL returns Unix microseconds (`timestamp_us`) for Studio charts and time contro
 
 Run SQL is always read-only. It supports projected columns, SQL predicates, a time bucket plus one grouping column, COUNT, SUM, MIN, MAX, AVG, ordering by one column or selected alias, LIMIT, EXPLAIN and text suggestions. Use **Profile** to see the physical projection, time bounds, pushed filters and row counts. Use LIMIT for raw previews. The maximum is 10,000 rows, 32 selected columns and 10,000 groups, subject to memory budgets. An ordered preview may still scan the full time range. Only retained raw rows are visible. Saved summaries can remain available after clearing raw data.
 
-Raw SQL budgets up to 8 MiB for a live snapshot and 8 MiB for group state including histogram buffers. These are accounting limits, not process RSS limits. Narrow the time range or wait for a checkpoint if the snapshot exceeds its budget. Reduce the number of groups or widen buckets for a grouping error.
+Raw SQL budgets up to 8 MiB for a live snapshot and 8 MiB for group state including histogram buffers. These are accounting limits, not process RSS limits. Narrow the time range or wait for a checkpoint if the snapshot exceeds its budget. Reduce the number of groups or widen buckets for a grouping error. If the **By sampler** preset returns `413 narrow run percentile range`, select a shorter interval within the recorded run or filter to one sampler. A smaller output `LIMIT` cannot shrink the histograms. For saved whole-run P95, use the [final statistics example](#run-catalog-and-error-details).
 
 The administrator endpoint `POST /runs/active` lists resident unsealed runs. The existing `/runs/list` continues to return published runs. The optional administrator query route is `POST /runs/{id}/sql` with a body such as `{"sql":"SELECT COUNT(*) FROM requests_raw"}`. The [native API](runs.md) remains available for live runs, coverage, histograms and final statistics. No data migration is required.
 
