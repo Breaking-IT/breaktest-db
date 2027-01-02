@@ -337,3 +337,40 @@ fn numeric_equality_with_interpolated_percentiles_excludes_nulls() {
         }
     }
 }
+
+#[test]
+fn legacy_json_statistics_do_not_change_with_the_filter_plan() {
+    let dir = Temp::new("legacy-statistics");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0,45,"a"],[1,67,"b"],[2,32,"a"],[3,null,"b"]]));
+    for flushed in [false, true] {
+        if flushed {
+            call(&db, "flush", &json!({})).unwrap();
+        }
+        for filters in [
+            json!([]),
+            json!([["watts","gt",0]]),
+            json!([["state","in",["a","b"]]]),
+        ] {
+            for (name, pair, single) in [
+                ("variance", json!(121.0), json!(0.0)),
+                ("stddev", json!(11.0), json!(0.0)),
+                ("variance_sample", json!(242.0), Value::Null),
+                ("median", json!(45), json!(32)),
+                ("p95", json!(67), json!(32)),
+            ] {
+                let mut q = json!({"table":"points","start":0,"end":4,"interval":2,
+                    "aggregates":[["count","watts"],[name,"watts"]]});
+                if filters != json!([]) {
+                    q["filters"] = filters.clone();
+                }
+                assert_eq!(
+                    call(&db, "aggregate", &q).unwrap()["rows"],
+                    json!([[0,2,pair],[2,1,single]]),
+                    "{name} {filters} flushed={flushed}"
+                );
+            }
+        }
+    }
+}

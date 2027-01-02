@@ -2083,22 +2083,36 @@ fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bo
             });
     }
     let mut extended = false;
+    let mut legacy_stat = false;
     for spec in q["aggregates"].as_array().into_iter().flatten() {
         match spec[0].as_str() {
             Some(
                 "count" | "sum" | "min" | "max" | "avg" | "first" | "last" | "delta" | "rate"
-                | "median",
+                ,
             ) if spec.as_array().is_some_and(|v| v.len() == 2) => (),
+            Some("median" | "variance" | "stddev") => legacy_stat = true,
             Some("percentile") if spec[2].is_f64() => extended = true,
             Some(
-                "first_time" | "last_time" | "min_time" | "max_time" | "variance" | "var_samp"
-                | "var_pop" | "stddev" | "stddev_samp" | "stddev_pop",
+                "first_time" | "last_time" | "min_time" | "max_time" | "var_samp"
+                | "var_pop" | "stddev_samp" | "stddev_pop",
             ) => extended = true,
             _ => return false,
         }
     }
     if extended || q.get("order").is_some() || q.get("limit").is_some() {
         return true;
+    }
+    // Existing dataset JSON uses nearest-rank median and population moments.
+    // A faster numeric or dictionary filter must not switch those semantics.
+    // SQL-only filter operators still need the extended reader.
+    if legacy_stat {
+        return q["filters"].as_array().is_some_and(|filters| {
+            filters.iter().any(|f| matches!(
+                f[1].as_str(),
+                Some("between" | "not_between" | "ge" | "le" | "like" | "not_like"
+                    | "regexp" | "not_regexp" | "ilike" | "not_ilike")
+            ))
+        });
     }
     if series_scan(plan, q) {
         return false;
