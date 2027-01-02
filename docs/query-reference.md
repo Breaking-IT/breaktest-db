@@ -1,6 +1,6 @@
 # Query reference for 0.7.0
 
-[Native SQL functions and InfluxDB 1.8 differences](sql-function-audit.md) (development branch)
+[Native SQL functions and InfluxDB 1.8 differences](sql-function-audit.md)
 
 ## Choose an interface
 
@@ -11,7 +11,7 @@
 | Script SQL | `btdb-cli query -d lab 'SHOW TABLES' --json` | `sql` and `query` are aliases. [CLI options](sql.md#connect-to-a-server) |
 | Execute SQL over HTTP | `POST /sql` with `{"database":"lab","sql":"SHOW TABLES"}` | Admin token. [Read-only scope](sql.md#http-and-embedded-access) uses `POST /datasets/lab/sql` without the database property. |
 | Fetch typed samples and aggregates | `POST` to a table or dataset route below | [Native JSON](queries.md), [schema and rollups](datasets.md) |
-| Inspect performance runs | `POST /runs/{id}/query` or Studio **Runs** | [Run API](runs.md), [run SQL](studio.md#inspect-performance-runs). Remote `/runs/{id}/sql` requires a server built with `run-sql`. |
+| Inspect performance runs | `btdb-cli sql --run ID`, `POST /runs/{id}/query` or Studio **Runs** | [Run API](runs.md), [run tables and views](studio.md#run-catalog-and-error-details). For SQL use `POST /runs/{id}/sql` with admin access. Default builds include `run-sql`. |
 | Read operational metrics | `/host-metrics/query` or `/monitoring/{customer}/records` | [Monitoring history](queries.md#monitoring-history), [API](api.md) |
 | Embed in an application | [Rust](embedded.md), [Python](csv-python.md), [JavaScript](interop.md#javascript-over-http) | In-process Rust or HTTP clients |
 | Connect a dashboard or driver | [Grafana](../grafana/breaktest-datasource/README.md), [PostgreSQL wire subset](interop.md#connect-a-postgresql-driver), [InfluxQL](../tools/influxql/README.md) | Check supported statements and authentication before switching clients. |

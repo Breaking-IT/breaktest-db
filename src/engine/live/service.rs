@@ -409,7 +409,9 @@ impl Service {
             let run = match resident { Some(r) => r, None => self.load(id)? };
             let state = run.state.read().map_err(|_| "503 run lock poisoned")?;
             if state.halted { return Err("409 run unavailable".into()); }
-            let result = if q["response_only"] == true || (q["allow_partials"] == true && state.has_request_aggregates()) {
+            let result = if sql_views::CATALOG.get(q["table"].as_str().unwrap()).is_some_and(|s|s.kind==crate::schema::Kind::RunView) {
+                metric_charts::guarded(|| sql_views::scan(state,q,visit))
+            } else if q["response_only"] == true || (q["allow_partials"] == true && state.has_request_aggregates()) {
                 let snapshot = match state.response_snapshot(q) {
                     // Sealed runs can stream descriptors without a snapshot.
                     Err(e) if state.sealed && e.starts_with("413 ") => return state.scan_run_sql(q, visit),

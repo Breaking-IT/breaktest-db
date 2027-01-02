@@ -1,6 +1,6 @@
 # InfluxDB 1.8 functions in native SQL
 
-This development branch extends the 0.7.0 release candidate. Build Studio from the branch for local files. Remote queries need the updated server, including the `run-sql` feature for performance runs. The [optional InfluxQL gateway](../tools/influxql/README.md) remains the place to send existing InfluxQL statements.
+In 0.7.0, dataset and performance run SQL share a Rust expression evaluator. The standard server and CLI include `run-sql`. Custom builds that disable default features must enable it for run SQL. The [optional InfluxQL gateway](../tools/influxql/README.md) remains the place to send existing InfluxQL statements.
 
 ## Example
 
@@ -20,7 +20,7 @@ Math runs on the resulting groups. Grouping and sorting use the selected numeric
 
 The [InfluxDB 1.x function catalog](https://docs.influxdata.com/influxdb/v1/query_language/functions/) lists 52 names, including [HISTOGRAM](https://docs.influxdata.com/influxdb/v1/query_language/functions/#histogram), which the reference explicitly excludes from InfluxQL. The table maps the other 51 names to native SQL. The [shared test cases](../tests/support/sql_functions.rs) exercise numeric examples on the two SQL readers. They check BreakTest semantics. They do not prove every InfluxQL overload, result timestamp, error, null rule or numerical convention is identical.
 
-| Family | Native SQL forms | Change from the candidate |
+| Family | Native SQL forms | Availability and semantics in 0.7.0 |
 | --- | --- | --- |
 | Aggregates | `COUNT(*)`, `COUNT(x)`, `MEAN(x)` or `AVG(x)`, `SUM(x)` | Existing on both |
 | Distinct | `SELECT DISTINCT x`, `COUNT(DISTINCT x)`, `COUNT(DISTINCT(x))` | Added run support and nested count syntax |

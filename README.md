@@ -114,6 +114,10 @@ fn read_completed(root: &Path, admin: String, run: &str) -> Result<(), String> {
 
 See the [embedded integration test](tests/embedded.rs) for write, finish, seal and reopen. Keep a single writable owner per data directory. Sealed data can be read without resuming ingestion.
 
+## Explore a BreakTest run
+
+Start `btdb-studio` and choose **Open database → BreakTest project**. Select a project, its `results` folder or a published run. Use **Build query → By sampler** to rank requests by P95. The [run catalog](docs/studio.md#run-catalog-and-error-details) covers errors, telemetry and summaries. The [CLI](docs/sql.md#query-a-performance-run) reads the same data without Studio.
+
 ## Operations and development
 
 See the [architecture review and proposed design](docs/architecture.md) for Engine and Enterprise integration, result interchange and the third-party query roadmap.

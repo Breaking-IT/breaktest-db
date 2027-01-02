@@ -1157,6 +1157,9 @@ pub(super) fn projection(v:&Value,table:&str)->Result<Projection> {
     let c = crate::schema::builtins().get(table)
         .filter(|s| matches!(s.kind, crate::schema::Kind::RunInput | crate::schema::Kind::RunTelemetry))
         .ok_or("400 unsupported stream")?.layout();
+    projection_for(v,table,c)
+}
+fn projection_for(v:&Value,table:&str,c:Vec<(String,String)>)->Result<Projection>{
             let selected:Vec<usize>=if let Some(names)=v["columns"].as_array() {
                 if names.is_empty() || names.len()>c.len() {return Err("400 projection".into());}
                 let mut selected=vec![];

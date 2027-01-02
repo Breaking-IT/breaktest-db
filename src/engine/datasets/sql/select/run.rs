@@ -7,7 +7,7 @@ use filters::PredicateSchema;
 use std::borrow::Cow;
 
 const EPOCH: i64 = 946_684_800_000_000;
-const TABLES: [&str; 2] = ["requests_raw", "transactions"];
+use crate::engine::live::sql_views;
 
 struct Schema(&'static crate::schema::Dataset);
 impl PredicateSchema for Schema {
@@ -25,14 +25,16 @@ impl PredicateSchema for Schema {
             .ok_or_else(|| format!("400 unknown run column {name}"))
     }
     fn kind(&self, i: usize) -> &str {
-        &self.0.columns[i].data_type
+        match self.0.columns[i].data_type.as_str() {
+            "uuid" => "text",
+            kind => kind,
+        }
     }
 }
 fn schema(name: &str) -> Result<Schema> {
-    if !TABLES.contains(&name) {
-        return Err("400 unknown run table".into());
-    }
-    Ok(Schema(crate::schema::builtins().get(name).unwrap()))
+    sql_views::schema(name)
+        .map(Schema)
+        .ok_or_else(|| "400 unknown run table".into())
 }
 
 fn dependencies(f: &Filter, needed: &mut [bool]) {
@@ -51,6 +53,7 @@ struct Group {
     // COUNT(*) also includes requests with no response time.
     requests: u64,
     stats: Vec<Summary<i128>>,
+    floats: Vec<Summary<f64>>,
     histograms: Vec<Hist>,
 }
 
@@ -60,6 +63,7 @@ enum Output {
     Percentile(usize, f64),
     Key(usize),
     Measure(String, Option<usize>),
+    Float(String, usize),
 }
 
 pub(crate) enum RunInput<'a> {
@@ -100,9 +104,39 @@ pub(crate) fn run_sql(
                 })
             });
         }
-        p.expect("tables")?;
+        let views_only = p.eat("views");
+        if !views_only {
+            p.expect("tables")?;
+        }
         p.end()?;
-        return Ok(json!({"columns":["table"],"rows":TABLES.map(|t|[t])}));
+        use crate::schema::Kind;
+        let mut rows: Vec<_> = crate::schema::builtins()
+            .datasets()
+            .filter(|d| matches!(d.kind, Kind::RunInput | Kind::RunTelemetry))
+            .map(|d| [&d.name])
+            .collect();
+        rows.extend(
+            sql_views::CATALOG
+                .datasets()
+                .filter(|d| d.kind == Kind::RunInput)
+                .map(|d| [&d.name]),
+        );
+        rows.sort_by_key(|[n]| match n.as_str() {
+            "requests_raw" => 0,
+            "transactions" => 1,
+            "requests_error" => 2,
+            _ => 3,
+        });
+        if views_only {
+            rows.clear();
+        }
+        let views: Vec<_> = sql_views::CATALOG
+            .datasets()
+            .filter(|d| d.kind == Kind::RunView)
+            .map(|d| &d.name)
+            .collect();
+        rows.extend(views.iter().map(|n| [*n]));
+        return Ok(json!({"columns":["table"],"rows":rows,"views":views}));
     }
     if p.eat("describe") {
         let s = schema(&p.name()?)?;
@@ -114,6 +148,8 @@ pub(crate) fn run_sql(
                     let kind = match c.data_type.as_str() {
                         "timestamp with time zone" => "timestamp_us",
                         "integer" => "int32",
+                        "bigint" => "int64",
+                        "double precision" => "float64",
                         other => other,
                     };
                     json!([c.name, kind, c.nullable])
@@ -300,13 +336,18 @@ pub(crate) fn run_sql(
                         None
                     } else {
                         let i = s.index(&name)?;
-                        if op != "count" && s.kind(i) != "integer" {
-                            return Err("400 expected integer measure".into());
+                        if op != "count" && !expr::numeric(s.kind(i)) {
+                            return Err("400 expected numeric measure".into());
                         }
                         needed[i] = true;
                         Some(i)
                     };
-                    Output::Measure(op, index)
+                    match index {
+                        Some(i) if op != "count" && s.kind(i) == "double precision" => {
+                            Output::Float(op, i)
+                        }
+                        _ => Output::Measure(op, index),
+                    }
                 }
                 Expr::Measure(op, _) => return Err(format!("400 unsupported run function {op}")),
                 _ => return Err("400 unsupported run expression".into()),
@@ -415,7 +456,13 @@ pub(crate) fn run_sql(
     // Adjacent observations usually share a bucket. Keep a slot, not a
     // reference, so late blocks can revisit any earlier group.
     let mut last_bucket = None;
+    let floats = if output.iter().any(|o| matches!(o, Output::Float(..))) {
+        output.len()
+    } else {
+        0
+    };
     let empty = || Group {
+        floats: (0..floats).map(|_| Summary::default()).collect(),
         requests: 0,
         stats: (0..output.len()).map(|_| Summary::default()).collect(),
         histograms: vec![Hist::default(); hist_columns.len()],
@@ -480,6 +527,7 @@ pub(crate) fn run_sql(
                     bytes += size_of::<u64>()
                         + payload
                         + output.len() * size_of::<Summary<i128>>()
+                        + floats * size_of::<Summary<f64>>()
                         + hist_columns.len() * size_of::<Hist>();
                     if states.len() >= 10_000 || bytes > 8 << 20 {
                         return Err("413 narrow run grouping".into());
@@ -562,6 +610,13 @@ pub(crate) fn run_sql(
                             record(h, n)?;
                         }
                     }
+                    for (out, stat) in output.iter().zip(&mut group.floats) {
+                        if let Output::Float(_, i) = out
+                            && let Some(n) = row[*i].as_f64()
+                        {
+                            stat.push(n);
+                        }
+                    }
                     for (out, stat) in output.iter().zip(&mut group.stats) {
                         if let Output::Measure(op, index) = out {
                             if op == "count" {
@@ -589,7 +644,8 @@ pub(crate) fn run_sql(
                 let values = output
                     .iter()
                     .zip(&group.stats)
-                    .map(|(out, stat)| {
+                    .enumerate()
+                    .map(|(slot, (out, stat))| {
                         let stat = if group.requests > 0 {
                             &group.stats[0]
                         } else {
@@ -597,6 +653,18 @@ pub(crate) fn run_sql(
                         };
                         match out {
                             Output::Measure(_, None) if group.requests > 0 => json!(group.requests),
+                            Output::Float(op, _) => {
+                                let stat = &group.floats[slot];
+                                match op.as_str() {
+                                    _ if stat.count == 0 => Value::Null,
+                                    "sum" => json!(stat.sum),
+                                    "avg" => json!(average(stat.sum, stat.count)),
+                                    "min" => json!(stat.min),
+                                    "max" => json!(stat.max),
+                                    "delta" => json!(stat.max - stat.min),
+                                    _ => unreachable!(),
+                                }
+                            }
                             Output::Key(_) => key.clone(),
                             Output::Bucket => json!(tick),
                             Output::Percentile(i, fraction) => {

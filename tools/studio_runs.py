@@ -40,7 +40,20 @@ def check(binary, *connection, live=False):
 
             assert call("catalog")["runs"] == [{"run_id": "example", "sealed": not live}]
             db = "run:example"
-            assert call("tables", database=db)["rows"] == [["requests_raw"], ["transactions"]]
+            catalog = call("tables", database=db)
+            assert {"requests_raw", "transactions", "requests_error", "error_groups"} <= {r[0] for r in catalog["rows"]}
+            assert "virtual_users_totals" in catalog["views"]
+            for table, raw in [("requests_aggregated_1s", "requests_raw"),
+                               ("transaction_live", "transactions"),
+                               ("error_groups", "requests_error")]:
+                total = call("run", database=db, sql=f"SELECT SUM(count) FROM {table}")
+                count = call("run", database=db, sql=f"SELECT COUNT(*) FROM {raw}")
+                # SUM over no groups is NULL. COUNT on an empty stream is zero.
+                expected = count["result"]["rows"][0][0] or None
+                assert total["result"]["rows"] == [[expected]], table
+            if not live:
+                final = call("run", database=db, sql="SELECT SUM(total_count) FROM final_statistics")
+                assert final["result"]["rows"] == [[75000]]
             assert call("schema", database=db, table="requests_raw")["rows"][0][1] == "timestamp_us"
             call("run", 400, database="run:../example", sql="SHOW TABLES")
             call("createTable", 400, database=db, table="bad")

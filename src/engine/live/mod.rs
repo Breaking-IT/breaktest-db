@@ -1,5 +1,7 @@
 //! Optional BreakTest workload. Multi-source ingestion, watermark tracking and live queries.
 pub(super) mod catalog;
+#[cfg(feature="run-sql")]
+pub(super) mod sql_views;
 mod chart_changes;
 mod pressure;
 mod replay;

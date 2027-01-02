@@ -386,6 +386,47 @@ fn offline_and_remote_connections_are_read_only() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let mut desktop = Browser::open(
+        Command::new(STUDIO)
+            .env_remove("BT_DB_URL")
+            .env_remove("BREAKTEST_DB_ADMIN_TOKEN")
+            .env_remove("BREAKTEST_DB_DATASET_READ_TOKEN"),
+    );
+    assert_eq!(
+        desktop.post(json!({"action":"catalog"}), 200)["source"],
+        "Welcome"
+    );
+    let local = desktop.post(
+        json!({"action":"open","connection":{"kind":"local","path":root}}),
+        200,
+    );
+    desktop.session = local["session"].as_str().unwrap().into();
+    desktop.post(
+        json!({"action":"open","connection":{"kind":"project","path":root}}),
+        400,
+    );
+    let server = format!("http://{addr}");
+    desktop.post(
+        json!({"action":"open","connection":{"kind":"server","url":server,"token":"wrong"}}),
+        400,
+    );
+    assert_eq!(
+        desktop.post(json!({"action":"catalog"}), 200)["source"],
+        "Local"
+    );
+    let next = desktop.post(
+        json!({"action":"open","connection":{"kind":"server","url":server,"token":admin}}),
+        200,
+    );
+    desktop.post(json!({"action":"catalog"}), 403);
+    desktop.session = next["session"].as_str().unwrap().into();
+    assert_eq!(
+        desktop.post(json!({"action":"catalog"}), 200)["source"],
+        "Server"
+    );
+    let next=desktop.post(json!({"action":"open","connection":{"kind":"server","url":server,"token":read,"database":"metrics"}}),200);
+    desktop.session = next["session"].as_str().unwrap().into();
+    check(desktop, true);
     for scoped in [false, true] {
         let mut command = Command::new(STUDIO);
         command.args(["--url", &format!("http://{addr}"), "-d", "metrics"]);
@@ -396,7 +437,13 @@ fn offline_and_remote_connections_are_read_only() {
         } else {
             command.env("BREAKTEST_DB_ADMIN_TOKEN", &admin);
         }
-        check(Browser::open(&mut command), scoped);
+        let ui = Browser::open(&mut command);
+        assert_eq!(ui.post(json!({"action":"catalog"}), 200)["desktop"], false);
+        ui.post(
+            json!({"action":"open","connection":{"kind":"local","path":root}}),
+            400,
+        );
+        check(ui, scoped);
     }
     let remote = Browser::open(
         Command::new(STUDIO)

@@ -14,6 +14,7 @@ function el(tag, text, cls) {
   return n
 }
 const paths = {
+  folder: 'M3 5H10L12 8H21V19H3Z M3 11H21',
   funnel: 'M3 4H21L14 12V19L10 21V12Z',
   calendar: 'M6 4H18Q21 4 21 7V18Q21 21 18 21H6Q3 21 3 18V7Q3 4 6 4 M7 2V6 M17 2V6 M3 10H21 M8 15H11',
   sliders:
@@ -102,6 +103,7 @@ let source = '',
   writable = false,
   scoped = false,
   tables = [],
+  views = new Set(),
   selected = '',
   schemas = new Map(),
   catalogId = 0,
@@ -126,6 +128,113 @@ function options(sel, pairs, chosen) {
   sel.replaceChildren(...pairs.map(([value, label]) => new Option(label, value)))
   if (chosen != null) sel.value = String(chosen)
 }
+function openDatabase() {
+  const panel = el('div', null, 'open-database')
+  const kind = el('select')
+  options(kind, [['project', 'BreakTest project'], ['local', 'Local database'], ['server', 'Remote server']])
+  const field = (label, control) => {
+    const row = el('label', label)
+    row.append(control)
+    return row
+  }
+  const path = el('input'), url = el('input'), token = el('input'), database = el('input')
+  token.type = 'password'
+  token.autocomplete = 'off'
+  url.placeholder = 'http://127.0.0.1:8099'
+  database.placeholder = 'Leave blank for an admin token'
+  const hint = el('div'), error = el('div')
+  error.setAttribute('role', 'alert')
+  const browse = button('Browse…', async () => {
+    browse.disabled = true
+    error.textContent = ''
+    try {
+      path.value = (await api('chooseFolder')).path
+    } catch (e) {
+      error.textContent = e.message
+    } finally {
+      browse.disabled = false
+    }
+  })
+  browse.className = 'outline'
+  const folder = el('div', null, 'folder-row')
+  folder.append(field('Directory', path), browse)
+  const server = el('div')
+  server.append(field('Server URL', url), field('Access token', token), field('Database for a scoped read token', database))
+  kind.onchange = () => {
+    folder.hidden = kind.value === 'server'
+    server.hidden = !folder.hidden
+    token.value = error.textContent = ''
+    path.placeholder = kind.value === 'project' ? '~/jmeter/breaktest-rs/my-project' : '/path/to/store'
+    hint.textContent = {
+      project: 'Choose a project, its results folder or an individual published run.',
+      local: 'Choose the store root containing .datasets, or a results folder with published runs.',
+      server: 'Use plain HTTP only on a trusted network or through a private tunnel. Studio keeps the token in memory.',
+    }[kind.value]
+  }
+  kind.onchange()
+  const submit = button('Open read-only', async () => {
+    const connection = { kind: kind.value }
+    if (server.hidden) connection.path = path.value.trim()
+    else {
+      connection.url = url.value.trim()
+      connection.token = token.value
+      if (database.value.trim()) connection.database = database.value.trim()
+    }
+    if (tabs.some(t => t.edited) && !confirm('Opening a database closes your query tabs and clears history. Continue?')) return
+    submit.disabled = true
+    error.textContent = ''
+    $('#close').disabled = true
+    $('#dialog').oncancel = e => e.preventDefault()
+    try {
+      const result = await api('open', { connection })
+      sessionStorage.studio = result.session
+      location.reload()
+    } catch (e) {
+      error.textContent = e.message
+      submit.disabled = false
+    } finally {
+      $('#close').disabled = false
+      $('#dialog').oncancel = null
+    }
+  })
+  submit.className = 'primary'
+  const actions = el('div', null, 'builder-actions')
+  actions.append(submit)
+  panel.append(field('Source', kind), hint, folder, server, error, actions)
+  dialog('Open database', panel)
+  $('#dialog').addEventListener('close', () => { token.value = '' }, { once: true })
+}
+$('#openDatabase').onclick = openDatabase
+
+const runLabels = new Map()
+const displayDatabase = value => runLabels.get(value)?.text || value
+function describeRun(id, info, index) {
+  const title = info.name || 'Performance run ' + (index + 1)
+  const date = new Date(info.startedMs ?? NaN)
+  const parts = []
+  if (Number.isFinite(date.getTime())) parts.push(date.toLocaleString())
+  if (Number.isFinite(info.seconds)) {
+    const s = Math.floor(info.seconds)
+    const duration = s >= 3600 ? Math.floor(s / 3600) + 'h ' + Math.floor(s / 60) % 60 + 'm ' : s >= 60 ? Math.floor(s / 60) + 'm ' : ''
+    parts.push(duration + (info.seconds < 60 ? Number(info.seconds.toFixed(2)) : s % 60) + 's' + (info.span ? ' sample span' : ''))
+  }
+  if (info.requests != null) parts.push(info.requests.toLocaleString() + ' requests')
+  const text = [(liveRuns.has(id) ? 'Live · ' : '') + title, ...parts].join(' · ')
+  runLabels.set('run:' + id, { text, parts })
+  return text
+}
+function showRun() {
+  const summary = $('#runInfo')
+  summary.hidden = !isRun()
+  $('#actions').hidden = isRun()
+  summary.replaceChildren()
+  const parts = runLabels.get(db.value)?.parts || []
+  if (isRun()) {
+    if (parts.length) summary.append(...parts.map(part => el('span', part)))
+    else summary.textContent = liveRuns.has(db.value.slice(4)) ? 'Live run' : 'Run details unavailable'
+  }
+  summary.title = isRun() ? db.value.slice(4) : ''
+}
 const liveRuns = new Set()
 const isRun = () => db.value.startsWith('run:')
 function catalogError(e) {
@@ -138,17 +247,27 @@ async function loadCatalog(preferred) {
   try {
     const c = await api(includeRuns ? 'catalogWithRuns' : 'catalog')
     source = c.source
+    $('#openDatabase').hidden = !c.desktop
+    if (source === 'Welcome') {
+      $('#source').textContent = 'No database'
+      empty('Open a project, local database or remote server to start querying.')
+      openDatabase()
+      return
+    }
     scoped = c.scoped
     writable = c.writable
     if (writable) $('.readonly').replaceChildren(icon('check'), 'Create & import')
     $('#actions').hidden = false
     updateActions()
     $('#source').textContent =
-      source === 'Demo' ? 'Demo data' : source === 'Local' ? 'Local store' : 'Connected'
+      source === 'Demo' ? 'Demo data' : source === 'Project' ? c.project || 'BreakTest project' : source === 'Local' ? 'Local store' : 'Connected'
     const names = c.databases.map((r) => r[0])
     liveRuns.clear()
     for (const r of c.runs || []) if (!r.sealed) liveRuns.add(r.run_id)
-    const runs = [...new Set((c.runs || []).map(r => r.run_id))].sort()
+    runLabels.clear()
+    const details = c.runDetails || {}
+    const runs = [...new Set((c.runs || []).map(r => r.run_id))].sort((a, b) =>
+      (details[b]?.startedMs || 0) - (details[a]?.startedMs || 0) || a.localeCompare(b))
     $('#browseRuns').hidden = scoped || source === 'Demo' || !names.length || runs.length > 0
     if (includeRuns && !runs.length) message('No performance runs found.')
     const current = preferred || db.value || c.preferred
@@ -161,22 +280,30 @@ async function loadCatalog(preferred) {
       includeRuns = true
       const group = document.createElement('optgroup')
       group.label = 'Performance runs'
-      for (const id of runs) group.append(new Option((liveRuns.has(id) ? 'Live · ' : 'Run · ') + id, 'run:' + id))
+      runs.forEach((id, i) => {
+        const option = new Option(describeRun(id, details[id] || {}, i), 'run:' + id)
+        option.title = id
+        option.info = details[id] || {}
+        option.dataset.summary = String(details[id]?.startedMs == null || details[id]?.requests == null || details[id]?.seconds == null)
+        group.append(option)
+      })
       db.append(group)
       if (runs.some(id => 'run:' + id === current)) db.value = current
-      else if (!names.length) db.value = 'run:' + runs[0]
+      else if (!names.length || source === 'Project' && !current) db.value = 'run:' + runs[0]
     }
     if (!names.length && !runs.length) {
+      showRun()
       empty(writable ? 'Choose + Database in Explorer to get started.' : 'No databases found. Use --write to enable creation.')
       return
     }
-    if (current && current !== db.value) message('Database unavailable. Showing ' + db.value + '.')
+    if (current && current !== db.value) message('Database unavailable. Showing ' + displayDatabase(db.value) + '.')
     await loadTables()
   } catch (e) {
     catalogError(e)
   }
 }
 async function loadTables(preferred) {
+  showRun()
   hideHelper()
   distinct.clear()
   if (writable) $('.readonly').replaceChildren(icon(isRun() ? 'lock' : 'check'), isRun() ? 'Read only' : 'Create & import')
@@ -191,10 +318,24 @@ async function loadTables(preferred) {
   tables = []
   updateActions()
   try {
+    const option = db.selectedOptions[0]
+    if (isRun() && option?.dataset.summary === 'true' && !liveRuns.has(db.value.slice(4))) {
+      api('runInfo', { database: db.value }).then(info => {
+        if (id !== catalogId || info.startedMs == null) return
+        option.text = describeRun(option.title, {
+          ...info, name: option.info.name, startedMs: option.info.startedMs ?? info.startedMs,
+          seconds: option.info.seconds ?? info.seconds, span: option.info.seconds == null,
+          requests: option.info.requests ?? info.requests,
+        }, option.index - db.querySelector('optgroup option').index)
+        option.dataset.summary = 'false'
+        showRun()
+      }).catch(() => {}) // Older servers can lack summaries.
+    }
     const result = await api('tables', { database: db.value })
     if (id !== catalogId) return
     for (const t of tabs) t.database = db.value
     tables = result.rows.map((r) => r[0])
+    views = new Set(result.views || [])
     if (source === 'Demo') tables.sort((a, b) => Number(b === 'requests') - Number(a === 'requests'))
     drawTree()
     if (!tables.length) {
@@ -215,6 +356,10 @@ async function loadTables(preferred) {
   }
 }
 function previewSQL(t) {
+  if (isRun() && t === 'requests_error')
+    return 'SELECT time, sampler_name, response_code, response_message, id\nFROM requests_error\nORDER BY time DESC\nLIMIT 100;'
+  if (isRun() && t === 'browser_screenshots')
+    return 'SELECT time, screenshot_hash, mime_type\nFROM browser_screenshots\nORDER BY time DESC\nLIMIT 100;'
   return 'SELECT *\nFROM "' + t + '"\nORDER BY time DESC\nLIMIT 100;'
 }
 function drawTree() {
@@ -222,11 +367,18 @@ function drawTree() {
     filter = $('#filter').value.trim().toLowerCase()
   tree.replaceChildren()
   const names = tables.filter((t) => t.includes(filter))
-  $('#number').textContent = names.length
+  const viewCount = names.filter(name => views.has(name)).length
+  $('#number').textContent = names.length - viewCount
+  let inViews = false
   for (const name of names) {
+    if (!inViews && views.has(name)) {
+      inViews = true
+      tree.append(el('div', 'Views · ' + viewCount, 'subtitle'))
+    }
     const row = button('', () => selectTable(name, true), 'right', 'Inspect ' + name)
     row.className = 'node'
-    row.append(icon('table'), el('span', name))
+    row.append(icon(views.has(name) ? 'pulse' : 'table'), el('span', name))
+    if (views.has(name)) row.title = 'View · ' + name
     row.setAttribute('aria-expanded', name === selected)
     tree.append(row)
     if (name !== selected) continue
@@ -409,7 +561,7 @@ function empty(text) {
 function setBusy(next) {
   busy = next
   updateActions()
-  for (const id of ['run', 'profile', 'refresh', 'browseRuns', 'database']) $('#' + id).disabled = next
+  for (const id of ['run', 'profile', 'refresh', 'browseRuns', 'database', 'openDatabase']) $('#' + id).disabled = next
   syncZoomAction()
 }
 async function run(chart = false, profile = false, chartSettings = null) {
@@ -650,7 +802,30 @@ function grid({ columns, rows }) {
   for (const [j, i] of order.slice(start, start + 100).entries()) {
     const tr = body.insertRow()
     tr.dataset.row = i
-    tr.append(el('td', start + j + 1))
+    const index = el('td', start + j + 1)
+    tr.append(index)
+    if (isRun() && ['requests_error', 'browser_screenshots'].includes(tab.data.table)) {
+      const t = tab.data.table
+      const key = t === 'requests_error' ? 'id' : 'screenshot_hash'
+      const tick = rows[i][columns.indexOf('time')], id = rows[i][columns.indexOf(key)]
+      if (Number.isSafeInteger(tick) && typeof id === 'string') {
+        const statement = "SELECT * FROM " + t + " WHERE time = " + tick + " AND " + key + " = '" + id.replaceAll("'", "''") + "' LIMIT 1"
+        const inspect = button('Details', async () => {
+          const panel = el('div', 'Loading…', 'run-detail')
+          dialog(t === 'requests_error' ? 'Request error' : 'Screenshot data', panel)
+          try {
+            const { result } = await api('run', { database: db.value, sql: statement })
+            if (!result.rows.length) throw Error('This sample is no longer available.')
+            panel.replaceChildren()
+            result.columns.forEach((name, j) => {
+              const value = result.rows[0][j]
+              panel.append(el('strong', name), el('pre', value ?? 'Not recorded'))
+            })
+          } catch (e) { panel.textContent = e.message }
+        })
+        index.replaceChildren(inspect)
+      }
+    }
     for (const [col, v] of rows[i].entries()) {
       const s = typeof v === 'string' ? v : JSON.stringify(v)
       const td = el('td', s, v === null ? 'null' : '')
@@ -1738,7 +1913,7 @@ async function openBuilder() {
     return label
   }
   const source = el('div', null, 'builder-source')
-  source.append(icon('table'), el('strong', table), el('span', null, 'spacer'), el('span', db.value))
+  source.append(icon('table'), el('strong', table), el('span', null, 'spacer'), el('span', displayDatabase(db.value)))
   const measure = select('Show', choices(numbers.length ? measures : measures.slice(0, 2)), saved?.measure)
   const field = select('Column', [])
   const interval = select('Time buckets', [['', 'No time buckets'], ...choices(buckets)], saved?.bucket ?? '')
@@ -2077,7 +2252,7 @@ $('#history').onclick = () =>
     'Query history',
     ...(queries.length
       ? queries.map((q) =>
-          button(q.database + '   ·   ' + ms(q.elapsed) + '\n' + q.query, () => {
+          button(displayDatabase(q.database) + '   ·   ' + ms(q.elapsed) + '\n' + q.query, () => {
             if (newTab(q.query)) $('#dialog').close()
           }),
         )

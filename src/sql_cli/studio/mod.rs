@@ -4,17 +4,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
 
+mod connection;
 mod demo;
 mod http;
 
 const HELP: &str =
-    "Usage: btdb-studio [--demo | --local ROOT | --url URL] [-d DATABASE] [--port PORT] [--write]
+    "Usage: btdb-studio [--demo | --local ROOT | --project DIR | --url URL] [-d DATABASE] [--port PORT] [--write]
 Start a browser workspace on 127.0.0.1. Open the printed session link.
 Read-only by default. --write enables creation and CSV imports in Explorer.
-Without --local or --demo, use the same credentials and URL as the SQL shell.";
+With no connection or credentials, start with the Open database dialog.";
 
 pub fn run(args: &[String]) -> Result<()> {
     let mut writable = false;
+    let mut project = None;
     let (mut local, mut url, mut db, mut demo, mut port) = (None, None, None, false, 0u16);
     let mut args = args.iter().map(String::as_str);
     while let Some(flag) = args.next() {
@@ -29,6 +31,9 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             "--demo" => demo = true,
             "--write" => writable = true,
+            "--project" => {
+                project = Some(args.next().ok_or("--project needs a BreakTest directory")?)
+            }
             "--local" => local = Some(args.next().ok_or("--local needs a store directory")?),
             "--url" => url = Some(args.next().ok_or("--url needs a server address")?),
             "--database" | "-d" => db = Some(args.next().ok_or("-d needs a database")?.to_owned()),
@@ -41,12 +46,24 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => return Err(HELP.into()),
         }
     }
-    if demo as usize + local.is_some() as usize + url.is_some() as usize > 1 {
-        return Err("select only one of --demo, --local and --url".into());
+    if project.is_some() as usize
+        + demo as usize
+        + local.is_some() as usize
+        + url.is_some() as usize
+        > 1
+    {
+        return Err("select only one of --project, --demo, --local and --url".into());
     }
     if let Some(id) = db.as_deref() {
         name(id)?;
     }
+    if let Some(dir) = project {
+        if writable || db.is_some() {
+            return Err("--project opens performance runs read-only. Omit --write and -d.".into());
+        }
+        return http::serve(connection::local(dir, true)?, port);
+    }
+    let mut root = None;
     let temp;
     let (client, source) = if demo {
         if writable {
@@ -59,12 +76,29 @@ pub fn run(args: &[String]) -> Result<()> {
         )
     } else if let Some(path) = local {
         let path = std::path::Path::new(path);
+        root = Some(path.to_owned());
         if !path.is_dir() {
             return Err("store directory does not exist".into());
         }
         (
             Client::Local(Embedded::open(path, LOCAL_TOKEN.into(), !writable)?),
             "Local",
+        )
+    } else if url.is_none()
+        && db.is_none()
+        && !writable
+        && [
+            "BT_DB_URL",
+            "BREAKTEST_DB_ADMIN_TOKEN",
+            "BREAKTEST_DB_DATASET_READ_TOKEN",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        (
+            Client::Local(Embedded::open(temp.path(), LOCAL_TOKEN.into(), true)?),
+            "Welcome",
         )
     } else {
         (Client::remote(url)?, "Server")
@@ -79,6 +113,7 @@ pub fn run(args: &[String]) -> Result<()> {
     http::serve(
         Studio {
             client,
+            root,
             source,
             db,
             scoped,
@@ -89,6 +124,7 @@ pub fn run(args: &[String]) -> Result<()> {
 }
 
 struct Studio {
+    root: Option<std::path::PathBuf>,
     client: Client,
     source: &'static str,
     db: Option<String>,
@@ -108,6 +144,7 @@ fn name(s: &str) -> Result<&str> {
 #[serde(deny_unknown_fields)]
 struct Request {
     action: String,
+    connection: Option<connection::Connection>,
     #[serde(default)]
     database: String,
     #[serde(default)]
@@ -135,7 +172,7 @@ impl Studio {
     }
 
     // Use fixed routes and the engine's read-only SQL scope even for an
-    // administrator connection. No browser-supplied path or auth headers.
+    // administrator connection. SQL cannot choose a transport or route.
     fn read(&self, db: &str, sql: &str) -> Result<Value> {
         if let Some(id) = db.strip_prefix("run:") {
             return self
@@ -175,26 +212,39 @@ impl Studio {
             };
             let runs = if self.scoped
                 || self.source == "Demo"
-                || (req.action == "catalog" && rows.as_array().is_some_and(|r| !r.is_empty()))
+                || (self.source != "Project"
+                    && req.action == "catalog"
+                    && rows.as_array().is_some_and(|r| !r.is_empty()))
             {
                 json!([])
             } else {
                 let mut runs = self.client.send("/runs/list", json!({}))?["runs"].take();
                 // Older servers only expose the published catalog.
                 if let Ok(active) = self.client.send("/runs/active", json!({}))
-                    && let (Some(all), Some(live)) = (runs.as_array_mut(), active["runs"].as_array()) {
+                    && let (Some(all), Some(live)) =
+                        (runs.as_array_mut(), active["runs"].as_array())
+                {
                     all.extend(live.iter().cloned());
                 }
                 runs
             };
+            let project = self
+                .root
+                .as_deref()
+                .filter(|_| self.source == "Project")
+                .and_then(|r| r.parent()?.file_name()?.to_str());
+            let details = connection::details(self.root.as_deref(), &runs);
             return Ok(
-                json!({"runs":runs,"source":self.source,"preferred":self.db,"databases":rows,"scoped":self.scoped,"writable":self.writable}),
+                json!({"project":project,"runDetails":details,"runs":runs,"source":self.source,"preferred":self.db,"databases":rows,"scoped":self.scoped,"writable":self.writable}),
             );
         }
         let db = req.database.as_str();
         if let Some(id) = db.strip_prefix("run:") {
             if self.scoped
-                || !matches!(req.action.as_str(), "tables" | "schema" | "run" | "profile")
+                || !matches!(
+                    req.action.as_str(),
+                    "tables" | "schema" | "run" | "profile" | "runInfo"
+                )
                 || id.is_empty()
                 || id.len() > 64
                 || !id
@@ -204,6 +254,22 @@ impl Studio {
                 return Err(
                     "Read-only run access requires a valid run and an administrator connection."
                         .into(),
+                );
+            }
+            if req.action == "runInfo" {
+                let v = self.client.send(
+                    &format!("/runs/{id}/query"),
+                    json!({"table":"summary_bounds"}),
+                )?;
+                let start = v["min_us"].as_i64();
+                let span = start
+                    .zip(v["max_us"].as_i64())
+                    .and_then(|(a, b)| b.checked_sub(a))
+                    .filter(|n| *n >= 0)
+                    .map(|us| us as f64 / 1e6);
+                // Run summaries use microseconds relative to 2000-01-01.
+                return Ok(
+                    json!({"startedMs":start.map(|n|n.div_euclid(1000)+946_684_800_000),"seconds":span,"span":true,"requests":v["total_requests"].as_u64()}),
                 );
             }
         } else {

@@ -1,14 +1,37 @@
 # SQL and the database shell
 
-[Native SQL functions and InfluxDB 1.8 differences](sql-function-audit.md) (development branch)
+[Native SQL functions and InfluxDB 1.8 differences](sql-function-audit.md)
 
 [Find an interface, route or function](query-reference.md) · [Migrate InfluxDB 1.8](influx-18-migration.md)
 
-Use SQL for generic time series. A database can be an existing JSON dataset or a new collection of tables. The same engine handles SQL, JSON and embedded reads. Performance runs, host metrics and synthetic monitoring retain their [dedicated routes](queries.md).
+Use SQL for generic time series and [performance runs](#query-a-performance-run). A database can be an existing JSON dataset or a new collection of tables. The same engine handles SQL, JSON and embedded reads. Performance runs, host metrics and synthetic monitoring retain their [dedicated routes](queries.md).
 
 See [CSV and Python](csv-python.md) for bulk transfers, sample data and [Tab completion](csv-python.md#shell-completion).
 
 See [interoperability](interop.md) to use PostgreSQL drivers, export Parquet files or query from Node.js.
+
+## Query a performance run
+
+Use the directory containing published runs as the local root and the run directory name as the ID. For an active run, connect to its writer with `--url` instead of `--local` and set `BREAKTEST_DB_ADMIN_TOKEN`. Run SQL is read-only.
+
+```sh
+btdb-cli shell --local "$HOME/jmeter/breaktest-rs/my-project/results" --run RUN_ID
+```
+
+```sql
+SHOW TABLES;
+SHOW VIEWS;
+DESCRIBE requests_error;
+
+SELECT sampler_name, COUNT(*) AS requests,
+       ROUND(AVG(response_time), 2) AS avg_ms,
+       ROUND(P95(response_time), 2) AS p95_ms
+FROM requests_raw
+GROUP BY sampler_name
+ORDER BY p95_ms DESC;
+```
+
+For a sealed run, use `final_statistics` for saved totals and percentiles. Use `requests_raw` to recompute them for a custom interval. The [run catalog](studio.md#run-catalog-and-error-details) explains which views use one-second buckets and which describe the whole run. [Shared SQL functions](sql-function-audit.md) include selectors, ordered calculations and math on aggregate results.
 
 ## Try it locally
 

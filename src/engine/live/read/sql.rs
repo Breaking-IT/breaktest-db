@@ -13,7 +13,13 @@ impl State {
         let table = q["table"].as_str().unwrap();
         let start = q["start_us"].as_i64().unwrap();
         let end = q["end_us"].as_i64().unwrap();
-        let p = projection(q, table)?;
+        let p = projection_for(
+            q,
+            table,
+            sql_views::schema(table)
+                .ok_or("400 unknown SQL table")?
+                .layout(),
+        )?;
         let mut row = vec![Value::Null; p.c.len()];
         let mut status = Ok(true);
         if table == "requests_raw" {
@@ -234,7 +240,13 @@ impl State {
         let table = q["table"].as_str().unwrap();
         let start = q["start_us"].as_i64().unwrap();
         let end = q["end_us"].as_i64().unwrap();
-        let p = projection(q, table)?;
+        let p = projection_for(
+            q,
+            table,
+            sql_views::schema(table)
+                .ok_or("400 unknown SQL table")?
+                .layout(),
+        )?;
         let requests = table == "requests_raw";
         let mut numeric = vec![];
         let mut labels = vec![];

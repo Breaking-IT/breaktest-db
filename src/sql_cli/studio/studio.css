@@ -1621,3 +1621,57 @@ dialog:has(.builder) {
 .builder-heading:empty {
   display: none;
 }
+
+#openDatabase {
+  margin: 0 10px 8px;
+  color: var(--text);
+  flex: none;
+}
+#openDatabase svg { color: var(--accent); }
+#runInfo {
+  margin: 0 12px 10px;
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.open-database {
+  width: min(440px, 78vw);
+  font-size: 13px;
+  color: var(--dim);
+  line-height: 1.5;
+}
+.open-database label {
+  display: grid;
+  gap: 5px;
+  color: var(--text);
+  margin: 10px 0;
+  min-width: 0;
+}
+.open-database input, .open-database select {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 0 10px;
+  height: 34px;
+  color: var(--text);
+}
+.folder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.folder-row button { margin-bottom: 10px; color: var(--text); }
+.open-database [role=alert] { color: var(--bad); margin-bottom: 10px; }
+
+.open-database select { appearance: auto; }
+#runInfo span { display: block; }
+#source { max-width: 24vw; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.run-detail { width: min(540px, 78vw); }
+.run-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28vh; overflow: auto; margin: 4px 0 14px; color: var(--dim); }
+#grid td:first-child button { color: var(--accent); font-size: 12px; }

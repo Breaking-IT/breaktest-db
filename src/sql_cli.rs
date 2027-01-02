@@ -26,7 +26,7 @@ pub const HELP: &str = r#"SQL commands (options follow command):
 CSV defaults to stdin/stdout. --create infers a new table. Use s, ms, us or ns.
 Press Tab for completion and Up for session history.
 Default: BT_DB_URL or http://127.0.0.1:8099 and BREAKTEST_DB_ADMIN_TOKEN.
-Use --local ROOT for an offline store. End shell statements with ; and exit with \q."#;
+Use --local ROOT for an offline store. Use --run ID for performance run SQL. End shell statements with ; and exit with \q."#;
 type Result<T> = std::result::Result<T, String>;
 
 enum Client {
@@ -51,6 +51,10 @@ impl Client {
                 true,
             ),
         };
+        Ok(Self::with_token(url, token, scoped))
+    }
+
+    fn with_token(url: &str, token: String, scoped: bool) -> Self {
         let agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .proxy(None)
@@ -58,10 +62,24 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
-        Ok(Client::Remote(agent, url.into(), token, scoped))
+        Client::Remote(agent, url.into(), token, scoped)
     }
 
     fn run(&self, database: Option<&str>, sql: &str) -> Result<Value> {
+        if let Some(id) = database.and_then(|db| db.strip_prefix("run:")) {
+            if matches!(self, Self::Remote(_, _, _, true))
+                || id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(
+                    "Run access requires a valid run ID and local or administrator access.".into(),
+                );
+            }
+            return self.send(&format!("/runs/{id}/sql"), json!({"sql":sql}));
+        }
         let mut body = json!({"sql":sql});
         if let Self::Remote(_, _, _, true) = self {
             let db = database.ok_or("read token requires -d DATABASE")?;
@@ -282,7 +300,19 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             "--local" => local = Some(args.next().ok_or("--local requires a directory")?),
             "--url" => url = Some(args.next().ok_or("--url requires an address")?),
+            "--run" => {
+                if db.is_some() {
+                    return Err("choose --run or -d".into());
+                }
+                db = Some(format!(
+                    "run:{}",
+                    args.next().ok_or("--run requires an ID")?
+                ));
+            }
             "-d" | "--database" => {
+                if db.is_some() {
+                    return Err("choose --run or -d".into());
+                }
                 db = Some(args.next().ok_or("-d requires a database")?.to_owned())
             }
             "--json" => json = true,
@@ -326,7 +356,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Client::Local(Embedded::open(
             Path::new(root),
             LOCAL_TOKEN.to_string(),
-            false,
+            db.as_deref().is_some_and(|d| d.starts_with("run:")),
         )?)
     } else {
         Client::remote(url)?

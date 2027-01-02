@@ -48,7 +48,7 @@ lto = "thin"
 
 [features]
 # Featureless builds remain compatible with existing embedded clients.
-default = ["server", "sql-cli", "breaktest", "influx-query"]
+default = ["server", "sql-cli", "breaktest", "influx-query", "run-sql"]
 # Dedicated dataset readers can opt in to multi-key raw scans.
 multi-key-scan = []
 patterns = []

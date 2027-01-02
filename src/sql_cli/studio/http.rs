@@ -3,13 +3,15 @@
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct Session {
     host: String,
     key: String,
-    app: Studio,
+    app: Arc<Studio>,
+    opened: Mutex<Option<(String, Arc<Studio>)>>,
+    picker: Mutex<()>,
 }
 
 pub(super) fn serve(app: Studio, port: u16) -> Result<()> {
@@ -21,7 +23,13 @@ pub(super) fn serve(app: Studio, port: u16) -> Result<()> {
     let mut secret = [0; 32];
     getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
     let key = hex::encode(secret);
-    let session = Arc::new(Session { host, key, app });
+    let session = Arc::new(Session {
+        host,
+        key,
+        app: Arc::new(app),
+        opened: Mutex::default(),
+        picker: Mutex::default(),
+    });
     // Workers inherit the signal mask. Waiting on the main thread lets the
     // CLI drop the temporary demo store on Ctrl-C without an idle poll loop.
     #[cfg(unix)]
@@ -179,14 +187,26 @@ fn handle(socket: &mut TcpStream, session: &Session) -> std::result::Result<(), 
         (Some("GET"), Some("/studio.js")) => ("text/javascript", include_bytes!("studio.js")),
         (Some("GET"), Some("/manage.mjs")) => ("text/javascript", include_bytes!("manage.mjs")),
         (Some("POST"), Some(path @ ("/api" | "/import" | "/export"))) => {
-            if header("Origin")? != Some(format!("http://{}", session.host).as_str())
-                || header("X-Studio-Session")? != Some(session.key.as_str())
-            {
+            if header("Origin")? != Some(format!("http://{}", session.host).as_str()) {
                 return Err((403, "Open the private link printed by Studio.".into()));
             }
+            let key = header("X-Studio-Session")?.unwrap_or_default();
+            // Pin every request (including CSV streams) to its original client.
+            let app = if key == session.key {
+                session.app.clone()
+            } else {
+                session
+                    .opened
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(k, _)| k == key)
+                    .map(|(_, a)| a.clone())
+                    .ok_or((403, "Open the private link printed by Studio.".into()))?
+            };
             if path != "/api" {
                 let db = header("X-Database")?.ok_or_else(bad)?;
-                session.app.database(db).map_err(|e| (400, e))?;
+                app.database(db).map_err(|e| (400, e))?;
                 let table = name(header("X-Table")?.ok_or_else(bad)?).map_err(|e| (400, e))?;
                 if path == "/export" {
                     let mut stream = Download {
@@ -194,12 +214,7 @@ fn handle(socket: &mut TcpStream, session: &Session) -> std::result::Result<(), 
                         table,
                         started: false,
                     };
-                    match super::super::transfer::export_to(
-                        &session.app.client,
-                        db,
-                        table,
-                        &mut stream,
-                    ) {
+                    match super::super::transfer::export_to(&app.client, db, table, &mut stream) {
                         Ok(()) => {
                             let _ = stream.socket.write_all(b"0\r\n\r\n");
                         }
@@ -211,7 +226,7 @@ fn handle(socket: &mut TcpStream, session: &Session) -> std::result::Result<(), 
                 let len = header("Content-Length")?
                     .and_then(|s| s.parse::<u64>().ok())
                     .ok_or_else(bad)?;
-                if let Err(e) = session.app.allow_write() {
+                if let Err(e) = app.allow_write() {
                     // A close with unread request bytes can reset the socket
                     // before the browser receives the read-only error.
                     if len <= 65536 {
@@ -222,7 +237,7 @@ fn handle(socket: &mut TcpStream, session: &Session) -> std::result::Result<(), 
                 let unit = header("X-Create-Unit")?;
                 let mut upload = Upload(input.by_ref().take(len));
                 let result = super::super::transfer::import_from(
-                    &session.app.client,
+                    &app.client,
                     db,
                     table,
                     &mut upload,
@@ -249,7 +264,36 @@ fn handle(socket: &mut TcpStream, session: &Session) -> std::result::Result<(), 
             let mut data = vec![0; len];
             input.read_exact(&mut data).map_err(|_| bad())?;
             let payload: Request = serde_json::from_slice(&data).map_err(|_| bad())?;
-            let result = session.app.handle(payload).map_err(|e| (400, e))?;
+            let desktop = matches!(session.app.client, Client::Local(_));
+            let result = match payload.action.as_str() {
+                "chooseFolder" if desktop => {
+                    let _guard = session
+                        .picker
+                        .try_lock()
+                        .map_err(|_| (400, "Folder picker already open.".into()))?;
+                    connection::choose().map_err(|e| (400, e))?
+                }
+                "open" if desktop => {
+                    let next = payload
+                        .connection
+                        .ok_or_else(bad)?
+                        .open()
+                        .map_err(|e| (400, e))?;
+                    let mut random = [0; 32];
+                    getrandom::fill(&mut random).map_err(|_| bad())?;
+                    let key = hex::encode(random);
+                    // Bound retained clients and invalidate old tabs instead of
+                    // silently directing their SQL to another database.
+                    *session.opened.lock().unwrap() = Some((key.clone(), Arc::new(next)));
+                    json!({"session":key})
+                }
+                "catalog" | "catalogWithRuns" => {
+                    let mut catalog = app.handle(payload).map_err(|e| (400, e))?;
+                    catalog["desktop"] = json!(desktop);
+                    catalog
+                }
+                _ => app.handle(payload).map_err(|e| (400, e))?,
+            };
             output = serde_json::to_vec(&result).map_err(|_| bad())?;
             if output.len() > 16 << 20 {
                 return Err((

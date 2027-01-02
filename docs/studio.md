@@ -30,7 +30,19 @@ The examples use the source build. For an extracted archive, replace `./target/r
 - **Server** uses `BT_DB_URL` or `http://127.0.0.1:8099` when you omit `--url`. As with the CLI, use a private connection or tunnel for plain HTTP. Set `BREAKTEST_DB_ADMIN_TOKEN` to browse the catalog. Studio routes user SQL through the read-only database endpoint even with this credential.
 - **Scoped server access** uses `BREAKTEST_DB_DATASET_READ_TOKEN` when the admin variable is unset. Pass `-d` with the authorized database. Studio limits discovery to that database and uses only its SQL endpoint. Storage details and native phase timings require local or admin access.
 
-Studio binds to `127.0.0.1` on an available port. Use `--port 8787` to choose a fixed port. Keep the printed URL private. Its random key authorizes this Studio session, and the page removes it from the address bar after opening. Database credentials stay in the CLI process.
+Studio binds to `127.0.0.1` on an available port. Use `--port 8787` to choose a fixed port. Keep the printed URL private. Its random key authorizes this Studio session, and the page removes it from the address bar after opening. Environment credentials stay in the CLI process.
+
+## Open database
+
+Start `btdb-studio` without connection flags or database environment variables to open the chooser. From a project, local store or demo, choose **Explorer → Open database**. Each new connection opens read-only. Switching closes the current query tabs and clears their history. The original private link still opens the starting source. Replacing a connection from the dialog expires other tabs using that connection.
+
+- **BreakTest project** — choose the project folder, its `results` directory or an individual published run. Selecting `results/<run-id>` opens that run and keeps the others available in Explorer. To start there directly, run `btdb-studio --project ~/jmeter/breaktest-rs/benchmart`.
+- **Local database** — choose the store root containing `.datasets` or the published runs directory. **Browse** uses the Mac folder picker or Zenity on Linux. You can also type a path on the computer running Studio. Files stay on that computer.
+- **Remote server** — enter an HTTP URL and an admin token, or a scoped read token and its database name. Use a private network or tunnel. Studio sends the token to the selected server and keeps it in memory. It never uses environment credentials for a URL entered in the dialog.
+
+Treat the private link like access to your local stores. Sessions started directly with server credentials stay locked to that server and cannot browse local files.
+
+Project runs appear newest first with their test name, local start time, duration and request count from `run.json`. Hover over the run details to see its ID. Without project metadata, Studio uses a numbered label and asks for a saved summary only when you select a sealed run. The sample span measures the time between the first and last recorded samples. It can be shorter than the full run. Missing statistics remain unavailable.
 
 ## Inspect performance runs
 
@@ -40,7 +52,7 @@ Build with `cargo build --release --locked --features studio --bin btdb-studio`.
 ./target/release/btdb-studio --local /path/to/results
 ```
 
-For Platform, connect to the DB service using the admin connection above. For remote performance runs, build the server with `cargo build --release --locked --features run-sql --bin btdb`. The standard server supports remote SQL datasets without this extra feature. Existing servers need an upgrade to support this endpoint. Scoped dataset tokens cannot discover or query runs.
+For Platform, connect to the DB service using the admin connection above. The default server and CLI builds include `run-sql`. Custom builds need that feature for local run SQL or to serve the remote run SQL endpoint. Existing servers need an upgrade to support this endpoint. Scoped dataset tokens cannot discover or query runs.
 
 If the store also has generic databases, click **Runs** in Explorer to load the list on demand. Pick a run under **Performance runs** in the database selector. Select **requests_raw** or **transactions**, then run the preview or try this query.
 
@@ -53,6 +65,56 @@ GROUP BY sampler_name
 ORDER BY avg_ms DESC
 LIMIT 20;
 ```
+
+### Run catalog and error details
+
+Choose a table or view to open a preview. The catalog describes supported streams even if a particular run recorded no samples. SQL discovery reads schema definitions without scanning the run. Use `SHOW TABLES` for all relations, `SHOW VIEWS` for derived results and `DESCRIBE requests_error` for column names, types and nullability.
+
+For local CLI access pass the directory **above** the run and its directory name separately. For a live run replace `--local "$root"` with `--url http://127.0.0.1:8099` and set `BREAKTEST_DB_ADMIN_TOKEN`.
+
+```sh
+root="$HOME/jmeter/breaktest-rs/my-project/results"
+id="replace-with-run-directory-name"
+btdb-cli tables --local "$root" --run "$id"
+btdb-cli describe requests_error --local "$root" --run "$id"
+btdb-cli sql --local "$root" --run "$id" 'SHOW VIEWS'
+btdb-cli shell --local "$root" --run "$id"
+```
+
+Open **requests_error** and choose **Details** beside a row. The preview omits headers and bodies. Studio requests the selected record using its exact time and ID. Screenshot previews use the same approach with the screenshot hash. Captured payloads may contain sensitive information.
+
+```sql
+SELECT time, sampler_name, response_code, response_message, id
+FROM requests_error
+ORDER BY time DESC
+LIMIT 100;
+
+SELECT response_code, COUNT(*) AS failures
+FROM requests_raw
+WHERE success = false
+GROUP BY response_code
+ORDER BY failures DESC;
+
+SELECT sampler_name, total_count, total_errors, ROUND(p95, 2) AS p95_ms
+FROM final_statistics
+ORDER BY p95_ms DESC;
+```
+
+A failed sample may have no corresponding error record. Count failures in `requests_raw` or use `total_errors` from `final_statistics`. The `requests_error` and `error_groups` counts cover only recorded error details. The writer may store the request body after a blank line in `request_headers`. Response headers and body are `response_headers` and `response_data`. Missing or cleared content cannot be reconstructed.
+
+| Data | SQL relations |
+|---|---|
+| Request and transaction samples | `requests_raw`, `transactions`, `requests_error`, `request_metadata`, `browser_screenshots` |
+| Telemetry | `virtual_users`, `runtime_metrics`, `jvm_samples`, `load_generator_metrics` |
+| One-second views | `requests_aggregated_1s`, `requests_reduced`, `transaction_live`, `virtual_users_totals`, `error_groups`, `request_locations`, `transaction_charts`, `sampler_counts` |
+| System charts | `jvm_chart`, `hardware_chart`, `runtime_chart_buckets`, `hardware_chart_buckets` |
+| Tags | `tags`, `requests_by_tag` grouped by sampler, `transactions_by_tag` grouped by transaction |
+| Current run state | `live_window` |
+| Sealed summaries | `final_statistics`, `requests_run_aggregated`, `transactions_run_aggregated`, `tests_aggregated`, `pooled_timings`, `summary_bounds`, `run_peaks`, `generator_hardware`, `response_times_by_response_code`, `window_statistics`, `transaction_window_statistics` |
+
+For chart views, `time` is the start of the one-second bucket. Filtering selects complete buckets. Sealed reads process up to 30 seconds per page. For live queries, use a time predicate. Synchronous chart views allow up to one minute and deferred ones up to one hour. The raw sample tables support wider scans subject to the snapshot budget.
+
+For whole-run summaries, tags and current state, `time` is the run origin. A time filter selects the summary row and does not recompute its statistics for that period. Use the sample tables for custom intervals. Explicit native fields ending in `_us` retain the native epoch. Percentiles use separate `p50`, `p75`, `p90`, `p95` and `p99` columns in final statistics and pooled timings. Histograms and hardware statistics are JSON text. The [native API](runs.md) remains available for parameterized drill-downs, alternate tag dimensions, custom bucket widths and coverage information.
 
 ### Live snapshots and percentiles
 
@@ -93,9 +155,9 @@ Buckets start at fixed intervals from the Unix epoch. Use the optional third arg
 
 SQL returns Unix microseconds (`timestamp_us`) for Studio charts and time controls. The native JSON run API keeps microseconds since 2000. Durations remain milliseconds. Averages include every matching non-null duration. Add `WHERE success = true` for success-only timings.
 
-Run SQL is always read-only. It supports the two raw tables, projected columns, SQL predicates, a time bucket plus one grouping column, COUNT, SUM, MIN, MAX, AVG, ordering by one column or selected alias, LIMIT, EXPLAIN and text suggestions. Use **Profile** to see the physical projection, time bounds, pushed filters and row counts. Use LIMIT for raw previews. The maximum is 10,000 rows, 32 selected columns and 10,000 groups, subject to memory budgets. An ordered preview may still scan the full time range. Only retained raw rows are visible. Clearing raw data leaves historical summaries outside these tables.
+Run SQL is always read-only. It supports projected columns, SQL predicates, a time bucket plus one grouping column, COUNT, SUM, MIN, MAX, AVG, ordering by one column or selected alias, LIMIT, EXPLAIN and text suggestions. Use **Profile** to see the physical projection, time bounds, pushed filters and row counts. Use LIMIT for raw previews. The maximum is 10,000 rows, 32 selected columns and 10,000 groups, subject to memory budgets. An ordered preview may still scan the full time range. Only retained raw rows are visible. Saved summaries can remain available after clearing raw data.
 
-SQL budgets up to 8 MiB for a live snapshot and 8 MiB for group state including histogram buffers. These are accounting limits, not process RSS limits. Narrow the time range or wait for a checkpoint if the snapshot exceeds its budget. Reduce the number of groups or widen buckets for a grouping error.
+Raw SQL budgets up to 8 MiB for a live snapshot and 8 MiB for group state including histogram buffers. These are accounting limits, not process RSS limits. Narrow the time range or wait for a checkpoint if the snapshot exceeds its budget. Reduce the number of groups or widen buckets for a grouping error.
 
 The administrator endpoint `POST /runs/active` lists resident unsealed runs. The existing `/runs/list` continues to return published runs. The optional administrator query route is `POST /runs/{id}/sql` with a body such as `{"sql":"SELECT COUNT(*) FROM requests_raw"}`. The [native API](runs.md) remains available for live runs, coverage, histograms and final statistics. No data migration is required.
 
@@ -187,7 +249,7 @@ LIMIT 1000;
 
 ### Group and compare
 
-In the development build, select **requests_raw** and choose **Build query → By sampler**. Studio selects request count, average and P95 for response time, grouped by sampler and ranked by P95 with two decimal places. Choose **By transaction** for a transaction breakdown. On datasets, shortcuts appear for common fields such as host or measurement.
+Select **requests_raw** and choose **Build query → By sampler**. Studio selects request count, average and P95 for response time, grouped by sampler and ranked by P95 with two decimal places. Choose **By transaction** for a transaction breakdown. On datasets, shortcuts appear for common fields such as host or measurement.
 
 Choose a primary measure under **Show** and toggle additional measures on the same numeric column. Count includes all matching rows. Use **Group by** for a dimension and **Time buckets** for a trend. Either can be omitted. Omitting both gives a single summary. Set **Sort by**, **Direction** and **Limit** to rank groups. Select **Full precision** to leave values unrounded. Inspect the preview before applying. For a custom SELECT, **Replace with aggregation** keeps compatible filters and replaces the projection, grouping and sort in the preview.
 
