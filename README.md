@@ -2,6 +2,8 @@
 
 BreakTest DB is an embedded and standalone time-series database for application-defined data. The optional BreakTest workload adds performance tests and monitoring. The HTTP service and in-process Rust library share a storage engine. No external database is required.
 
+Use `btdb` for the server, `btdb-cli` for SQL and administration, and `btdb-studio` for the optional browser UI.
+
 This worktree includes [SQL and the CLI](docs/sql.md), [CSV and Python](docs/csv-python.md), [driver integrations](docs/interop.md) and [DB Studio](docs/studio.md). Run `cargo run --locked --features studio --bin btdb-studio -- --demo` for an isolated demo. The [v0.6.0 integration report](docs/release-060-integration.md) covers recovery checks and performance.
 
 **[Documentation](docs/README.md)** · [Install](docs/install.md) · [Server configuration](docs/configuration.md) · [Your first dataset](docs/first-dataset.md) · [Query methods](docs/queries.md) · [Grafana](grafana/breaktest-datasource/README.md) · [BreakTest runs](docs/runs.md) · [Embed in Rust](docs/embedded.md)
@@ -20,12 +22,12 @@ This worktree includes [SQL and the CLI](docs/sql.md), [CSV and Python](docs/csv
 With the standard binary, add `--generic` to serve application-defined datasets without starting the BreakTest workload. Set `BREAKTEST_DB_ADMIN_TOKEN` as in the quick start.
 
 ```sh
-breaktest-db serve ./data/tutorial 127.0.0.1:8099 --generic
+btdb serve ./data/tutorial 127.0.0.1:8099 --generic
 ```
 
 [Copy and verify InfluxDB 1.x or 2.x data](docs/influx-compatibility.md) and connect clients using line protocol, InfluxQL or Flux. See the [supported query subset](docs/influx-compatibility.md#query-coverage), [Home Assistant cutover](docs/ha-influx.md), [writer routes](docs/influx-routes.md) and [UniFi Poller](docs/unifi-influx.md). The [offline export](docs/influx-export.md) and [import tools](docs/influx-import.md) remain available.
 
-For a [configured server](docs/configuration.md), use `breaktest-db serve --config FILE --generic`. This mode keeps dataset queries, tags, rollups, configured Influx writes and operational endpoints. It skips run recovery, checkpoint workers, sealed readers and run-directory cleanup. Run, profile creation, host and synthetic monitoring routes are unavailable. Existing dataset files work in either mode. Stop the previous writer before switching.
+For a [configured server](docs/configuration.md), use `btdb serve --config FILE --generic`. This mode keeps dataset queries, tags, rollups, configured Influx writes and operational endpoints. It skips run recovery, checkpoint workers, sealed readers and run-directory cleanup. Run, profile creation, host and synthetic monitoring routes are unavailable. Existing dataset files work in either mode. Stop the previous writer before switching.
 
 To compile a dataset-only server, use `cargo build --locked --release --no-default-features --features server,generic`. Its ordinary `serve` command starts in generic mode. This build omits the BreakTest catalog, run engine and monitoring commands, including the monitoring backup command. The standard build keeps those features for existing installations. To back up generic datasets, stop the writer and use the standard binary with `backup ROOT --offline-include-host-metrics`.
 

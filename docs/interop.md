@@ -25,10 +25,10 @@ For a running server, set `BT_DB_URL` and `BREAKTEST_DB_DATASET_READ_TOKEN` for 
 read -s BREAKTEST_DB_PG_PASSWORD  # enter a separate password from your password manager
 export BREAKTEST_DB_PG_PASSWORD
 # Live data through the existing HTTP server
-breaktest-db pgwire -d monitoring --url http://127.0.0.1:8099
+btdb-cli pgwire -d monitoring --url http://127.0.0.1:8099
 
 # Or use an offline store, with the SQL shell closed
-breaktest-db pgwire -d monitoring --local ./data/sql-demo
+btdb-cli pgwire -d monitoring --local ./data/sql-demo
 ```
 
 Keep the gateway on a trusted machine. It binds to `127.0.0.1:5433` and uses cleartext password authentication on loopback. TLS is unavailable. The upstream HTTP client also uses plain HTTP. Use a private tunnel for remote connections. Set `--port` to change the local port. Stop the foreground process with Ctrl+C.
@@ -98,9 +98,9 @@ WHERE table_name = 'cpu' ORDER BY ordinal_position;
 ## Export a table to Parquet
 
 ```sh
-breaktest-db export cpu -d monitoring --local ./data/sql-demo \
+btdb-cli export cpu -d monitoring --local ./data/sql-demo \
   --format parquet --file cpu.parquet
-breaktest-db export cpu -d monitoring --url http://127.0.0.1:8099 \
+btdb-cli export cpu -d monitoring --url http://127.0.0.1:8099 \
   --format parquet --file live-cpu.parquet
 duckdb -c "SELECT host, avg(usage) FROM 'cpu.parquet' GROUP BY host"
 ```
@@ -151,10 +151,10 @@ await pipeline(await db.exportCsv('meter'), createWriteStream('meter.csv', { fla
 ```sh
 cargo test --release --locked --features pgwire,parquet-export,studio \
   --test interop --test csv --test sql --test studio
-BT_TEST_BIN="$PWD/target/release/breaktest-db" node --test javascript/client.test.js
+BT_TEST_BIN="$PWD/target/release/btdb" node --test javascript/client.test.js
 # Additional checks when psql, Psycopg 3 and node-postgres are installed
-python3 tools/pgwire_smoke.py target/release/breaktest-db
-python3 tools/pgwire_smoke.py target/release/breaktest-db target/release/breaktest-db
+python3 tools/pgwire_smoke.py target/release/btdb-cli
+python3 tools/pgwire_smoke.py target/release/btdb-cli target/release/btdb
 ```
 
 The second driver run uses an HTTP backend. Substitute a previous release with SQL and CSV support as the second binary to check interoperability across versions. Set `BT_EXPORT_BIN` alongside `BT_TEST_BIN` for a remote Parquet check using Python DuckDB.

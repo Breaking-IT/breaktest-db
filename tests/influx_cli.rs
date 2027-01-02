@@ -11,7 +11,7 @@ impl Fixture {
         Self(dir)
     }
     fn run(&self, args: &[&str], ok: bool) -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_btdb"))
+        let out = Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
             .current_dir(&self.0)
             .env("BTDB_DATA_DIR", self.0.join("db"))
             .arg("influx")

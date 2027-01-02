@@ -95,7 +95,7 @@ handles. Run the following as the storage owner, substituting the data root and
 run ID. Both `ROOT/RUN_ID/data` and direct `ROOT/RUN_ID` bundles are supported.
 
 ```sh
-breaktest-db compact ROOT RUN_ID
+btdb-cli compact ROOT RUN_ID
 ```
 
 The embedded equivalent is `Embedded::compact(root, id)`. This offline
@@ -118,14 +118,14 @@ Run these commands as the data owner. Write backups outside the data root on pro
 
 ```sh
 umask 077
-db=./target/release/breaktest-db
+db=./target/release/btdb-cli
 # Standard backup, also supported during service operation.
 "$db" backup ./data > runs-and-synthetic.tar
 # To include host telemetry and generic datasets, stop the service and all external writers first.
 "$db" backup ./data --offline-include-host-metrics > all-data.tar
 # Restore a trusted backup into a previously nonexistent directory.
 python3 tools/restore.py all-data.tar ./restored
-"$db" serve ./restored 127.0.0.1:8100
+./target/release/btdb serve ./restored 127.0.0.1:8100
 ```
 
 The standard command preserves the historical archive contract. It excludes both host metrics and generic datasets. To include `.datasets`, flush the writable owner, stop all writers and use the offline command. Back up the entire dataset directory including its catalog and profile. The offline option relies on the operator to stop writers. The synthetic backup pins one catalog and its referenced segments per customer. Live tests recover from checkpoint state.
@@ -139,7 +139,7 @@ For generic continuous datasets, follow the [container upgrade sequence](continu
 The engine reads breaktest-run-bundle-v1 through v5 directories. Existing readers may have additional limits on sampler counts, metadata sizes or packed JVM blocks. New writes must be tested with the intended rollback binary. Use the same admin secret across restarts. Keep an untouched backup and prior image digest.
 
 ```sh
-python3 tools/roundtrip.py target/release/breaktest-db --previous /path/to/previous/breaktest-db
+python3 tools/roundtrip.py target/release/btdb --previous /path/to/previous/breaktest-db
 ```
 
 This checks generated native runs, synthetic results and host metrics in both directions. The previous binary must support these routes and the standard backup command. Also test copies of actual historical bundles and interrupted runs. Never point an unverified downgrade at the sole copy of a store. If older readers cannot understand new data, retain the compatible reader and reconcile new runs against a separate restored copy.

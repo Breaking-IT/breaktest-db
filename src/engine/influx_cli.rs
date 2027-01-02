@@ -13,8 +13,8 @@ use std::{
 mod schema;
 
 type Result<T> = std::result::Result<T, String>;
-const USAGE: &str = "Usage: btdb influx inspect FILE [options]
-       btdb influx import FILE --dataset ID --create [options]
+const USAGE: &str = "Usage: btdb-cli influx inspect FILE [options]
+       btdb-cli influx import FILE --dataset ID --create [options]
 
   FILE                    Line protocol, one point per line (optionally .gz)
   --precision UNIT        ns (default), us, ms or s

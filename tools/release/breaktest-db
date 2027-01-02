@@ -1,0 +1,9 @@
+#!/bin/sh
+# Preserve the pre-0.7 command for scripts using native packages.
+set -eu
+bin=$(dirname "$0")
+case "${1-}" in
+  serve|service|sealed-reader|healthcheck|service-probe|--version) exec "$bin/btdb" "$@" ;;
+  --help|-h) "$bin/btdb" --help ;;
+esac
+exec "$bin/btdb-cli" "$@"

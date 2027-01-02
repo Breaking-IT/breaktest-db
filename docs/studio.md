@@ -40,7 +40,7 @@ Build with `cargo build --release --locked --features studio --bin btdb-studio`.
 ./target/release/btdb-studio --local /path/to/results
 ```
 
-For Platform, connect to the DB service using the admin connection above. For remote performance runs, build the server with `cargo build --release --locked --features run-sql --bin breaktest-db`. The standard server supports remote SQL datasets without this extra feature. Existing servers need an upgrade to support this endpoint. Scoped dataset tokens cannot discover or query runs.
+For Platform, connect to the DB service using the admin connection above. For remote performance runs, build the server with `cargo build --release --locked --features run-sql --bin btdb`. The standard server supports remote SQL datasets without this extra feature. Existing servers need an upgrade to support this endpoint. Scoped dataset tokens cannot discover or query runs.
 
 If the store also has generic databases, click **Runs** in Explorer to load the list on demand. Pick a run under **Performance runs** in the database selector. Select **requests_raw** or **transactions**, then run the preview or try this query.
 

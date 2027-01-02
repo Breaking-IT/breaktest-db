@@ -15,7 +15,7 @@ mod session;
 use codec::{Packet, body, error, send};
 
 pub(crate) const HELP: &str =
-    "  breaktest-db pgwire -d DATABASE [--local ROOT | --url URL] [--port 5433] [--write]
+    "  btdb-cli pgwire -d DATABASE [--local ROOT | --url URL] [--port 5433] [--write]
 Serve PostgreSQL protocol 3.0 on 127.0.0.1. User breaktest, password BREAKTEST_DB_PG_PASSWORD.
 Read-only by default. --write also allows INSERT.";
 fn ioerr(e: impl std::fmt::Display) -> String {

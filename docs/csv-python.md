@@ -5,7 +5,7 @@
 From the repository root, build with `cargo build --release --locked`. These commands create a fresh local database, infer a table from the [sample file](../examples/temperatures.csv), and compute a per-room average.
 
 ```sh
-db=./target/release/breaktest-db
+db=./target/release/btdb-cli
 root=./data/csv-demo
 "$db" create database home --local "$root"
 "$db" import readings -d home --local "$root" --file examples/temperatures.csv --create --time-unit ms

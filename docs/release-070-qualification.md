@@ -102,6 +102,10 @@ Paired median changes are relative to the baseline. Higher throughput is better.
 | server | seal_ms | 52.037 | 46.064 | -10.80% | 8/24 |  |
 | server | bundle_bytes | 124,453.500 | 122,393.500 | -1.65% | 0/24 |  |
 
+## Server and CLI naming
+
+The native package now ships separate `btdb` and `btdb-cli` executables alongside a `breaktest-db` compatibility launcher. Studio remains a separate archive. Extracted macOS arm64 packages passed SQL smoke tests. The original v0.6.1 JSON and backup harness passed via the compatibility launcher. The updated harness ran all four writer/reader combinations between `btdb` with its sibling CLI and v0.6.1. The performance tables above predate the server and CLI naming change.
+
 ## Before tagging
 
 1. Run Linux and Windows CI, including memory limits, previous storage readers and the full release-mode tests. Exercise interrupted keyed writes and recovery on disposable storage.

@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-const BIN: &str = env!("CARGO_BIN_EXE_breaktest-db");
+const BIN: &str = env!("CARGO_BIN_EXE_btdb");
 const STUDIO: &str = env!("CARGO_BIN_EXE_btdb-studio");
 
 #[test]
@@ -271,7 +271,7 @@ fn offline_and_remote_connections_are_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     let sql = |query: &str| {
-        let output = Command::new(BIN)
+        let output = Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
             .args(["sql", "--local", root, "-d", "metrics", query])
             .output()
             .unwrap();

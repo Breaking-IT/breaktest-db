@@ -432,7 +432,7 @@ fn shell_reopens_over_http_and_enforces_read_scope() {
         }
     }
     let dir = Temp::new("shell");
-    let bin = env!("CARGO_BIN_EXE_breaktest-db");
+    let bin = env!("CARGO_BIN_EXE_btdb-cli");
     let mut shell = Command::new(bin)
         .args(["shell", "--local"])
         .arg(&dir.0)
@@ -451,7 +451,7 @@ fn shell_reopens_over_http_and_enforces_read_scope() {
     let admin = "a".repeat(48);
     let read = "b".repeat(48);
     let _guard = Server(
-        Command::new(bin)
+        Command::new(env!("CARGO_BIN_EXE_btdb"))
             .arg("serve")
             .arg(&dir.0)
             .arg(addr.to_string())

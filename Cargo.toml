@@ -1,6 +1,6 @@
 [package]
 name = "breaktest-db"
-default-run = "breaktest-db"
+default-run = "btdb"
 version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -67,6 +67,11 @@ influx-query = ["server"]
 histogram-bench = ["breaktest"]
 # Historical offline codecs and prototype servers; excluded from release images.
 experiments = ["server", "breaktest", "dep:parquet"]
+
+[[bin]]
+name = "btdb-cli"
+path = "src/bin/btdb-cli.rs"
+required-features = ["server"]
 
 [[bin]]
 name = "btdb-studio"

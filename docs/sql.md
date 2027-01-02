@@ -8,7 +8,7 @@ See [interoperability](interop.md) to use PostgreSQL drivers, export Parquet fil
 
 ## Try it locally
 
-Build with `cargo build --release --locked`. From the repository root, open a fresh directory with `./target/release/breaktest-db shell --local ./data/sql-demo`. No listener or token is needed. Paste these statements into the shell.
+Build with `cargo build --release --locked`. From the repository root, open a fresh directory with `./target/release/btdb-cli shell --local ./data/sql-demo`. No listener or token is needed. Paste these statements into the shell.
 
 ```sql
 CREATE DATABASE monitoring;
@@ -32,7 +32,7 @@ ORDER BY bucket;
 Finish each statement with a semicolon on its last line. Use one statement per input block. Enter `\q` on a line by itself to close the shell. Running the creation commands again will report a conflict. Reopen the data with a one-shot query instead.
 
 ```sh
-./target/release/breaktest-db query --local ./data/sql-demo -d monitoring \
+./target/release/btdb-cli query --local ./data/sql-demo -d monitoring \
   'SELECT * FROM cpu ORDER BY time DESC LIMIT 10' --json
 ```
 
@@ -44,14 +44,14 @@ After [starting the server](install.md), keep its `BREAKTEST_DB_ADMIN_TOKEN` in 
 
 ```sh
 export BT_DB_URL=http://127.0.0.1:8099
-breaktest-db databases
-breaktest-db create database sensors
-breaktest-db sql -d sensors 'CREATE TABLE meter (time TIMESTAMP, watts DOUBLE)'
-breaktest-db sql -d sensors 'INSERT INTO meter VALUES (now(), 115.5)'
-breaktest-db tables -d sensors
-breaktest-db describe meter -d sensors
-breaktest-db query -d sensors "SELECT AVG(watts) FROM meter WHERE time >= now() - INTERVAL '1 hour'"
-breaktest-db shell -d sensors
+btdb-cli databases
+btdb-cli create database sensors
+btdb-cli sql -d sensors 'CREATE TABLE meter (time TIMESTAMP, watts DOUBLE)'
+btdb-cli sql -d sensors 'INSERT INTO meter VALUES (now(), 115.5)'
+btdb-cli tables -d sensors
+btdb-cli describe meter -d sensors
+btdb-cli query -d sensors "SELECT AVG(watts) FROM meter WHERE time >= now() - INTERVAL '1 hour'"
+btdb-cli shell -d sensors
 ```
 
 `sql` and `query` are equivalent. Commands print tab-separated rows with headers, or JSON for command acknowledgements. Use `--json` for scripts. Errors go to stderr with a nonzero exit code for one-shot and piped commands. `USE` selects a database for the current shell only.

@@ -1,6 +1,6 @@
 # Configure the standalone server
 
-Use [the example TOML file](../examples/breaktest-db.toml) with `breaktest-db serve --config /etc/breaktest-db.toml`. Settings load at startup and support [administrator reloads](#changing-settings). Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
+Use [the example TOML file](../examples/breaktest-db.toml) with `btdb serve --config /etc/breaktest-db.toml`. Settings load at startup and support [administrator reloads](#changing-settings). Keep credentials in the environment. This interface is optional. The existing `serve ROOT ADDRESS` command and the embedded Rust API do not discover or load TOML files.
 
 See [performance testing, settings and recovery](performance-settings.md) for native run profiles, generic dataset tuning and how to reconcile missing samples.
 

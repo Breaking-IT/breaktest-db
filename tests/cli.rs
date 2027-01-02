@@ -96,3 +96,20 @@ fn keep_alive_preserves_more_than_256_independent_clients() {
 #[cfg(unix)]
 #[path = "cli/daemon.rs"]
 mod daemon;
+
+#[test]
+#[cfg(not(feature = "experiments"))]
+fn server_and_client_have_distinct_commands() {
+    let server = env!("CARGO_BIN_EXE_btdb");
+    let client = env!("CARGO_BIN_EXE_btdb-cli");
+    for (binary, usage, wrong) in [
+        (server, "Usage: btdb ", "sql"),
+        (client, "Usage: btdb-cli ", "serve"),
+    ] {
+        let help = Command::new(binary).arg("--help").output().unwrap();
+        assert!(help.status.success());
+        assert!(String::from_utf8_lossy(&help.stdout).contains(usage));
+        let result = Command::new(binary).args([wrong, "--help"]).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+    }
+}

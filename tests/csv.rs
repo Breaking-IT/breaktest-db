@@ -19,7 +19,7 @@ impl Temp {
             io::Write,
             process::{Command, Stdio},
         };
-        let mut child = Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
             .args(args)
             .args(["-d", "lab", "--local"])
             .arg(&self.0)

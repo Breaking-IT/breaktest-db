@@ -68,7 +68,7 @@ Setting `BT_DB_URL` in the environment also selects an external database. Leave 
 
 ### Existing commands
 
-`breaktest-db serve ROOT ADDRESS` and `breaktest-db serve --config FILE` keep their original arguments and token requirements. The same commands work under the `btdb` name. These explicit `serve` commands remain foreground services managed by the caller. Use the existing [configuration guide](configuration.md) for TOML deployments.
+`btdb serve ROOT ADDRESS` and `btdb serve --config FILE` keep their original arguments and token requirements. The `breaktest-db` compatibility command still accepts these arguments. These explicit `serve` commands remain foreground services managed by the caller. Use the existing [configuration guide](configuration.md) for TOML deployments.
 
 ## Get the source
 
@@ -81,19 +81,29 @@ cd breaktest-db
 
 For a local build, continue below. For the prebuilt container, skip to [Docker](#run-with-docker).
 
+## Commands in 0.7.0
+
+| Command | Purpose |
+| --- | --- |
+| `btdb` | Run the server or manage it with `start`, `stop`, `restart`, `status` and `logs` |
+| `btdb-cli` | [Query data](sql.md), transfer CSV, import Influx data or back up a store |
+| `btdb-studio` | Open the optional [browser UI](studio.md) |
+
+Use `btdb-cli shell --url http://127.0.0.1:8099` for a running server or `btdb-cli shell --local PATH` for an offline store. Existing `breaktest-db` scripts remain supported. Change `btdb influx` to `btdb-cli influx`.
+
 ## Build with Cargo
 
-Install stable Rust with Cargo and a C compiler. Build the release binary and start it with a directory for the example data.
+Install stable Rust with Cargo and a C compiler. Build the server and CLI and start the server with a directory for the example data.
 
 ```sh
 export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
 cargo build --release --locked
-./target/release/breaktest-db --version
-./target/release/breaktest-db serve ./data/tutorial 127.0.0.1:8099 &
+./target/release/btdb --version
+./target/release/btdb serve ./data/tutorial 127.0.0.1:8099 &
 db_pid=$!
 ```
 
-The arguments to `serve` are the data directory and listen address. To install the binary on your Cargo path as well, run `cargo install --locked --path .`.
+The arguments to `serve` are the data directory and listen address. To install the commands on your Cargo path as well, run `cargo install --locked --path .`.
 
 ## Run with Docker
 

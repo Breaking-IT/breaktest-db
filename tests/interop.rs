@@ -74,7 +74,7 @@ fn parquet_groups_include_pending_rows_and_preserve_unsigned_and_nulls() {
     {
         drop(db);
         let before = fs::read(&file).unwrap();
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
             .args([
                 "export", "cpu", "-d", "demo", "--format", "parquet", "--local",
             ])
@@ -128,7 +128,7 @@ fn postgres_simple_extended_portal_and_sync() {
     .unwrap();
     drop(db);
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_breaktest-db"))
+        Command::new(env!("CARGO_BIN_EXE_btdb-cli"))
             .args(["pgwire", "--port", "0", "-d", "demo", "--local"])
             .arg(&tmp.0)
             .env("BREAKTEST_DB_PG_PASSWORD", "password-for-tests")

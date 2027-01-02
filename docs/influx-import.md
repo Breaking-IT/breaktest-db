@@ -1,13 +1,13 @@
 # Inspect and import historical InfluxDB points
 
-Use `btdb influx` to migrate a line-protocol export into a **new dataset**. It works in both the standard and generic server builds. The same commands work through `breaktest-db influx`. The importer runs locally with no HTTP endpoint, Influx credentials or live database connection.
+Use `btdb-cli influx` to migrate a line-protocol export into a **new dataset**. It works in both the standard and generic server builds. The importer runs locally with no HTTP endpoint, Influx credentials or live database connection.
 
 ## Inspect before importing
 
 Use a regular UTF-8 file with one point per line. A `.gz` suffix enables gzip decoding. Blank lines and lines beginning with `#` are ignored. Export a single database and retention policy at a time. Split multi-database dumps and remove DDL first. The importer does not interpret InfluxQL.
 
 ```sh
-btdb influx inspect unifi.lp.gz --dataset unifi --precision ns \
+btdb-cli influx inspect unifi.lp.gz --dataset unifi --precision ns \
   --normalize-keys hyphen_to_underscore --token-env UNIFI_WRITE_TOKEN > report.json
 jq '{points,missing_timestamps,type_conflicts,measurements}' report.json
 ```
@@ -23,7 +23,7 @@ A tag and a field may share the same name. For example, `wifi,channel=wide chann
 Stop the destination writer first. Use the same input file, precision and naming options that you inspected.
 
 ```sh
-btdb influx import unifi.lp.gz --dataset unifi --create --data-dir ./data \
+btdb-cli influx import unifi.lp.gz --dataset unifi --create --data-dir ./data \
   --precision ns --normalize-keys hyphen_to_underscore \
   --token-env UNIFI_WRITE_TOKEN > imported.json
 jq '{points,imported}' imported.json

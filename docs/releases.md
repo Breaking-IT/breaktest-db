@@ -6,10 +6,10 @@ Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest
 
 | Platform | Download | Installed commands |
 | --- | --- | --- |
-| Debian or Ubuntu | `.deb` | `/usr/bin/btdb` and `/usr/bin/breaktest-db` |
-| Fedora or compatible RPM distribution | `.rpm` | `/usr/bin/btdb` and `/usr/bin/breaktest-db` |
-| macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/breaktest-db` |
-| Linux or macOS | `.tar.gz` | `./btdb` and `./breaktest-db` |
+| Debian or Ubuntu | `.deb` | `/usr/bin/btdb` and `/usr/bin/btdb-cli` |
+| Fedora or compatible RPM distribution | `.rpm` | `/usr/bin/btdb` and `/usr/bin/btdb-cli` |
+| macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/btdb-cli` |
+| Linux or macOS | `.tar.gz` | `./btdb` and `./btdb-cli` |
 
 [DB Studio](studio.md) ships separately in 0.7.0 as `btdb-studio-<version>-<os>-<arch>.tar.gz`. The database archives start with `breaktest-db-`.
 
@@ -24,7 +24,7 @@ tar -xzf "$file"
 
 Linux archives use glibc and libgcc from the host. The release builds use Ubuntu 22.04. Install a local package with `sudo apt install ./<filename>.deb`, `sudo dnf install ./<filename>.rpm`, or the macOS Installer. Packages are unsigned and the macOS installer is not notarized. If local policy blocks installation, use the archive or [build from source](install.md). Checksums detect corruption and do not authenticate the publisher.
 
-The installers and archives include a relative `btdb` link beside `breaktest-db`. Keep both files together when moving them. They leave service startup, credentials and data directories to the operator. Follow [Run btdb locally](install.md#run-btdb-locally) to start the daemon and load the token. If you already run a service, keep using its existing data directory, credentials and configuration. Bare `btdb start` defaults to a new location under your home directory.
+In 0.7.0 the server and CLI are separate executables. Keep the `breaktest-db` compatibility launcher beside both executables when moving them. They leave service startup, credentials and data directories to the operator. Follow [Run btdb locally](install.md#run-btdb-locally) to start the daemon and load the token. If you already run a service, keep using its existing data directory, credentials and configuration. Bare `btdb start` defaults to a new location under your home directory.
 
 ## Grafana datasource
 

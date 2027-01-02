@@ -225,7 +225,11 @@ def main():
             with tempfile.TemporaryFile() as archive:
                 # Older online backups intentionally omit installation telemetry.
                 extra = ["--offline-include-host-metrics"] if writer == args.binary else []
-                subprocess.run([writer, "backup", root, *extra], stdout=archive, check=True)
+                # Standalone releases keep offline backup in the sibling CLI.
+                cli = writer.with_name("btdb-cli" + writer.suffix) if writer.stem == "btdb" else writer
+                if not cli.is_file():  # older combined btdb executable
+                    cli = writer
+                subprocess.run([cli, "backup", root, *extra], stdout=archive, check=True)
                 for reader in binaries:
                     archive.seek(0)
                     with tempfile.TemporaryDirectory() as staging:

@@ -17,12 +17,12 @@ use std::{
 const LOCAL_TOKEN: &str = "local-local-local-local-local-local-local";
 
 pub const HELP: &str = r#"SQL commands (options follow command):
-  breaktest-db shell [--local ROOT | --url URL] [-d DATABASE] [--json]
-  breaktest-db sql [options] [--csv] 'SELECT ...'   (alias: query)
-  breaktest-db import TABLE -d DATABASE [--file FILE] [--create [--time-unit us]] [--batch-size 4096]
-  breaktest-db export TABLE -d DATABASE [--file FILE]
-  breaktest-db create database NAME [options]
-  breaktest-db databases | tables | describe TABLE
+  btdb-cli shell [--local ROOT | --url URL] [-d DATABASE] [--json]
+  btdb-cli sql [options] [--csv] 'SELECT ...'   (alias: query)
+  btdb-cli import TABLE -d DATABASE [--file FILE] [--create [--time-unit us]] [--batch-size 4096]
+  btdb-cli export TABLE -d DATABASE [--file FILE]
+  btdb-cli create database NAME [options]
+  btdb-cli databases | tables | describe TABLE
 CSV defaults to stdin/stdout. --create infers a new table. Use s, ms, us or ns.
 Press Tab for completion and Up for session history.
 Default: BT_DB_URL or http://127.0.0.1:8099 and BREAKTEST_DB_ADMIN_TOKEN.

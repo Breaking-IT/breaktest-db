@@ -1,4 +1,4 @@
-"""Export a closed InfluxDB 1.x time range for btdb influx inspect/import."""
+"""Export a closed InfluxDB 1.x time range for btdb-cli influx inspect/import."""
 
 import argparse
 import base64

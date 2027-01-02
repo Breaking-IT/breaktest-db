@@ -76,7 +76,7 @@ jobs:
           ulimit -Sn 1024
           cargo +stable test --release --locked --features studio --test studio --test embedded_sql --test sql -- --test-threads=1
           node --test tests/studio*.test.mjs
-      - run: cargo +stable build --release --locked --bin breaktest-db
+      - run: cargo +stable build --release --locked --bin btdb --bin btdb-cli
       - run: bash tools/release/package.sh "${{ needs.version.outputs.version }}"
       - name: Build and verify the separate Studio archive
         run: |
@@ -85,30 +85,31 @@ jobs:
       - name: Check standalone Studio against live and sealed runs
         if: matrix.runner == 'ubuntu-22.04'
         run: |
-          cargo +stable build --release --locked --features run-sql --bin breaktest-db --example schema_bench
+          cargo +stable build --release --locked --features run-sql --bin btdb --example schema_bench
           mkdir "$RUNNER_TEMP/studio"
           tar -xzf dist/btdb-studio-*.tar.gz -C "$RUNNER_TEMP/studio"
           python3 tools/benchmark_profile.py > "$RUNNER_TEMP/profile.json"
-          python3 tools/studio_runs.py target/release/breaktest-db "$RUNNER_TEMP/studio/btdb-studio" \
+          python3 tools/studio_runs.py target/release/btdb "$RUNNER_TEMP/studio/btdb-studio" \
             target/release/examples/schema_bench "$RUNNER_TEMP/profile.json"
       - name: Smoke-test the native installation
         shell: bash
         run: |
           if [[ $RUNNER_OS == macOS ]]; then
             sudo installer -pkg dist/*.pkg -target /
-            binary=/usr/local/bin/breaktest-db
+            binary=/usr/local/bin/btdb
           else
             sudo dpkg -i dist/*.deb
-            binary=/usr/bin/breaktest-db
+            binary=/usr/bin/btdb
           fi
           test "$("$binary" --version)" = "BreakTest DB ${{ needs.version.outputs.version }}"
-          cli="$(dirname "$binary")/btdb"
+          cli="$(dirname "$binary")/btdb-cli"
+          "$cli" --help | grep "Usage: btdb-cli" >/dev/null
           export BTDB_DATA_DIR="$(mktemp -d)"
-          trap '"$cli" stop' EXIT
-          "$cli" start --port 0
-          "$cli" status | grep 'ready=true'
-          "$cli" restart
-          "$cli" stop
+          trap '"$binary" stop' EXIT
+          "$binary" start --port 0
+          "$binary" status | grep 'ready=true'
+          "$binary" restart
+          "$binary" stop
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.runner }}

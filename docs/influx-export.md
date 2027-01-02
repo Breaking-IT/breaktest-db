@@ -9,7 +9,7 @@ python3 tools/influx_export.py --url http://127.0.0.1:8086 \
   --database unifi --start-ns 1798205490000000000 --end-ns 1798209090000000000 \
   --window-seconds 300 --measurement clients --measurement uap_radios \
   --output unifi.lp.gz
-btdb influx inspect unifi.lp.gz --dataset unifi --precision ns \
+btdb-cli influx inspect unifi.lp.gz --dataset unifi --precision ns \
   --normalize-keys hyphen_to_underscore
 ```
 
