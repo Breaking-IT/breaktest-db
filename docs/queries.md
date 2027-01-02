@@ -1,5 +1,7 @@
 # Query methods
 
+[Find an interface, route or function](query-reference.md) · [Migrate InfluxDB 1.8](influx-18-migration.md)
+
 See [Discrete and irregular telemetry](telemetry.md) for historical frequencies, time-weighted queries, shared dashboards and storage inspection.
 
 Use the [checkout dataset](first-dataset.md) for the examples below. In a new shell, restore the [admin helper](install.md#check-readiness), set `dataset_id` to your saved ID and define `dataset() { admin "datasets/$dataset_id/$1" "$2"; }`.

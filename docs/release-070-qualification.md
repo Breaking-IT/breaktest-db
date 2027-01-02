@@ -1,6 +1,6 @@
 # 0.7.0 release qualification
 
-**Status — hold the tag.** The [Linux x86-64 qualification](benchmarks/release-070-linux.md) passed for the two product configurations. The database workspace builds exceeded the embedded peak RSS gate. The [longer workloads and memory analysis](benchmarks/release-070-memory.md) isolate most of the short default-build increase to executable pages. See the [upgrade and rollback notes](release-notes/0.7.0.md).
+**Release candidate under review.** [Linux qualification](benchmarks/release-070-linux.md) passed for both product configurations. The [memory follow-up](benchmarks/release-070-memory.md) supports a narrow 0.7.0 exception for the default workspace build. Keep the 5% threshold unchanged for future builds. See [historical and ingestion benchmarks](benchmarks/release-070-results.md) and [upgrade and rollback notes](release-notes/0.7.0.md).
 
 ## Scope of review
 
@@ -106,9 +106,16 @@ Paired median changes are relative to the baseline. Higher throughput is better.
 
 The native package now ships separate `btdb` and `btdb-cli` executables alongside a `breaktest-db` compatibility launcher. Studio remains a separate archive. Extracted macOS arm64 packages passed SQL smoke tests. The original v0.6.1 JSON and backup harness passed via the compatibility launcher. The updated harness ran all four writer/reader combinations between `btdb` with its sibling CLI and v0.6.1. The performance tables above predate the server and CLI naming change.
 
-## Before tagging
+## Final compatibility review
 
-1. Complete cross-platform CI, including previous storage readers and full release-mode tests. Physical power loss remains untested.
-2. Review the measured workspace peak RSS exception before tagging. Keep the existing thresholds. The sustained Platform and embedded results are in the memory follow-up.
-3. Complete the remaining architecture and Cargo publish rehearsals. Validate upgrades on restored copies with representative downstream JSON requests and dashboards.
-4. Review the remaining engine changes and resolve any regression before tagging. Update installation examples when the artifacts become available.
+- The v0.6.1 JSON harness exercised reopen and restore in both directions. The review found an analytical dispatch error in the candidate. A two-value fixture (45 and 67) exposed sample variance 242 instead of population variance 121. The corrected planner keeps existing JSON requests on the native statistics path, including filtered medians. Regression tests cover buffered and flushed data, nulls and singleton buckets. SQL retains its documented formulas.
+- BreakTest replay opened 391 historical bundles. The 390 populated runs matched the previous application reader. The remaining zero-duration run retained its statistics and had no chart interval. The application reader fix recognizes both runtime labels and invalidates outdated dashboard projections.
+- Platform passed 551 chart checks and a container upgrade and rollback with run, host and monitoring data. Separate isolated historical restorations exercised 51 runs and four multi-GB runs. Empty final tables on two migrated runs were confirmed against the original archive. An upgrade cannot recreate absent source summaries.
+- The previous [packaging rehearsal](https://github.com/Breaking-IT/breaktest-db/actions/runs/53270474261) covered Linux and macOS binaries, the optional Studio archive, images and crate verification. Use checks on the final revision for the release decision. A synthetic InfluxDB source exercised dry run, copy, SQL counts and the loopback InfluxQL gateway.
+
+## Approval checklist
+
+1. Check the [draft PR](https://github.com/Breaking-IT/breaktest-db/pull/66) for successful final CI and release rehearsal at the reviewed SHA. Keep publication jobs disabled until release approval.
+2. Record the short default-build memory exception. Physical power loss remains untested. Process crashes and backup restore exercise different failure modes.
+3. Before any downgrade, flush pending keyed WAL records with 0.7.0 and shut down cleanly. Retain the verified pre-upgrade backup.
+4. After publication verify checksums, both application pins, package installation and downstream CI against the actual tag. Rehearse on acceptance before production.

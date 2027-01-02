@@ -13,7 +13,10 @@ BreakTest DB stores performance test results and time series on disk. Run it as 
 - [Find slow requests](queries.md#filter-and-page-raw-rows) with filters, sorting and pagination.
 - [Calculate percentiles and counter rates](queries.md#percentiles-and-reset-aware-counters) and [compare time windows](queries.md#calculate-fill-and-compare).
 - [Connect Grafana](../grafana/breaktest-datasource/README.md) to chart dataset metrics or explore individual samples.
-- [Preview 0.7.0 and its rollback requirements](release-notes/0.7.0.md).
+- [Choose a query method and look up functions](query-reference.md).
+- [Migrate InfluxDB 1.8 and validate Grafana](influx-18-migration.md).
+- [Read the 0.7.0 release and rollback notes](release-notes/0.7.0.md).
+- [Compare historical queries, CPU, memory, ingestion and storage](benchmarks/release-070-results.md).
 - [Review the 0.6.1 changes](releases.md#changes-in-061) before upgrading.
 
 For a standalone server, [configure global defaults and per-database overrides](configuration.md).

@@ -4,6 +4,10 @@ Use the standalone service for HTTP access on Linux or macOS. For an in-process 
 
 ## Choose an installation
 
+**Target version 0.7.0.** Until that release appears on [GitHub](https://github.com/Breaking-IT/breaktest-db/releases), build the candidate from its checkout. Release commands below assume publication. To explore without a server or credentials, run [Studio in demo mode](studio.md#try-the-demo).
+
+For the fastest first query, install the archive for your platform, start `btdb`, check readiness and [run the example](#verify-sql-and-json). For an existing installation, [review rollback constraints](release-notes/0.7.0.md#upgrade-from-061) first.
+
 Choose one server for the tutorial. Each example uses port 8099. For the HTTP examples use a POSIX shell, OpenSSL and curl 7.76 or newer.
 
 | Method | Start here |
@@ -19,13 +23,13 @@ Choose one server for the tutorial. Each example uses port 8099. For the HTTP ex
 With stable Rust and a C compiler, install the release after publication.
 
 ```sh
-cargo install --locked breaktest-db --version 0.6.1
+cargo install --locked breaktest-db --version 0.7.0
 btdb --version
 ```
 
 ## Run btdb locally
 
-Version 0.6.1 installs both `btdb` and `breaktest-db`. On Linux and macOS, use `btdb` for foreground operation or start a daemon as follows.
+Version 0.7.0 installs `btdb`, `btdb-cli` and the `breaktest-db` compatibility command. For an extracted archive, add the directory containing all three to your shell PATH with `export PATH="$PWD:$PATH"`. On Linux and macOS, use `btdb` for foreground operation or start a daemon as follows.
 
 ```sh
 btdb start
@@ -75,11 +79,11 @@ Setting `BT_DB_URL` in the environment also selects an external database. Leave 
 The following source installation methods build from this repository. If you already have a checkout, start in its root directory.
 
 ```sh
-git clone https://github.com/Breaking-IT/breaktest-db.git
+git clone --branch v0.7.0 https://github.com/Breaking-IT/breaktest-db.git
 cd breaktest-db
 ```
 
-For a local build, continue below. For the prebuilt container, skip to [Docker](#run-with-docker).
+Before publication use the reviewed branch checkout instead of cloning an unavailable tag. For a local build, continue below. For the prebuilt container, skip to [Docker](#run-with-docker).
 
 ## Commands in 0.7.0
 
@@ -98,7 +102,8 @@ Install stable Rust with Cargo and a C compiler. Build the server and CLI and st
 ```sh
 export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
 cargo build --release --locked
-./target/release/btdb --version
+export PATH="$PWD/target/release:$PATH"
+btdb --version
 ./target/release/btdb serve ./data/tutorial 127.0.0.1:8099 &
 db_pid=$!
 ```
@@ -111,17 +116,17 @@ Use the [Docker Hub standalone image](https://hub.docker.com/r/breakingit/breakt
 
 ```sh
 export BREAKTEST_DB_ADMIN_TOKEN="$(openssl rand -hex 32)"
-docker pull breakingit/breaktest-db-standalone:latest
+docker pull breakingit/breaktest-db-standalone:0.7.0
 docker run -d --name bt-db-tutorial --user 1000:1000 \
   -p 127.0.0.1:8099:8099 -e BREAKTEST_DB_ADMIN_TOKEN \
-  -v bt-db-tutorial:/data breakingit/breaktest-db-standalone:latest \
+  -v bt-db-tutorial:/data breakingit/breaktest-db-standalone:0.7.0 \
   serve /data 0.0.0.0:8099
 docker exec bt-db-tutorial breaktest-db --version
 ```
 
-Check the printed version before trying the new query examples. They require 0.4.0 or later.
+Expect `BreakTest DB 0.7.0`. Use `docker exec -it bt-db-tutorial btdb-cli shell` to query from inside this container.
 
-The container listens on all interfaces inside its network namespace. The published port accepts only local connections. The named volume preserves the data. Use [Docker Compose](docker.md) for TOML settings and separate writer credentials. For reproducible deployments replace both `latest` tags with the same published version.
+The container listens on all interfaces inside its network namespace. The published port accepts only local connections. The named volume preserves the data. Use [Docker Compose](docker.md) for TOML settings and separate writer credentials. Pin the same version for subsequent starts.
 
 ## Build a development image
 
@@ -146,7 +151,7 @@ admin() {
 admin ready '{}'
 ```
 
-Expect `{"ready":true}`. Continue to [Your first dataset](first-dataset.md) in this shell.
+Expect `{"ready":true}`. If this fails, check the following before loading data.
 
 | Symptom | What to check |
 | --- | --- |
@@ -154,6 +159,23 @@ Expect `{"ready":true}`. Continue to [Your first dataset](first-dataset.md) in t
 | HTTP 403 | Check that the client and server use the same admin token. A producer token only grants access to its source. |
 | HTTP 503 on readiness | Run `admin status '{}'` and check for shutdown, low disk space or memory pressure. |
 | Directory locked | Check for another writable process using the same directory. Keep one writer per root. |
+
+## Verify SQL and JSON
+
+Use a fresh store or an unused database name. The commands below create `lab` and three samples. For Docker without a local CLI, define `dbcli() { docker exec bt-db-tutorial btdb-cli "$@"; }` and replace `btdb-cli` below with `dbcli`.
+
+```sh
+export BT_DB_URL=http://127.0.0.1:8099
+btdb-cli create database lab
+btdb-cli sql -d lab 'CREATE TABLE cpu (time TIMESTAMP_MS, host TEXT NOT NULL, usage FLOAT)'
+btdb-cli sql -d lab "INSERT INTO cpu VALUES (0,'pi',45), (1000,'pc',32), (500,'pi',67)"
+btdb-cli query -d lab "SELECT host, AVG(usage) AS mean_usage FROM cpu WHERE host = 'pi' GROUP BY host"
+admin datasets/lab/tables/cpu/query '{"table":"cpu","start":0,"end":2000,"limit":3}'
+```
+
+Expect `pi` and `56.0` from SQL and three rows in timestamp order from JSON. On a second visit repeat only the reads. Repeating an insert appends more rows.
+
+Next, [query buckets and percentiles](query-reference.md), [open Studio](studio.md#open-your-data), [create a JSON dataset](first-dataset.md) or [move from InfluxDB 1.8](influx-18-migration.md).
 
 ## Stop and restart
 

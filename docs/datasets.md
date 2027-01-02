@@ -363,3 +363,16 @@ For day boundaries in an IANA zone send the following aggregate request on a sec
 The two fields replace the fixed interval, origin and point budget. Rates use the actual length of each civil day, including 23- and 25-hour days. The result labels each occupied day by its local midnight in epoch ticks. Clipped days include only requested samples. Existing weighted aggregates keep their within-bucket sampling rules. Compatible aligned summaries can serve complete intervals. Calendar mode supports groups, filters and panels. Omit fill, calculations, comparisons and distribution. A range can cover at most 100,000 days. Repeated midnights use the earliest occurrence. A nonexistent midnight returns an error.
 
 `counter_delta` subtracts the first non-null numeric sample from the last by timestamp. An empty field returns null and a single value returns zero. Decreases remain negative. Integer subtraction precedes conversion to JSON and out-of-range results are rejected. Existing `delta` computes maximum minus minimum. Use `increase` for reset-aware counters.
+
+## Ordered transforms and interpolated aggregates
+
+On a table with numeric `usage` and text `host`, send the following body to the table's `query` route. The response includes `difference_usage`. The first observation for each host has no predecessor and returns null.
+
+```json
+{"table":"cpu","start":0,"end":2000,
+ "transforms":[{"field":"usage","op":"difference","partition_by":"host"}]}
+```
+
+Use `difference`, `non_negative_difference`, `derivative`, `non_negative_derivative`, `elapsed`, `increase`, `running_integral`, `cumulative_sum`, `moving_average` or `exponential_moving_average`. Set `period` for a moving average and `unit` for a time-based operation. See the [SQL equivalents](sql.md#ordered-functions).
+
+For an interpolated percentile use a floating-point fraction such as `["percentile","usage",0.95]` on the analytical aggregate route. Write `0.0` or `1.0` for the endpoints. Existing dataset requests with integer percentages such as `["percentile","usage",95]` retain nearest-rank behavior. The [query reference](query-reference.md) distinguishes SQL-created tables from existing JSON datasets.
