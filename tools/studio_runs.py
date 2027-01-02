@@ -1,4 +1,8 @@
-"""Exercise the private Studio bridge on a temporary live and sealed Platform run."""
+"""Exercise the private Studio bridge on a temporary live and sealed Platform run.
+
+Usage: studio_runs.py SERVER BTDB_STUDIO SCHEMA_BENCH PROFILE_JSON
+Build the server with run-sql for remote performance runs.
+"""
 import http.client
 import json
 import os
@@ -14,7 +18,7 @@ from roundtrip import ADMIN, serve
 
 
 def check(binary, *connection, live=False):
-    with subprocess.Popen([binary, "studio", *connection], stdout=subprocess.PIPE,
+    with subprocess.Popen([binary, *connection], stdout=subprocess.PIPE,
                           env=dict(os.environ, BREAKTEST_DB_ADMIN_TOKEN=ADMIN), text=True) as proc:
         try:
             link = next(line.strip() for line in proc.stdout if line.startswith("http://"))
@@ -112,7 +116,7 @@ def check_summaries(post):
 
 
 if __name__ == "__main__":
-    binary, driver, profile = map(Path, sys.argv[1:])
+    binary, studio, driver, profile = map(Path, sys.argv[1:])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "store"
         fixture = Path(tmp) / "batches"
@@ -121,12 +125,12 @@ if __name__ == "__main__":
         def check_live(post):
             assert post("/runs/list")["runs"] == []
             check_summaries(post)
-            check(binary, "--url", f"http://127.0.0.1:{post.port}", live=True)
+            check(studio, "--url", f"http://127.0.0.1:{post.port}", live=True)
 
         create(binary, root, profile, fixture, 50, check_live=check_live)
-        check(binary, "--local", root)
+        check(studio, "--local", root)
         with serve(binary, root) as post:
-            check(binary, "--url", f"http://127.0.0.1:{post.port}")
+            check(studio, "--url", f"http://127.0.0.1:{post.port}")
             check_summaries(post)
             post("/runs/example/clear", {"streams": ["requests_raw"]})
             query = "SELECT count(*), avg(response_time) FROM requests_raw"

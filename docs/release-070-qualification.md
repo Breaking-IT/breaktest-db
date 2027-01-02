@@ -36,36 +36,71 @@ BT_BENCH_BLOCK_SECONDS=10 python3 tools/run_profile_bench.py pin --candidate can
 python3 tools/check_run_performance.py comparison.json
 ```
 
-A second 24-pair experiment substituted a Studio-enabled server with no Studio session running. Live server RSS increased in 24/24 pairs (15.66 to 16.36 MiB, paired +5.12%), exceeding the 5% gate. Peak memory fell 12.92%. This compares the whole optional build with v0.6.1 and does not isolate the cost of Studio. The tag throughput check also passed on this build.
+## Standalone Studio follow-up
 
-The following table covers the **default** build against v0.6.1.
+The earlier experiment built the UI into the server executable. Its live RSS increased in 24/24 pairs against v0.6.1 (paired +5.12%). That comparison could not isolate Studio's cost. The release now builds a separate `btdb-studio` archive. Default server and embedded builds exclude the feature.
 
-## Native release comparison
+- Extracted the macOS ARM64 Studio and database archives into separate directories. The same filtered average returned 56 locally and via the packaged default HTTP server. The Studio directory contained only the executable and license.
+- Exercised a 75,000-request run using a server built with `run-sql` and no Studio feature. Checked live and sealed remote SQL, sealed offline SQL, grouped queries, percentiles and raw results. The release workflow repeats this on Linux.
+- Passed 37 Rust integration tests with Studio enabled and 30 JavaScript tests. Verified the Cargo package with the feature enabled. Repeated the v0.6.1 JSON round trip and bidirectional recovery suite. All 30 acknowledged WAL batches survived the process crash without duplication.
+
+### Comparison with the previous candidate
+
+Each comparison used 24 interleaved pairs per mode on the same Mac. No gate fired against either reference. Relative to the default build at `17a3704`, the server recorded −2.66% throughput, +4.82% live p95 and +6.95% sealed p95. The sealed query was slower in 14 of 24 pairs. The Mach-O executable code sections (`__text`) matched byte for byte for both server and embedded binaries. Repeat timings on deployment hardware. These measurements exclude active Studio sessions.
+
+#### Default builds before and after the split
 
 Paired median changes are relative to the baseline. Higher throughput is better. The other metrics favor lower values. An alert requires a one-sided sign test with family-wise significance 0.05 across both modes (Bonferroni). Live RSS in either mode and embedded peak memory also require a paired median increase above 5%. Bundle size has a 0.1% margin. A pass does not establish equivalence.
 
 | Mode | Measure | Baseline | Candidate | Paired change | Slower pairs | Alert |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| embedded | peak_rows_s | 6,460,185.348 | 6,449,433.067 | -0.25% | 13/24 |  |
-| embedded | rows_per_s | 5,372,396.693 | 5,356,939.144 | -1.11% | 14/24 |  |
-| embedded | ingest_cpu_ms | 10.898 | 11.089 | +2.16% | 17/24 |  |
-| embedded | cpu_ms | 61.263 | 52.108 | -15.37% | 1/24 |  |
-| embedded | live_rss_mib | 24.055 | 24.359 | +1.20% | 17/24 |  |
-| embedded | peak_mib | 34.422 | 29.531 | -14.10% | 0/24 |  |
-| embedded | live_p95_us | 23.500 | 22.000 | -11.44% | 8/24 |  |
-| embedded | query_p95_us | 381.500 | 307.000 | -19.40% | 0/24 |  |
-| embedded | seal_ms | 49.423 | 43.354 | -11.63% | 2/24 |  |
-| embedded | bundle_bytes | 123,282.000 | 121,221.500 | -1.67% | 0/24 |  |
-| server | peak_rows_s | 4,312,101.116 | 4,252,354.292 | -1.27% | 17/24 |  |
-| server | rows_per_s | 3,545,059.190 | 3,507,555.619 | +0.05% | 12/24 |  |
-| server | ingest_cpu_ms | 11.647 | 11.862 | +0.67% | 18/24 |  |
-| server | cpu_ms | 60.698 | 54.178 | -10.72% | 0/24 |  |
-| server | live_rss_mib | 15.625 | 16.312 | +4.00% | 23/24 | within margin |
-| server | peak_mib | 24.047 | 21.086 | -12.42% | 0/24 |  |
-| server | live_p95_us | 213.041 | 212.479 | -0.69% | 12/24 |  |
-| server | query_p95_us | 703.604 | 592.958 | -12.59% | 5/24 |  |
-| server | seal_ms | 50.365 | 44.414 | -12.03% | 2/24 |  |
-| server | bundle_bytes | 124,451.000 | 122,392.000 | -1.66% | 0/24 |  |
+| embedded | peak_rows_s | 6,420,455.825 | 6,436,043.821 | +0.85% | 11/24 |  |
+| embedded | rows_per_s | 5,282,264.990 | 5,344,025.942 | +0.56% | 10/24 |  |
+| embedded | ingest_cpu_ms | 11.238 | 11.152 | +0.14% | 13/24 |  |
+| embedded | cpu_ms | 52.367 | 52.073 | -0.18% | 12/24 |  |
+| embedded | live_rss_mib | 24.328 | 24.320 | +0.29% | 14/24 |  |
+| embedded | peak_mib | 29.688 | 29.844 | +0.23% | 13/24 |  |
+| embedded | live_p95_us | 22.500 | 21.000 | -9.28% | 7/24 |  |
+| embedded | query_p95_us | 303.500 | 304.500 | +1.19% | 12/24 |  |
+| embedded | seal_ms | 43.461 | 43.312 | -0.29% | 11/24 |  |
+| embedded | bundle_bytes | 121,224.000 | 121,222.000 | +0.00% | 12/24 |  |
+| server | peak_rows_s | 4,225,260.850 | 4,208,017.457 | -0.46% | 14/24 |  |
+| server | rows_per_s | 3,478,228.011 | 3,420,194.477 | -2.66% | 15/24 |  |
+| server | ingest_cpu_ms | 11.869 | 11.923 | +1.01% | 15/24 |  |
+| server | cpu_ms | 54.159 | 54.646 | +0.56% | 14/24 |  |
+| server | live_rss_mib | 16.312 | 16.461 | +0.10% | 12/24 |  |
+| server | peak_mib | 21.031 | 21.039 | -0.41% | 10/24 |  |
+| server | live_p95_us | 215.979 | 224.292 | +4.82% | 17/24 |  |
+| server | query_p95_us | 598.709 | 658.917 | +6.95% | 14/24 |  |
+| server | seal_ms | 44.494 | 45.063 | +0.10% | 13/24 |  |
+| server | bundle_bytes | 122,392.000 | 122,392.500 | +0.00% | 13/24 |  |
+
+### Split candidate against v0.6.1
+
+Paired median changes are relative to the baseline. Higher throughput is better. The other metrics favor lower values. An alert requires a one-sided sign test with family-wise significance 0.05 across both modes (Bonferroni). Live RSS in either mode and embedded peak memory also require a paired median increase above 5%. Bundle size has a 0.1% margin. A pass does not establish equivalence.
+
+| Mode | Measure | Baseline | Candidate | Paired change | Slower pairs | Alert |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| embedded | peak_rows_s | 6,317,672.855 | 6,345,287.732 | +0.20% | 11/24 |  |
+| embedded | rows_per_s | 5,306,822.132 | 5,320,696.599 | +0.03% | 12/24 |  |
+| embedded | ingest_cpu_ms | 11.122 | 11.199 | +1.75% | 16/24 |  |
+| embedded | cpu_ms | 63.284 | 52.263 | -16.55% | 1/24 |  |
+| embedded | live_rss_mib | 24.086 | 24.336 | +0.75% | 16/24 |  |
+| embedded | peak_mib | 34.516 | 29.633 | -14.11% | 0/24 |  |
+| embedded | live_p95_us | 26.000 | 20.000 | -18.33% | 8/24 |  |
+| embedded | query_p95_us | 387.500 | 307.500 | -20.28% | 0/24 |  |
+| embedded | seal_ms | 49.495 | 43.774 | -11.06% | 2/24 |  |
+| embedded | bundle_bytes | 123,283.000 | 121,222.000 | -1.67% | 0/24 |  |
+| server | peak_rows_s | 4,210,881.005 | 4,254,112.956 | +0.90% | 8/24 |  |
+| server | rows_per_s | 3,459,956.543 | 3,528,916.247 | +2.09% | 9/24 |  |
+| server | ingest_cpu_ms | 11.901 | 11.869 | -0.02% | 12/24 |  |
+| server | cpu_ms | 62.143 | 54.405 | -11.85% | 1/24 |  |
+| server | live_rss_mib | 15.578 | 16.367 | +4.18% | 24/24 | within margin |
+| server | peak_mib | 24.062 | 20.922 | -13.29% | 0/24 |  |
+| server | live_p95_us | 221.020 | 206.041 | -6.29% | 8/24 |  |
+| server | query_p95_us | 688.396 | 594.251 | -13.73% | 4/24 |  |
+| server | seal_ms | 52.037 | 46.064 | -10.80% | 8/24 |  |
+| server | bundle_bytes | 124,453.500 | 122,393.500 | -1.65% | 0/24 |  |
 
 ## Before tagging
 

@@ -7,18 +7,22 @@ use std::time::Instant;
 mod demo;
 mod http;
 
-pub(crate) const HELP: &str =
-    "  breaktest-db studio [--demo | --local ROOT | --url URL] [-d DATABASE] [--port PORT] [--write]
+const HELP: &str =
+    "Usage: btdb-studio [--demo | --local ROOT | --url URL] [-d DATABASE] [--port PORT] [--write]
 Start a browser workspace on 127.0.0.1. Open the printed session link.
 Read-only by default. --write enables creation and CSV imports in Explorer.
 Without --local or --demo, use the same credentials and URL as the SQL shell.";
 
-pub(crate) fn run(args: &[String]) -> Result<()> {
+pub fn run(args: &[String]) -> Result<()> {
     let mut writable = false;
     let (mut local, mut url, mut db, mut demo, mut port) = (None, None, None, false, 0u16);
     let mut args = args.iter().map(String::as_str);
     while let Some(flag) = args.next() {
         match flag {
+            "-V" | "--version" => {
+                println!("BreakTest DB Studio {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(());

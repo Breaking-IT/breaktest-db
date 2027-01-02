@@ -78,6 +78,19 @@ jobs:
           node --test tests/studio*.test.mjs
       - run: cargo +stable build --release --locked --bin breaktest-db
       - run: bash tools/release/package.sh "${{ needs.version.outputs.version }}"
+      - name: Build and verify the separate Studio archive
+        run: |
+          cargo +stable build --release --locked --features studio --bin btdb-studio
+          bash tools/release/studio.sh "${{ needs.version.outputs.version }}"
+      - name: Check standalone Studio against live and sealed runs
+        if: matrix.runner == 'ubuntu-22.04'
+        run: |
+          cargo +stable build --release --locked --features run-sql --bin breaktest-db --example schema_bench
+          mkdir "$RUNNER_TEMP/studio"
+          tar -xzf dist/btdb-studio-*.tar.gz -C "$RUNNER_TEMP/studio"
+          python3 tools/benchmark_profile.py > "$RUNNER_TEMP/profile.json"
+          python3 tools/studio_runs.py target/release/breaktest-db "$RUNNER_TEMP/studio/btdb-studio" \
+            target/release/examples/schema_bench "$RUNNER_TEMP/profile.json"
       - name: Smoke-test the native installation
         shell: bash
         run: |

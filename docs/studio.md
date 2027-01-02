@@ -4,26 +4,26 @@ Studio is an optional browser workspace for [SQL databases and generic datasets]
 
 ## Try the demo
 
-Studio requires the optional `studio` feature. The standard 0.7.0 packages include the SQL shell and omit the browser workspace.
+Download the separate `btdb-studio-0.7.0-<os>-<arch>.tar.gz` archive for Linux or macOS and extract it. Run `./btdb-studio --demo` from the extracted directory. Studio embeds the local reader and needs no server executable for offline use. The standard database package and container omit Studio.
 
 From the repository root, run
 
 ```sh
-cargo run --release --locked --features studio -- studio --demo
+cargo run --release --locked --features studio --bin btdb-studio -- --demo
 ```
 
 Open the private link printed in the terminal. The demo builds an isolated sample store in the OS temporary directory, runs a real query and plots the average request latency for three services. Hover over the peak, click a service in the legend to isolate it, then choose **Profile** to see how the engine answered the query. Press Ctrl-C in the terminal to stop Studio.
 
 ## Open your data
 
-After the first build, launch the same executable directly. Choose one connection mode.
+The examples use the source build. For an extracted archive, replace `./target/release/btdb-studio` with `./btdb-studio`. Choose one connection mode.
 
 ```sh
 # Inspect a local store after closing its writer
-./target/release/breaktest-db studio --local ./data/sql-demo -d monitoring
+./target/release/btdb-studio --local ./data/sql-demo -d monitoring
 
 # Connect to a running SQL-enabled server using the CLI's environment
-./target/release/breaktest-db studio --url http://127.0.0.1:8099 -d monitoring
+./target/release/btdb-studio --url http://127.0.0.1:8099 -d monitoring
 ```
 
 - **Local** opens an existing store read-only by default. For live data, use the running server so it can include pending rows.
@@ -34,13 +34,13 @@ Studio binds to `127.0.0.1` on an available port. Use `--port 8787` to choose a 
 
 ## Inspect performance runs
 
-Build with `cargo build --release --locked --features studio`. Point the local reader at the **parent directory** containing published runs. Both `<id>/bundle.json` and `<id>/data/bundle.json` are recognized. Use a completed store or offline copy. Leave active writers in control of their data directories.
+Build with `cargo build --release --locked --features studio --bin btdb-studio`. Point the local reader at the **parent directory** containing published runs. Both `<id>/bundle.json` and `<id>/data/bundle.json` are recognized. Use a completed store or offline copy. Leave active writers in control of their data directories.
 
 ```sh
-./target/release/breaktest-db studio --local /path/to/results
+./target/release/btdb-studio --local /path/to/results
 ```
 
-For Platform, connect to the DB service using the admin connection above. The server needs a build with `--features run-sql` or `--features studio`. A separate Studio process can connect to a server built with just `run-sql` and the normal default features. Existing servers need an upgrade to support this endpoint. Scoped dataset tokens cannot discover or query runs.
+For Platform, connect to the DB service using the admin connection above. For remote performance runs, build the server with `cargo build --release --locked --features run-sql --bin breaktest-db`. The standard server supports remote SQL datasets without this extra feature. Existing servers need an upgrade to support this endpoint. Scoped dataset tokens cannot discover or query runs.
 
 If the store also has generic databases, click **Runs** in Explorer to load the list on demand. Pick a run under **Performance runs** in the database selector. Select **requests_raw** or **transactions**, then run the preview or try this query.
 
@@ -56,7 +56,7 @@ LIMIT 20;
 
 ### Live snapshots and percentiles
 
-Connect Studio to the **running writer service** with `studio --url http://127.0.0.1:8099`. **Live** labels identify active runs. Refresh the catalog after a run starts or seals. Each query captures its own snapshot including accepted pending rows. Rerun to see new data. Late samples can change a bucket on the next read. SQL does not poll the writer.
+Connect Studio to the **running writer service** with `btdb-studio --url http://127.0.0.1:8099`. **Live** labels identify active runs. Refresh the catalog after a run starts or seals. Each query captures its own snapshot including accepted pending rows. Rerun to see new data. Late samples can change a bucket on the next read. SQL does not poll the writer.
 
 An embedded application can enable the optional `run-sql` feature and call `Embedded::admin` on its existing writable handle. A separate local Studio process can only discover published results. It cannot attach to the memory of an embedded writer. The minimal embedded build still excludes SQL.
 
@@ -105,7 +105,7 @@ Start Studio with `--write` for an offline local store or an administrator conne
 
 ```sh
 mkdir -p ./data/playground
-./target/release/breaktest-db studio --local ./data/playground --write
+./target/release/btdb-studio --local ./data/playground --write
 ```
 
 - Choose **+ Database** and give it a name. Select it from the database list if you already have queries open. Names use 1–64 lowercase letters, digits or underscores.

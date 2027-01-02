@@ -11,6 +11,8 @@ Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest
 | macOS | `.pkg` | `/usr/local/bin/btdb` and `/usr/local/bin/breaktest-db` |
 | Linux or macOS | `.tar.gz` | `./btdb` and `./breaktest-db` |
 
+[DB Studio](studio.md) ships separately in 0.7.0 as `btdb-studio-<version>-<os>-<arch>.tar.gz`. The database archives start with `breaktest-db-`.
+
 Download the matching asset and `SHA256SUMS` to the same directory. Check the filename and digest before installation. For example, for the Linux ARM64 archive of version 0.6.1, run the following.
 
 ```sh

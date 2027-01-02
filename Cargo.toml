@@ -69,6 +69,11 @@ histogram-bench = ["breaktest"]
 experiments = ["server", "breaktest", "dep:parquet"]
 
 [[bin]]
+name = "btdb-studio"
+path = "src/bin/btdb-studio.rs"
+required-features = ["studio"]
+
+[[bin]]
 name = "btdb"
 path = "src/bin/btdb.rs"
 required-features = ["server"]

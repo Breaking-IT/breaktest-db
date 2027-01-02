@@ -191,6 +191,10 @@ mod parquet_output;
 mod csv_output;
 #[cfg(feature = "sql-cli")]
 mod sql_cli;
+
+#[cfg(feature = "studio")]
+#[doc(hidden)]
+pub use sql_cli::studio::run as run_studio;
 /// The public command line has no experiment-generation prefix.
 #[cfg(feature = "server")]
 pub fn run_cli() {
@@ -212,21 +216,12 @@ pub fn run_cli() {
             println!("{}", sql_cli::HELP);
             #[cfg(all(feature = "parquet-export", feature = "sql-cli"))]
             println!("  breaktest-db export TABLE -d DATABASE --format parquet --file FILE");
-            #[cfg(feature = "studio")]
-            println!("{}", sql_cli::studio::HELP);
             #[cfg(feature = "pgwire")]
             println!("{}", sql_cli::pgwire::HELP);
         }
         #[cfg(feature = "pgwire")]
         Some("pgwire") => {
             if let Err(e) = sql_cli::pgwire::run(&args[2..]) {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-        #[cfg(feature = "studio")]
-        Some("studio") => {
-            if let Err(e) = sql_cli::studio::run(&args[2..]) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }

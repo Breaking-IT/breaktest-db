@@ -7,6 +7,23 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_breaktest-db");
+const STUDIO: &str = env!("CARGO_BIN_EXE_btdb-studio");
+
+#[test]
+fn studio_is_a_separate_command() {
+    let version = Command::new(STUDIO).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("BreakTest DB Studio {}", env!("CARGO_PKG_VERSION"))
+    );
+    let old = Command::new(BIN)
+        .args(["studio", "--help"])
+        .output()
+        .unwrap();
+    assert!(!old.status.success());
+}
+
 struct Process(Child);
 impl Drop for Process {
     fn drop(&mut self) {
@@ -88,8 +105,8 @@ impl Browser {
 fn explorer_creates_and_transfers_csv_only_with_explicit_write_access() {
     let dir = tempfile::tempdir().unwrap();
     let ui = Browser::open(
-        Command::new(BIN)
-            .args(["studio", "--write", "--local"])
+        Command::new(STUDIO)
+            .args(["--write", "--local"])
             .arg(dir.path()),
     );
     assert_eq!(ui.post(json!({"action":"catalog"}), 200)["writable"], true);
@@ -131,11 +148,7 @@ fn explorer_creates_and_transfers_csv_only_with_explicit_write_access() {
         400,
     );
     drop(ui);
-    let readonly = Browser::open(
-        Command::new(BIN)
-            .args(["studio", "--local"])
-            .arg(dir.path()),
-    );
+    let readonly = Browser::open(Command::new(STUDIO).args(["--local"]).arg(dir.path()));
     assert_eq!(
         readonly.post(json!({"action":"catalog"}), 200)["writable"],
         false
@@ -156,8 +169,8 @@ fn explorer_creates_and_transfers_csv_only_with_explicit_write_access() {
 fn demo_explores_and_profiles_a_real_rollup() {
     let dir = tempfile::tempdir().unwrap();
     let ui = Browser::open(
-        Command::new(BIN)
-            .args(["studio", "--demo"])
+        Command::new(STUDIO)
+            .args(["--demo"])
             .env("TMPDIR", dir.path())
             .env("TMP", dir.path()),
     );
@@ -348,7 +361,7 @@ fn offline_and_remote_connections_are_read_only() {
         }
     };
     check(
-        Browser::open(Command::new(BIN).args(["studio", "--local", root])),
+        Browser::open(Command::new(STUDIO).args(["--local", root])),
         false,
     );
     let addr = TcpListener::bind("127.0.0.1:0")
@@ -374,14 +387,8 @@ fn offline_and_remote_connections_are_read_only() {
         std::thread::sleep(Duration::from_millis(20));
     }
     for scoped in [false, true] {
-        let mut command = Command::new(BIN);
-        command.args([
-            "studio",
-            "--url",
-            &format!("http://{addr}"),
-            "-d",
-            "metrics",
-        ]);
+        let mut command = Command::new(STUDIO);
+        command.args(["--url", &format!("http://{addr}"), "-d", "metrics"]);
         if scoped {
             command
                 .env_remove("BREAKTEST_DB_ADMIN_TOKEN")
@@ -392,8 +399,8 @@ fn offline_and_remote_connections_are_read_only() {
         check(Browser::open(&mut command), scoped);
     }
     let remote = Browser::open(
-        Command::new(BIN)
-            .args(["studio", "--write", "--url", &format!("http://{addr}")])
+        Command::new(STUDIO)
+            .args(["--write", "--url", &format!("http://{addr}")])
             .env("BREAKTEST_DB_ADMIN_TOKEN", &admin),
     );
     remote.post(

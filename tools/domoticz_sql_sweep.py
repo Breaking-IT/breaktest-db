@@ -256,7 +256,7 @@ def cases():
 @contextmanager
 def studio(binary, store):
     process = subprocess.Popen(
-        [binary, "studio", "--local", store, "-d", DB], stdout=subprocess.PIPE, text=True
+        [binary, "--local", store, "-d", DB], stdout=subprocess.PIPE, text=True
     )
     api = None
     try:
@@ -361,7 +361,7 @@ def compare_results(results):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("store")
-    parser.add_argument("--binary", default="target/release/breaktest-db")
+    parser.add_argument("--binary", default="target/release/btdb-studio")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--match", default="")
     args = parser.parse_args()
