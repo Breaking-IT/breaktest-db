@@ -374,3 +374,34 @@ fn legacy_json_statistics_do_not_change_with_the_filter_plan() {
         }
     }
 }
+
+#[test]
+fn legacy_json_membership_preserves_types_nulls_and_list_limits() {
+    let dir = Temp::new("legacy-membership");
+    let db = dir.db(false);
+    call(&db, "create", &profile("continuous")).unwrap();
+    append(&db, json!([[0,1,"a"],[1,2,"b"],[2,null,"a"],[3,3,"a"]]));
+    let numbers: Vec<i64> = (3..1028).collect();
+    let names = vec!["a"; 1025];
+    for flushed in [false, true] {
+        if flushed {
+            call(&db, "flush", &json!({})).unwrap();
+        }
+        for (filters, expected) in [
+            (json!([["watts","in",[1,3]]]), json!([0,3])),
+            (json!([["watts","not_in",[1,3]]]), json!([1])),
+            (json!([["watts","in",numbers]]), json!([3])),
+            (json!([["state","in",names]]), json!([0,2,3])),
+            (json!([["state","in",["a"]],["watts","is_null"]]), json!([2])),
+        ] {
+            let mut q = json!({"table":"points","start":0,"end":4,"filters":filters});
+            let rows = call(&db, "query", &q).unwrap();
+            let times: Vec<_> = rows["rows"].as_array().unwrap().iter().map(|r| &r[0]).collect();
+            assert_eq!(json!(times), expected);
+            q["interval"] = json!(4);
+            q["aggregates"] = json!([["count","*"]]);
+            let counts = call(&db, "aggregate", &q).unwrap();
+            assert_eq!(counts["rows"], json!([[0,expected.as_array().unwrap().len()]]));
+        }
+    }
+}

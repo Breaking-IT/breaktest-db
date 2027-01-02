@@ -93,6 +93,10 @@ impl Selection {
         Ok(())
     }
 
+    pub(super) fn latest_column(&self) -> Option<usize> {
+        self.latest
+    }
+
     pub(super) fn needs_projection(&self) -> bool {
         self.latest.is_some() || !self.filters.is_empty()
     }

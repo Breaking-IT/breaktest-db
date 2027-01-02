@@ -831,9 +831,9 @@ fn projected_reads_match_pending_rows_and_reopened_blocks() {
     assert_eq!(
         expected[3]["rows"],
         json!([
-            [4, "ab", null, 4.0, 3],
             [5, null, 5, 5.25, u64::MAX],
-            [6, "a", 7, -2.5, 5]
+            [6, "a", 7, -2.5, 5],
+            [4, "ab", null, 4.0, 3]
         ])
     );
     call(&db, "flush", json!({})).unwrap();
@@ -845,7 +845,7 @@ fn projected_reads_match_pending_rows_and_reopened_blocks() {
     ]));
     let merged = queries(&db);
     assert_eq!(
-        call(&db, "query", latest).unwrap()["rows"][2],
+        call(&db, "query", latest).unwrap()["rows"][1],
         json!([6, "a", null, null, 7])
     );
     call(&db, "flush", json!({})).unwrap();
@@ -858,7 +858,7 @@ fn projected_reads_match_pending_rows_and_reopened_blocks() {
         json!({"table":"power","start":0,"end":40000001,"latest_by":["meter"]}),
     )
     .unwrap();
-    assert_eq!(all["rows"].as_array().unwrap().last().unwrap()[0], 40000000);
+    assert_eq!(all["rows"][1][0], 40000000);
 }
 
 

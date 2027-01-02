@@ -78,4 +78,6 @@ The full legacy operation set below applies to datasets created via JSON. Existi
 | Derived series | [Calculate, fill and compare](queries.md#calculate-fill-and-compare), [conditional measures and chart budgets](queries.md#conditional-measurements-and-chart-budgets), [ordered transforms](datasets.md#ordered-transforms-and-interpolated-aggregates) |
 | Planning | [Check the plan](queries.md#check-the-query-plan) and [rollup eligibility](datasets.md#automatic-rollup-selection) before assuming a query reads raw samples. |
 
+For legacy JSON filters, `["host","in",["pi","pc"]]` tests membership and `not_in` excludes matching values. Use typed literals for numeric fields. The existing dataset API accepts 1–65,536 list entries. The SQL `IN` limit is 256. Avoid sending large repeated lists when a smaller predicate describes the same data.
+
 For a performance test, use its [run time and coverage contract](runs.md). Run timestamps and units can differ from dataset Unix ticks. Use the dedicated run endpoints for final histograms, errors and comparisons.

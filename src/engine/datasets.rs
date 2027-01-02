@@ -1172,7 +1172,10 @@ impl Dataset {
                 transpose,
             ))
         } else {
-            rows.sort_by_key(|r| r[0].as_i64());
+            // Transforms consume chronological rows. latest_by returns null first, then key order.
+            if selection.latest_column().is_none() || !transforms.is_empty() {
+                rows.sort_by_key(|r| r[0].as_i64());
+            }
             if rows.len() * transforms.len() > 500_000 {
                 return Err("400 narrow transform query".into());
             }
@@ -1180,6 +1183,9 @@ impl Dataset {
             for transform in &transforms {
                 transform.apply(&mut rows, plan)?;
                 columns.push(&transform.label);
+            }
+            if let Some(i) = selection.latest_column() {
+                rows.sort_unstable_by(|a, b| a[i].as_str().cmp(&b[i].as_str()));
             }
             Ok(query_result(json!(columns), rows, transpose))
         }
@@ -2045,6 +2051,25 @@ fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bo
     if q["filters"].as_array().is_some_and(|filters| {
         filters.iter().any(|f| {
             match f[1].as_str() {
+                // The analytical raw reader only accepts text lists. The
+                // grouped reader also supports integer lists. Both cap them at
+                // 1024, while the original JSON reader accepts up to 65536.
+                Some("in" | "not_in") => {
+                    let kind = plan.columns.iter().find(|(name, _)| f[0] == *name)
+                        .map(|(_, ty)| ty.as_str());
+                    f[2].as_array().is_some_and(|xs| xs.len() > 1024)
+                        || match kind {
+                            Some("text") => false,
+                            Some("smallint" | "integer" | "bigint" | "uint32" | "uint64") => raw,
+                            _ => true,
+                        }
+                }
+                Some("is_null" | "is_not_null") => raw,
+                Some("eq" | "ne" | "gt" | "lt") => plan.columns.iter().any(|(name, ty)| {
+                    f[0] == *name && !matches!(ty.as_str(),
+                        "text" | "smallint" | "integer" | "bigint" | "uint32" | "uint64"
+                        | "double precision" | "real")
+                }),
                 // Fractional percentiles require the interpolating reader.
                 // Ordinary inclusive bounds still use the release planner.
                 Some("gte" | "lte") => raw || !q["aggregates"].as_array().is_some_and(|specs| {

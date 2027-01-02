@@ -2994,13 +2994,23 @@ fn uniform_and_mixed_frames_match_pending_filters_and_group_slots() {
         for (q, expected) in checks.iter().zip(pending) {
             assert_eq!(read(q), expected, "{mode} {q}");
         }
+        // A v0.6.1 dataset supports float membership and up to 65536 values.
+        for (filter, count) in [
+            (json!(["v","in",[9]]), 1),
+            (json!(["n","in",vec![-1;65536]]), 3),
+        ] {
+            let mut q = base.clone();
+            q["filters"] = json!([filter]);
+            let rows = call(&db, "aggregate", &q).unwrap();
+            assert_eq!(rows["rows"][0][1], count);
+        }
         for filter in [
             json!(["n", "in", []]),
             json!(["n", "in", [null]]),
             json!(["uid", "not_in", [1.5]]),
             json!(["n", "in", ["1"]]),
-            json!(["v", "in", [1]]),
-            json!(["n", "in", vec![0; 1025]]),
+            json!(["v", "in", ["invalid"]]),
+            json!(["n", "in", vec![0; 65537]]),
         ] {
             let mut q = base.clone();
             q["filters"] = json!([filter]);
@@ -3268,7 +3278,8 @@ fn repeated_series_positions_respect_visibility_nulls_and_partial_buckets() {
             assert_eq!(profiled["columns"], expected["columns"]);
         }
     }
+    // The optimized reader's 1024-entry limit is not the public JSON limit.
     let too_many = json!({"table":"points","start":0,"end":8192,"interval":1024,
-        "aggregates":[["max","watts"]],"filters":[["state","in",vec!["x";1025]]]});
+        "aggregates":[["max","watts"]],"filters":[["state","in",vec!["x";65537]]]});
     assert!(call(&db, "aggregate", &too_many).is_err());
 }
