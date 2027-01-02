@@ -2,8 +2,79 @@
 //! coincide. A strictly increasing clock per *subset* of the identity tags
 //! proves this without retaining a key per sample. Failure is conservative.
 use super::*;
+use crate::engine::{codec::adaptive::project, memory};
 use influx::QueryLayout;
+use std::collections::HashMap;
 use std::sync::Weak;
+
+const SKIP: &str = "ineligible Influx snapshot";
+
+#[derive(Default)]
+struct SeriesClocks {
+    keys: HashMap<String, u32>,
+    bytes: usize,
+    tails: Vec<i64>,
+    layouts: HashMap<([u8; 32], usize), Box<[u32]>>,
+}
+
+impl SeriesClocks {
+    fn advance(
+        &mut self,
+        data: &[u8],
+        digest: &[u8],
+        times: &[i64],
+        visible: &[bool],
+    ) -> Result<()> {
+        // Only a fully visible layout can populate the cache. A subsequent
+        // block with the same tag bytes still has its own visibility mask
+        // and must advance every participating clock strictly.
+        let key = (digest.try_into().unwrap(), times.len());
+        if let Some(ids) = self.layouts.get(&key) {
+            for (i, &id) in ids.iter().enumerate() {
+                if visible[i] {
+                    Self::update(&mut self.tails[id as usize], times[i])?;
+                }
+            }
+            return Ok(());
+        }
+        let cache = self.layouts.len() < 8 && !visible.contains(&false);
+        let mut ids = Vec::new();
+        project::visit_bytes(data, times.len(), |i, v| {
+            if !visible[i] {
+                return Ok(());
+            }
+            let name = std::str::from_utf8(v.ok_or(SKIP)?).map_err(storage)?;
+            let id = if let Some(&id) = self.keys.get(name) {
+                id
+            } else {
+                self.bytes += name.len();
+                if self.tails.len() >= 100_000 || self.bytes > 8 << 20 {
+                    return Err(SKIP.into());
+                }
+                let id = self.tails.len() as u32;
+                self.keys.insert(name.to_owned(), id);
+                self.tails.push(-1);
+                id
+            };
+            if cache {
+                ids.push(id);
+            }
+            Self::update(&mut self.tails[id as usize], times[i])
+        })?;
+        if cache {
+            self.layouts.insert(key, ids.into_boxed_slice());
+        }
+        Ok(())
+    }
+
+    fn update(last: &mut i64, t: i64) -> Result<()> {
+        if t <= *last {
+            return Err(SKIP.into());
+        }
+        *last = t;
+        Ok(())
+    }
+}
 
 pub(super) struct Proof {
     index: Weak<Index>,
@@ -118,63 +189,83 @@ impl Store {
         } else {
             let tag = candidate;
             let Some(tc) = text(tag) else { return Ok(None) };
-            let mut tails = std::collections::HashMap::<String, i64>::new();
-            let mut bytes = 0;
-            let mut count = 0;
+            let mut clocks = SeriesClocks::default();
             let mut mixed = false;
-            let mut cols = vec![0, mc, tc];
-            cols.extend(checked.iter().copied().filter(|&c| c != tc));
-            let dense = cols.len();
-            cols.extend(extra);
-            const SKIP: &str = "ineligible Influx snapshot";
-            let result = dataset.projected(
-                table,
-                plan,
-                &snapshot,
-                0..i64::MAX,
-                &cols,
-                None,
-                &Default::default(),
-                |_, r| {
-                    count += 1;
-                    if count > 10_000_000 {
-                        return Err(SKIP.into());
-                    }
-                    if r[1] != measurement {
-                        mixed = true;
+            // Validate one immutable leaf at a time. Space is bounded by the
+            // series tails and a single block, independent of sample count.
+            // Check measurement and visibility first, even if the tag column
+            // precedes the measurement in the physical schema.
+            let mut decoder = project::Decoder::new().map_err(storage)?;
+            let width = plan.columns.len();
+            let mask = checked
+                .iter()
+                .copied()
+                .chain(extra)
+                .fold(1u64 << tc, |m, c| m | (1 << c));
+            let mut visible = Vec::new();
+            let mut times = Vec::new();
+            let result = index.blocks(&dataset.root, table, 0, 0, i64::MAX, |data, deleted, _| {
+                memory::admit("/query")?;
+                let block = project::Block::VerifiedContainer(data);
+                decoder.scan(block, width, 1 | (1 << mc), |c, n, data| {
+                    if c == 0 {
+                        times = project::times(data, n);
+                        visible.clear();
+                        visible.extend(
+                            times
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &t)| !deleted.has(i) && (0..i64::MAX).contains(&t)),
+                        );
                         return Ok(());
                     }
-                    if r[3..dense].iter().any(Value::is_null)
-                        || r.get(dense).is_some_and(|v| {
-                            !v.is_null() && !v.as_object().is_some_and(|m| m.is_empty())
-                        })
-                    {
-                        return Err(SKIP.into());
-                    }
-                    let name = r[2].as_str().ok_or(SKIP)?;
-                    let t = r[0].as_i64().ok_or(SKIP)?;
-                    if let Some(last) = tails.get_mut(name) {
-                        if t <= *last {
-                            return Err(SKIP.into());
+                    project::visit_bytes(data, n, |i, v| {
+                        if visible[i] && v != Some(measurement.as_bytes()) {
+                            mixed = true;
+                            visible[i] = false;
                         }
-                        *last = t;
-                    } else {
-                        bytes += name.len();
-                        if tails.len() >= 100_000 || bytes > 8 << 20 {
-                            return Err(SKIP.into());
-                        }
-                        tails.insert(name.to_owned(), t);
+                        Ok(())
+                    })
+                })?;
+                if !visible.contains(&true) {
+                    return Ok(());
+                }
+                decoder.scan_frames(block, width, mask, |c, n, data, digest, _| {
+                    if c == tc {
+                        return clocks.advance(data, digest, &times, &visible);
                     }
-                    Ok(())
-                },
-            );
+                    let kind = &plan.columns[c].1;
+                    if Some(c) != extra && project::dense_packed(data, n, kind) {
+                        return Ok(());
+                    }
+                    project::visit_bytes(data, n, |i, v| {
+                        if !visible[i] {
+                            return Ok(());
+                        }
+                        if Some(c) == extra || kind == "json" {
+                            let cell = raw::projected_value(v, kind)?;
+                            if Some(c) == extra
+                                && !cell.is_null()
+                                && !cell.as_object().is_some_and(|m| m.is_empty())
+                                || checked.contains(&c) && cell.is_null()
+                            {
+                                return Err(SKIP.into());
+                            }
+                            return Ok(());
+                        }
+                        v.ok_or(SKIP)?;
+                        Ok(())
+                    })
+                })
+            });
             let bounds = match result {
                 Err(e) if e == SKIP => None,
                 Err(e) => return Err(e),
-                Ok(()) => tails
-                    .values()
+                Ok(()) => clocks
+                    .tails
+                    .iter()
                     .min()
-                    .zip(tails.values().max())
+                    .zip(clocks.tails.iter().max())
                     .map(|(&lo, &hi)| (lo, hi, mixed)),
             };
             *self.influx_proof.lock().unwrap() = Some(Proof {
@@ -286,4 +377,29 @@ impl InfluxScan {
         )?;
         Ok(rows)
     }
+}
+
+#[test]
+fn repeated_tag_layout_still_checks_each_clock_and_visibility() {
+    let mut clocks = SeriesClocks::default();
+    let data = [1, 2, b'a', 2, b'b'];
+    let digest = [1; 32];
+    let both = [true, true];
+    clocks.advance(&data, &digest, &[0, 0], &both).unwrap();
+    clocks
+        .advance(&data, &digest, &[1, 0], &[true, false])
+        .unwrap();
+    assert_eq!(clocks.tails, [1, 0]);
+    clocks.advance(&data, &digest, &[2, 1], &both).unwrap();
+    assert_eq!(
+        clocks.advance(&data, &digest, &[2, 2], &both).unwrap_err(),
+        SKIP
+    );
+    let mut partial = SeriesClocks::default();
+    partial
+        .advance(&data, &digest, &[1, 1], &[false, true])
+        .unwrap();
+    assert!(partial.layouts.is_empty());
+    partial.advance(&data, &digest, &[0, 2], &both).unwrap();
+    assert_eq!(partial.tails, [2, 0]);
 }

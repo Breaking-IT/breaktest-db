@@ -56,3 +56,26 @@ func TestGroupedAverages(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestInfluxGroupedPagesPreserveBucketEdges(t *testing.T) {
+	oldScale, oldPaged := *scale, *paged
+	defer func() { *scale, *paged = oldScale, oldPaged }()
+	*scale, *paged = 10000, true
+	r := request{Start: 5, End: 13*int64(time.Hour) - 1, Group: []string{"hostname"}}
+	r.metrics("avg", 10, time.Hour)
+	next := r.Start
+	pages := 0
+	stubQuery(t, func(sql string) string {
+		pages++
+		stop := min(r.End, int64(pages*4)*int64(time.Hour))
+		if !strings.Contains(sql, where(next, stop, "")+" GROUP BY time(1h),hostname") {
+			t.Fatal(sql)
+		}
+		next = stop
+		return ""
+	})
+	influxQuery(r)
+	if pages != 4 || next != r.End {
+		t.Fatal(pages, next)
+	}
+}

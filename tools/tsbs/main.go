@@ -343,7 +343,7 @@ func main() {
 		log.Fatal("unknown mode")
 	}
 	if !*paged && *mode == "influxql" && *scale > 1000 {
-		log.Fatal("InfluxQL supports up to 1000 hosts within the snapshot validation budget")
+		log.Fatal("use -paged for large InfluxQL responses above 1000 hosts")
 	}
 	if *scale < 8 || *scale > 10000 || *repeats < 1 || *peer == "" && (os.Getenv("BREAKTEST_DB_ADMIN_TOKEN") == "" || os.Getenv("BREAKTEST_DB_INFLUX_TOKEN") == "" || os.Getenv("BREAKTEST_DB_DATASET_READ_TOKEN") == "") {
 		log.Fatal("require 8..10000 hosts, positive query count and admin, reader and influx tokens")

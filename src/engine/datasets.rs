@@ -1978,6 +1978,43 @@ fn shared_integer_scan(plan: &Plan, q: &Value) -> bool {
     }))
 }
 
+// Use the same series postings and bucket-local slots as InfluxQL for
+// equivalent raw integer queries. Keep analytical extensions, diagnostics,
+// filter limits and rollup selection on their existing paths.
+fn series_scan(plan: &Plan, q: &Value) -> bool {
+    if plan.rollup.is_some() || plan.summaries.is_some() || plan.grouped.is_some()
+        || !q.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(),
+            "table" | "start" | "end" | "interval" | "origin" | "aggregates" | "group_by" | "filters")))
+    {
+        return false;
+    }
+    let kind = |key: &Value| plan.columns.iter()
+        .find(|(name, _)| key == name).map(|(_, ty)| ty.as_str());
+    match (q.get("filters"), q.get("group_by")) {
+        (Some(filters), None) => {
+            let Some([term]) = filters.as_array().map(Vec::as_slice) else { return false };
+            if kind(&term[0]) != Some("text") || !match term[1].as_str() {
+                Some("eq") => term[2].is_string(),
+                Some("in") => term[2].as_array().is_some_and(|values|
+                    (1..=1024).contains(&values.len()) && values.iter().all(|v|
+                        v.as_str().is_some_and(|s| s.len() <= 65536))),
+                _ => false,
+            } {
+                return false;
+            }
+        }
+        (None, Some(keys)) if matches!(keys.as_array().map(Vec::as_slice),
+            Some([key]) if kind(key) == Some("text")) => {}
+        _ => return false,
+    }
+    q["aggregates"].as_array().is_some_and(|specs| !specs.is_empty() && specs.iter().all(|spec| {
+        spec.as_array().is_some_and(|pair| pair.len() == 2 &&
+            matches!(pair[0].as_str(), Some("min" | "max" | "sum" | "avg" | "count")) &&
+            (matches!(kind(&pair[1]), Some("integer" | "bigint" | "smallint"))
+             || pair[0] == "count" && pair[1] == "*"))
+    }))
+}
+
 // Preserve the release planner for calendar, lifecycle and advanced aggregate
 // requests. Only use the optimized analytical reader for its own vocabulary.
 fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bool {
@@ -2062,6 +2099,9 @@ fn analytical_options(db: &Dataset, q: &Value, raw: bool, namespace: bool) -> bo
     }
     if extended || q.get("order").is_some() || q.get("limit").is_some() {
         return true;
+    }
+    if series_scan(plan, q) {
+        return false;
     }
     if shared_integer_scan(plan, q) {
         return true;

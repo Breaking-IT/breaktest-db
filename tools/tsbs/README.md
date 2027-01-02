@@ -22,7 +22,7 @@ Each invocation uses a fresh temporary store, random tokens and a loopback port.
 Both use the [generic Influx route](../../docs/influx-compatibility.md), a dedicated CPU table and separate admin, read and write credentials. The adapter generates reversible aliases for all ten tags and all ten integer metrics, and captures the measurement in a separate text column. The setup step checks the loaded count with a native aggregate in both modes.
 
 - **Native** (default) sends JSON to the dataset query and aggregate endpoints. This version requires the 0.5.3 candidate server. Last point uses [latest_by](../../docs/queries.md#read-the-latest-row-per-key) on hostname. The threshold scans request [dictionary responses](../../docs/datasets.md#dictionary-responses-for-raw-queries) and reconstruct every requested cell inside the timed interval. For a 0.5.2 baseline, run the adapter from the v0.5.2 tag. For the last five minute buckets the client reverses and limits ascending aggregate output.
-- **InfluxQL** sends reads to `POST /query` with nanosecond precision. The adapter emits one statement per logical query except the all-host threshold scan, which pages large results. The server handles multiple projections, same-tag OR clauses, grouping and the last five minute buckets. The latest query requests `SELECT * ... GROUP BY hostname ORDER BY time DESC LIMIT 1`. The client accepts 8–1,000 hosts in this mode to stay within the snapshot validation budget for one day.
+- **InfluxQL** sends reads to `POST /query` with nanosecond precision. The adapter pages all-host threshold scans and, with `-paged`, large grouped means. It splits time windows only at whole bucket boundaries. The server handles multiple projections, same-tag OR clauses, grouping and the last five minute buckets. The latest query requests `SELECT * ... GROUP BY hostname ORDER BY time DESC LIMIT 1`. Use `-paged` above 1,000 hosts to respect response size limits.
 - Each JSONL query record contains the total `timed_http_calls` across timed iterations. End-to-end time includes encoding, all HTTP calls and result decoding. The request fingerprint covers logical inputs before protocol translation, including the warm-up. Compare identical seeds, scales and iteration counts. The first eligible read validates the immutable snapshot. The separate `warmup_ms` measurement includes this cost for the first query family. Compare both warm-up and timed samples when assessing short-lived workloads.
 
 ## Dedicated external server
@@ -112,3 +112,8 @@ TSBS_SCALED=1 TSBS_BOUNDS=tuned python3 isolated.py influx3 1000 10 core1t > cor
 ```
 
 Use `TSBS_HOST_PAGES=1 TSBS_SCALED=1 python3 isolated.py influx1 10000 3 i10` in place of the standard InfluxDB 1.8 invocation for the adjusted 10,000-host run. This sets GOGC to 50 and GOMAXPROCS to 4 on the server and splits wide groups, latest per host, and all-host threshold reads by the final digit of the simulator hostname. Every request counts toward latency and all results are verified together.
+
+
+## Series index replay
+
+See [results and controls](../../docs/benchmarks/tsbs-series/README.md). Run the scaled native command at each scale on each build with fresh stores and the same fixture. It measures both paths. Name the four result files `before1.jsonl`, `before10.jsonl`, `after1.jsonl` and `after10.jsonl`. Place them alongside the two generation logs. Run `python3 tools/tsbs/series_report.py RESULTS_DIRECTORY` to validate paired samples and print warm medians.

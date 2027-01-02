@@ -100,6 +100,19 @@ func where(lo, hi int64, host string) string {
 var hostPages = flag.Bool("host-pages", false, "split wide InfluxDB 1.8 host groups by final hostname digit")
 
 func influxQuery(r request) []row {
+	// Match native JSON's output budgets. Never split a time bucket or
+	// merge partial means. timed() verifies the complete logical response.
+	if *paged && *peer == "" && len(r.Group) > 0 && r.Interval > 0 {
+		buckets := min(100000 / *scale, 500000/(*scale*(len(r.Aggregates)+1)))
+		var rows []row
+		end := r.End
+		for r.Start < end {
+			r.End = min(end, (r.Start/r.Interval+int64(buckets))*r.Interval)
+			rows = append(rows, influxPage(r, "")...)
+			r.Start = r.End
+		}
+		return rows
+	}
 	// Every simulated host_N belongs to exactly one suffix. Never split
 	// an aggregate group, and time all calls before checking the full result.
 	allRaw := r.Interval == 0 && len(r.Filters) == 1 && r.Filters[0][0] == "usage_user"

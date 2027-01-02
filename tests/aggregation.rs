@@ -3222,3 +3222,53 @@ fn sql_reads_historical_widths_after_alter_and_reopen() {
 
 #[path = "aggregation/span_statistics.rs"]
 mod span_statistics;
+
+#[test]
+fn repeated_series_positions_respect_visibility_nulls_and_partial_buckets() {
+    let dir = Temp::new("series-postings");
+    let db = dir.db(false);
+    let mut profile = profile("continuous");
+    profile["settings"]["max_block_rows"] = json!(1024);
+    call(&db, "create", &profile).unwrap();
+    let rows = (0..8192)
+        .map(|i| {
+            let value = (i % 19 != 0).then_some(i - 4096);
+            json!([i, value, format!("host_{}", i % 512)])
+        })
+        .collect();
+    append(&db, Value::Array(rows));
+    let mut checks = vec![];
+    let grouped = json!({"table":"points","start":100,"end":7700,"interval":4096,
+        "group_by":["state"],"aggregates":[["avg","watts"],["count","*"]]});
+    let expected = call(&db, "aggregate", &grouped).unwrap();
+    checks.push(("aggregate", grouped, expected));
+    for condition in [
+        json!(["state","eq","host_17"]),
+        json!(["state","in",["host_0","host_41","host_511"]]),
+        json!(["state","eq","missing"]),
+    ] {
+        let q = json!({"table":"points","start":100,"end":7700,"interval":2048,
+            "aggregates":[["max","watts"],["min","watts"],["sum","watts"],["avg","watts"],["count","watts"],["count","*"]],
+            "filters":[condition]});
+        let raw = json!({"table":"points","start":100,"end":7700,"columns":["time","state","watts"],
+            "filters":[condition,["watts","gt",-3000]]});
+        for (op, request) in [("query", raw), ("aggregate", q)] {
+            let expected = call(&db, op, &request).unwrap();
+            checks.push((op, request, expected));
+        }
+    }
+    call(&db, "flush", &json!({})).unwrap();
+    for (op, mut request, expected) in checks {
+        assert_eq!(call(&db, op, &request).unwrap(), expected);
+        if op == "aggregate" {
+            // Diagnostics retain the analytical planner for text filters.
+            request["profile"] = json!(true);
+            let profiled = call(&db, op, &request).unwrap();
+            assert_eq!(profiled["rows"], expected["rows"]);
+            assert_eq!(profiled["columns"], expected["columns"]);
+        }
+    }
+    let too_many = json!({"table":"points","start":0,"end":8192,"interval":1024,
+        "aggregates":[["max","watts"]],"filters":[["state","in",vec!["x";1025]]]});
+    assert!(call(&db, "aggregate", &too_many).is_err());
+}

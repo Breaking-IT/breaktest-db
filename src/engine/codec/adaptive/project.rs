@@ -71,7 +71,7 @@ impl Decoder {
         self.scan_frames(block, width, mask, |col, n, data, _, _| visit(col, n, data))
     }
 
-    fn scan_frames(
+    pub(in crate::engine) fn scan_frames(
         &mut self,
         block: Block<'_>,
         width: usize,
@@ -465,6 +465,11 @@ pub(in crate::engine) fn gather_i32(
     out.clear();
     out.extend(indices.iter().map(|&i| packed.at(i)));
     true
+}
+
+#[cfg(feature = "influx-query")]
+pub(in crate::engine) fn dense_packed(data: &[u8], n: usize, kind: &str) -> bool {
+    packed_i32(data, n, kind).is_some()
 }
 
 fn packed_i32<'a>(data: &'a [u8], n: usize, kind: &str) -> Option<Packed<'a>> {
