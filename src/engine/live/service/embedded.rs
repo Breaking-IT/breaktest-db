@@ -482,7 +482,7 @@ impl Embedded {
             };
             let left = (start + 999_999).div_euclid(1_000_000) * 1_000_000;
             let right = end.div_euclid(1_000_000) * 1_000_000;
-            if state.config[error_groups::FLAG] != true || left >= right {
+            if !error_groups::enabled(&state) || left >= right {
                 raw(start, end);
                 return;
             }

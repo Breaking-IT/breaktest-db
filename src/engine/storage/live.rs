@@ -118,6 +118,7 @@ struct ReadIndex {
     pages: Vec<(i64, i64)>,
     stride: usize,
     generations: usize,
+    has_error_blocks: bool,
     raw_bounds: Option<(i64,i64)>,
     raw_ids: std::collections::BTreeSet<u32>,
 }
@@ -153,6 +154,8 @@ impl ReadIndex {
             let hi = b["max_time"].as_i64().unwrap_or(i64::MAX);
             page.0 = page.0.min(lo);
             page.1 = page.1.max(hi);
+            // Keep this even when the bounded stream index evicts descriptors.
+            self.has_error_blocks |= b["stream"] == "requests_error";
             if b["stream"] == "requests_raw" {
                 if lo != i64::MIN && hi != i64::MAX {
                     let (a,b) = self.raw_bounds.get_or_insert((lo,hi));
@@ -995,6 +998,9 @@ impl LiveFiles {
         self.pressure();
     }
     pub fn flush(&mut self, frontier: i64) {self.flush_selected(frontier,None);}
+    pub(crate) fn has_error_blocks(&self) -> bool {
+        self.read_index.has_error_blocks
+    }
     /// Exact raw bounds and locations accumulated as block descriptors arrive.
     pub(crate) fn raw_inventory(&self) -> (Option<(i64,i64)>, impl Iterator<Item = u32> + '_) {
         (self.read_index.raw_bounds, self.read_index.raw_ids.iter().copied())

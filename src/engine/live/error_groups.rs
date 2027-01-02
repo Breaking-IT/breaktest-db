@@ -9,7 +9,7 @@ pub(super) fn query_into(s:&State,q:&Value,wire:Option<&mut Vec<u8>>)->Result<Va
     let end = q["end_us"].as_i64().unwrap();
     let width = q["bucket_us"].as_i64().filter(|x|*x>0).ok_or("400 error bucket")?;
     let mut acc = codec::ErrorGroupAcc::default();
-    if let Some((left, right)) = span(&s.config, q, start, end) {
+    if let Some((left, right)) = span(s, q, start, end) {
         let _span = crate::engine::profile::span("error_chart_seconds");
         for (a, b) in [(start, left), (right, end)] {
             if a < b {
@@ -110,8 +110,14 @@ pub(super) fn stream_rows(rows:&[Row])->Vec<Row> {
     }).collect()
 }
 /// Whole seconds a node/type chart can read from STREAM; edges stay raw.
-pub(super) fn span(config:&Value,q:&Value,start:i64,end:i64)->Option<(i64,i64)> {
-    if config[FLAG]!=true || q["force_raw"]==true || !matches!(q["group_by"].as_str(),Some("node"|"type")) {return None;}
+// Older clears could leave error_counts_1s (including messages) behind.
+// Only sealed runs have a complete inventory. Live rows may still be buffered.
+pub(super) fn enabled(state: &State) -> bool {
+    state.config[FLAG] == true
+        && (!state.sealed || state.engine.as_ref().is_some_and(|e| e.has_error_blocks()))
+}
+pub(super) fn span(state:&State,q:&Value,start:i64,end:i64)->Option<(i64,i64)> {
+    if !enabled(state) || q["force_raw"]==true || !matches!(q["group_by"].as_str(),Some("node"|"type")) {return None;}
     q["bucket_us"].as_i64().filter(|w|*w>0 && w%1_000_000==0)?;
     let left=(start+999_999).div_euclid(1_000_000)*1_000_000;let right=end.div_euclid(1_000_000)*1_000_000;
     (left<right).then_some((left,right))

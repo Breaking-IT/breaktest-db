@@ -153,7 +153,7 @@ impl State {
             "error_groups" => {
                 let width = v["bucket_us"].as_i64().filter(|x|*x>0).ok_or("400 error bucket")?;
                 let coverage=json!({"frontier_us":self.frontier*1_000_000,"sealed":self.sealed,"gaps":self.gaps,"unknown":self.unknown});
-                if let Some((left,right))=error_groups::span(&self.config,&q,start,end) {
+                if let Some((left,right))=error_groups::span(self,&q,start,end) {
                     let cols=error_groups::columns(&q);
                     let raw:Vec<_>=[(start,left),(right,end)].into_iter().filter(|(a,b)|a<b).map(|(a,b)|(a,b,engine.plan_projected("requests_error",a,b,cols))).collect();
                     let aggregated=engine.plan_projected(error_groups::STREAM,left,right,error_groups::aggregated_columns(&q));

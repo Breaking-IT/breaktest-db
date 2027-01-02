@@ -1058,7 +1058,7 @@ fn aligned_checkpoint_keeps_each_second_visible_and_restores_whole_batches() {
 fn clearing_streams_keeps_every_other_stream_and_all_statistics() {
     let p=std::env::temp_dir().join(format!("bt-clear-{}",now_inc()));fs::create_dir(&p).unwrap();
     let origin=800_000_000_000_000i64;
-    let cfg=json!({"epochs":[1],"run_id":"clear-test","origin_us":origin,"block_seconds":1});
+    let cfg=json!({"epochs":[1],"run_id":"clear-test","origin_us":origin,"block_seconds":1,"error_aggregates_v1":true});
     let mut s=State::empty(&p,cfg.clone()).unwrap();
     let unsealed=p.with_extension("unsealed");
     assert!(optimize::clear(&p,&unsealed,"clear-test",&["requests_raw".into()]).unwrap_err().starts_with("409"));
@@ -1074,11 +1074,20 @@ fn clearing_streams_keeps_every_other_stream_and_all_statistics() {
     assert!(optimize::clear(&p,&p.with_extension("bad"),"clear-test",&["transactions".into()]).unwrap_err().starts_with("400"));
     // The staged copy must fit with headroom, or nothing is written.
     let errors=vec!["requests_error".to_string()];
-    let needed=optimize::retained_bytes(&p,"clear-test",&errors)+optimize::CLEAR_HEADROOM_BYTES;
+    let needed=optimize::retained_bytes(&p,"clear-test",&optimize::with_dependents(&errors))+optimize::CLEAR_HEADROOM_BYTES;
     assert!(optimize::retained_bytes(&p,"clear-test",&errors)>optimize::retained_bytes(&p,"clear-test",&["requests_raw".into(),"requests_error".into()]));
     let full=p.with_extension("full-disk");
     assert!(optimize::clear_with_space(&p,&full,"clear-test",&errors,needed-1).unwrap_err().starts_with("507"));
     assert!(!full.exists(),"a refused clear writes nothing");
+    let groups=json!({"table":"error_groups","group_by":"type","bucket_us":1_000_000,
+        "start_us":origin,"end_us":origin+3_000_000});
+    assert!(!s.read(&groups).unwrap()["rows"].as_array().unwrap().is_empty());
+    // Reproduce a legacy clear that left the derived block in the bundle.
+    let old=p.with_extension("legacy-clear");
+    let (legacy,_)=optimize::rewrite(&p,&old,"compressed-copy",3,&|name|name!="requests_error");
+    assert_eq!(legacy.read(&groups).unwrap()["rows"],json!([]));
+    drop(legacy);
+    fs::remove_dir_all(old).unwrap();
     for cleared in [vec!["requests_error"],vec!["requests_raw","requests_error"]] {
         let dest=p.with_extension(format!("cleared-{}",cleared.len()));
         let streams:Vec<String>=cleared.iter().map(|x|x.to_string()).collect();
@@ -1094,7 +1103,9 @@ fn clearing_streams_keeps_every_other_stream_and_all_statistics() {
             }
             hashes
         };
+        assert_eq!(after.read(&groups).unwrap()["rows"],json!([]));
         let mut expected_encoded=compressed_hashes(&p);
+        assert!(expected_encoded.remove(error_groups::STREAM).is_some());
         for stream in &cleared {expected_encoded.remove(*stream);}
         assert_eq!(compressed_hashes(&dest),expected_encoded,"clearing must preserve encoded blocks byte for byte");
         for (name,fingerprint) in before.0.as_object().unwrap() {
