@@ -4,6 +4,8 @@ Studio is an optional browser workspace for [SQL databases and generic datasets]
 
 ## Try the demo
 
+Studio requires the optional `studio` feature. The standard 0.7.0 packages include the SQL shell and omit the browser workspace.
+
 From the repository root, run
 
 ```sh

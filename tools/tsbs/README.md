@@ -64,13 +64,13 @@ Bytes count the bodies returned by the Go HTTP client after transport decoding.
 
 The optional peer adapters use the same TSBS CPU simulator and verifier. This is a custom runner, with different protocols and physical layouts. No server uses the optional BreakTest summaries in this comparison. Each timed request includes conversion back into the reference row format. The Go helper expects a fresh database. Use the wrapper below to isolate the test from existing services.
 
-On Linux x86-64, build the client with `(cd tools/tsbs && go build -o ../../target/tsbs .)` and the candidate server as above. Make the pinned ClickHouse, QuestDB and InfluxDB 3 images in `tools/compare060/images.json` available, plus `influxdb:1.8.10`, `timescale/timescaledb:2.32.1-pg18` and `breakingit/breaktest-db-standalone:0.6.0`. The latter supplies only the OS. Use a private Docker host, with no untrusted containers on its network. The wrapper binds ephemeral loopback ports and runs one disposable server per command. Some test images have authentication disabled.
+On Linux x86-64, build the client with `(cd tools/tsbs && go build -o ../../target/tsbs .)` and the candidate server as above. Make the pinned ClickHouse, QuestDB and InfluxDB 3 images in `tools/tsbs/images.json` available, plus `influxdb:1.8.10`, `timescale/timescaledb:2.32.1-pg18` and `breakingit/breaktest-db-standalone:0.6.0`. The latter supplies only the OS. Use a private Docker host, with no untrusted containers on its network. The wrapper binds ephemeral loopback ports and runs one disposable server per command. Some test images have authentication disabled.
 
 ```sh
 set -eu
 umask 077
 work=$(mktemp -d "${SCRATCH_PARENT:?}/btdb-p0.XXXXXXXX")
-cp target/tsbs target/release/breaktest-db tools/tsbs/{isolated,summarize}.py tools/compare060/images.json "$work/"
+cp target/tsbs target/release/breaktest-db tools/tsbs/{isolated,summarize}.py tools/tsbs/images.json "$work/"
 cd "$work"
 for db in native influxql influx1 influx3 clickhouse questdb timescale; do
   python3 isolated.py "$db" 100 5 "$db" > "$db.jsonl"

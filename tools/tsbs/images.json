@@ -1,0 +1,5 @@
+{
+  "clickhouse": "clickhouse/clickhouse-server:latest@sha256:14bea69ab4fb95058963a871186d9ed18cbe322de51fe019eae400f5550e4a41",
+  "questdb": "questdb/questdb:latest@sha256:493be586c3c7d640f41b56a69beb039bc0f5c86bf4c97005c27aeb5e26082155",
+  "influx": "influxdb:3-core@sha256:54f7f3ea3d99dd56ebdbae05346dcfb2c9a7c551d74262cbfd67a2c18b0652aa"
+}

@@ -1,5 +1,7 @@
 # BreakTest DB releases
 
+Preparing an upgrade from 0.6.1? Read the [0.7.0 preview and rollback requirements](release-notes/0.7.0.md) before enabling keyed writes.
+
 Choose a version from [GitHub Releases](https://github.com/Breaking-IT/breaktest-db/releases). Use `amd64` for Intel and AMD x86-64 machines or `arm64` for Apple Silicon and ARM64 Linux. Run `uname -m` to check your machine.
 
 | Platform | Download | Installed commands |

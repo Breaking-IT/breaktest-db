@@ -70,6 +70,12 @@ jobs:
           # The CLI test holds 300 simultaneous connections.
           ulimit -Sn 1024
           cargo +stable test --release --locked --test cli -- --test-threads=1
+      - name: Verify optional Studio and run SQL
+        if: matrix.runner == 'ubuntu-22.04'
+        run: |
+          ulimit -Sn 1024
+          cargo +stable test --release --locked --features studio --test studio --test embedded_sql --test sql -- --test-threads=1
+          node --test tests/studio*.test.mjs
       - run: cargo +stable build --release --locked --bin breaktest-db
       - run: bash tools/release/package.sh "${{ needs.version.outputs.version }}"
       - name: Smoke-test the native installation

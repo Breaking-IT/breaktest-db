@@ -20,6 +20,15 @@ check_version() {
 check_install() {
   check_version "$1/breaktest-db"
   check_version "$1/btdb"
+  # Use a fresh offline store per extracted package. Reopen on every command.
+  local store result
+  store=$(mktemp -d "$work/sql.XXXXXX")
+  "$1/breaktest-db" sql --local "$store" 'CREATE DATABASE lab' >/dev/null
+  local sql=("$1/breaktest-db" sql --local "$store" -d lab)
+  "${sql[@]}" 'CREATE TABLE cpu (time TIMESTAMP_MS, host TEXT NOT NULL, usage FLOAT)' >/dev/null
+  "${sql[@]}" "INSERT INTO cpu VALUES (0,'pi',45), (1000,'pc',32), (500,'pi',67)" >/dev/null
+  result=$("${sql[@]}" "SELECT host, AVG(usage) FROM cpu WHERE host='pi' GROUP BY host")
+  [[ "$result" == *$'\npi\t56.0' ]] || { echo "Unexpected SQL result: $result" >&2; exit 1; }
   "$1/btdb" --help | grep -q 'Usage: btdb'
 }
 check_version "$binary"
